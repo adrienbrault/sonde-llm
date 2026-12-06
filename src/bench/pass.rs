@@ -281,9 +281,25 @@ pub(crate) fn analyze(
     if end <= start {
         return Err(format!("no steady window: a stream ended before the latest one reached frame {skip}"));
     }
+    let lives: Vec<f64> = streams.iter().map(|c| c.step_times[c.step_times.len() - 1] - c.step_times[0]).collect();
+    let mean_life = mean(&lives).unwrap_or(0.0);
+    if mean_life > 0.0 && (end - start) < 0.05 * mean_life {
+        return Err(format!(
+            "no steady window: overlap {:.3} s is under 5 % of mean stream life {:.3} s (prefill skew or short answer_tokens)",
+            end - start,
+            mean_life
+        ));
+    }
     let mut frame_gaps = Vec::new();
     for c in &streams {
         let inside: Vec<f64> = c.step_times.iter().copied().filter(|t| (start..=end).contains(t)).collect();
+        if inside.len() < 4 {
+            return Err(format!(
+                "no steady window: a stream sent only {} frame(s) inside the {:.3} s overlap",
+                inside.len(),
+                end - start
+            ));
+        }
         frame_gaps.extend(inside.windows(2).map(|w| (w[1] - w[0]) * 1000.0));
     }
     let mean_gap = mean(&frame_gaps).filter(|m| *m > 0.0).ok_or("no frame gap inside the steady window")?;
@@ -342,10 +358,14 @@ pub(crate) fn analyze(
             let a = o.iter().position(|j| *j >= clock.first);
             let b = o.iter().rposition(|j| *j <= clock.last);
             let (a, b) = a.zip(b).filter(|(a, b)| a < b).ok_or("a stream sent under two frames in the window")?;
-            let (n, dt) = clock.between(o[a], o[b]);
+            let (n, _) = clock.between(o[a], o[b]);
+            let stream_dt = c.step_times[b] - c.step_times[a];
+            if n == 0 || stream_dt <= 0.0 {
+                return Err("a stream had no step span inside the steady window".into());
+            }
             let tokens = c.step_tokens[b] - c.step_tokens[a];
             (window_tokens, window_steps) = (window_tokens + tokens, window_steps + n);
-            window_rates.push(tokens as f64 / dt);
+            window_rates.push(tokens as f64 / stream_dt);
         }
     }
     let gen_tokens: u64 = streams.iter().filter_map(|c| c.gen_tokens()).sum();
