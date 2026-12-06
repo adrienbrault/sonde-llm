@@ -1,0 +1,2806 @@
+//! `sonde-llm verdict`: pairs two arms' block receipts by index and decides every shape with the paired sequential rule
+//! (`stats::rule`), then the comparison: PASS, FAIL (VOID when its own controls contradict it), or MORE with the next
+//! block and arm order. Inert: it reads receipts and nothing else. Anything that makes the blocks incomparable is an
+//! error (exit 2), never a number.
+//!
+//! The design comes from the blocks' boot ids: one boot for both arms needs no floor; one boot per arm adds each
+//! shape's boot floor (its 95 % upper bound) to every half-width; more boots per arm are refused, since pooling pairs
+//! clustered by boot would understate the error.
+//!
+//! A regression guard (`bench.verdict.guard`, or `--guard` over a flatness rule) asks only whether the candidate is
+//! worse than a margin sized for speculative serving: under `class identical`, step time decides (decode rate where
+//! frames are flagged) and tokens per step and decode rate refuse a PASS only on a credible loss past the margin;
+//! under `class numerics` (drafter, draft-width, or numerics changes), per-stream decode rate decides directly at the
+//! guard margin; and a frames flag only the candidate carries is a warning.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use serde_json::json;
+
+use super::measure::sha256_json;
+use super::receipt::{
+    Block, ChangeClass, FLAG_SKIPPED, GpuInfo, GpuState, MeasuredShape, ShapeSummary, pooled_double_share,
+};
+use crate::schema::{GUARD_MARGIN, VerdictConfig};
+use crate::stats::rule::{ArmOrder, Decision, Faster, Look, Rule, pair_order, speed_log_ratio};
+use crate::stats::{count_excess, credibly_positive, lag1_autocorrelation, mean};
+
+/// nvidia-smi throttle reasons that are normal operation: idle, an applications-clocks setting, the software power cap
+/// (a GPU under load sits on its cap), sync boost and the display clock setting. Any other bit (hardware slowdown,
+/// thermal slowdowns, the power brake, a reason newer than this list) holds clocks down for a cause the arms may not
+/// share.
+const BENIGN_THROTTLE: u64 = 0x1 | 0x2 | 0x4 | 0x10 | 0x100;
+const THROTTLE_NAMES: [(u64, &str); 4] = [
+    (0x8, "hardware slowdown"),
+    (0x20, "software thermal slowdown"),
+    (0x40, "hardware thermal slowdown"),
+    (0x80, "hardware power brake slowdown"),
+];
+
+/// Paired blocks further apart than this across boots: calendar drift the boot floor may not cover.
+const ARM_GAP_WARN_S: f64 = 24.0 * 3600.0;
+
+/// How to read blocks that carry no boot id; never a substitute for ids the receipts carry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootAssumption {
+    SameBoot,
+    DifferentBoots,
+}
+
+#[derive(Debug, Clone)]
+pub struct Options {
+    /// The base arm's label; the blocks' other label is the candidate.
+    pub base: String,
+    /// The candidate arm's label, when given: the blocks' other label must be it.
+    pub candidate: Option<String>,
+    /// The arms' shared request extras may differ: the arm switch is a request field.
+    pub allow_request_diff: bool,
+    /// Accept blocks whose GPU state was not recorded, leaving the arms' power caps and throttling unchecked.
+    pub waive_gpu_state: bool,
+    pub assume: Option<BootAssumption>,
+    /// Read the blocks as a regression guard whatever their rule: every margin at least `GUARD_MARGIN`.
+    pub guard: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options {
+            base: "base".into(),
+            candidate: None,
+            allow_request_diff: false,
+            waive_gpu_state: false,
+            assume: None,
+            guard: false,
+        }
+    }
+}
+
+/// One block receipt and the name messages use for it (its path).
+pub struct Input {
+    pub name: String,
+    pub block: Block,
+    /// The receipt's `hardware.gpus`, whose UUIDs and bus IDs name the cards that served the block.
+    pub gpus: Vec<GpuInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Pass,
+    Fail,
+    /// A FAIL that names a contradiction in the measurement itself (drift, a frozen decision the later pairs refute).
+    Void,
+    /// Measure the next pair and run the verdict again.
+    More,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Pass => "PASS",
+            Outcome::Fail => "FAIL",
+            Outcome::Void => "VOID",
+            Outcome::More => "MORE",
+        }
+    }
+
+    pub fn exit_code(self) -> i32 {
+        match self {
+            Outcome::Pass => 0,
+            Outcome::Fail | Outcome::Void => 1,
+            Outcome::More => 3,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Design {
+    /// Both arms on one boot: boot effects cancel within every pair.
+    SameBoot,
+    /// Each arm on its own boot: the boot offset is common to every pair, so the boot floor joins the half-width.
+    OneBootPerArm,
+}
+
+/// Where a regression guard came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum GuardSource {
+    /// The blocks' own rule.
+    #[serde(rename = "bench.verdict.guard")]
+    Rule,
+    /// `verdict --guard` over the blocks' flatness rule.
+    #[serde(rename = "--guard")]
+    Flag,
+}
+
+/// The regression guard a verdict was read under.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Guard {
+    /// The rule's margin (each shape's own is in its `margin`).
+    pub margin: f64,
+    pub source: GuardSource,
+    /// With `--guard`: the margin of the blocks' flatness rule, which the guard raised.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocks_margin: Option<f64>,
+}
+
+/// The statistic a shape is decided on, named before the data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Statistic {
+    /// Mean step time without stalls (class `identical`): lower is faster.
+    StepMsExStalls,
+    /// Per-stream decode rate (class `numerics`, or frames that may not be steps): higher is faster.
+    DecodeTokS,
+}
+
+impl Statistic {
+    pub fn label(self) -> &'static str {
+        match self {
+            Statistic::StepMsExStalls => "step ms ex-stalls",
+            Statistic::DecodeTokS => "decode tok/s",
+        }
+    }
+    fn faster(self) -> Faster {
+        match self {
+            Statistic::StepMsExStalls => Faster::Lower,
+            Statistic::DecodeTokS => Faster::Higher,
+        }
+    }
+    fn of(self, s: &ShapeSummary) -> f64 {
+        match self {
+            Statistic::StepMsExStalls => s.step_ms_ex_stalls,
+            Statistic::DecodeTokS => s.decode_tok_s,
+        }
+    }
+}
+
+/// One look of the rule, as reported.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct LookRecord {
+    pub pairs: usize,
+    /// Mean log ratio, signed so positive is faster.
+    pub mean: f64,
+    pub sd: f64,
+    pub half_width: f64,
+    pub decision: Decision,
+}
+
+impl From<Look> for LookRecord {
+    fn from(l: Look) -> Self {
+        LookRecord {
+            pairs: l.summary.n,
+            mean: l.summary.mean,
+            sd: l.summary.sd,
+            half_width: l.half_width,
+            decision: l.decision,
+        }
+    }
+}
+
+/// A value per arm.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ByArm<T> {
+    pub base: T,
+    pub candidate: T,
+}
+
+/// A boot floor as given, and the upper bound the rule used.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct FloorUsed {
+    pub sd: f64,
+    pub boots: usize,
+    pub bound: f64,
+}
+
+/// The block whose frames flag moved a step-time shape to decode rate after earlier blocks had none.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Switch {
+    pub arm: String,
+    pub block: u32,
+    pub flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ShapeVerdict {
+    pub id: String,
+    pub concurrency: u32,
+    pub statistic: Statistic,
+    /// Why this statistic: the class, or a frames flag.
+    pub statistic_reason: String,
+    /// A frames flag that first appeared after block 0 and switched the class's step time to decode rate: every look
+    /// is read on decode rate, the earlier pairs' included.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub switched: Option<Switch>,
+    pub margin: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub boot_floor: Option<FloorUsed>,
+    /// Named in `bench.verdict.gain_shapes`: it looks past a first flat for a gain.
+    pub gain_shape: bool,
+    /// The look the comparison reads: frozen at the first decided one (a gain shape looks past flat); absent before
+    /// the first look, which never passes.
+    pub decision: Option<LookRecord>,
+    /// The look on every pair so far (up to max_pairs), beside the frozen one.
+    pub all_pairs: Option<LookRecord>,
+    /// Per pair in index order, ln(candidate / base) of the statistic, signed so positive is faster.
+    pub d: Vec<f64>,
+    /// Lag-1 autocorrelation of `d`: the rule assumes independent pairs.
+    pub lag1: Option<f64>,
+    /// Mean per-pair log ratio of the stall-free step time (positive: faster steps) and of tokens per step (positive:
+    /// more tokens per step): per-stream decode is the second over the first.
+    pub step: Option<f64>,
+    pub tokens_per_step: Option<f64>,
+    /// Mean per-pair log ratio of the step time with its stalls (positive: faster), over the pairs the rule reads: a
+    /// flat stall-free step and stalls inside their own allowance can still add up past the margin.
+    pub step_with_stalls: Option<f64>,
+    /// Class `identical`: the rule on tokens per step, without the boot floor (acceptance does not depend on the
+    /// boot). Outside the guard, PASS needs it flat or a gain (an identical change cannot move it); under the guard,
+    /// only that it is no regression.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub acceptance: Option<LookRecord>,
+    /// The guard under `class identical`, when step time decides: the deciding rule on per-stream decode rate over
+    /// every pair. Step time and tokens per step can each stay inside the margin while their quotient does not, so a
+    /// regression refuses a PASS.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_rate: Option<LookRecord>,
+    /// Stall gaps summed over the paired blocks.
+    pub stalls: ByArm<u64>,
+    /// ln(decode time / its stall-free time) over the paired blocks: what the stalls cost.
+    pub stall_cost: ByArm<f64>,
+    /// Frames flags over every block of the arm.
+    pub flags: ByArm<Vec<String>>,
+    /// Flags read as chance, which neither switch the statistic nor refuse a PASS: `skipped_frames` when the flagged
+    /// arm's share of double gaps does not credibly exceed the other arm's, block pair by block pair.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub chance_flags: Vec<String>,
+    /// With a `skipped_frames` flag in either arm: each arm's double-gap share, pooled over each paired block's passes
+    /// and averaged over the pairs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skipped_share: Option<ByArm<f64>>,
+}
+
+/// The same rule on one arm's blocks, its earlier half against its later half: anything but flat or undecided is drift
+/// or contamination.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Control {
+    pub arm: String,
+    pub shape: String,
+    pub blocks: usize,
+    pub look: LookRecord,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ArmInfo {
+    pub label: String,
+    pub blocks: usize,
+    pub boot: Option<String>,
+    pub models: Vec<String>,
+    pub image_digests: Vec<String>,
+}
+
+/// The block to measure next, and the arms in the order to measure them (an arm that already has it is left out).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Next {
+    pub block: usize,
+    pub arms: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Verdict {
+    pub outcome: Outcome,
+    pub reasons: Vec<String>,
+    pub warnings: Vec<String>,
+    /// What to read beside the outcome that is not a fault: a statistic switched by a later flag, controls that could
+    /// not decide.
+    pub notes: Vec<String>,
+    pub seed: String,
+    pub class: ChangeClass,
+    pub design: Design,
+    /// The regression guard the blocks were read under; null for the flatness rule.
+    pub guard: Option<Guard>,
+    /// One boot per arm: the largest time between a pair's two blocks, in seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub arm_gap_s: Option<f64>,
+    pub base: ArmInfo,
+    pub candidate: ArmInfo,
+    pub pairs: usize,
+    pub min_pairs: usize,
+    pub max_pairs: usize,
+    pub gain_shapes: Vec<String>,
+    pub shapes: Vec<ShapeVerdict>,
+    /// Same-arm controls, evaluated when the outcome was otherwise final and an arm had 2 × min_pairs blocks.
+    pub controls: Vec<Control>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next: Option<Next>,
+}
+
+/// Before any block: the first pair's arm order, drawn from the seed like every later pair's, so the loop that
+/// measures what `verdict` prints starts balanced.
+pub fn first_pair(seed: &str, base: &str, candidate: &str) -> Next {
+    let arms = match pair_order(seed, 0) {
+        ArmOrder::BaseFirst => [base, candidate],
+        ArmOrder::CandidateFirst => [candidate, base],
+    };
+    Next { block: 0, arms: arms.map(str::to_string).to_vec() }
+}
+
+/// The comparison, or why these blocks cannot be compared.
+pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
+    let first = &inputs.first().ok_or("no block receipts given")?.block;
+    let candidate = candidate_label(inputs, &opts.base, opts.candidate.as_deref())?;
+    no_block_twice(inputs)?;
+    no_overlap(inputs)?;
+    let base = arm(inputs, &opts.base)?;
+    let cand = arm(inputs, &candidate)?;
+    let warnings = comparable(inputs, opts)?;
+    let own = rule_of(inputs)?;
+    let ids: Vec<&str> = first.shapes.iter().map(|m| m.shape.id.as_str()).collect();
+    own.validate(&ids).map_err(|e| format!("the blocks' rule: {e}"))?;
+    let (cfg, guard) = read_as(own, opts.guard);
+    let pairs = base.len().min(cand.len());
+    same_prompts(&base[..pairs], &cand[..pairs])?;
+    let (design, boots) = design(&base, &cand, opts.assume)?;
+    one_image(&base, &cand, design)?;
+    let arms = Arms { base: blocks(&base), cand: blocks(&cand), pairs };
+    let mut shapes = Vec::new();
+    for id in &ids {
+        let rule = cfg.rule(id, design == Design::OneBootPerArm).map_err(|e| floor_missing(id, &boots, e))?;
+        shapes.push(shape_verdict(id, &cfg, &rule, &cfg.rule(id, false)?, first.class, &arms)?);
+    }
+    let arm_gap_s = (design == Design::OneBootPerArm).then(|| {
+        (0..pairs).map(|k| (arms.cand[k].started_unix_s - arms.base[k].started_unix_s).abs()).fold(0.0, f64::max)
+    });
+    let info = |label: &str, a: &[&Block], boot: &Option<String>| ArmInfo {
+        label: label.into(),
+        blocks: a.len(),
+        boot: boot.clone(),
+        models: a.iter().map(|b| b.key.model.clone()).collect::<BTreeSet<_>>().into_iter().collect(),
+        image_digests: a
+            .iter()
+            .filter_map(|b| b.key.image_digest.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect(),
+    };
+    let mut v = Verdict {
+        outcome: Outcome::More,
+        reasons: Vec::new(),
+        warnings,
+        notes: Vec::new(),
+        seed: first.seed.clone(),
+        class: first.class,
+        design,
+        guard,
+        arm_gap_s,
+        base: info(&opts.base, &arms.base, &boots.base),
+        candidate: info(&candidate, &arms.cand, &boots.candidate),
+        pairs,
+        min_pairs: cfg.min_pairs,
+        max_pairs: cfg.max_pairs,
+        gain_shapes: cfg.gain_shapes.clone(),
+        shapes,
+        controls: Vec::new(),
+        next: None,
+    };
+    decide(&mut v, &cfg, &arms)?;
+    Ok(v)
+}
+
+fn blocks<'a>(a: &[&'a Input]) -> Vec<&'a Block> {
+    a.iter().map(|i| &i.block).collect()
+}
+
+struct Arms<'a> {
+    /// Every block of each arm in index order; the first `pairs` of each are paired.
+    base: Vec<&'a Block>,
+    cand: Vec<&'a Block>,
+    pairs: usize,
+}
+
+fn candidate_label(inputs: &[Input], base: &str, want: Option<&str>) -> Result<String, String> {
+    let labels: BTreeSet<&str> = inputs.iter().map(|i| i.block.arm.as_str()).collect();
+    match labels.iter().find(|l| **l != base) {
+        Some(c) if labels.len() == 2 && labels.contains(base) && want.is_none_or(|w| w == *c) => Ok(c.to_string()),
+        _ => Err(format!(
+            "verdict compares two arms, a base labelled {base:?} (--base) and {}; the blocks carry {}",
+            want.map_or_else(|| "one candidate".to_string(), |w| format!("a candidate labelled {w:?} (--candidate)")),
+            labels.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>().join(", ")
+        )),
+    }
+}
+
+/// The same measurement under two names (a file given twice, or a copy relabelled as the other arm) would pair a block
+/// with itself: zero spread, an instant decision.
+fn no_block_twice(inputs: &[Input]) -> Result<(), String> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for i in inputs {
+        let b = &i.block;
+        let print = sha256_json(&json!({"started": b.started_unix_s, "ended": b.ended_unix_s, "shapes": b.shapes}));
+        if let Some(prev) = seen.insert(print, &i.name) {
+            return Err(format!("{prev} and {} hold the same measurement: a block counts once, in one arm", i.name));
+        }
+    }
+    Ok(())
+}
+
+/// One server runs one block at a time: blocks whose measurement times overlap ran on different servers (or their
+/// clocks disagree), and neither design covers that.
+fn no_overlap(inputs: &[Input]) -> Result<(), String> {
+    let mut by_start: Vec<&Input> = inputs.iter().collect();
+    by_start.sort_by(|x, y| x.block.started_unix_s.total_cmp(&y.block.started_unix_s));
+    let mut latest: Option<&Input> = None;
+    for i in by_start {
+        if let Some(p) = latest.filter(|p| p.block.ended_unix_s > i.block.started_unix_s) {
+            return Err(format!(
+                "{} started {:.1} s before {} ended: two blocks cannot have run at once on one server, so they ran on \
+                 different servers (or with different clocks), which no design compares",
+                i.name,
+                p.block.ended_unix_s - i.block.started_unix_s,
+                p.name
+            ));
+        }
+        if latest.is_none_or(|p| i.block.ended_unix_s > p.block.ended_unix_s) {
+            latest = Some(i);
+        }
+    }
+    Ok(())
+}
+
+/// One arm's blocks in index order, numbered from 0 without gaps or repeats.
+fn arm<'a>(inputs: &'a [Input], label: &str) -> Result<Vec<&'a Input>, String> {
+    let mut by: BTreeMap<u32, &Input> = BTreeMap::new();
+    for i in inputs.iter().filter(|i| i.block.arm == label) {
+        if let Some(prev) = by.insert(i.block.block, i) {
+            return Err(format!("{label} block {} is given twice ({} and {})", i.block.block, prev.name, i.name));
+        }
+    }
+    if let Some((k, (index, i))) = by.iter().enumerate().find(|(k, (index, _))| **index as usize != *k) {
+        return Err(format!(
+            "{label} blocks must be numbered from 0 without gaps: block {k} is missing ({} is block {index})",
+            i.name
+        ));
+    }
+    Ok(by.into_values().collect())
+}
+
+/// Everything two blocks must share: the seed, class, shapes, window, rule, request extras (between arms only with
+/// `allow_request_diff`), every shape measured on the step clock with decode and tokens per step counted the same way,
+/// and GPU state that is known, equal in power limits and unthrottled. Returns what a waiver left unchecked.
+fn comparable(inputs: &[Input], opts: &Options) -> Result<Vec<String>, String> {
+    let differ = |what: &str, r: &Input, a: &dyn std::fmt::Debug, i: &Input, b: &dyn std::fmt::Debug| {
+        format!("{what} differs: {a:?} in {}, {b:?} in {}", r.name, i.name)
+    };
+    let first = &inputs[0];
+    let f = &first.block;
+    let known = |x: &Block| !x.key.power_limits_w.is_empty() && x.key.power_limits_w.iter().all(Option::is_some);
+    let powered = inputs.iter().find(|i| known(&i.block));
+    for i in inputs {
+        let b = &i.block;
+        if b.seed != f.seed {
+            return Err(differ("the seed", first, &f.seed, i, &b.seed));
+        }
+        if b.class != f.class {
+            return Err(differ("the change class", first, &f.class.as_str(), i, &b.class.as_str()));
+        }
+        if b.key.shapes_sha256 != f.key.shapes_sha256 {
+            let what = "the shape definitions (shapes_sha256)";
+            return Err(differ(what, first, &f.key.shapes_sha256, i, &b.key.shapes_sha256));
+        }
+        if b.skip_steps != f.skip_steps {
+            return Err(differ("skip_steps", first, &f.skip_steps, i, &b.skip_steps));
+        }
+        if b.key.verdict_sha256 != f.key.verdict_sha256 {
+            let what = "the verdict rule (verdict_sha256)";
+            return Err(differ(what, first, &f.key.verdict_sha256, i, &b.key.verdict_sha256));
+        }
+        // Within an arm the request extras never change; between arms only when the switch is a request field.
+        let what = "the shared request extras (request_sha256)";
+        let own = inputs.iter().find(|j| j.block.arm == b.arm).expect("the block itself");
+        if b.key.request_sha256 != own.block.key.request_sha256 {
+            return Err(differ(what, own, &own.block.key.request_sha256, i, &b.key.request_sha256) + " within one arm");
+        }
+        if b.key.request_sha256 != f.key.request_sha256 && !opts.allow_request_diff {
+            let hint = " (pass --allow-request-diff when the arm switch is a request field)";
+            return Err(differ(what, first, &f.key.request_sha256, i, &b.key.request_sha256) + hint);
+        }
+        let ids = |x: &Block| x.shapes.iter().map(|m| m.shape.id.clone()).collect::<Vec<_>>();
+        if ids(b) != ids(f) {
+            return Err(differ("the measured shapes", first, &ids(f), i, &ids(b)));
+        }
+        if let Some(m) = b.shapes.iter().find(|m| m.summary.is_none()) {
+            return Err(format!(
+                "{}: shape {} was not measured ({}): re-measure that block",
+                i.name,
+                m.shape.id,
+                m.unmeasured.as_deref().unwrap_or("no reason recorded")
+            ));
+        }
+        // Older blocks timed pooled frame gaps, which read a skipped frame as a slow step.
+        let pre_clock =
+            |m: &MeasuredShape| m.passes.iter().filter_map(|p| p.stats.as_ref()).any(|s| s.stream_steps == 0);
+        if let Some(m) = b.shapes.iter().find(|m| pre_clock(m)) {
+            return Err(format!(
+                "{}: shape {} was measured before the shared step clock (an older sonde-llm): re-measure that block",
+                i.name, m.shape.id
+            ));
+        }
+        let counted_alike = |what: &str, exact: fn(&ShapeSummary) -> bool, yes: &str, no: &str| {
+            let exact = |m: &MeasuredShape| m.summary.as_ref().is_some_and(exact);
+            match f.shapes.iter().zip(&b.shapes).find(|(x, y)| exact(x) != exact(y)) {
+                Some((x, y)) => Err(format!(
+                    "shape {}: {what} was counted {} in {} and {} in {} (usage on every frame missing in one): the \
+                     values are not comparable",
+                    x.shape.id,
+                    if exact(x) { yes } else { no },
+                    first.name,
+                    if exact(y) { yes } else { no },
+                    i.name
+                )),
+                None => Ok(()),
+            }
+        };
+        counted_alike("decode", |s| s.decode_in_window, "inside the steady window", "over whole streams")?;
+        counted_alike(
+            "tokens per step",
+            |s| s.tokens_per_step_exact,
+            "exactly over the window",
+            "over whole requests",
+        )?;
+        gpu_state(i, opts.waive_gpu_state)?;
+        if let Some(p) = powered.filter(|p| known(b) && p.block.key.power_limits_w != b.key.power_limits_w) {
+            let what = "the GPU power limits (W)";
+            return Err(differ(what, p, &p.block.key.power_limits_w, i, &b.key.power_limits_w));
+        }
+    }
+    // Under the waiver, limits known for some blocks and not others leave the arms' caps uncompared.
+    let mut by_arm: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+    for i in inputs {
+        let e = by_arm.entry(i.block.arm.as_str()).or_default();
+        e.0 += usize::from(known(&i.block));
+        e.1 += 1;
+    }
+    let partial = by_arm.values().any(|&(k, _)| k > 0) && by_arm.values().any(|&(k, n)| k < n);
+    let mut warnings = match powered.filter(|_| partial) {
+        Some(p) => vec![format!(
+            "power limits recorded in {} blocks ({:?} W): --waive-gpu-state leaves the rest unchecked, so the arms' \
+             power caps may differ",
+            by_arm.iter().map(|(arm, (k, n))| format!("{k} of {n} {arm}")).collect::<Vec<_>>().join(", "),
+            p.block.key.power_limits_w
+        )],
+        None => Vec::new(),
+    };
+    warnings.extend(hardware(inputs)?);
+    Ok(warnings)
+}
+
+/// The driver the block's GPU samples report (one per host); None when none reports it.
+fn drivers(b: &Block) -> Option<Vec<String>> {
+    let d: BTreeSet<&str> = b.gpu_before.iter().chain(&b.gpu_after).filter_map(|g| g.driver.as_deref()).collect();
+    (!d.is_empty()).then(|| d.into_iter().map(str::to_string).collect())
+}
+
+/// The cards' UUIDs ordered by bus ID, so enumeration order does not matter; None unless every card has both.
+fn cards(i: &Input) -> Option<Vec<String>> {
+    let mut c: Vec<(&str, &str)> =
+        i.gpus.iter().map(|g| Some((g.pci_bus_id.as_deref()?, g.uuid.as_deref()?))).collect::<Option<_>>()?;
+    c.sort_unstable();
+    (!c.is_empty()).then(|| c.into_iter().map(|(_, uuid)| uuid.to_string()).collect())
+}
+
+/// Every card's link width after the last pass, sorted (which card is which is `cards`' rule); None unless all known.
+fn widths(b: &Block) -> Option<Vec<String>> {
+    let mut w: Vec<u32> = b.gpu_after.iter().map(|g| g.pcie_width).collect::<Option<_>>()?;
+    w.sort_unstable();
+    (!w.is_empty()).then(|| w.into_iter().map(|x| format!("x{x}")).collect())
+}
+
+/// The hardware blocks must share where both know it: the driver, the cards and the after-pass link width (link
+/// generation and an idle width drop with the load, so neither is compared). Unknown in a block (an older sonde-llm,
+/// a field nvidia-smi did not report) is a warning naming the field, never a refusal and never the GPU-state waiver's.
+fn hardware(inputs: &[Input]) -> Result<Vec<String>, String> {
+    let moved =
+        |b: &Block| !b.gpu_before.is_empty() && !b.gpu_after.is_empty() && b.gpu_before.len() != b.gpu_after.len();
+    if let Some(i) = inputs.iter().find(|i| moved(&i.block)) {
+        let (before, after) = (i.block.gpu_before.len(), i.block.gpu_after.len());
+        return Err(format!("{}: the GPU count changed during the block ({before} before, {after} after)", i.name));
+    }
+    type Of = fn(&Input) -> Option<Vec<String>>;
+    let fields: [(&str, Of); 3] = [
+        ("the GPU driver", |i| drivers(&i.block)),
+        ("the GPU card set (UUIDs by bus ID)", cards),
+        ("the after-pass PCIe link width", |i| widths(&i.block)),
+    ];
+    let mut warnings = Vec::new();
+    for (what, of) in fields {
+        let values: Vec<(&Input, Option<Vec<String>>)> = inputs.iter().map(|i| (i, of(i))).collect();
+        let mut known = values.iter().filter_map(|(i, v)| Some((i, v.as_ref()?)));
+        if let Some((p, pv)) = known.next()
+            && let Some((i, v)) = known.find(|(_, v)| *v != pv)
+        {
+            let (a, b) = (pv.join(", "), v.join(", "));
+            let why = "a hardware change between blocks would pass for the arms' difference";
+            return Err(format!("{what} differs: {a} in {}, {b} in {} ({why})", p.name, i.name));
+        }
+        let mut by_arm: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
+        for (i, v) in &values {
+            let e = by_arm.entry(i.block.arm.as_str()).or_default();
+            e.0 += usize::from(v.is_none());
+            e.1 += 1;
+        }
+        if by_arm.values().any(|&(unknown, _)| unknown > 0) {
+            warnings.push(format!(
+                "{what} unknown in {} blocks (an older sonde-llm, or nvidia-smi gave no value): not compared there, \
+                 so a change in it could pass for the arms' difference",
+                by_arm.iter().map(|(arm, (u, n))| format!("{u} of {n} {arm}")).collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    Ok(warnings)
+}
+
+/// A block's GPU state must be known (unless waived), keep its power limits through the block, and show no throttle
+/// reason outside normal operation.
+fn gpu_state(i: &Input, waive: bool) -> Result<(), String> {
+    let b = &i.block;
+    let all = || b.gpu_before.iter().map(|g| ("before", g)).chain(b.gpu_after.iter().map(|g| ("after", g)));
+    let unknown = if b.key.power_limits_w.is_empty() || b.gpu_before.is_empty() || b.gpu_after.is_empty() {
+        Some("no GPU state recorded (telemetry.nvidia_smi off, or nvidia-smi failed)")
+    } else if b.key.power_limits_w.iter().any(Option::is_none) || all().any(|(_, g)| g.power_limit_w.is_none()) {
+        Some("a GPU reported no power limit")
+    } else if all().any(|(_, g)| g.throttle_reasons.is_none()) {
+        Some("a GPU reported no throttle reasons")
+    } else {
+        None
+    };
+    if let Some(why) = unknown
+        && !waive
+    {
+        return Err(format!(
+            "{}: {why}, so the arms' power caps and clock throttling are unknown: record GPU state \
+             (telemetry.nvidia_smi) or pass --waive-gpu-state",
+            i.name
+        ));
+    }
+    let after = |g: &GpuState| b.gpu_after.iter().find(|a| a.index == g.index);
+    for g in &b.gpu_before {
+        if let Some(a) = after(g)
+            && a.power_limit_w.is_some()
+            && g.power_limit_w.is_some()
+            && a.power_limit_w != g.power_limit_w
+        {
+            return Err(format!(
+                "{}: GPU {}'s power limit changed during the block ({:?} W before, {:?} W after)",
+                i.name, g.index, g.power_limit_w, a.power_limit_w
+            ));
+        }
+    }
+    for (when, g) in all() {
+        let Some(raw) = &g.throttle_reasons else { continue };
+        let digits = raw.trim().trim_start_matches("0x").trim_start_matches("0X");
+        let bits = u64::from_str_radix(digits, 16)
+            .map_err(|_| format!("{}: GPU {}'s throttle reasons {raw:?} are not a hex bitmask", i.name, g.index))?;
+        let abnormal = bits & !BENIGN_THROTTLE;
+        if abnormal != 0 {
+            let mut names: Vec<String> =
+                THROTTLE_NAMES.iter().filter(|(bit, _)| abnormal & bit != 0).map(|(_, n)| n.to_string()).collect();
+            let unknown = abnormal & !THROTTLE_NAMES.iter().fold(0, |m, (bit, _)| m | bit);
+            if unknown != 0 {
+                names.push(format!("unrecognized reason {unknown:#x}"));
+            }
+            return Err(format!(
+                "{}: GPU {} was throttled {when} the block ({}; reasons {raw}): its clocks were held down for a cause \
+                 the other blocks may not share",
+                i.name,
+                g.index,
+                names.join(", ")
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The rule every block was measured under, copied into each and matching its hash.
+fn rule_of(inputs: &[Input]) -> Result<VerdictConfig, String> {
+    for i in inputs {
+        let Some(cfg) = &i.block.verdict else {
+            return Err(format!(
+                "{}: the block carries no copy of bench.verdict (measured by an older sonde-llm): re-measure it",
+                i.name
+            ));
+        };
+        if sha256_json(cfg) != i.block.key.verdict_sha256 {
+            return Err(format!("{}: the block's copy of bench.verdict does not match its verdict_sha256", i.name));
+        }
+    }
+    Ok(inputs[0].block.verdict.clone().expect("checked above"))
+}
+
+/// The rule the blocks are read under: their own, or with `--guard` over a flatness rule a guard whose every margin is
+/// at least `GUARD_MARGIN`. A guard rule reads the same with or without the flag.
+fn read_as(own: VerdictConfig, flag: bool) -> (VerdictConfig, Option<Guard>) {
+    if own.guard {
+        let g = Guard { margin: own.margin, source: GuardSource::Rule, blocks_margin: None };
+        return (own, Some(g));
+    }
+    if !flag {
+        return (own, None);
+    }
+    let lifted = VerdictConfig {
+        margin: own.margin.max(GUARD_MARGIN),
+        shape_margins: own.shape_margins.iter().map(|(k, m)| (k.clone(), m.max(GUARD_MARGIN))).collect(),
+        guard: true,
+        ..own.clone()
+    };
+    let g = Guard { margin: lifted.margin, source: GuardSource::Flag, blocks_margin: Some(own.margin) };
+    (lifted, Some(g))
+}
+
+/// Blocks with one index must have sent the same prompts in both arms.
+fn same_prompts(base: &[&Input], cand: &[&Input]) -> Result<(), String> {
+    for (b, c) in base.iter().zip(cand) {
+        for (x, y) in b.block.shapes.iter().zip(&c.block.shapes) {
+            if x.prompts_sha256 != y.prompts_sha256 {
+                return Err(format!(
+                    "block {}, shape {}: the arms sent different prompts (context sized to {} units in {}, {} in {}): a \
+                     different tokenizer or template sizes them differently, so the arms did not run the same requests",
+                    b.block.block, x.shape.id, x.context_units, b.name, y.context_units, c.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The boot each arm ran on, after any assumption.
+struct Boots {
+    base: Option<String>,
+    candidate: Option<String>,
+}
+
+/// The design from the blocks' boot ids; an assumption only fills in blocks that carry none, and never contradicts
+/// those that do.
+fn design(base: &[&Input], cand: &[&Input], assume: Option<BootAssumption>) -> Result<(Design, Boots), String> {
+    let ids = |a: &[&Input]| -> (BTreeSet<String>, Vec<String>) {
+        let known = a.iter().filter_map(|i| i.block.boot.as_ref().map(|b| b.id.clone())).collect();
+        let missing = a.iter().filter(|i| i.block.boot.is_none()).map(|i| i.name.clone()).collect();
+        (known, missing)
+    };
+    let ((bk, bm), (ck, cm)) = (ids(base), ids(cand));
+    for (label, known) in [(&base[0].block.arm, &bk), (&cand[0].block.arm, &ck)] {
+        if known.len() > 1 {
+            return Err(format!(
+                "the {label} blocks ran on {} boots ({}): replicated boots are out of scope, since pooling pairs \
+                 clustered by boot would understate the error; compare inside one boot, or one boot per arm",
+                known.len(),
+                known.iter().cloned().collect::<Vec<_>>().join(", ")
+            ));
+        }
+    }
+    let (b, c) = (bk.into_iter().next(), ck.into_iter().next());
+    let same = match (&b, &c) {
+        (Some(x), Some(y)) => Some(x == y),
+        _ => None,
+    };
+    let missing: Vec<String> = bm.into_iter().chain(cm).collect();
+    if !missing.is_empty() && assume.is_none() {
+        return Err(format!(
+            "{} carry no boot id, so the design cannot be read from the blocks: pass --boot-id to measure, or say \
+             which design ran with --assume-same-boot or --assume-different-boots",
+            missing.join(", ")
+        ));
+    }
+    let design = match (assume, same) {
+        (None, Some(true)) | (Some(BootAssumption::SameBoot), Some(true) | None) => Design::SameBoot,
+        (None, Some(false)) | (Some(BootAssumption::DifferentBoots), Some(false) | None) => Design::OneBootPerArm,
+        (None, None) => unreachable!("blocks without a boot id need an assumption, checked above"),
+        (Some(a), Some(_)) => {
+            return Err(format!(
+                "--assume-{} contradicts the boot ids the blocks carry (base {}, candidate {})",
+                if a == BootAssumption::SameBoot { "same-boot" } else { "different-boots" },
+                b.as_deref().unwrap_or("?"),
+                c.as_deref().unwrap_or("?")
+            ));
+        }
+    };
+    let boots = match design {
+        Design::SameBoot => {
+            let one = b.or(c);
+            Boots { base: one.clone(), candidate: one }
+        }
+        Design::OneBootPerArm => Boots { base: b, candidate: c },
+    };
+    Ok((design, boots))
+}
+
+/// An image change needs a boot: an arm holds one image, and arms in one boot hold the same one.
+fn one_image(base: &[&Input], cand: &[&Input], design: Design) -> Result<(), String> {
+    let digests =
+        |a: &[&Input]| -> BTreeSet<String> { a.iter().filter_map(|i| i.block.key.image_digest.clone()).collect() };
+    let list = |d: &BTreeSet<String>| d.iter().cloned().collect::<Vec<_>>().join(", ");
+    let (b, c) = (digests(base), digests(cand));
+    for (a, d) in [(base, &b), (cand, &c)] {
+        if d.len() > 1 {
+            return Err(format!(
+                "the {} blocks ran {} image digests ({}): an image change needs a boot, so the arm ran on more than \
+                 one; compare inside one boot, or one boot per arm",
+                a[0].block.arm,
+                d.len(),
+                list(d)
+            ));
+        }
+    }
+    if design == Design::SameBoot && !b.is_empty() && !c.is_empty() && b != c {
+        return Err(format!(
+            "the arms ran different images ({} {}, {} {}), which one process cannot: the same-boot design (one boot \
+             id, or --assume-same-boot) would drop the boot floor their separate boots need; give each arm its own \
+             --boot-id",
+            base[0].block.arm,
+            list(&b),
+            cand[0].block.arm,
+            list(&c)
+        ));
+    }
+    Ok(())
+}
+
+fn floor_missing(shape: &str, boots: &Boots, e: String) -> String {
+    format!(
+        "{e}. The arms ran on different boots (base {}, candidate {}), so every shape needs \
+         bench.verdict.boot_floors.{shape} = {{\"sd\": ..., \"boots\": ...}} in the profile before measuring (blocks \
+         copy the rule). To calibrate: measure one build on several boots with the same seed and block layout, take \
+         sd = √2 × the standard deviation of the boots' mean ln(statistic), pass noise kept in, and boots = their \
+         count; or compare both arms inside one boot",
+        boots.base.as_deref().unwrap_or("?"),
+        boots.candidate.as_deref().unwrap_or("?")
+    )
+}
+
+fn measured<'a>(b: &'a Block, id: &str) -> &'a MeasuredShape {
+    b.shape(id).expect("comparable() checked every block measures every shape")
+}
+
+fn summary<'a>(b: &'a Block, id: &str) -> &'a ShapeSummary {
+    measured(b, id).summary.as_ref().expect("comparable() checked every shape has a summary")
+}
+
+/// ln(decode time / its stall-free time) over these blocks: each pass's gaps at their mean, against the same gaps at
+/// the mean without stalls.
+fn stall_cost(blocks: &[&Block], id: &str) -> f64 {
+    let (mut total, mut steady) = (0.0, 0.0);
+    for p in blocks.iter().flat_map(|b| &measured(b, id).passes).filter_map(|p| p.stats.as_ref()) {
+        total += f64::from(p.gaps) * p.step_ms;
+        steady += f64::from(p.gaps) * p.step_ms_ex_stalls;
+    }
+    if total > 0.0 && steady > 0.0 { (total / steady).ln() } else { 0.0 }
+}
+
+fn flags(blocks: &[&Block], id: &str) -> Vec<String> {
+    blocks.iter().flat_map(|b| measured(b, id).flags.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect()
+}
+
+/// Per-pair log ratios of one summary field.
+fn ratios(a: &Arms, id: &str, field: impl Fn(&ShapeSummary) -> f64, faster: Faster) -> Result<Vec<f64>, String> {
+    (0..a.pairs)
+        .map(|k| {
+            let (b, c) = (field(summary(a.base[k], id)), field(summary(a.cand[k], id)));
+            speed_log_ratio(b, c, faster).ok_or_else(|| {
+                format!("block {k}, shape {id}: a non-positive value ({b} against {c}) cannot be compared")
+            })
+        })
+        .collect()
+}
+
+/// The first block (by index, then start time) whose frames carry a flag for this shape, other than `chance` ones.
+fn first_flagged(a: &Arms, id: &str, chance: &[String]) -> Option<Switch> {
+    let real =
+        |b: &Block| -> Vec<String> { measured(b, id).flags.iter().filter(|f| !chance.contains(f)).cloned().collect() };
+    a.base
+        .iter()
+        .chain(&a.cand)
+        .filter(|b| !real(b).is_empty())
+        .min_by(|x, y| x.block.cmp(&y.block).then(x.started_unix_s.total_cmp(&y.started_unix_s)))
+        .map(|b| Switch { arm: b.arm.clone(), block: b.block, flags: real(b) })
+}
+
+/// A block's share of double gaps for this shape, pooled over its passes.
+fn skipped_share(b: &Block, id: &str) -> f64 {
+    pooled_double_share(measured(b, id).passes.iter().filter_map(|p| p.stats.as_ref())).unwrap_or(0.0)
+}
+
+/// Whether `more`'s skipped-frame share credibly exceeds `less`'s, block pair by block pair (one index, one prompt
+/// set): a held-back frame recurs where the same text comes back, so double gaps cluster by prompt set and the gaps
+/// are not independent samples. Under two pairs the flag is taken as given.
+fn skips_more(more: &[&Block], less: &[&Block], pairs: usize, id: &str) -> bool {
+    let d: Vec<f64> = (0..pairs).map(|k| skipped_share(more[k], id) - skipped_share(less[k], id)).collect();
+    credibly_positive(&d).unwrap_or(true)
+}
+
+/// `rule` decides the shape (with the boot floor across boots); `same` is the rule within one boot, for tokens per
+/// step.
+fn shape_verdict(
+    id: &str,
+    cfg: &VerdictConfig,
+    rule: &Rule,
+    same: &Rule,
+    class: ChangeClass,
+    a: &Arms,
+) -> Result<ShapeVerdict, String> {
+    let fl = ByArm { base: flags(&a.base, id), candidate: flags(&a.cand, id) };
+    // A skipped-frames flag is real only where the flagged arm skips more than the other beyond chance: a loaded host
+    // scatters a few double gaps over every arm.
+    let skipped = |f: &Vec<String>| f.iter().any(|x| x == FLAG_SKIPPED);
+    let (sb, sc) = (skipped(&fl.base), skipped(&fl.candidate));
+    let real = (sc && skips_more(&a.cand, &a.base, a.pairs, id)) || (sb && skips_more(&a.base, &a.cand, a.pairs, id));
+    let chance_flags: Vec<String> = if (sb || sc) && !real { vec![FLAG_SKIPPED.into()] } else { Vec::new() };
+    let mean_share = |x: &[&Block]| mean(&x[..a.pairs].iter().map(|b| skipped_share(b, id)).collect::<Vec<_>>());
+    let shares = (sb || sc)
+        .then(|| mean_share(&a.base).zip(mean_share(&a.cand)).map(|(base, candidate)| ByArm { base, candidate }))
+        .flatten();
+    let any: Vec<&String> = fl
+        .base
+        .iter()
+        .chain(&fl.candidate)
+        .filter(|f| !chance_flags.contains(f))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    // Class `identical` decides on stall-free step time (unless frames are flagged); class `numerics` (drafter,
+    // draft-width, or numerics changes) always decides on per-stream decode rate, including under the regression guard,
+    // because drafting more tokens can slow each step while speeding up net decode.
+    let (statistic, statistic_reason) = if !any.is_empty() {
+        let names = any.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
+        (Statistic::DecodeTokS, format!("frames flagged {names}: frames may not be steps"))
+    } else {
+        match class {
+            ChangeClass::Identical => (Statistic::StepMsExStalls, "class identical".to_string()),
+            ChangeClass::Numerics => (Statistic::DecodeTokS, "class numerics".to_string()),
+        }
+    };
+    let reads_step = class == ChangeClass::Identical;
+    // Step time is read until a flag appears; one that appears after block 0 changes every look.
+    let switched = reads_step.then(|| first_flagged(a, id, &chance_flags)).flatten().filter(|f| f.block > 0);
+    let d = ratios(a, id, |s| statistic.of(s), statistic.faster())?;
+    let gain_shape = cfg.gain_shapes.iter().any(|g| g == id);
+    let decision = if gain_shape { rule.seeking_gain(&d) } else { rule.sequential(&d) };
+    let cap = |x: &[f64]| x[..x.len().min(rule.max_pairs())].to_vec();
+    let capped = &cap(&d);
+    let tps_all = ratios(a, id, |s| s.tokens_per_step, Faster::Higher)?;
+    let tps = cap(&tps_all);
+    let (pb, pc) = (&a.base[..a.pairs], &a.cand[..a.pairs]);
+    let stalls = |x: &[&Block]| x.iter().map(|b| u64::from(summary(b, id).stalls)).sum::<u64>();
+    let floor = cfg.boot_floors.get(id).filter(|_| rule.boot_floor() > 0.0);
+    let decode_rate = match cfg.guard && statistic == Statistic::StepMsExStalls {
+        true => rule.look(&cap(&ratios(a, id, |s| s.decode_tok_s, Faster::Higher)?)).map(LookRecord::from),
+        false => None,
+    };
+    Ok(ShapeVerdict {
+        id: id.into(),
+        concurrency: measured(a.base[0], id).shape.concurrency,
+        statistic,
+        statistic_reason,
+        switched,
+        margin: rule.margin(),
+        boot_floor: floor.map(|f| FloorUsed { sd: f.sd, boots: f.boots, bound: rule.boot_floor() }),
+        gain_shape,
+        decision: decision.map(LookRecord::from),
+        all_pairs: rule.look(capped).map(LookRecord::from),
+        lag1: lag1_autocorrelation(&d),
+        step: mean(&ratios(a, id, |s| s.step_ms_ex_stalls, Faster::Lower)?),
+        tokens_per_step: mean(&tps_all),
+        step_with_stalls: mean(&cap(&ratios(a, id, |s| s.step_ms, Faster::Lower)?)),
+        acceptance: reads_step.then(|| same.look(&tps).map(LookRecord::from)).flatten(),
+        decode_rate,
+        stalls: ByArm { base: stalls(pb), candidate: stalls(pc) },
+        stall_cost: ByArm { base: stall_cost(pb, id), candidate: stall_cost(pc, id) },
+        flags: fl,
+        chance_flags,
+        skipped_share: shares,
+        d,
+    })
+}
+
+fn pct(x: f64) -> String {
+    format!("{:+.2} %", x * 100.0)
+}
+
+/// The outcome from the shapes' decisions, what refuses a PASS, the same-arm controls once the outcome is otherwise
+/// final, and the next pair while it is not.
+fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String> {
+    let n = v.pairs;
+    let at_cap = n >= cfg.max_pairs;
+    let decision = |s: &ShapeVerdict| s.decision.map(|l| l.decision);
+    let mut void = Vec::new();
+    let mut blockers = Vec::new();
+    for s in &v.shapes {
+        // A frozen flat or gain that every pair so far calls a regression is a contradiction, not a decision.
+        if let (Some(f), Some(all)) = (s.decision, s.all_pairs)
+            && matches!(f.decision, Decision::Flat | Decision::Gain)
+            && all.decision == Decision::Regression
+        {
+            void.push(format!(
+                "{}: {} frozen at {} pairs, but all {} pairs say regression ({} ±{:.2} %)",
+                s.id,
+                f.decision,
+                f.pairs,
+                all.pairs,
+                pct(all.mean),
+                all.half_width * 100.0
+            ));
+        }
+        blockers.extend(pass_blockers(s, n, cfg.guard));
+        // Decode rate already decides a flagged shape, so under the guard a flag only the candidate carries is said,
+        // not refused; its tokens per step are a guard check, not a test of identity.
+        if cfg.guard {
+            v.warnings.extend(candidate_only_flags(s));
+        } else if let Some(acc) = s.acceptance.filter(|l| matches!(l.decision, Decision::Gain | Decision::Regression)) {
+            v.warnings.push(format!(
+                "{}: tokens per step moved under class identical ({} ±{:.2} %, {}): the change may not be identical; \
+                 a numerics comparison decides on decode rate",
+                s.id,
+                pct(acc.mean),
+                acc.half_width * 100.0,
+                acc.decision
+            ));
+        }
+    }
+    blockers.extend(order_blockers(v, a));
+    let ids = |pick: &dyn Fn(&ShapeVerdict) -> bool| {
+        v.shapes.iter().filter(|s| pick(s)).map(|s| s.id.clone()).collect::<Vec<_>>()
+    };
+    let regressions = ids(&|s| decision(s) == Some(Decision::Regression));
+    let pending = ids(&|s| matches!(decision(s), None | Some(Decision::Undecided)));
+    // Class identical decides on step time, so tokens per step must show no loss before a PASS: more pairs can settle
+    // an undecided look. The guard asks only for no credible loss.
+    let unsettled = ids(&|s| {
+        matches!(decision(s), Some(Decision::Flat | Decision::Gain))
+            && v.class == ChangeClass::Identical
+            && !cfg.guard
+            && s.acceptance.is_none_or(|l| l.decision == Decision::Undecided)
+    });
+    let acceptance_note = |s: &ShapeVerdict| {
+        s.acceptance.map_or_else(String::new, |l| format!(" ({} ±{:.2} %)", pct(l.mean), l.half_width * 100.0))
+    };
+    let gained = v.shapes.iter().any(|s| s.gain_shape && decision(s) == Some(Decision::Gain));
+    // Gain shapes keep looking past flat until one gains, while looks remain.
+    let seeking = !cfg.gain_shapes.is_empty()
+        && !gained
+        && !at_cap
+        && v.shapes.iter().any(|s| s.gain_shape && decision(s) == Some(Decision::Flat));
+    let (outcome, reasons) = if !void.is_empty() {
+        (Outcome::Void, void)
+    } else if !regressions.is_empty() {
+        let r = v.shapes.iter().filter(|s| regressions.contains(&s.id)).map(|s| {
+            let l = s.decision.expect("a regression is a look");
+            format!(
+                "{}: regression ({} ±{:.2} % at {} pairs, margin {:.2} %)",
+                s.id,
+                pct(l.mean),
+                l.half_width * 100.0,
+                l.pairs,
+                s.margin * 100.0
+            )
+        });
+        (Outcome::Fail, r.collect())
+    } else if !at_cap && (!pending.is_empty() || !unsettled.is_empty() || seeking) {
+        let mut r: Vec<String> = v
+            .shapes
+            .iter()
+            .filter(|s| pending.contains(&s.id))
+            .map(|s| match s.decision {
+                None => format!("{}: {n} pairs, the first look comes at {}", s.id, cfg.min_pairs),
+                Some(l) => {
+                    format!("{}: undecided after {n} pairs ({} ±{:.2} %)", s.id, pct(l.mean), l.half_width * 100.0)
+                }
+            })
+            .collect();
+        r.extend(v.shapes.iter().filter(|s| unsettled.contains(&s.id)).map(|s| {
+            format!(
+                "{}: tokens per step undecided after {n} pairs{}: class identical decides on step time, so a PASS \
+                 needs them flat",
+                s.id,
+                acceptance_note(s)
+            )
+        }));
+        if seeking {
+            r.push(format!("no gain yet on {}: gain shapes look past flat", cfg.gain_shapes.join(", ")));
+        }
+        (Outcome::More, r)
+    } else if !pending.is_empty() || !unsettled.is_empty() {
+        let mut r = Vec::new();
+        if !pending.is_empty() {
+            r.push(format!(
+                "{}: still undecided at the cap of {} pairs: the owner's call",
+                pending.join(", "),
+                cfg.max_pairs
+            ));
+        }
+        r.extend(v.shapes.iter().filter(|s| unsettled.contains(&s.id)).map(|s| {
+            format!(
+                "{}: tokens per step still undecided at the cap of {} pairs{}: under class identical a PASS needs \
+                 them flat; the owner's call",
+                s.id,
+                cfg.max_pairs,
+                acceptance_note(s)
+            )
+        }));
+        (Outcome::Fail, r)
+    } else if !cfg.gain_shapes.is_empty() && !gained {
+        (
+            Outcome::Fail,
+            vec![format!(
+                "no gain on any gain shape ({}) by the cap of {} pairs",
+                cfg.gain_shapes.join(", "),
+                cfg.max_pairs
+            )],
+        )
+    } else if !blockers.is_empty() {
+        (Outcome::Fail, blockers.clone())
+    } else {
+        (Outcome::Pass, Vec::new())
+    };
+    if outcome != Outcome::Fail || reasons != blockers {
+        v.warnings.extend(blockers.iter().map(|b| format!("refuses a PASS: {b}")));
+    }
+    v.outcome = outcome;
+    v.reasons = reasons;
+    if matches!(v.outcome, Outcome::Pass | Outcome::Fail) {
+        controls(v, cfg, a)?;
+    }
+    if v.outcome == Outcome::More {
+        let order = pair_order(&v.seed, n);
+        let (first, second) = match order {
+            ArmOrder::BaseFirst => (&v.base, &v.candidate),
+            ArmOrder::CandidateFirst => (&v.candidate, &v.base),
+        };
+        let arms = [first, second].into_iter().filter(|arm| arm.blocks <= n).map(|arm| arm.label.clone()).collect();
+        v.next = Some(Next { block: n, arms });
+    }
+    notes(v, cfg, a);
+    Ok(())
+}
+
+/// Why a PASS would hide a slowdown the deciding statistic cannot see: stalls the candidate has beyond the base's
+/// (counted beyond chance, or costing more time than the margin), stalls and a stall-free loss that add up past the
+/// margin, later pairs whose mean fell past the margin after the decision froze, frames flags only the candidate
+/// shows (outside the guard), and under class identical or the guard a credible loss of tokens per step; under the
+/// guard, a credible loss of decode rate.
+fn pass_blockers(s: &ShapeVerdict, pairs: usize, guard: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let c = s.concurrency;
+    // One engine stall is one stall per step clock, and streams on separate clocks have one each: at most c.
+    if count_excess(s.stalls.candidate as f64, s.stalls.base as f64, f64::from(c)) {
+        out.push(format!(
+            "{}: the candidate stalled {} times against the base's {} over {pairs} pairs, beyond chance (one engine \
+             stall counts once per step clock, at most {c} times)",
+            s.id, s.stalls.candidate, s.stalls.base
+        ));
+    }
+    let extra = s.stall_cost.candidate - s.stall_cost.base;
+    if extra > s.margin {
+        out.push(format!(
+            "{}: stalls cost the candidate {:.2} % of its decode time against the base's {:.2} %, more than the {:.2} % \
+             margin",
+            s.id,
+            s.stall_cost.candidate * 100.0,
+            s.stall_cost.base * 100.0,
+            s.margin * 100.0
+        ));
+    }
+    // Decode rate already counts stalls; a stall-free step time decided flat or a gain needs them added back (while
+    // undecided, its own mean past the margin says the same).
+    let settled = matches!(s.decision.map(|l| l.decision), Some(Decision::Flat | Decision::Gain));
+    if let Some(w) =
+        s.step_with_stalls.filter(|w| settled && s.statistic == Statistic::StepMsExStalls && *w < -s.margin)
+    {
+        out.push(format!(
+            "{}: with stalls counted, steps ran {} over all pairs, past the {:.2} % margin (stall-free {}): what the \
+             stall rules and the stall-free decision each allow adds up past it",
+            s.id,
+            pct(w),
+            s.margin * 100.0,
+            s.step.map_or_else(|| "—".to_string(), pct)
+        ));
+    }
+    if let (Some(f), Some(all)) = (s.decision, s.all_pairs)
+        && matches!(f.decision, Decision::Flat | Decision::Gain)
+        && all.decision != Decision::Regression
+        && all.mean < -s.margin
+    {
+        out.push(format!(
+            "{}: {} froze at {} pairs, but all {} pairs average {}, past the {:.2} % margin: later blocks ran slower",
+            s.id,
+            f.decision,
+            f.pairs,
+            all.pairs,
+            pct(all.mean),
+            s.margin * 100.0
+        ));
+    }
+    if !guard {
+        out.extend(candidate_only_flags(s));
+    }
+    match s.acceptance.filter(|l| l.decision == Decision::Regression) {
+        Some(acc) if guard => out.push(format!(
+            "{}: tokens per step fell {} ±{:.2} %, past the {:.2} % margin: step time, which decides, cannot see an \
+             acceptance loss",
+            s.id,
+            pct(acc.mean),
+            acc.half_width * 100.0,
+            s.margin * 100.0
+        )),
+        Some(acc) => out.push(format!(
+            "{}: tokens per step fell {} under class identical, which decides on step time alone",
+            s.id,
+            pct(acc.mean)
+        )),
+        None => {}
+    }
+    if let Some(l) = s.decode_rate.filter(|l| l.decision == Decision::Regression) {
+        out.push(format!(
+            "{}: decode rate (tokens per step over step time) fell {} ±{:.2} % over all pairs, past the {:.2} % \
+             margin",
+            s.id,
+            pct(l.mean),
+            l.half_width * 100.0,
+            s.margin * 100.0
+        ));
+    }
+    out
+}
+
+/// A frames flag the candidate carries and the base does not (other than one read as chance).
+fn candidate_only_flags(s: &ShapeVerdict) -> Option<String> {
+    let new: Vec<&str> = s
+        .flags
+        .candidate
+        .iter()
+        .filter(|f| !s.flags.base.contains(f) && !s.chance_flags.contains(f))
+        .map(String::as_str)
+        .collect();
+    (!new.is_empty()).then(|| format!("{}: the candidate's frames carry {}, the base's do not", s.id, new.join(", ")))
+}
+
+/// Same boot: the randomized order is what cancels drift between the arms, so a pair measured in the other order than
+/// the seed's leaves that drift in d. Across boots the arms cannot alternate.
+fn order_blockers(v: &Verdict, a: &Arms) -> Vec<String> {
+    if v.design != Design::SameBoot {
+        return Vec::new();
+    }
+    let off: Vec<String> = (0..v.pairs)
+        .filter(|&k| {
+            let base_first = a.base[k].started_unix_s <= a.cand[k].started_unix_s;
+            base_first != (pair_order(&v.seed, k) == ArmOrder::BaseFirst)
+        })
+        .map(|k| k.to_string())
+        .collect();
+    if off.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "pairs {} ran in the other order than the seed's: the randomized order is what cancels drift between the arms \
+         in one boot (verdict prints each next order)",
+        off.join(", ")
+    )]
+}
+
+/// The same rule on each arm's earlier half against its later half (by start time; the middle block of an odd count
+/// is left out), on every block the arm has. Its per-look level is shared among the controls run (shapes × arms), so
+/// together they VOID an unchanged comparison about α′ of the time, not α′ per control.
+fn controls(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String> {
+    let mut drift = Vec::new();
+    let mut undecided = Vec::new();
+    let arms = [(v.base.label.clone(), &a.base), (v.candidate.label.clone(), &a.cand)];
+    let controlled = arms.iter().filter(|(_, b)| b.len() / 2 >= cfg.min_pairs).count();
+    let rules = v
+        .shapes
+        .iter()
+        .map(|s| cfg.rule(&s.id, false)?.shared_among(v.shapes.len() * controlled))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (label, blocks) in &arms {
+        let mut sorted = (*blocks).clone();
+        sorted.sort_by(|x, y| x.started_unix_s.total_cmp(&y.started_unix_s));
+        let half = sorted.len() / 2;
+        if half < cfg.min_pairs {
+            continue;
+        }
+        let (early, late) = (&sorted[..half], &sorted[sorted.len() - half..]);
+        for (s, rule) in v.shapes.iter().zip(&rules) {
+            let d = early
+                .iter()
+                .zip(late)
+                .take(rule.max_pairs())
+                .map(|(x, y)| {
+                    speed_log_ratio(
+                        s.statistic.of(summary(x, &s.id)),
+                        s.statistic.of(summary(y, &s.id)),
+                        s.statistic.faster(),
+                    )
+                })
+                .collect::<Option<Vec<f64>>>()
+                .ok_or_else(|| format!("{label} blocks, shape {}: a non-positive value cannot be compared", s.id))?;
+            let Some(look) = rule.look(&d).map(LookRecord::from) else { continue };
+            match look.decision {
+                Decision::Gain | Decision::Regression => drift.push(format!(
+                    "{label} A/A, {}: its later {half} blocks ran {} against its earlier {half} ({}, ±{:.2} %): drift \
+                     or contamination within the arm",
+                    s.id,
+                    pct(look.mean),
+                    look.decision,
+                    look.half_width * 100.0
+                )),
+                Decision::Undecided => undecided.push(format!("{label} {}", s.id)),
+                Decision::Flat => {}
+            }
+            v.controls.push(Control { arm: label.clone(), shape: s.id.clone(), blocks: 2 * half, look });
+        }
+    }
+    if !undecided.is_empty() {
+        v.notes.push(format!(
+            "A/A undecided on {}: its halves neither show drift nor rule it out at the controls' level; accepted, not \
+             confirmed",
+            undecided.join(", ")
+        ));
+    }
+    if !drift.is_empty() {
+        let was = v.outcome.as_str();
+        v.outcome = Outcome::Void;
+        let mut reasons = drift;
+        if v.reasons.is_empty() {
+            reasons.push(format!("otherwise {was}"));
+        }
+        reasons.extend(v.reasons.drain(..).map(|r| format!("otherwise {was}: {r}")));
+        v.reasons = reasons;
+    }
+    let uncontrolled: Vec<String> = arms
+        .iter()
+        .filter(|(_, b)| b.len() / 2 < cfg.min_pairs)
+        .map(|(label, b)| format!("{label} {}", b.len()))
+        .collect();
+    if v.outcome == Outcome::Pass && !uncontrolled.is_empty() {
+        v.warnings.push(format!(
+            "no same-arm control: blocks {} against the {} per arm the A/A needs, so nothing checks this PASS for drift \
+             within an arm",
+            uncontrolled.join(", "),
+            2 * cfg.min_pairs
+        ));
+    }
+    Ok(())
+}
+
+/// What to read beside the outcome: blocks awaiting a partner, ignored pairs, paired blocks far apart across boots,
+/// shapes a one-boot design can never call flat, and statistics a later flag switched.
+fn notes(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) {
+    let n = v.pairs;
+    for (label, blocks) in [(&v.base.label, a.base.len()), (&v.candidate.label, a.cand.len())] {
+        if blocks > n {
+            let which = if blocks == n + 1 {
+                format!("block {n} awaits")
+            } else {
+                format!("blocks {n} to {} await", blocks - 1)
+            };
+            v.warnings.push(format!("{label} {which} a partner: unpaired blocks enter only the same-arm control"));
+        }
+    }
+    if n > cfg.max_pairs {
+        v.warnings.push(format!("pairs past max_pairs ({}) are ignored by the rule", cfg.max_pairs));
+    }
+    if v.design == Design::OneBootPerArm {
+        v.warnings.extend(cfg.never_flat());
+    }
+    if let Some(gap) = v.arm_gap_s.filter(|g| *g > ARM_GAP_WARN_S) {
+        // A driver every block reports was compared, so it is no longer drift.
+        let driver = if a.base.iter().chain(&a.cand).all(|b| drivers(b).is_some()) { "" } else { "driver, " };
+        v.warnings.push(format!(
+            "the arms' paired blocks ran up to {} apart: calendar drift ({driver}firmware, thermals, other load) that \
+             the boot floor's calibration may not cover can pass for the change; measure the base arm on the \
+             candidate's day",
+            duration(gap)
+        ));
+    }
+    for s in &v.shapes {
+        if let (false, Some(share)) = (s.chance_flags.is_empty(), s.skipped_share.as_ref()) {
+            v.notes.push(format!(
+                "{}: {} within chance: double gaps {:.2} % of the {}'s one-stream steps against {:.2} % of the {}'s, \
+                 averaged over {} block pairs, not credibly more in the flagged arm; step time kept, no PASS refused",
+                s.id,
+                s.chance_flags.join(", "),
+                share.candidate * 100.0,
+                v.candidate.label,
+                share.base * 100.0,
+                v.base.label,
+                n
+            ));
+        }
+        if let Some(sw) = &s.switched {
+            v.notes.push(format!(
+                "{}: decided on decode rate since {} block {}, whose frames carry {}: every look, the earlier pairs' \
+                 included, is now read on decode rate instead of step time",
+                s.id,
+                sw.arm,
+                sw.block,
+                sw.flags.join(", ")
+            ));
+        }
+        if let Some(acc) = s.acceptance.filter(|l| cfg.guard && l.decision == Decision::Undecided) {
+            v.notes.push(format!(
+                "{}: tokens per step undecided ({} ±{:.2} %): acceptance unresolved at this noise; the guard refuses a \
+                 PASS only on a credible loss past its {:.2} % margin",
+                s.id,
+                pct(acc.mean),
+                acc.half_width * 100.0,
+                s.margin * 100.0
+            ));
+        }
+    }
+}
+
+fn duration(seconds: f64) -> String {
+    match seconds {
+        s if s >= 3600.0 => format!("{:.1} h", s / 3600.0),
+        s if s >= 60.0 => format!("{:.0} min", s / 60.0),
+        s => format!("{s:.0} s"),
+    }
+}
+
+/// The verdict for a terminal: one row per shape, then the controls, the outcome, the next pair and the warnings.
+pub fn terminal(v: &Verdict) -> String {
+    let mut out = header(v) + "\n";
+    out.push_str(&format!(
+        "{:<16} {:<10} {:<10} {:>8} {:>7} {:>6}  {:<17} {:>8} {:>9} {:>6} {:>10}  flags\n",
+        "shape",
+        "decision",
+        "all pairs",
+        "d %",
+        "±h %",
+        "pairs",
+        "statistic",
+        "step %",
+        "tok/step %",
+        "lag1",
+        "stalls b/c"
+    ));
+    for s in &v.shapes {
+        let r = Row::of(s, v.max_pairs);
+        out.push_str(&format!(
+            "{:<16} {:<10} {:<10} {:>8} {:>7} {:>6}  {:<17} {:>8} {:>9} {:>6} {:>10}  {}\n",
+            r.id, r.decision, r.all, r.d, r.h, r.pairs, r.statistic, r.step, r.tps, r.lag1, r.stalls, r.flags
+        ));
+    }
+    for c in &v.controls {
+        out.push_str(&format!(
+            "A/A {} {} ({} blocks, later half against earlier): {} ({} ±{:.2} %)\n",
+            c.arm,
+            c.shape,
+            c.blocks,
+            c.look.decision,
+            pct(c.look.mean),
+            c.look.half_width * 100.0
+        ));
+    }
+    out.push_str(&format!("outcome: {}\n", v.outcome.as_str()));
+    for r in &v.reasons {
+        out.push_str(&format!("  - {r}\n"));
+    }
+    if let Some(next) = &v.next {
+        out.push_str(&format!("next: block {}: measure {}\n", next.block, next.arms.join(", then ")));
+    }
+    for w in &v.warnings {
+        out.push_str(&format!("warning: {w}\n"));
+    }
+    for n in &v.notes {
+        out.push_str(&format!("note: {n}\n"));
+    }
+    out.push_str(LEGEND);
+    out.push('\n');
+    out
+}
+
+const LEGEND: &str = "d: ln(candidate / base) of the deciding statistic per pair, signed so positive is faster, \
+                      mean shown x100 (about %); ±h: the half-width at the decision's look, with z times the boot \
+                      floor's upper bound across boots; decision: frozen at the first decided look (a gain shape looks past \
+                      flat), pending before the first look; all pairs: the look on every pair so far; step and \
+                      tok/step: the same mean log ratio of the stall-free step time (positive: faster steps) and of \
+                      tokens per step (per-stream decode is their quotient); lag1: lag-1 autocorrelation of d, which \
+                      the rule assumes is near 0.";
+
+fn header(v: &Verdict) -> String {
+    let design = match v.design {
+        Design::SameBoot => format!("same boot ({})", v.base.boot.as_deref().unwrap_or("assumed")),
+        Design::OneBootPerArm => format!(
+            "one boot per arm ({} {}, {} {}; boot floors at their 95 % bound; paired blocks up to {} apart)",
+            v.base.label,
+            v.base.boot.as_deref().unwrap_or("assumed"),
+            v.candidate.label,
+            v.candidate.boot.as_deref().unwrap_or("assumed"),
+            duration(v.arm_gap_s.unwrap_or(0.0))
+        ),
+    };
+    let mut h = format!(
+        "verdict: {} ({} blocks) against {} ({} blocks), seed {}, class {}, {design}; {} pairs, looks {} to {}",
+        v.base.label,
+        v.base.blocks,
+        v.candidate.label,
+        v.candidate.blocks,
+        v.seed,
+        v.class.as_str(),
+        v.pairs,
+        v.min_pairs,
+        v.max_pairs
+    );
+    if !v.gain_shapes.is_empty() {
+        h.push_str(&format!("; gain shapes {}", v.gain_shapes.join(", ")));
+    }
+    if let Some(g) = &v.guard {
+        let mut margins = format!("{:.2} %", g.margin * 100.0);
+        for s in v.shapes.iter().filter(|s| s.margin != g.margin) {
+            margins.push_str(&format!(", {} {:.2} %", s.id, s.margin * 100.0));
+        }
+        let source = match (g.source, g.blocks_margin) {
+            (GuardSource::Flag, Some(m)) => {
+                format!("read with --guard; the blocks' rule: flat within {:.2} %", m * 100.0)
+            }
+            _ => "bench.verdict.guard".to_string(),
+        };
+        h.push_str(&format!("\nrule: regression guard, margin {margins} ({source})"));
+    }
+    for (what, b, c) in
+        [("model", &v.base.models, &v.candidate.models), ("image", &v.base.image_digests, &v.candidate.image_digests)]
+    {
+        if b != c {
+            h.push_str(&format!("\n{what}: {} {}, {} {}", v.base.label, b.join(" "), v.candidate.label, c.join(" ")));
+        }
+    }
+    h
+}
+
+/// One shape's cells, as text.
+struct Row {
+    id: String,
+    decision: String,
+    all: String,
+    d: String,
+    h: String,
+    pairs: String,
+    statistic: &'static str,
+    step: String,
+    tps: String,
+    lag1: String,
+    stalls: String,
+    flags: String,
+}
+
+impl Row {
+    fn of(s: &ShapeVerdict, max: usize) -> Row {
+        let opt = |x: Option<f64>| x.map_or_else(|| "—".to_string(), |x| format!("{:+.2}", x * 100.0));
+        let dec = |l: Option<LookRecord>| l.map_or_else(|| "pending".to_string(), |l| l.decision.to_string());
+        let mut flags: Vec<String> = s.flags.base.iter().map(|f| format!("base:{f}")).collect();
+        flags.extend(s.flags.candidate.iter().map(|f| format!("candidate:{f}")));
+        Row {
+            id: s.id.clone(),
+            decision: dec(s.decision),
+            all: dec(s.all_pairs),
+            d: opt(s.decision.map(|l| l.mean)),
+            h: s.decision.map_or_else(|| "—".to_string(), |l| format!("{:.2}", l.half_width * 100.0)),
+            pairs: format!("{}/{max}", s.decision.map_or(s.d.len(), |l| l.pairs)),
+            statistic: s.statistic.label(),
+            step: opt(s.step),
+            tps: opt(s.tokens_per_step),
+            lag1: s.lag1.map_or_else(|| "—".to_string(), |r| format!("{r:+.2}")),
+            stalls: format!("{}/{}", s.stalls.base, s.stalls.candidate),
+            flags: if flags.is_empty() { "-".into() } else { flags.join(",") },
+        }
+    }
+}
+
+/// The verdict as Markdown: the same table, outcome, next pair and warnings.
+pub fn to_markdown(v: &Verdict) -> String {
+    let esc = |s: &str| s.replace('|', "\\|");
+    let mut out = format!("# Verdict: {}\n\n{}\n\n", v.outcome.as_str(), esc(&header(v)).replace('\n', "  \n"));
+    out.push_str(
+        "| Shape | Decision | All pairs | d (%) | ±h (%) | Pairs | Statistic | Step (%) | Tokens/step (%) | Lag-1 | \
+         Stalls base/candidate | Flags |\n|---|---|---|--:|--:|--:|---|--:|--:|--:|--:|---|\n",
+    );
+    for s in &v.shapes {
+        let r = Row::of(s, v.max_pairs);
+        out.push_str(&format!(
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            esc(&r.id),
+            r.decision,
+            r.all,
+            r.d,
+            r.h,
+            r.pairs,
+            r.statistic,
+            r.step,
+            r.tps,
+            r.lag1,
+            r.stalls,
+            esc(&r.flags)
+        ));
+    }
+    if !v.controls.is_empty() {
+        out.push_str("\nSame-arm controls (later half against earlier):\n\n");
+        for c in &v.controls {
+            out.push_str(&format!(
+                "- {} {} ({} blocks): {} ({} ±{:.2} %)\n",
+                esc(&c.arm),
+                esc(&c.shape),
+                c.blocks,
+                c.look.decision,
+                pct(c.look.mean),
+                c.look.half_width * 100.0
+            ));
+        }
+    }
+    if !v.reasons.is_empty() {
+        out.push_str("\nWhy:\n\n");
+        for r in &v.reasons {
+            out.push_str(&format!("- {}\n", esc(r)));
+        }
+    }
+    if let Some(next) = &v.next {
+        out.push_str(&format!("\nNext: block {}: measure {}.\n", next.block, esc(&next.arms.join(", then "))));
+    }
+    for (title, lines) in [("Warnings", &v.warnings), ("Notes", &v.notes)] {
+        if !lines.is_empty() {
+            out.push_str(&format!("\n{title}:\n\n"));
+            for l in lines {
+                out.push_str(&format!("- {}\n", esc(l)));
+            }
+        }
+    }
+    out.push_str(&format!("\n{LEGEND}\n"));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bench::receipt::{Boot, Comparability, PassRecord, PassStats};
+    use crate::schema::{BootFloor, ShapeConfig};
+
+    const SEED: &str = "s";
+    const SHAPES: [(&str, u32); 2] = [("decode@c1", 1), ("decode@c4", 4)];
+
+    /// A measured block: every shape at its step time (ms), two tokens per step, no stalls, one GPU on its power cap.
+    fn block(arm: &str, k: usize, started: f64, cfg: &VerdictConfig, steps: [f64; 2]) -> Block {
+        let shapes = SHAPES
+            .iter()
+            .zip(steps)
+            .map(|(&(id, c), step)| {
+                let decode = 2000.0 / step;
+                let stats = PassStats {
+                    window_s: 4.0,
+                    gaps: 400 * c,
+                    step_ms: step,
+                    step_ms_p50: step,
+                    stalls: 0,
+                    step_ms_ex_stalls: step,
+                    clocks: 1,
+                    missing_frames: 0.0,
+                    double_gaps: 0.0,
+                    lone_gaps: Some(if c == 1 { 400 } else { 0 }),
+                    bunched: 0.0,
+                    tokens_per_step: 2.0,
+                    tokens_per_step_exact: true,
+                    decode_tok_s_p50: decode,
+                    decode_in_window: true,
+                    decode_aggregate_tok_s: Some(decode * f64::from(c)),
+                    tail_share: 0.05,
+                    ttft_s_p50: 0.05,
+                    gen_tokens: 800 * u64::from(c),
+                    frames: 400 * c,
+                    stream_steps: 400 * u64::from(c),
+                };
+                let summary = ShapeSummary {
+                    passes: 1,
+                    step_ms: step,
+                    step_ms_cv: None,
+                    step_ms_ex_stalls: step,
+                    stalls: 0,
+                    missing_frames: 0.0,
+                    double_gaps: 0.0,
+                    tokens_per_step: 2.0,
+                    tokens_per_step_exact: true,
+                    decode_tok_s: decode,
+                    decode_tok_s_cv: None,
+                    decode_in_window: true,
+                    decode_aggregate_tok_s: Some(decode * f64::from(c)),
+                    tail_share: 0.05,
+                    ttft_s_p50: 0.05,
+                };
+                let shape: ShapeConfig = serde_json::from_value(
+                    json!({"id": id, "concurrency": c, "context_tokens": 100, "content": "prose"}),
+                )
+                .unwrap();
+                let pass = PassRecord {
+                    index: 0,
+                    started_unix_s: started + 1.0,
+                    ended_unix_s: started + 5.0,
+                    stats: Some(stats),
+                    unmeasured: None,
+                };
+                MeasuredShape {
+                    shape,
+                    context_units: 50,
+                    prompt_tokens_p50: None,
+                    prompts_sha256: format!("sha256:{id}/{k}"),
+                    passes: vec![pass],
+                    summary: Some(summary),
+                    unmeasured: None,
+                    flags: Vec::new(),
+                    counters: None,
+                }
+            })
+            .collect();
+        let gpu = GpuState {
+            index: 0,
+            power_limit_w: Some(575.0),
+            power_draw_w: Some(570.0),
+            temperature_c: Some(60.0),
+            sm_clock_mhz: Some(2500.0),
+            mem_clock_mhz: Some(14000.0),
+            throttle_reasons: Some("0x0000000000000004".into()),
+            driver: Some(DRIVER.into()),
+            pstate: Some("P1".into()),
+            pcie_gen: Some(5),
+            pcie_width: Some(8),
+        };
+        Block {
+            seed: SEED.into(),
+            block: k as u32,
+            arm: arm.into(),
+            class: ChangeClass::Identical,
+            key: Comparability {
+                model: "m".into(),
+                image_digest: None,
+                power_limits_w: vec![Some(575.0)],
+                shapes_sha256: "sha256:shapes".into(),
+                request_sha256: "sha256:request".into(),
+                verdict_sha256: sha256_json(cfg),
+            },
+            verdict: Some(cfg.clone()),
+            boot: Some(Boot { id: "boot-1".into(), source: "argument".into() }),
+            started_unix_s: started,
+            ended_unix_s: started + 6.0,
+            skip_steps: 16,
+            gpu_before: vec![gpu.clone()],
+            gpu_after: vec![gpu],
+            shapes,
+        }
+    }
+
+    const DRIVER: &str = "500.10.01";
+
+    /// The card every fixture block ran on.
+    fn card(uuid: &str, bus: &str) -> GpuInfo {
+        GpuInfo { uuid: Some(uuid.into()), pci_bus_id: Some(bus.into()), ..Default::default() }
+    }
+
+    /// Both arms' blocks, pair by pair in the seed's arm order; `None` leaves an arm's block out.
+    fn arms(cfg: &VerdictConfig, base: &[Option<[f64; 2]>], cand: &[Option<[f64; 2]>]) -> Vec<Input> {
+        let mut out = Vec::new();
+        let mut t = 1_000.0;
+        for k in 0..base.len().max(cand.len()) {
+            let mut pair = [("base", base.get(k).copied().flatten()), ("candidate", cand.get(k).copied().flatten())];
+            if pair_order(SEED, k) == ArmOrder::CandidateFirst {
+                pair.reverse();
+            }
+            for (label, steps) in pair {
+                // The candidate's own small noise, so the pairs' differences spread.
+                let wobble = if label == "candidate" { 1.0 + [-0.0002, 0.0003, -0.0001][k % 3] } else { 1.0 };
+                if let Some(steps) = steps.map(|s| s.map(|x| x * wobble)) {
+                    let (name, gpus) = (format!("{label}-{k}.json"), vec![card("GPU-0a", "00000000:01:00.0")]);
+                    out.push(Input { name, block: block(label, k, t, cfg, steps), gpus });
+                    t += 10.0;
+                }
+            }
+        }
+        out
+    }
+
+    /// Step times around 10 ms with a little deterministic noise, scaled by `factor`.
+    fn steps(n: usize, factor: f64) -> Vec<Option<[f64; 2]>> {
+        const NOISE: [f64; 6] = [0.0004, -0.0003, 0.0001, -0.0002, 0.0003, -0.0001];
+        (0..n)
+            .map(|k| {
+                let x = 10.0 * factor * (1.0 + NOISE[k % 6]);
+                Some([x, x * (1.0 - NOISE[(k + 3) % 6])])
+            })
+            .collect()
+    }
+
+    fn run(inputs: &[Input]) -> Result<Verdict, String> {
+        verdict(inputs, &Options::default())
+    }
+
+    fn by_name<'a>(inputs: &'a mut [Input], name: &str) -> &'a mut Block {
+        &mut inputs.iter_mut().find(|i| i.name == name).unwrap_or_else(|| panic!("no block {name}")).block
+    }
+
+    fn summary_mut<'a>(b: &'a mut Block, id: &str) -> &'a mut ShapeSummary {
+        b.shapes.iter_mut().find(|m| m.shape.id == id).unwrap().summary.as_mut().unwrap()
+    }
+
+    fn decisions(v: &Verdict) -> Vec<Option<Decision>> {
+        v.shapes.iter().map(|s| s.decision.map(|l| l.decision)).collect()
+    }
+
+    #[test]
+    fn equal_arms_pass_flat_and_speed_changes_decide() {
+        let cfg = VerdictConfig::default();
+        let v = run(&arms(&cfg, &steps(3, 1.0), &steps(3, 1.0))).unwrap();
+        assert_eq!((v.outcome, v.design), (Outcome::Pass, Design::SameBoot), "{}", terminal(&v));
+        assert_eq!(decisions(&v), [Some(Decision::Flat); 2]);
+        assert!(v.reasons.is_empty() && v.notes.is_empty() && v.arm_gap_s.is_none(), "{}", terminal(&v));
+        // Three blocks per arm are too few for the same-arm control, which a PASS says.
+        assert_eq!(v.warnings.len(), 1, "{:?}", v.warnings);
+        assert!(v.warnings[0].starts_with("no same-arm control: blocks base 3, candidate 3 against the 6 per arm"));
+        let six = run(&arms(&cfg, &steps(6, 1.0), &steps(6, 1.0))).unwrap();
+        assert_eq!((six.outcome, six.controls.len()), (Outcome::Pass, 4), "{}", terminal(&six));
+        assert!(six.warnings.is_empty(), "{:?}", six.warnings);
+        let s = &v.shapes[1];
+        assert_eq!((s.statistic, s.d.len(), s.stalls.candidate), (Statistic::StepMsExStalls, 3, 0));
+        assert!(s.lag1.is_some() && s.tokens_per_step == Some(0.0), "{s:?}");
+        // 3 % slower steps: a regression and a FAIL; 3 % faster: a gain and a PASS.
+        let slow = run(&arms(&cfg, &steps(3, 1.0), &steps(3, 1.03))).unwrap();
+        assert_eq!((slow.outcome, decisions(&slow)[0]), (Outcome::Fail, Some(Decision::Regression)));
+        assert!(slow.reasons[0].starts_with("decode@c1: regression (-2.9"), "{:?}", slow.reasons);
+        let fast = run(&arms(&cfg, &steps(3, 1.0), &steps(3, 1.0 / 1.03))).unwrap();
+        assert_eq!((fast.outcome, decisions(&fast)), (Outcome::Pass, vec![Some(Decision::Gain); 2]));
+        assert_eq!(fast.outcome.exit_code(), 0);
+        assert_eq!((slow.outcome.exit_code(), Outcome::Void.exit_code(), Outcome::More.exit_code()), (1, 1, 3));
+    }
+
+    #[test]
+    fn fewer_pairs_than_the_first_look_ask_for_more_never_a_pass() {
+        let cfg = VerdictConfig::default();
+        let v = run(&arms(&cfg, &steps(2, 1.0), &steps(2, 1.0))).unwrap();
+        assert_eq!((v.outcome, decisions(&v)), (Outcome::More, vec![None, None]));
+        let want: Vec<String> = match pair_order(SEED, 2) {
+            ArmOrder::BaseFirst => vec!["base".into(), "candidate".into()],
+            ArmOrder::CandidateFirst => vec!["candidate".into(), "base".into()],
+        };
+        assert_eq!(v.next, Some(Next { block: 2, arms: want }));
+        assert!(v.reasons[0].contains("the first look comes at 3"), "{:?}", v.reasons);
+        assert!(terminal(&v).contains("next: block 2: measure "), "{}", terminal(&v));
+        // One arm ahead: only the other arm is asked for.
+        let v = run(&arms(&cfg, &steps(3, 1.0), &steps(2, 1.0))).unwrap();
+        assert_eq!(v.next, Some(Next { block: 2, arms: vec!["candidate".into()] }));
+        assert!(v.warnings.iter().any(|w| w.starts_with("base block 2 awaits a partner")), "{:?}", v.warnings);
+    }
+
+    #[test]
+    fn the_first_pair_follows_the_seed_too() {
+        let first = first_pair(SEED, "base", "candidate");
+        let v = run(&arms(&VerdictConfig::default(), &steps(2, 1.0), &steps(2, 1.0))).unwrap();
+        // Pair 0 and pair 1 run both orders; pair 2 starts a new group.
+        assert_eq!(first.block, 0);
+        let second: Vec<String> = first.arms.iter().rev().cloned().collect();
+        assert_eq!(pair_order(SEED, 1) == ArmOrder::BaseFirst, second[0] == "base");
+        assert!(v.warnings.is_empty(), "{:?}", v.warnings);
+    }
+
+    #[test]
+    fn pairing_is_by_index_and_each_block_counts_once() {
+        let cfg = VerdictConfig::default();
+        let three = || arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        let mut x = three();
+        by_name(&mut x, "candidate-2.json").arm = "other".into();
+        assert!(run(&x).unwrap_err().contains("two arms, a base labelled \"base\""));
+        assert!(verdict(&three(), &Options { base: "control".into(), ..Default::default() }).is_err());
+        // A candidate named on the command line must be the blocks' other label.
+        let named = |c: &str| Options { candidate: Some(c.into()), ..Default::default() };
+        assert!(verdict(&three(), &named("candidate")).is_ok());
+        let e = verdict(&three(), &named("fast")).unwrap_err();
+        assert!(e.contains("a candidate labelled \"fast\" (--candidate); the blocks carry"), "{e}");
+        let mut x = three();
+        by_name(&mut x, "candidate-2.json").block = 1;
+        assert!(run(&x).unwrap_err().contains("candidate block 1 is given twice"), "{:?}", run(&x).err());
+        let mut x = three();
+        by_name(&mut x, "base-2.json").block = 3;
+        assert!(run(&x).unwrap_err().contains("block 2 is missing"), "{:?}", run(&x).err());
+        // A base block relabelled as the candidate's would pair a measurement with itself.
+        let mut x = three();
+        let mut copy = by_name(&mut x, "base-2.json").clone();
+        copy.arm = "candidate".into();
+        x.retain(|i| i.name != "candidate-2.json");
+        x.push(Input { name: "copy.json".into(), block: copy, gpus: x[0].gpus.clone() });
+        assert!(run(&x).unwrap_err().contains("hold the same measurement"), "{:?}", run(&x).err());
+    }
+
+    #[test]
+    fn incomparable_blocks_are_refused_naming_the_difference() {
+        let cfg = VerdictConfig::default();
+        let three = || arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        type Spoil = fn(&mut Block);
+        let cases: [(&str, Spoil); 13] = [
+            ("the seed differs", |b| b.seed = "t".into()),
+            ("the change class differs", |b| b.class = ChangeClass::Numerics),
+            ("shapes_sha256", |b| b.key.shapes_sha256 = "sha256:other".into()),
+            ("skip_steps differs", |b| b.skip_steps = 8),
+            ("the verdict rule (verdict_sha256) differs", |b| {
+                let other = VerdictConfig { margin: 0.02, ..Default::default() };
+                b.key.verdict_sha256 = sha256_json(&other);
+                b.verdict = Some(other);
+            }),
+            (
+                "request_sha256) differs: \"sha256:request\" in candidate-0.json, \"sha256:fast\" in candidate-1.json within one arm",
+                |b| b.key.request_sha256 = "sha256:fast".into(),
+            ),
+            ("shape decode@c4 was not measured (pass 1: reset)", |b| {
+                let m = &mut b.shapes[1];
+                (m.summary, m.unmeasured) = (None, Some("pass 1: reset".into()));
+            }),
+            ("different prompts (context sized to 50 units in base-1.json, 49 in candidate-1.json)", |b| {
+                b.shapes[0].prompts_sha256 = "sha256:resized".into();
+                b.shapes[0].context_units = 49;
+            }),
+            ("does not match its verdict_sha256", |b| b.verdict.as_mut().unwrap().margin = 0.02),
+            ("shape decode@c4 was measured before the shared step clock", |b| {
+                b.shapes[1].passes[0].stats.as_mut().unwrap().stream_steps = 0
+            }),
+            ("over whole streams in candidate-1.json (usage on every frame missing in one)", |b| {
+                b.shapes[0].summary.as_mut().unwrap().decode_in_window = false
+            }),
+            ("tokens per step was counted exactly over the window in ", |b| {
+                b.shapes[1].summary.as_mut().unwrap().tokens_per_step_exact = false
+            }),
+            // Every block runs 6 s, 10 s after the previous one started.
+            ("candidate-1.json started 3.0 s before ", |b| b.started_unix_s -= 7.0),
+        ];
+        for (needle, spoil) in cases {
+            let mut x = three();
+            spoil(by_name(&mut x, "candidate-1.json"));
+            let e = run(&x).unwrap_err();
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        // A request-field switch is legitimate when the operator says so, never within one arm.
+        let mut x = three();
+        for k in 0..3 {
+            by_name(&mut x, &format!("candidate-{k}.json")).key.request_sha256 = "sha256:fast".into();
+        }
+        assert!(run(&x).unwrap_err().contains("pass --allow-request-diff when the arm switch is a request field"));
+        let allow = Options { allow_request_diff: true, ..Default::default() };
+        assert_eq!(verdict(&x, &allow).unwrap().outcome, Outcome::Pass);
+        by_name(&mut x, "candidate-2.json").key.request_sha256 = "sha256:faster".into();
+        assert!(verdict(&x, &allow).unwrap_err().contains("within one arm"));
+        // Blocks measured before the rule was copied into them.
+        let mut x = three();
+        by_name(&mut x, "base-0.json").verdict = None;
+        assert!(run(&x).unwrap_err().contains("carries no copy of bench.verdict"));
+        // A rule key that matches no measured shape.
+        let typo = VerdictConfig { shape_margins: [("decode@c9".to_string(), 0.02)].into(), ..Default::default() };
+        let e = run(&arms(&typo, &steps(3, 1.0), &steps(3, 1.0))).unwrap_err();
+        assert!(e.contains("shape_margins names \"decode@c9\", which is no shape"), "{e}");
+    }
+
+    #[test]
+    fn gpu_state_must_be_known_unthrottled_and_at_one_power_limit() {
+        let cfg = VerdictConfig::default();
+        let three = || arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        type Spoil = fn(&mut Block);
+        let cases: [(&str, Spoil); 6] = [
+            ("no GPU state recorded", |b| (b.gpu_before, b.gpu_after, b.key.power_limits_w) = Default::default()),
+            ("a GPU reported no throttle reasons", |b| b.gpu_after[0].throttle_reasons = None),
+            ("hardware thermal slowdown", |b| b.gpu_after[0].throttle_reasons = Some("0x0000000000000044".into())),
+            ("unrecognized reason 0x200", |b| b.gpu_before[0].throttle_reasons = Some("0x0000000000000204".into())),
+            ("power limit changed during the block", |b| b.gpu_after[0].power_limit_w = Some(450.0)),
+            ("the GPU power limits (W) differs", |b| {
+                b.key.power_limits_w = vec![Some(450.0)];
+                for g in b.gpu_before.iter_mut().chain(&mut b.gpu_after) {
+                    g.power_limit_w = Some(450.0);
+                }
+            }),
+        ];
+        for (needle, spoil) in cases {
+            let mut x = three();
+            spoil(by_name(&mut x, "candidate-1.json"));
+            let e = run(&x).unwrap_err();
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        // Unknown state passes only when waived, and then known limits still have to agree.
+        let mut x = three();
+        let b = by_name(&mut x, "base-0.json");
+        (b.gpu_before, b.gpu_after, b.key.power_limits_w) = Default::default();
+        assert!(run(&x).unwrap_err().contains("--waive-gpu-state"));
+        let waive = Options { waive_gpu_state: true, ..Default::default() };
+        let v = verdict(&x, &waive).unwrap();
+        assert_eq!(v.outcome, Outcome::Pass);
+        // Limits known for one arm only: the waiver says what it left unchecked.
+        assert!(
+            v.warnings.iter().any(|w| w.starts_with(
+                "power limits recorded in 2 of 3 base, 3 of 3 candidate blocks ([Some(575.0)] W): --waive-gpu-state"
+            )),
+            "{:?}",
+            v.warnings
+        );
+        let mut x = three();
+        for i in &mut x {
+            (i.block.gpu_before, i.block.gpu_after, i.block.key.power_limits_w) = Default::default();
+        }
+        assert!(!verdict(&x, &waive).unwrap().warnings.iter().any(|w| w.starts_with("power limits")));
+        // Idle, applications clocks and the software power cap are normal.
+        let mut x = three();
+        by_name(&mut x, "base-1.json").gpu_before[0].throttle_reasons = Some("0x0000000000000007".into());
+        assert!(run(&x).is_ok());
+    }
+
+    fn input<'a>(inputs: &'a mut [Input], name: &str) -> &'a mut Input {
+        inputs.iter_mut().find(|i| i.name == name).unwrap_or_else(|| panic!("no block {name}"))
+    }
+
+    fn samples(b: &mut Block) -> impl Iterator<Item = &mut GpuState> {
+        b.gpu_before.iter_mut().chain(b.gpu_after.iter_mut())
+    }
+
+    /// Two cards in every block, the second on bus 03 at index 1.
+    fn two_cards(x: &mut [Input]) {
+        for i in x {
+            i.gpus.push(card("GPU-1a", "00000000:03:00.0"));
+            i.block.key.power_limits_w.push(Some(575.0));
+            for s in [&mut i.block.gpu_before, &mut i.block.gpu_after] {
+                s.push(GpuState { index: 1, ..s[0].clone() });
+            }
+        }
+    }
+
+    #[test]
+    fn hardware_is_refused_only_when_both_blocks_know_it_and_it_differs() {
+        let cfg = VerdictConfig::default();
+        let three = || arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        type Spoil = fn(&mut Input);
+        let cases: [(&[&str], Spoil); 4] = [
+            (&["the GPU driver differs: 500.10.01 in ", ", 500.20.02 in candidate-1.json"], |i| {
+                samples(&mut i.block).for_each(|g| g.driver = Some("500.20.02".into()))
+            }),
+            (&["the GPU card set (UUIDs by bus ID) differs: GPU-0a in ", ", GPU-0b in candidate-1.json"], |i| {
+                i.gpus[0].uuid = Some("GPU-0b".into())
+            }),
+            (&["the after-pass PCIe link width differs: x8 in ", ", x4 in candidate-1.json"], |i| {
+                i.block.gpu_after[0].pcie_width = Some(4)
+            }),
+            // A card more in the after sample than in the before one.
+            (&["candidate-1.json: the GPU count changed during the block (1 before, 2 after)"], |i| {
+                let extra = GpuState { index: 1, ..i.block.gpu_after[0].clone() };
+                i.block.gpu_after.push(extra)
+            }),
+        ];
+        for (needles, spoil) in cases {
+            let mut x = three();
+            spoil(input(&mut x, "candidate-1.json"));
+            let e = run(&x).unwrap_err();
+            assert!(needles.iter().all(|n| e.contains(n)), "{needles:?}: {e}");
+        }
+        // A card more in one block, its power limit unknown and waived: the card set still refuses.
+        let mut x = three();
+        let i = input(&mut x, "candidate-1.json");
+        i.gpus.push(card("GPU-1a", "00000000:03:00.0"));
+        i.block.key.power_limits_w.push(None);
+        for s in [&mut i.block.gpu_before, &mut i.block.gpu_after] {
+            s.push(GpuState { index: 1, power_limit_w: None, ..s[0].clone() });
+        }
+        let waive = Options { waive_gpu_state: true, ..Default::default() };
+        let e = verdict(&x, &waive).unwrap_err();
+        assert!(
+            e.contains("card set (UUIDs by bus ID) differs: GPU-0a in ")
+                && e.contains(", GPU-0a, GPU-1a in candidate-1"),
+            "{e}"
+        );
+
+        let clean = |x: &[Input]| {
+            let v = run(x).unwrap();
+            let hw: Vec<&String> = v.warnings.iter().filter(|w| w.contains("nvidia-smi gave no value")).collect();
+            assert!(hw.is_empty(), "{hw:?}");
+            v.outcome
+        };
+        // The same two cards enumerated in the other order.
+        let mut x = three();
+        two_cards(&mut x);
+        assert_eq!(clean(&x), Outcome::Pass);
+        input(&mut x, "candidate-1.json").gpus.reverse();
+        assert_eq!(clean(&x), Outcome::Pass);
+        // The two cards swapped slots: another card set.
+        let swapped = &mut input(&mut x, "candidate-1.json").gpus;
+        (swapped[0].pci_bus_id, swapped[1].pci_bus_id) = (swapped[1].pci_bus_id.take(), swapped[0].pci_bus_id.take());
+        let e = run(&x).unwrap_err();
+        assert!(e.contains("GPU-0a, GPU-1a in ") && e.contains(", GPU-1a, GPU-0a in candidate-1.json"), "{e}");
+        // An idle before sample at a lower generation and width, another pstate and generation after: recorded only.
+        let mut x = three();
+        let b = by_name(&mut x, "candidate-1.json");
+        (b.gpu_before[0].pstate, b.gpu_before[0].pcie_gen, b.gpu_before[0].pcie_width) =
+            (Some("P8".into()), Some(1), Some(4));
+        (b.gpu_after[0].pstate, b.gpu_after[0].pcie_gen) = (Some("P0".into()), Some(3));
+        assert_eq!(clean(&x), Outcome::Pass);
+    }
+
+    #[test]
+    fn unknown_hardware_warns_naming_the_field_and_never_refuses() {
+        let cfg = VerdictConfig::default();
+        let three = || arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        let hw = |v: &Verdict| -> Vec<String> {
+            v.warnings.iter().filter(|w| w.contains("nvidia-smi gave no value")).cloned().collect()
+        };
+        // A block from an older sonde-llm beside new ones: one warning per field, no refusal, no waiver needed.
+        let mut x = three();
+        let old = input(&mut x, "base-0.json");
+        old.gpus[0] = GpuInfo::default();
+        samples(&mut old.block).for_each(|g| (g.driver, g.pstate, g.pcie_gen, g.pcie_width) = (None, None, None, None));
+        let v = run(&x).unwrap();
+        assert_eq!(v.outcome, Outcome::Pass);
+        let tail = " unknown in 1 of 3 base, 0 of 3 candidate blocks (an older sonde-llm, or nvidia-smi gave no value)";
+        let want: Vec<String> =
+            ["the GPU driver", "the GPU card set (UUIDs by bus ID)", "the after-pass PCIe link width"]
+                .map(|f| f.to_string() + tail)
+                .into();
+        let got = hw(&v);
+        assert!(got.len() == 3 && got.iter().zip(&want).all(|(g, w)| g.starts_with(w.as_str())), "{got:?}");
+        // [N/A] for one field in one block names that field only, without --waive-gpu-state.
+        let mut x = three();
+        input(&mut x, "candidate-2.json").block.gpu_after[0].pcie_width = None;
+        let v = run(&x).unwrap();
+        assert_eq!(v.outcome, Outcome::Pass);
+        let got = hw(&v);
+        assert!(
+            got.len() == 1 && got[0].starts_with("the after-pass PCIe link width unknown in 0 of 3 base, 1 of 3"),
+            "{got:?}"
+        );
+        // A card without a UUID makes the set unknown, and the power and throttle checks still run as before.
+        let mut x = three();
+        input(&mut x, "candidate-0.json").gpus[0].uuid = None;
+        let got = hw(&run(&x).unwrap());
+        assert!(
+            got.len() == 1 && got[0].starts_with("the GPU card set (UUIDs by bus ID) unknown in 0 of 3 base, 1 of 3")
+        );
+        by_name(&mut x, "candidate-0.json").gpu_after[0].throttle_reasons = None;
+        assert!(run(&x).unwrap_err().contains("a GPU reported no throttle reasons"));
+    }
+
+    fn floors(sd: f64, boots: usize) -> VerdictConfig {
+        let f = BootFloor { sd, boots };
+        VerdictConfig { boot_floors: SHAPES.iter().map(|(id, _)| (id.to_string(), f)).collect(), ..Default::default() }
+    }
+
+    fn boot(x: &mut [Input], arm: &str, id: Option<&str>) {
+        for i in x.iter_mut().filter(|i| i.block.arm == arm) {
+            i.block.boot = id.map(|id| Boot { id: id.into(), source: "argument".into() });
+        }
+    }
+
+    #[test]
+    fn the_design_comes_from_boot_ids() {
+        // One boot per arm without floors: refused, saying how to calibrate.
+        let cfg = VerdictConfig::default();
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        boot(&mut x, "candidate", Some("boot-2"));
+        let e = run(&x).unwrap_err();
+        assert!(e.contains("boot_floors.decode@c1") && e.contains("To calibrate"), "{e}");
+        // With floors, the bound joins every half-width.
+        let cfg = floors(0.0005, 30);
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        boot(&mut x, "candidate", Some("boot-2"));
+        let v = run(&x).unwrap();
+        assert_eq!((v.design, v.outcome), (Design::OneBootPerArm, Outcome::Pass), "{}", terminal(&v));
+        let floor = v.shapes[0].boot_floor.unwrap();
+        assert!(floor.bound > 0.0005 && floor.bound < 0.0007, "{floor:?}");
+        let same = run(&arms(&cfg, &steps(3, 1.0), &steps(3, 1.0))).unwrap();
+        assert_eq!(same.design, Design::SameBoot);
+        assert!(v.shapes[0].decision.unwrap().half_width > same.shapes[0].decision.unwrap().half_width + 0.001);
+        // More than one boot in an arm: replicated boots are out of scope.
+        by_name(&mut x, "base-2.json").boot = Some(Boot { id: "boot-3".into(), source: "argument".into() });
+        assert!(run(&x).unwrap_err().contains("the base blocks ran on 2 boots"));
+        // A block without a boot id needs an explicit assumption, which may not contradict the ids.
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        boot(&mut x, "candidate", None);
+        assert!(run(&x).unwrap_err().contains("carry no boot id"));
+        let assume = |a| Options { assume: Some(a), ..Default::default() };
+        assert_eq!(verdict(&x, &assume(BootAssumption::SameBoot)).unwrap().design, Design::SameBoot);
+        assert_eq!(verdict(&x, &assume(BootAssumption::DifferentBoots)).unwrap().design, Design::OneBootPerArm);
+        let both = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        assert!(verdict(&both, &assume(BootAssumption::DifferentBoots)).unwrap_err().contains("contradicts"));
+    }
+
+    #[test]
+    fn a_floor_that_fills_the_margin_is_named_and_stays_undecided() {
+        // 0.3 % from three boots bounds at 1.3 %: across boots no shape can be flat, up to the cap.
+        let cfg = floors(0.003, 3);
+        let mut x = arms(&cfg, &steps(12, 1.0), &steps(12, 1.0));
+        boot(&mut x, "candidate", Some("boot-2"));
+        let v = run(&x).unwrap();
+        assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
+        assert!(v.reasons[0].contains("still undecided at the cap of 12 pairs"), "{:?}", v.reasons);
+        assert_eq!(v.warnings.iter().filter(|w| w.contains("can never be called flat")).count(), 2, "{:?}", v.warnings);
+    }
+
+    #[test]
+    fn a_frozen_flat_that_all_pairs_call_a_regression_is_void() {
+        let cfg = VerdictConfig::default();
+        // Three tight pairs freeze flat; nine more at 5 % slower make all twelve a regression.
+        let mut cand = steps(3, 1.0);
+        cand.extend(steps(9, 1.05).into_iter().map(|s| s.map(|[a, _]| [a, a])));
+        let base: Vec<_> = steps(12, 1.0).into_iter().map(|s| s.map(|[a, _]| [a, a])).collect();
+        let mut cand3 = cand.clone();
+        cand3.truncate(3);
+        let v = run(&arms(&cfg, &base, &cand)).unwrap();
+        assert_eq!(v.outcome, Outcome::Void, "{}", terminal(&v));
+        assert!(v.reasons[0].contains("flat frozen at 3 pairs, but all 12 pairs say regression"), "{:?}", v.reasons);
+        assert_eq!(v.shapes[0].all_pairs.unwrap().decision, Decision::Regression);
+    }
+
+    #[test]
+    fn drift_within_an_arm_voids_the_comparison() {
+        let cfg = VerdictConfig::default();
+        // The base's later three blocks ran 5 % slower: every shape froze flat at three pairs, but its halves differ.
+        let mut base = steps(3, 1.0);
+        base.extend(steps(3, 1.05));
+        let v = run(&arms(&cfg, &base, &steps(6, 1.0))).unwrap();
+        assert_eq!(v.outcome, Outcome::Void, "{}", terminal(&v));
+        assert!(v.reasons[0].starts_with("base A/A, decode@c1: its later 3 blocks ran -4.8"), "{:?}", v.reasons);
+        assert_eq!(v.reasons.last().unwrap(), "otherwise PASS", "{:?}", v.reasons);
+        let control = |arm: &str| v.controls.iter().find(|c| c.arm == arm && c.shape == "decode@c1").unwrap();
+        assert_eq!(control("base").look.decision, Decision::Regression);
+        assert_eq!(control("candidate").look.decision, Decision::Flat);
+        // Too few blocks for halves of three pairs: no control.
+        assert!(run(&arms(&cfg, &steps(5, 1.0), &steps(5, 1.0))).unwrap().controls.is_empty());
+    }
+
+    #[test]
+    fn candidate_stalls_and_frames_flags_refuse_a_pass() {
+        let cfg = VerdictConfig::default();
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        for k in 0..3 {
+            let b = by_name(&mut x, &format!("candidate-{k}.json"));
+            summary_mut(b, "decode@c4").stalls = 20;
+            let p = b.shapes[1].passes[0].stats.as_mut().unwrap();
+            (p.stalls, p.step_ms) = (20, p.step_ms_ex_stalls * 1.05);
+        }
+        let v = run(&x).unwrap();
+        assert_eq!((v.outcome, decisions(&v)), (Outcome::Fail, vec![Some(Decision::Flat); 2]), "{}", terminal(&v));
+        assert!(v.reasons[0].contains("the candidate stalled 60 times against the base's 0"), "{:?}", v.reasons);
+        assert!(v.reasons[1].contains("stalls cost the candidate 4.88 %"), "{:?}", v.reasons);
+        // A frames flag only the candidate shows: decided on decode rate, and no PASS.
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        by_name(&mut x, "candidate-0.json").shapes[0].flags = vec!["merged_outputs".into()];
+        let v = run(&x).unwrap();
+        assert_eq!(v.shapes[0].statistic, Statistic::DecodeTokS);
+        assert!(v.shapes[0].statistic_reason.contains("merged_outputs"));
+        assert_eq!(v.outcome, Outcome::Fail);
+        assert!(v.reasons[0].contains("the candidate's frames carry merged_outputs, the base's do not"));
+        // From block 0 the shape never read step time: nothing switched.
+        assert!(v.notes.is_empty() && v.shapes[0].switched.is_none(), "{:?}", v.notes);
+    }
+
+    #[test]
+    fn a_flag_in_a_later_block_switches_every_look_and_says_so() {
+        let cfg = VerdictConfig::default();
+        // decode@c1's candidate runs 3 % slower steps but 3 % more tokens per step, so decode is unchanged: step time
+        // calls it a regression, decode rate flat. A flag in block 3 moves it to decode rate, the first three pairs
+        // included.
+        let mut x = arms(&cfg, &steps(4, 1.0), &steps(4, 1.03));
+        for k in 0..4 {
+            let b = by_name(&mut x, &format!("candidate-{k}.json"));
+            let s = summary_mut(b, "decode@c1");
+            (s.decode_tok_s, s.tokens_per_step) = (s.decode_tok_s * 1.03, 2.06);
+            let s = summary_mut(b, "decode@c4");
+            s.step_ms_ex_stalls /= 1.03;
+            s.step_ms /= 1.03;
+        }
+        let before = run(&x[..6]).unwrap();
+        assert_eq!(before.shapes[0].decision.unwrap().decision, Decision::Regression, "{}", terminal(&before));
+        by_name(&mut x, "candidate-3.json").shapes[0].flags = vec!["bunched_frames".into()];
+        by_name(&mut x, "base-3.json").shapes[0].flags = vec!["bunched_frames".into()];
+        let v = run(&x).unwrap();
+        let s = &v.shapes[0];
+        assert_eq!(s.statistic, Statistic::DecodeTokS);
+        assert_eq!(s.decision.map(|l| (l.pairs, l.decision)), Some((3, Decision::Flat)), "{}", terminal(&v));
+        let sw = s.switched.as_ref().unwrap();
+        assert_eq!((sw.block, sw.flags.as_slice()), (3, ["bunched_frames".to_string()].as_slice()));
+        assert_eq!(v.notes.len(), 1, "{:?}", v.notes);
+        assert!(v.notes[0].starts_with(&format!("decode@c1: decided on decode rate since {} block 3", sw.arm)));
+        assert!(terminal(&v).contains("note: decode@c1: decided on decode rate since"), "{}", terminal(&v));
+    }
+
+    #[test]
+    fn acceptance_moved_under_class_identical_is_reported() {
+        let cfg = VerdictConfig::default();
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        for k in 0..3 {
+            let s = summary_mut(by_name(&mut x, &format!("candidate-{k}.json")), "decode@c4");
+            s.tokens_per_step = 1.8 + 0.001 * k as f64;
+        }
+        let v = run(&x).unwrap();
+        let s = &v.shapes[1];
+        // Step time decides, and it is flat; the acceptance split shows the loss.
+        assert_eq!((s.statistic, s.decision.unwrap().decision), (Statistic::StepMsExStalls, Decision::Flat));
+        assert!((s.tokens_per_step.unwrap() - (1.801f64 / 2.0).ln()).abs() < 0.001, "{s:?}");
+        assert_eq!(s.acceptance.unwrap().decision, Decision::Regression);
+        assert!(v.warnings.iter().any(|w| w.starts_with("decode@c4: tokens per step moved under class identical")));
+        assert_eq!(v.outcome, Outcome::Fail);
+        assert!(v.reasons[0].contains("tokens per step fell -10.4"), "{:?}", v.reasons);
+    }
+
+    #[test]
+    fn gain_shapes_look_past_flat_and_one_gain_suffices() {
+        let cfg = VerdictConfig { gain_shapes: vec!["decode@c4".into()], ..Default::default() };
+        // decode@c4 is flat for three pairs, then 3 % faster; decode@c1 stays flat.
+        let cand = |n: usize| -> Vec<Option<[f64; 2]>> {
+            steps(n, 1.0)
+                .into_iter()
+                .enumerate()
+                .map(|(k, s)| s.map(|[a, b]| [a, if k < 3 { b } else { b / 1.03 }]))
+                .collect()
+        };
+        let v = run(&arms(&cfg, &steps(4, 1.0), &cand(4))).unwrap();
+        assert_eq!(v.outcome, Outcome::More, "{}", terminal(&v));
+        assert!(v.reasons.iter().any(|r| r.starts_with("no gain yet on decode@c4")), "{:?}", v.reasons);
+        let v = run(&arms(&cfg, &steps(10, 1.0), &cand(10))).unwrap();
+        assert_eq!((v.outcome, decisions(&v)), (Outcome::Pass, vec![Some(Decision::Flat), Some(Decision::Gain)]));
+        // Flat to the cap: no gain, no PASS.
+        let v = run(&arms(&cfg, &steps(12, 1.0), &steps(12, 1.0))).unwrap();
+        assert_eq!(v.outcome, Outcome::Fail);
+        assert!(v.reasons[0].starts_with("no gain on any gain shape (decode@c4) by the cap"), "{:?}", v.reasons);
+    }
+
+    /// Sets decode@c1's double gaps in each of an arm's blocks, of 1,108 one-stream gaps (a live A/A's four passes),
+    /// flagging the blocks the old per-pass rule flagged.
+    fn doubles(x: &mut [Input], arm: &str, counts: &[u32], flagged: &[usize]) {
+        for (k, n) in counts.iter().enumerate() {
+            let b = by_name(x, &format!("{arm}-{k}.json"));
+            let p = b.shapes[0].passes[0].stats.as_mut().unwrap();
+            (p.gaps, p.lone_gaps, p.double_gaps) = (1108, Some(1108), f64::from(*n) / 1108.0);
+            if flagged.contains(&k) {
+                b.shapes[0].flags = vec![FLAG_SKIPPED.into()];
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_frames_count_only_beyond_chance_between_the_arms() {
+        let cfg = VerdictConfig::default();
+        // The live A/A on a loaded host: shares per block from 0 to 0.9 %, candidate blocks 0 to 2 flagged on one pass
+        // each, the base's not. Paired by block the candidate skips no more than chance.
+        let mut x = arms(&cfg, &steps(5, 1.0), &steps(5, 1.0));
+        doubles(&mut x, "candidate", &[10, 7, 8, 1, 0], &[0, 1, 2]);
+        doubles(&mut x, "base", &[1, 8, 4, 0, 1], &[]);
+        let v = run(&x).unwrap();
+        let s = &v.shapes[0];
+        assert_eq!(
+            (s.statistic, s.chance_flags.as_slice()),
+            (Statistic::StepMsExStalls, [FLAG_SKIPPED.to_string()].as_slice())
+        );
+        assert_eq!(v.outcome, Outcome::Pass, "{}", terminal(&v));
+        assert!(
+            v.notes[0].starts_with(
+                "decode@c1: skipped_frames within chance: double gaps 0.47 % of the candidate's one-stream steps against \
+                 0.25 % of the base's, averaged over 5 block pairs"
+            ),
+            "{:?}",
+            v.notes
+        );
+        // A candidate that skips in every block: real, decided on decode rate, and no PASS.
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        doubles(&mut x, "candidate", &[33, 30, 36], &[0, 1, 2]);
+        doubles(&mut x, "base", &[3, 0, 5], &[]);
+        let v = run(&x).unwrap();
+        let s = &v.shapes[0];
+        assert!(s.chance_flags.is_empty() && s.statistic == Statistic::DecodeTokS, "{s:?}");
+        assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
+        assert!(v.reasons[0].contains("the candidate's frames carry skipped_frames, the base's do not"));
+        // Both arms flagged at one share: the skips bias both step times alike, so step time stays.
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        doubles(&mut x, "candidate", &[17, 14, 19], &[0, 1, 2]);
+        doubles(&mut x, "base", &[17, 17, 17], &[0, 1, 2]);
+        let v = run(&x).unwrap();
+        assert_eq!((v.shapes[0].statistic, v.outcome), (Statistic::StepMsExStalls, Outcome::Pass), "{}", terminal(&v));
+    }
+
+    /// Scales one shape's tokens per step in the candidate's blocks, pair by pair.
+    fn candidate_tps(x: &mut [Input], id: &str, factors: &[f64]) {
+        for (k, f) in factors.iter().enumerate() {
+            summary_mut(by_name(x, &format!("candidate-{k}.json")), id).tokens_per_step = 2.0 * f;
+        }
+    }
+
+    #[test]
+    fn a_noisy_fall_in_tokens_per_step_never_passes_under_identical() {
+        let cfg = VerdictConfig::default();
+        // Review P1-1: step flat, tokens per step ×0.99/0.93/0.98 (decode −3.4 %), its look undecided.
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        candidate_tps(&mut x, "decode@c4", &[0.99, 0.93, 0.98]);
+        let v = run(&x).unwrap();
+        assert_eq!(decisions(&v), [Some(Decision::Flat); 2]);
+        assert_eq!(v.shapes[1].acceptance.unwrap().decision, Decision::Undecided);
+        assert_eq!(v.outcome, Outcome::More, "{}", terminal(&v));
+        assert!(
+            v.reasons[0].starts_with("decode@c4: tokens per step undecided after 3 pairs (-3.4"),
+            "{:?}",
+            v.reasons
+        );
+        // Still undecided at the cap: a FAIL, never a PASS.
+        let mut x = arms(&cfg, &steps(12, 1.0), &steps(12, 1.0));
+        candidate_tps(&mut x, "decode@c4", &[1.04, 0.95, 1.0].repeat(4));
+        let v = run(&x).unwrap();
+        assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
+        assert!(v.reasons[0].starts_with("decode@c4: tokens per step still undecided at the cap of 12 pairs"));
+        // Across boots tokens per step is read without the boot floor: acceptance does not depend on the boot. With
+        // the floor (z × 0.35 % = 0.78 %) this look would be undecided.
+        let cfg = floors(0.0027, 30);
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        boot(&mut x, "candidate", Some("boot-2"));
+        candidate_tps(&mut x, "decode@c4", &[1.001, 0.999, 1.0005]);
+        let v = run(&x).unwrap();
+        let acc = v.shapes[1].acceptance.unwrap();
+        assert_eq!((v.design, v.outcome, acc.decision), (Design::OneBootPerArm, Outcome::Pass, Decision::Flat));
+        assert!(acc.half_width < 0.005 && v.shapes[1].decision.unwrap().half_width > 0.0078, "{}", terminal(&v));
+    }
+
+    #[test]
+    fn a_frozen_flat_that_later_slow_blocks_pull_past_the_margin_never_passes() {
+        // Review P1-2, on decode rate (class numerics): flat freezes at three pairs; candidate blocks 4 and 9 run 25 %
+        // slow, so all twelve pairs average −3.7 % yet stay undecided, and no stall rule sees them.
+        let cfg = VerdictConfig::default();
+        let cand: Vec<_> = steps(12, 1.0)
+            .into_iter()
+            .enumerate()
+            .map(|(k, s)| s.map(|x| x.map(|v| if k % 5 == 4 { v * 1.25 } else { v })))
+            .collect();
+        let mut x = arms(&cfg, &steps(12, 1.0), &cand);
+        for i in &mut x {
+            i.block.class = ChangeClass::Numerics;
+        }
+        let v = run(&x).unwrap();
+        let s = &v.shapes[0];
+        assert_eq!(
+            (s.statistic, s.decision.unwrap().pairs, s.decision.unwrap().decision),
+            (Statistic::DecodeTokS, 3, Decision::Flat)
+        );
+        assert_eq!(s.all_pairs.unwrap().decision, Decision::Undecided, "{}", terminal(&v));
+        assert!(
+            v.controls.iter().all(|c| c.look.decision != Decision::Gain && c.look.decision != Decision::Regression)
+        );
+        assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
+        assert!(
+            v.reasons[0].starts_with("decode@c1: flat froze at 3 pairs, but all 12 pairs average -3.7"),
+            "{:?}",
+            v.reasons
+        );
+    }
+
+    #[test]
+    fn stalls_and_a_stall_free_loss_that_add_past_the_margin_never_pass() {
+        // Review P2-3: stall-free steps 0.8 % slower (flat) and stalls costing 0.9 % more (inside the margin, no excess
+        // count): together 1.7 % slower.
+        let cfg = VerdictConfig::default();
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.008));
+        for k in 0..3 {
+            let b = by_name(&mut x, &format!("candidate-{k}.json"));
+            let s = summary_mut(b, "decode@c4");
+            s.step_ms = s.step_ms_ex_stalls * 1.009;
+            let p = b.shapes[1].passes[0].stats.as_mut().unwrap();
+            p.step_ms = p.step_ms_ex_stalls * 1.009;
+        }
+        let v = run(&x).unwrap();
+        assert_eq!(decisions(&v), [Some(Decision::Flat); 2], "{}", terminal(&v));
+        assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
+        assert_eq!(v.reasons.len(), 1, "{:?}", v.reasons);
+        assert!(v.reasons[0].starts_with("decode@c4: with stalls counted, steps ran -1.69 %"), "{:?}", v.reasons);
+    }
+
+    #[test]
+    fn same_boot_breaches_refuse_a_pass_or_the_design() {
+        let cfg = VerdictConfig::default();
+        // Review P2-4: every base block, then every candidate block, on one boot.
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        for i in &mut x {
+            let t = if i.block.arm == "base" { 1_000.0 } else { 2_000.0 } + 10.0 * f64::from(i.block.block);
+            (i.block.started_unix_s, i.block.ended_unix_s) = (t, t + 6.0);
+        }
+        let v = run(&x).unwrap();
+        assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
+        assert!(v.reasons[0].contains("ran in the other order than the seed's"), "{:?}", v.reasons);
+        // Different images cannot share one process, whether the boot ids or --assume-same-boot say so.
+        let digest = |x: &mut [Input], arm: &str, d: &str| {
+            for i in x.iter_mut().filter(|i| i.block.arm == arm) {
+                i.block.key.image_digest = Some(d.into());
+            }
+        };
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        digest(&mut x, "base", "sha256:a");
+        digest(&mut x, "candidate", "sha256:b");
+        let e = run(&x).unwrap_err();
+        assert!(e.starts_with("the arms ran different images (base sha256:a, candidate sha256:b)"), "{e}");
+        boot(&mut x, "candidate", None);
+        let assume = Options { assume: Some(BootAssumption::SameBoot), ..Default::default() };
+        assert!(verdict(&x, &assume).unwrap_err().starts_with("the arms ran different images"));
+        // Across boots different images are the point; two in one arm are two boots.
+        let mut x = arms(&floors(0.0005, 30), &steps(3, 1.0), &steps(3, 1.0));
+        boot(&mut x, "candidate", Some("boot-2"));
+        digest(&mut x, "base", "sha256:a");
+        digest(&mut x, "candidate", "sha256:b");
+        assert_eq!(run(&x).unwrap().outcome, Outcome::Pass);
+        by_name(&mut x, "candidate-2.json").key.image_digest = Some("sha256:c".into());
+        let e = run(&x).unwrap_err();
+        assert!(e.starts_with("the candidate blocks ran 2 image digests (sha256:b, sha256:c)"), "{e}");
+    }
+
+    #[test]
+    fn an_undecided_control_is_accepted_and_said() {
+        let cfg = VerdictConfig::default();
+        // Both arms swing ±3 % in their later half, pair for pair: the comparison is flat, each A/A undecided.
+        let swing: Vec<_> = [1.0, 1.0, 1.0, 1.03, 0.97, 1.0]
+            .iter()
+            .zip(steps(6, 1.0))
+            .map(|(f, s)| s.map(|x| x.map(|v| v * f)))
+            .collect();
+        let v = run(&arms(&cfg, &swing, &swing)).unwrap();
+        assert_eq!(v.outcome, Outcome::Pass, "{}", terminal(&v));
+        assert!(v.controls.iter().all(|c| c.look.decision == Decision::Undecided), "{:?}", v.controls);
+        assert_eq!(
+            v.notes,
+            ["A/A undecided on base decode@c1, base decode@c4, candidate decode@c1, candidate decode@c4: its halves \
+              neither show drift nor rule it out at the controls' level; accepted, not confirmed"]
+        );
+    }
+
+    /// Review P2-5: each control at α′ alone gave about α′ false VOIDs per shape and arm (about 4.8 % here, 7 % with
+    /// three shapes). Shared among the controls, an unchanged comparison is VOID about α′ of the time in all.
+    #[test]
+    fn controls_falsely_void_an_unchanged_comparison_about_alpha_look_of_the_time() {
+        let cfg = VerdictConfig::default();
+        let alpha_look = cfg.rule("decode@c1", false).unwrap().alpha_look();
+        let mut g = crate::stats::rule::sim::Gauss::new("controls/null");
+        let runs = 4_000;
+        let (mut controlled, mut void) = (0, 0);
+        for _ in 0..runs {
+            // Six blocks per arm, 0.1 % noise per block and shape: every shape is flat at three pairs.
+            let mut arm = || -> Vec<Option<[f64; 2]>> {
+                (0..6).map(|_| Some([10.0 * (0.001 * g.next()).exp(), 10.0 * (0.001 * g.next()).exp()])).collect()
+            };
+            let (base, cand) = (arm(), arm());
+            let v = run(&arms(&cfg, &base, &cand)).unwrap();
+            controlled += usize::from(v.controls.len() == 4);
+            void += usize::from(v.outcome == Outcome::Void);
+        }
+        let rate = void as f64 / runs as f64;
+        println!(
+            "controls on null data: {void} VOID of {runs} ({:.2} %), α′ {:.2} %",
+            rate * 100.0,
+            alpha_look * 100.0
+        );
+        assert_eq!(controlled, runs);
+        assert!((0.5 * alpha_look..1.5 * alpha_look).contains(&rate), "false VOID {rate}, α′ {alpha_look}");
+    }
+
+    #[test]
+    fn one_boot_per_arm_prints_the_arms_time_gap_and_warns_past_a_day() {
+        let cfg = floors(0.0005, 30);
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        boot(&mut x, "candidate", Some("boot-2"));
+        let v = run(&x).unwrap();
+        assert!(v.arm_gap_s.unwrap() <= 10.0 && !v.warnings.iter().any(|w| w.contains("apart")), "{:?}", v.warnings);
+        assert!(terminal(&v).contains("paired blocks up to 10 s apart)"), "{}", terminal(&v));
+        for i in x.iter_mut().filter(|i| i.block.arm == "candidate") {
+            i.block.started_unix_s += 25.0 * 3600.0;
+            i.block.ended_unix_s += 25.0 * 3600.0;
+        }
+        let v = run(&x).unwrap();
+        assert!(terminal(&v).contains("paired blocks up to 25.0 h apart)"), "{}", terminal(&v));
+        assert!(
+            v.warnings.iter().any(|w| w.starts_with("the arms' paired blocks ran up to 25.0 h apart: calendar drift"))
+        );
+        // The driver every block reports was compared, so drift no longer lists it; one block without it does.
+        let drift = |v: &Verdict| v.warnings.iter().find(|w| w.contains("calendar drift")).cloned().unwrap();
+        assert!(drift(&v).contains("drift (firmware, thermals"), "{}", drift(&v));
+        samples(by_name(&mut x, "base-1.json")).for_each(|g| g.driver = None);
+        assert!(drift(&run(&x).unwrap()).contains("drift (driver, firmware, thermals"));
+        // In one boot the arms alternate: no gap to report.
+        assert_eq!(run(&arms(&cfg, &steps(3, 1.0), &steps(3, 1.0))).unwrap().arm_gap_s, None);
+    }
+
+    /// A guard rule as a profile writes it: `{"guard": true}` and nothing else.
+    fn guard_rule() -> VerdictConfig {
+        serde_json::from_value(json!({"guard": true})).unwrap()
+    }
+
+    /// Scales one shape's tokens per step and decode rate together in the candidate's blocks, pair by pair: the
+    /// acceptance a forking or changed decode would move.
+    fn candidate_acceptance(x: &mut [Input], id: &str, factors: &[f64]) {
+        for (k, f) in factors.iter().enumerate() {
+            let s = summary_mut(by_name(x, &format!("candidate-{k}.json")), id);
+            (s.tokens_per_step, s.decode_tok_s) = (s.tokens_per_step * f, s.decode_tok_s * f);
+        }
+    }
+
+    #[test]
+    fn a_rule_without_guard_keeps_the_hash_blocks_were_measured_under() {
+        // The default rule's verdict_sha256 as blocks measured before `guard` existed carry it.
+        const BEFORE: &str = "sha256:2b7409366e85be5467c6ff195de57463825f5d00c976aee0f165ccaed6c6903c";
+        let old = r#"{"margin": 0.01, "alpha": 0.05, "min_pairs": 3, "max_pairs": 12, "shape_margins": {},
+                      "boot_floors": {}, "gain_shapes": []}"#;
+        let old: VerdictConfig = serde_json::from_str(old).unwrap();
+        assert_eq!((old.clone(), sha256_json(&old)), (VerdictConfig::default(), BEFORE.to_string()));
+        assert!(serde_json::to_value(&old).unwrap().get("guard").is_none());
+        let g = guard_rule();
+        assert_eq!((g.guard, g.margin), (true, GUARD_MARGIN));
+        assert_eq!(serde_json::to_value(&g).unwrap()["guard"], true);
+        assert_ne!(sha256_json(&g), BEFORE);
+    }
+
+    #[test]
+    fn under_the_guard_step_time_decides_and_noisy_acceptance_never_blocks() {
+        // Flat steps; tokens per step (and with them decode) swing ±10 % between arms, as forking greedy decode does.
+        let noisy = [1.10, 0.85, 1.05];
+        let mut x = arms(&VerdictConfig::default(), &steps(3, 1.0), &steps(3, 1.0));
+        candidate_acceptance(&mut x, "decode@c4", &noisy);
+        let flatness = run(&x).unwrap();
+        assert_eq!((flatness.outcome, flatness.guard), (Outcome::More, None), "{}", terminal(&flatness));
+        assert!(flatness.reasons[0].starts_with("decode@c4: tokens per step undecided after 3 pairs"));
+        let mut x = arms(&guard_rule(), &steps(3, 1.0), &steps(3, 1.0));
+        candidate_acceptance(&mut x, "decode@c4", &noisy);
+        let v = run(&x).unwrap();
+        let s = &v.shapes[1];
+        assert_eq!(v.outcome, Outcome::Pass, "{}", terminal(&v));
+        assert_eq!(
+            (s.statistic, s.margin, s.decision.unwrap().decision),
+            (Statistic::StepMsExStalls, 0.04, Decision::Flat)
+        );
+        assert_eq!(
+            (s.acceptance.unwrap().decision, s.decode_rate.unwrap().decision),
+            (Decision::Undecided, Decision::Undecided)
+        );
+        assert_eq!(v.guard, Some(Guard { margin: 0.04, source: GuardSource::Rule, blocks_margin: None }));
+        assert_eq!(v.notes.len(), 1, "{:?}", v.notes);
+        assert!(v.notes[0].starts_with("decode@c4: tokens per step undecided (-0.6"), "{:?}", v.notes);
+        assert!(v.notes[0].contains("acceptance unresolved at this noise"), "{:?}", v.notes);
+        assert!(
+            terminal(&v).contains("\nrule: regression guard, margin 4.00 % (bench.verdict.guard)\n"),
+            "{}",
+            terminal(&v)
+        );
+        // A margin written beside the guard wins.
+        let two: VerdictConfig = serde_json::from_value(json!({"guard": true, "margin": 0.02})).unwrap();
+        let v = run(&arms(&two, &steps(3, 1.0), &steps(3, 1.0))).unwrap();
+        assert_eq!((v.guard.unwrap().margin, v.shapes[0].margin), (0.02, 0.02));
+        assert!(terminal(&v).contains("rule: regression guard, margin 2.00 % (bench.verdict.guard)"));
+    }
+
+    #[test]
+    fn under_the_guard_a_credible_loss_of_acceptance_or_decode_fails() {
+        // Tokens per step 10 % down in every pair: steps flat, acceptance and decode rate regress.
+        let mut x = arms(&guard_rule(), &steps(3, 1.0), &steps(3, 1.0));
+        candidate_acceptance(&mut x, "decode@c4", &[0.90, 0.905, 0.895]);
+        let v = run(&x).unwrap();
+        assert_eq!((v.outcome, decisions(&v)), (Outcome::Fail, vec![Some(Decision::Flat); 2]), "{}", terminal(&v));
+        assert!(v.reasons[0].starts_with("decode@c4: tokens per step fell -10.5"), "{:?}", v.reasons);
+        assert!(v.reasons[0].contains("past the 4.00 % margin"), "{:?}", v.reasons);
+        assert!(
+            v.reasons[1].starts_with("decode@c4: decode rate (tokens per step over step time) fell -10.5"),
+            "{:?}",
+            v.reasons
+        );
+        // Steps 2.5 % slower and 2.5 % fewer tokens per step: each flat at 4 %, decode 5 % down is not.
+        let mut x = arms(&guard_rule(), &steps(3, 1.0), &steps(3, 1.025));
+        candidate_acceptance(&mut x, "decode@c4", &[0.975, 0.9752, 0.9748]);
+        let v = run(&x).unwrap();
+        let s = &v.shapes[1];
+        assert_eq!((s.decision.unwrap().decision, s.acceptance.unwrap().decision), (Decision::Flat, Decision::Flat));
+        assert_eq!((v.outcome, v.reasons.len()), (Outcome::Fail, 1), "{}", terminal(&v));
+        assert!(
+            v.reasons[0].starts_with("decode@c4: decode rate (tokens per step over step time) fell -5.0"),
+            "{:?}",
+            v.reasons
+        );
+    }
+
+    #[test]
+    fn under_the_guard_a_candidate_only_frames_flag_warns_instead_of_refusing() {
+        let flag = |cfg: &VerdictConfig| {
+            let mut x = arms(cfg, &steps(3, 1.0), &steps(3, 1.0));
+            by_name(&mut x, "candidate-0.json").shapes[0].flags = vec!["merged_outputs".into()];
+            run(&x).unwrap()
+        };
+        let refused = flag(&VerdictConfig::default());
+        assert_eq!(refused.outcome, Outcome::Fail);
+        let v = flag(&guard_rule());
+        assert_eq!((v.outcome, v.shapes[0].statistic), (Outcome::Pass, Statistic::DecodeTokS), "{}", terminal(&v));
+        assert!(v.shapes[0].decode_rate.is_none(), "decode rate already decides");
+        let said = "decode@c1: the candidate's frames carry merged_outputs, the base's do not";
+        assert!(v.warnings.iter().any(|w| w == said), "{:?}", v.warnings);
+        assert!(!v.warnings.iter().any(|w| w.starts_with("refuses a PASS")), "{:?}", v.warnings);
+    }
+
+    #[test]
+    fn the_guard_flag_lifts_a_flatness_rule_and_says_so() {
+        let cfg = VerdictConfig {
+            shape_margins: [("decode@c1".to_string(), 0.02), ("decode@c4".to_string(), 0.06)].into(),
+            ..Default::default()
+        };
+        let x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        let guard = Options { guard: true, ..Default::default() };
+        let v = verdict(&x, &guard).unwrap();
+        assert_eq!(v.guard, Some(Guard { margin: 0.04, source: GuardSource::Flag, blocks_margin: Some(0.01) }));
+        // Every margin at least the guard's: 2 % lifted, 6 % kept.
+        assert_eq!(v.shapes.iter().map(|s| s.margin).collect::<Vec<_>>(), [0.04, 0.06]);
+        let t = terminal(&v);
+        assert!(
+            t.contains(
+                "\nrule: regression guard, margin 4.00 %, decode@c4 6.00 % (read with --guard; the blocks' rule: \
+                        flat within 1.00 %)\n"
+            ),
+            "{t}"
+        );
+        assert!(to_markdown(&v).contains("rule: regression guard, margin 4.00 %"));
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!(j["guard"], json!({"margin": 0.04, "source": "--guard", "blocks_margin": 0.01}));
+        // Without the flag nothing says guard; a guard rule reads the same with or without it.
+        let plain = run(&x).unwrap();
+        assert!(!terminal(&plain).contains("rule:") && serde_json::to_value(&plain).unwrap()["guard"].is_null());
+        let g = arms(&guard_rule(), &steps(3, 1.0), &steps(3, 1.0));
+        assert_eq!(verdict(&g, &guard).unwrap(), run(&g).unwrap());
+    }
+
+    #[test]
+    fn class_numerics_under_the_guard_decides_on_decode_rate() {
+        // A stronger drafter (e.g. drafting more tokens per step) slows each step (+15 %) while raising tokens per
+        // step (+40 %), yielding a clear net decode gain (+21.7 %). Under `class numerics` + guard, decode rate
+        // decides so the drafter passes as a gain instead of failing on step time.
+        let mut x = arms(&guard_rule(), &steps(3, 1.0), &steps(3, 1.15));
+        for i in &mut x {
+            i.block.class = ChangeClass::Numerics;
+        }
+        candidate_acceptance(&mut x, "decode@c1", &[1.40, 1.40, 1.40]);
+        candidate_acceptance(&mut x, "decode@c4", &[1.40, 1.40, 1.40]);
+        let v = run(&x).unwrap();
+        let s = &v.shapes[0];
+        assert_eq!((s.statistic, s.statistic_reason.as_str()), (Statistic::DecodeTokS, "class numerics"));
+        assert!(s.acceptance.is_none());
+        assert!(s.decode_rate.is_none());
+        assert_eq!(s.decision.unwrap().decision, Decision::Gain);
+        assert_eq!(v.outcome, Outcome::Pass, "{}", terminal(&v));
+
+        // A net decode regression past the 4 % guard margin still fails.
+        let mut reg = arms(&guard_rule(), &steps(3, 1.0), &steps(3, 1.15));
+        for i in &mut reg {
+            i.block.class = ChangeClass::Numerics;
+        }
+        candidate_acceptance(&mut reg, "decode@c1", &[1.05, 1.05, 1.05]);
+        candidate_acceptance(&mut reg, "decode@c4", &[1.05, 1.05, 1.05]);
+        let vr = run(&reg).unwrap();
+        assert_eq!(vr.outcome, Outcome::Fail, "{}", terminal(&vr));
+    }
+
+    #[test]
+    fn the_verdict_prints_and_serializes() {
+        let cfg = VerdictConfig::default();
+        let v = run(&arms(&cfg, &steps(3, 1.0), &steps(3, 1.03))).unwrap();
+        let t = terminal(&v);
+        assert!(t.starts_with("verdict: base (3 blocks) against candidate (3 blocks), seed s, class identical"), "{t}");
+        assert!(t.contains("\ndecode@c4 ") && t.contains("regression") && t.contains("outcome: FAIL"), "{t}");
+        let md = to_markdown(&v);
+        assert!(md.starts_with("# Verdict: FAIL") && md.contains("| decode@c1 | regression |"), "{md}");
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!((j["outcome"].as_str(), j["design"].as_str()), (Some("fail"), Some("same_boot")));
+        assert_eq!(j["shapes"][0]["decision"]["decision"], "regression");
+    }
+}

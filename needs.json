@@ -1,0 +1,274 @@
+{
+  "schema_version": 2,
+  "policy": "A need exists only because a real serving incident or a client setting requires it. Recipe numbers live in profiles; a declaration is not a measurement. Every finding sonde-llm emits names one or more of these IDs.",
+  "categories": [
+    {
+      "id": "agent",
+      "title": "Agent capabilities",
+      "summary": "What a coding agent relies on in every turn: images, reasoning, effort and budgets, tool calls, the served window, growing sessions and the Messages API."
+    },
+    {
+      "id": "correctness",
+      "title": "Correctness",
+      "summary": "Answers stay right at full speed and at depth."
+    },
+    {
+      "id": "interactivity",
+      "title": "Interactivity",
+      "summary": "Time to first token and stream continuity under agent traffic: cached prefixes come back fast and a cold prefill does not freeze running streams."
+    },
+    {
+      "id": "speed",
+      "title": "Speed",
+      "summary": "Aggregate decode holds when contexts grow."
+    },
+    {
+      "id": "hardware",
+      "title": "Hardware health",
+      "summary": "GPUs, VRAM, ECC, Xids, preemptions and host memory stay healthy under the load."
+    },
+    {
+      "id": "operations",
+      "title": "Operations",
+      "summary": "The operator checks the listener actually serving and starts a new model from the settings that always win."
+    }
+  ],
+  "needs": [
+    {
+      "id": "N01",
+      "category": "agent",
+      "requirement": "The coding agent can read screenshots when the checkpoint and recipe provide vision.",
+      "motivating_incident": "A vision checkpoint was served with --language-model-only and the client declared text-only input, so the agent could not read its own screenshots.",
+      "layers": ["preflight", "live", "replay"],
+      "checks": {
+        "preflight": ["vision-expectation", "client-images", "vision-served", "fallback"],
+        "live": ["image-read"],
+        "replay": ["agent0.tool*"]
+      },
+      "profile_fields": ["vision", "text_only_reason", "fallback_patterns"]
+    },
+    {
+      "id": "N02",
+      "category": "agent",
+      "requirement": "The whole resent conversation can retain the recipe-required number of screenshots.",
+      "motivating_incident": "The fifth screenshot hit a per-prompt cap of 4: the cap counts every image in the resent history, not only the newest message.",
+      "layers": ["preflight", "live", "replay"],
+      "checks": {
+        "preflight": ["image-history-cap"],
+        "live": ["image-history"],
+        "replay": ["agent0.tool*"]
+      },
+      "profile_fields": ["min_images", "replay_images", "unflagged_image_limit"]
+    },
+    {
+      "id": "N03",
+      "category": "agent",
+      "requirement": "The client receives cached prompt-token counts and streamed usage.",
+      "motivating_incident": "The client dashboard showed 0% cache while the engine reported 93-95%: prompt-token details were not enabled.",
+      "layers": ["preflight", "live"],
+      "checks": {
+        "preflight": ["cached-token-usage", "client-stream-usage"],
+        "live": ["prefix-cache", "stream-usage"]
+      },
+      "profile_fields": ["client.compat.supportsUsageInStreaming"]
+    },
+    {
+      "id": "N04",
+      "category": "interactivity",
+      "requirement": "Repeated agent prefixes actually reuse the cache and give materially lower TTFT.",
+      "motivating_incident": "Agents resend a growing history on every turn; a wrapper that fell back to serving without prefix caching still reported SERVING.",
+      "layers": ["preflight", "live", "replay", "cliff"],
+      "checks": {
+        "preflight": ["prefix-caching", "fallback"],
+        "live": ["prefix-cache"],
+        "replay": ["session-metrics"],
+        "cliff": ["telemetry", "deep-prefix-reuse"]
+      },
+      "profile_fields": ["cache_ttft_ratio", "cache_records", "cache_request", "cache_identity_gate", "fallback_patterns", "telemetry.cache_hit_floor", "cliff.deep_warm_ttft_ratio", "cliff.deep_warm_ttft_max_s"]
+    },
+    {
+      "id": "N05",
+      "category": "agent",
+      "requirement": "Every effort offered by the client reaches a supported template setting.",
+      "motivating_incident": "reasoning_effort never reached the chat template: every effort rendered the same prompt.",
+      "layers": ["preflight", "live"],
+      "checks": {
+        "preflight": ["effort-template", "client-effort-compat", "chat-template"],
+        "live": ["effort-and-reasoning", "effort-fallback"]
+      },
+      "profile_fields": ["template_efforts", "efforts", "effort_aliases", "effort_transport", "effort_request", "chat_template"]
+    },
+    {
+      "id": "N06",
+      "category": "agent",
+      "requirement": "Client thinking and output budgets leave useful visible output without corruption.",
+      "motivating_incident": "A thinking-token budget at temperature > 0 produced runs of '!!!!'; other turns ended on length inside reasoning because max_tokens or the budget was wrong.",
+      "layers": ["preflight", "live"],
+      "checks": {
+        "preflight": ["client-thinking-budget"],
+        "live": ["thinking-budget", "long-visible-answer", "budget-value", "budget-boundary"]
+      },
+      "profile_fields": ["thinking_budget", "thinking_budget_field", "max_tokens", "long_max_tokens"]
+    },
+    {
+      "id": "N07",
+      "category": "agent",
+      "requirement": "Reasoning stays in its separate response field and the answer stays visible.",
+      "motivating_incident": "Reasoning leaked into visible content when the reasoning parser did not match the template.",
+      "layers": ["preflight", "live", "replay"],
+      "checks": {
+        "preflight": ["reasoning-parser"],
+        "live": ["effort-and-reasoning", "long-visible-answer"],
+        "replay": ["agent*.turn*", "agent0.tool*"]
+      },
+      "profile_fields": ["reasoning_parser"]
+    },
+    {
+      "id": "N08",
+      "category": "agent",
+      "requirement": "Tool calls are structured OpenAI calls in both JSON and SSE, with usable history.",
+      "motivating_incident": "A tool-parser/template mismatch left tool calls as unparsed text in the answer.",
+      "layers": ["preflight", "live", "replay"],
+      "checks": {
+        "preflight": ["tool-call-parser", "auto-tools"],
+        "live": ["tools-json", "tools-stream", "tools-literal-tags"],
+        "replay": ["agent0.tool*"]
+      },
+      "profile_fields": ["tool_parser"]
+    },
+    {
+      "id": "N09",
+      "category": "agent",
+      "requirement": "Client context estimates and generations fit the served window, including deep sessions.",
+      "motivating_incident": "The client's context window plus its prompt-estimate error exceeded the served max_model_len; long sessions failed only once they grew.",
+      "layers": ["preflight", "replay"],
+      "checks": {
+        "preflight": ["context-margin"],
+        "replay": ["deep-context", "context-calibration"]
+      },
+      "profile_fields": ["client.contextWindow", "context_window", "context_margin", "replay_context_tokens"]
+    },
+    {
+      "id": "N10",
+      "category": "operations",
+      "requirement": "The operator checks the actual listener and can see when serving configuration is unknown.",
+      "motivating_incident": "A dashboard watched the wrong port; wrapper scripts delegated to launchers that were not inspected, so their effective argv could not be certified.",
+      "layers": ["preflight", "discovery", "boot"],
+      "checks": {
+        "preflight": ["serving-port", "dashboard-port", "launcher-boundary", "unresolved-arguments", "fixture.*"],
+        "discovery": ["models"],
+        "boot": ["error", "not-ready", "nothing-recognised", "unknown-env", "phase-regression"]
+      },
+      "profile_fields": ["server_port", "dashboard_port", "env", "delegated_env", "launcher_commands", "sourced_files", "fixtures"]
+    },
+    {
+      "id": "N11",
+      "category": "agent",
+      "requirement": "A client-shaped growing session survives tools, concurrent agents and cancellation within a finite gate.",
+      "motivating_incident": "Real agent sessions combine multi-turn history, tool results, >100k context, cancellation and several concurrent agents; single-request probes passed while those sessions failed.",
+      "layers": ["preflight", "replay"],
+      "checks": {
+        "preflight": ["agent-capacity"],
+        "replay": ["agent*", "agent-overlap", "midstream-cancel", "after-cancel", "deep-context", "session-metrics", "recorded-*"]
+      },
+      "profile_fields": ["concurrency", "replay_images", "replay_context_tokens", "replay_max_tokens"]
+    },
+    {
+      "id": "N12",
+      "category": "correctness",
+      "requirement": "Fast decode still produces correct, nonrepetitive answers.",
+      "motivating_incident": "A kernel defect produced garbage while speed probes scored fast.",
+      "layers": ["live", "replay", "cliff", "bench", "identity", "kl"],
+      "checks": {
+        "live": ["raw-paris", "raw-apollo", "raw-fib", "chat-mult", "chat-canberra", "chat-reverse", "stop-sequence"],
+        "replay": ["deep-context", "agent*.turn*"],
+        "cliff": ["deep-needle"],
+        "bench": ["determinism"],
+        "identity": ["identity"],
+        "kl": ["kl"]
+      },
+      "profile_fields": ["bench.reference_digest", "bench.determinism_advisory"]
+    },
+    {
+      "id": "N13",
+      "category": "agent",
+      "requirement": "Prior assistant reasoning sent back in history reaches the rendered prompt where the template keeps it, through the actual listener.",
+      "motivating_incident": "An evaluation harness omitted prior assistant reasoning from resent history while measuring a published tool-calling score; clients, servers and gateways can strip the same field while replies still look fine.",
+      "layers": ["preflight", "live"],
+      "checks": {
+        "preflight": ["tokenizer"],
+        "live": ["reasoning-history"]
+      },
+      "profile_fields": ["reasoning_history", "reasoning_history_reason", "reasoning_history_field", "reasoning_history_budget_s", "client_request", "tokenizer", "reasoning_parser"],
+      "status": "Rebuilt to close the four false-PASS paths of the earlier gating review (client-shaped requests, rendered-prompt proof, terminal-completion check, crashed probe = FAIL). Count-only evidence is WARN at best. Promotion to a hard gate awaits an independent review."
+    },
+    {
+      "id": "N14",
+      "category": "speed",
+      "requirement": "Aggregate decode does not collapse when one long-context stream joins short concurrent streams.",
+      "motivating_incident": "Aggregate decode fell from about 400 to 85 tok/s once one stream passed the captured graph bucket and the engine fell back to eager execution for the whole batch.",
+      "layers": ["cliff"],
+      "checks": {
+        "cliff": ["long-concurrency"]
+      },
+      "profile_fields": ["concurrency", "cliff.long_tokens", "cliff.long_fraction", "cliff.min_ratio", "cliff.short_tokens", "cliff.decode_tokens"]
+    },
+    {
+      "id": "N15",
+      "category": "interactivity",
+      "requirement": "A cold prefill arriving during active decode does not stall the running streams.",
+      "motivating_incident": "Prefill/decode overlap cost about a quarter of decode throughput and froze streams while a long cold prompt was processed.",
+      "layers": ["cliff"],
+      "checks": {
+        "cliff": ["mixed-prefill", "prefill-contention"]
+      },
+      "profile_fields": ["concurrency", "cliff.prefill_tokens", "cliff.itl_p99_max_ms", "cliff.stall_s", "cliff.contention_prefill_tokens", "cliff.prefill_contention_min"]
+    },
+    {
+      "id": "N16",
+      "category": "hardware",
+      "requirement": "Server and GPU health invariants hold across the probes: no preemptions, prefix reuse above its floor, VRAM headroom, no ECC errors or Xids.",
+      "motivating_incident": "Throughput regressions traced to KV preemption and to GPUs stuck after an Xid were invisible in request-level results.",
+      "layers": ["cliff", "boot"],
+      "checks": {
+        "cliff": ["telemetry", "gpu-health", "host-memory"],
+        "boot": ["pinned-memory", "oom", "kv-padding", "kv-pool-shrank"]
+      },
+      "profile_fields": ["telemetry.metrics_url", "telemetry.metrics_model", "telemetry.max_preemptions", "telemetry.cache_hit_floor", "telemetry.nvidia_smi", "telemetry.min_free_mib", "telemetry.xid_check", "telemetry.host_memory", "telemetry.min_host_available_mib"]
+    },
+    {
+      "id": "N17",
+      "category": "operations",
+      "requirement": "A new model's first boot already has the serving settings that always win, or the profile states why one is off.",
+      "motivating_incident": "Every new model bring-up rediscovered the same settings over several boots: a compile cache shared across images loaded a stale ahead-of-time artifact and the server died at warmup on every boot for weeks; a Triton cache outside the mounted cache recompiled every kernel at each boot (195 s to ready instead of 38 s); a CUDA graph capture cap below the decode batch left mixed steps uncaptured (c8 time per output token 10.1 to 18.6 ms); custom all-reduce turned off on a two-GPU PCIe host fell back to NCCL rings.",
+      "layers": ["preflight", "boot"],
+      "checks": {
+        "preflight": ["day0-kv-dtype", "day0-async-scheduling", "day0-chunked-prefill", "day0-allreduce", "day0-cuda-graphs", "day0-compile-cache", "day0-triton-cache", "day0-reasoning-history", "day0-tensor-parallel"],
+        "boot": ["compile-cold", "recompile", "triton-cache-miss", "eager", "allreduce-fallback", "phase-regression"]
+      },
+      "profile_fields": ["interconnect", "day0_accept", "reasoning_history"]
+    },
+    {
+      "id": "N18",
+      "category": "agent",
+      "requirement": "A server that also offers Anthropic's Messages API serves it as Claude Code uses it: streamed thinking blocks, tool_use blocks and prompt-cache reads in usage.",
+      "motivating_incident": "Compatibility routes are often thinner than the OpenAI route they sit beside: reasoning arrives as text with its tags instead of a thinking block, tool calls as text instead of tool_use, and cache hits go unreported, so the agent misbehaves or shows no cache at all while the chat route checks clean.",
+      "layers": ["live"],
+      "checks": {
+        "live": ["messages-thinking", "messages-tool-use", "messages-cache-read"]
+      },
+      "profile_fields": ["anthropic.path", "anthropic.version", "anthropic.thinking", "anthropic.cache_tokens"]
+    },
+    {
+      "id": "N19",
+      "category": "correctness",
+      "requirement": "A prefix-cache hit gives the same output as the cold prefill.",
+      "motivating_incident": "A published serving-engine study found a one-token shift in a restored recurrent-state checkpoint that raised state error from 0.85 % to 57 % on cache hits while cold prefills stayed correct; only a gate comparing a hit with its cold prefill caught it.",
+      "layers": ["live"],
+      "checks": {
+        "live": ["prefix-cache-identity"]
+      },
+      "profile_fields": ["cache_identity_gate", "cache_request", "cache_records"]
+    }
+  ]
+}

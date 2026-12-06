@@ -1,0 +1,246 @@
+//! `sonde-llm init` end to end: every starter passes `preflight --strict` (with the template's parsers given), keeps
+//! the Day-0 settings, and invalid options or existing files write nothing.
+
+use std::path::Path;
+use std::process::Command;
+
+use serde_json::{Value, json};
+
+struct Run {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+impl std::fmt::Display for Run {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit {}\n--- stdout\n{}--- stderr\n{}", self.code, self.out, self.err)
+    }
+}
+
+fn run(args: &[&str]) -> Run {
+    let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(args).output().unwrap();
+    Run {
+        code: out.status.code().unwrap_or(-1),
+        out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn init(dir: &Path, options: &[&str]) -> Run {
+    let mut args = vec!["init", "--out", dir.to_str().unwrap()];
+    args.extend(options);
+    run(&args)
+}
+
+/// `preflight --strict` on the starter in `dir`, and its rows that are neither PASS nor SKIP as (id, status).
+fn preflight(dir: &Path) -> (Run, Vec<(String, String)>) {
+    let report = dir.join("preflight.json");
+    let r = run(&[
+        "preflight",
+        "--launcher",
+        dir.join("serve.sh").to_str().unwrap(),
+        "--profile",
+        dir.join("profile.json").to_str().unwrap(),
+        "--strict",
+        "--json-out",
+        report.to_str().unwrap(),
+    ]);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    let bad = (v["findings"].as_array().unwrap().iter())
+        .filter(|f| !matches!(f["status"].as_str(), Some("PASS" | "SKIP")))
+        .map(|f| (f["id"].as_str().unwrap().to_string(), f["status"].as_str().unwrap().to_string()))
+        .collect();
+    (r, bad)
+}
+
+/// The starter's script and profile, after checking the script is executable and bash parses it.
+fn starter(dir: &Path) -> (String, Value) {
+    let sh = dir.join("serve.sh");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&sh).unwrap().permissions().mode() & 0o111, 0o111);
+    }
+    let syntax = Command::new("bash").arg("-n").arg(&sh).output().unwrap();
+    assert!(syntax.status.success(), "{}", String::from_utf8_lossy(&syntax.stderr));
+    let text = std::fs::read_to_string(&sh).unwrap();
+    assert!(!text.contains("{{"), "unfilled placeholder:\n{text}");
+    let profile = serde_json::from_str(&std::fs::read_to_string(dir.join("profile.json")).unwrap()).unwrap();
+    (text, profile)
+}
+
+/// The script without its comments: what runs.
+fn code(text: &str) -> String {
+    text.lines().filter(|l| !l.trim_start().starts_with('#')).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn vllm_tp1_starter_passes_preflight_once_the_parsers_are_given() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("recipe");
+    let base = ["--engine", "vllm", "--model", "/models/example", "--served-name", "example-model", "--vision"];
+    let r = init(&dir, &base);
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("placeholder of 64 zeros"), "{r}");
+    assert!(r.out.contains("preflight --launcher") && r.out.contains("gate --smoke"), "{r}");
+    let (text, profile) = starter(&dir);
+    assert!(text.contains("--limit-mm-per-prompt '{\"image\":16}'") && !code(&text).contains("--language-model-only"));
+    assert_eq!(profile["vision"], true);
+    // Without the template's parsers, exactly the rows that need them fail, as init's notes say.
+    let (r, bad) = preflight(&dir);
+    assert_eq!(r.code, 1, "{r}");
+    let fail = |id: &str| (id.to_string(), "FAIL".to_string());
+    assert_eq!(bad, [fail("tool-call-parser"), fail("reasoning-parser"), fail("auto-tools")], "{r}");
+    let notes = init(&tmp.path().join("other"), &base).out;
+    assert!(notes.contains("reasoning-parser row FAILs") && notes.contains("tool-call-parser and auto-tools"));
+
+    // An existing starter is kept unless --force.
+    let parsers = ["--reasoning-parser", "example_think", "--tool-parser", "example_tools"];
+    let before = std::fs::read_to_string(dir.join("serve.sh")).unwrap();
+    let r = init(&dir, &[&base[..], &parsers[..]].concat());
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("--force"), "{r}");
+    assert_eq!(std::fs::read_to_string(dir.join("serve.sh")).unwrap(), before);
+    let r = init(&dir, &[&base[..], &parsers[..], &["--force"][..]].concat());
+    assert_eq!(r.code, 0, "{r}");
+    let (r, bad) = preflight(&dir);
+    assert_eq!((r.code, bad), (0, vec![]), "{r}");
+    assert!(r.out.contains("PREFLIGHT_OK"), "{r}");
+}
+
+#[test]
+fn vllm_tp2_pcie_starter_carries_the_day0_settings() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("recipe");
+    let hex = "ab".repeat(32);
+    let digest = format!("sha256:{hex}");
+    let r = init(
+        &dir,
+        &[
+            "--engine",
+            "vllm",
+            "--model",
+            "/models/example",
+            "--served-name",
+            "example-model",
+            "--tp",
+            "2",
+            "--interconnect",
+            "pcie",
+            "--reasoning-parser",
+            "example_think",
+            "--tool-parser",
+            "example_tools",
+            "--image-digest",
+            &digest,
+            "--max-num-seqs",
+            "16",
+        ],
+    );
+    assert_eq!(r.code, 0, "{r}");
+    assert!(!r.out.contains("placeholder"), "{r}");
+    let (r, bad) = preflight(&dir);
+    assert_eq!((r.code, bad), (0, vec![]), "{r}");
+    let (text, profile) = starter(&dir);
+    let run = code(&text);
+    for line in [
+        format!("IMAGE_SHA256={hex}"),
+        "IMAGE=vllm/vllm-openai@$IMAGE_DIGEST".into(),
+        "CACHE_DIR=$CACHE_ROOT/vllm-$IMAGE_SHA256".into(),
+        "-v \"$CACHE_DIR:/root/.cache\"".into(),
+        "-e TRITON_CACHE_DIR=/root/.cache/triton".into(),
+        "-v \"$MODEL_DIR:/model:ro\"".into(),
+        "--tensor-parallel-size 2".into(),
+        "--kv-cache-dtype fp8".into(),
+        "--async-scheduling".into(),
+        "--enable-chunked-prefill".into(),
+        "--language-model-only".into(),
+    ] {
+        assert!(run.lines().any(|l| l.trim() == line), "{line} missing:\n{text}");
+    }
+    for absent in ["--disable-custom-all-reduce", "--enforce-eager", "capture", "--compilation-config"] {
+        assert!(!run.contains(absent), "{absent} in:\n{text}");
+    }
+    assert_eq!(profile["interconnect"], "pcie");
+    assert_eq!(profile["reasoning_history"], "after_last_user");
+    assert_eq!(profile["telemetry"], json!({"nvidia_smi": true}));
+    let bench = &profile["bench"];
+    for (key, n) in
+        [("floor_requests_c1", 12), ("floor_requests", 40), ("code_gen_tokens", 2048), ("ceiling_rounds", 1)]
+    {
+        assert_eq!(bench[key], n, "{key}");
+    }
+    let shapes: Vec<&str> = bench["shapes"].as_array().unwrap().iter().map(|s| s["id"].as_str().unwrap()).collect();
+    assert_eq!(shapes, ["decode@c1", "decode@c4", "decode@c8", "code@c16-32k"]);
+    assert_eq!(bench["shapes"][3]["answer_tokens"], 2048);
+    assert!(bench["shapes"].as_array().unwrap().iter().all(|s| s["request"] == json!({"temperature": 0})));
+    assert_eq!(bench["verdict"], json!({"guard": true}));
+}
+
+#[test]
+fn tabby_starter_writes_a_config_the_analyzer_reads() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("recipe");
+    let r = init(
+        &dir,
+        &[
+            "--engine",
+            "tabby",
+            "--model",
+            "/models/example-exl3",
+            "--served-name",
+            "example-exl3",
+            "--tp",
+            "2",
+            "--interconnect",
+            "nvlink",
+            "--tool-parser",
+            "example_tools",
+            "--vision",
+            "--port",
+            "5001",
+        ],
+    );
+    assert_eq!(r.code, 0, "{r}");
+    let (r, bad) = preflight(&dir);
+    assert_eq!((r.code, bad), (0, vec![]), "{r}");
+    // The config is read through the profile's answer that main.py is TabbyAPI's own entry point.
+    assert!(r.out.contains("PASS [preflight/launcher-boundary]") && r.out.contains("listener 5001"), "{r}");
+    let (text, profile) = starter(&dir);
+    for line in [
+        "cache_mode: 8,8",
+        "tensor_parallel: true",
+        "tensor_parallel_backend: nccl",
+        "vision: true",
+        "reasoning: true",
+        "tool_format: example_tools",
+        "-v \"$CONFIG:/app/config.yml:ro\"",
+    ] {
+        assert!(text.lines().any(|l| l.trim() == line), "{line} missing:\n{text}");
+    }
+    assert_eq!(profile["launcher_commands"], json!({"main.py": "tabbyapi"}));
+    assert_eq!(profile["tool_parser"], "example_tools");
+    // TabbyAPI always reasons (`reasoning: true`), so the history is declared even without --reasoning-parser.
+    assert_eq!(profile["reasoning_history"], "after_last_user");
+    assert!(profile.get("reasoning_parser").is_none() && profile["bench"].get("continuous_usage").is_none());
+}
+
+#[test]
+fn invalid_options_write_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("recipe");
+    let vllm = ["--engine", "vllm", "--model", "/models/example", "--served-name", "example-model"];
+    for (extra, why) in [
+        (&["--tp", "2"][..], "--interconnect"),
+        (&["--image-digest", "sha256:abc"][..], "64 lowercase hex"),
+        (&["--max-num-seqs", "1"][..], "at least 2"),
+    ] {
+        let r = init(&dir, &[&vllm[..], extra].concat());
+        assert_eq!(r.code, 2, "{r}");
+        assert!(r.err.contains(why), "{r}");
+    }
+    let r = init(&dir, &["--engine", "tabby", "--model", "example-org/example", "--served-name", "example"]);
+    assert_eq!(r.code, 2, "{r}");
+    assert!(!dir.exists(), "an invalid init wrote {}", dir.display());
+}

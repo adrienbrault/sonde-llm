@@ -1,0 +1,232 @@
+# Needs registry
+
+Every sonde-llm finding names the need it protects. A need exists only because a real serving incident or a client setting requires it; recipe numbers belong in profiles, and a declaration is not a measurement. [needs.json](needs.json) is the machine-readable copy and the source of truth: a test keeps the two in step.
+
+Needs are grouped by category below; gate, check and preflight summaries count their rows the same way (a row naming several needs counts under its first).
+
+Layers: `preflight` reads the launcher and profile without touching the server; `discovery` and `live` probe the running listener; `replay` drives a growing multi-agent session; `cliff` loads the server to find performance cliffs and reads health telemetry; `bench` measures fixed work for the receipt; `identity` compares greedy output between two runs (`identity record` and `identity compare`); `boot` reads an engine's boot log offline (`boot-audit`).
+
+| Category | Needs | What it covers |
+| --- | --- | --- |
+| [Agent capabilities](#agent-capabilities) | N01, N02, N03, N05, N06, N07, N08, N09, N11, N13, N18 | What a coding agent relies on in every turn: images, reasoning, effort and budgets, tool calls, the served window, growing sessions and the Messages API. |
+| [Correctness](#correctness) | N12, N19 | Answers stay right at full speed and at depth. |
+| [Interactivity](#interactivity) | N04, N15 | Time to first token and stream continuity under agent traffic: cached prefixes come back fast and a cold prefill does not freeze running streams. |
+| [Speed](#speed) | N14 | Aggregate decode holds when contexts grow. |
+| [Hardware health](#hardware-health) | N16 | GPUs, VRAM, ECC, Xids, preemptions and host memory stay healthy under the load. |
+| [Operations](#operations) | N10, N17 | The operator checks the listener actually serving and starts a new model from the settings that always win. |
+
+## Agent capabilities
+
+What a coding agent relies on in every turn: images, reasoning, effort and budgets, tool calls, the served window, growing sessions and the Messages API.
+
+### N01 — The coding agent can read screenshots when the checkpoint and recipe provide vision.
+
+Motivation: A vision checkpoint was served with --language-model-only and the client declared text-only input, so the agent could not read its own screenshots.
+
+Checks: preflight: `vision-expectation`, `client-images`, `vision-served`, `fallback`; live: `image-read`; replay: `agent0.tool*`.
+
+Profile fields: `vision`, `text_only_reason`, `fallback_patterns`.
+
+### N02 — The whole resent conversation can retain the recipe-required number of screenshots.
+
+Motivation: The fifth screenshot hit a per-prompt cap of 4: the cap counts every image in the resent history, not only the newest message.
+
+Checks: preflight: `image-history-cap`; live: `image-history`; replay: `agent0.tool*`.
+
+Profile fields: `min_images`, `replay_images`, `unflagged_image_limit`.
+
+### N03 — The client receives cached prompt-token counts and streamed usage.
+
+Motivation: The client dashboard showed 0% cache while the engine reported 93-95%: prompt-token details were not enabled.
+
+Checks: preflight: `cached-token-usage`, `client-stream-usage`; live: `prefix-cache`, `stream-usage`.
+
+Profile fields: `client.compat.supportsUsageInStreaming`.
+
+### N05 — Every effort offered by the client reaches a supported template setting.
+
+Motivation: reasoning_effort never reached the chat template: every effort rendered the same prompt.
+
+Checks: preflight: `effort-template`, `client-effort-compat`, `chat-template`; live: `effort-and-reasoning`, `effort-fallback`.
+
+Profile fields: `template_efforts`, `efforts`, `effort_aliases`, `effort_transport`, `effort_request`, `chat_template`.
+
+### N06 — Client thinking and output budgets leave useful visible output without corruption.
+
+Motivation: A thinking-token budget at temperature > 0 produced runs of '!!!!'; other turns ended on length inside reasoning because max_tokens or the budget was wrong.
+
+Checks: preflight: `client-thinking-budget`; live: `thinking-budget`, `long-visible-answer`, `budget-value`, `budget-boundary`.
+
+Profile fields: `thinking_budget`, `thinking_budget_field`, `max_tokens`, `long_max_tokens`.
+
+### N07 — Reasoning stays in its separate response field and the answer stays visible.
+
+Motivation: Reasoning leaked into visible content when the reasoning parser did not match the template.
+
+Checks: preflight: `reasoning-parser`; live: `effort-and-reasoning`, `long-visible-answer`; replay: `agent*.turn*`, `agent0.tool*`.
+
+Profile fields: `reasoning_parser`.
+
+### N08 — Tool calls are structured OpenAI calls in both JSON and SSE, with usable history.
+
+Motivation: A tool-parser/template mismatch left tool calls as unparsed text in the answer.
+
+`tools-literal-tags` asks for a streamed `write_file` call whose content is `a </think> b <tool_call> c`: agents write code and documents that mention these delimiters. The call must come back structured, with the argument byte for byte and no delimiter in the visible answer. In November one recipe formed no call at all (its tool parser scanned the raw text for `<tool_call>`) and another stripped `</think>` from the argument (its reasoning parser ended thinking on the quoted characters).
+
+Checks: preflight: `tool-call-parser`, `auto-tools`; live: `tools-json`, `tools-stream`, `tools-literal-tags`; replay: `agent0.tool*`.
+
+Profile fields: `tool_parser`.
+
+### N09 — Client context estimates and generations fit the served window, including deep sessions.
+
+Motivation: The client's context window plus its prompt-estimate error exceeded the served max_model_len; long sessions failed only once they grew.
+
+Checks: preflight: `context-margin`; replay: `deep-context`, `context-calibration`.
+
+Profile fields: `client.contextWindow`, `context_window`, `context_margin`, `replay_context_tokens`.
+
+### N11 — A client-shaped growing session survives tools, concurrent agents and cancellation within a finite gate.
+
+Motivation: Real agent sessions combine multi-turn history, tool results, >100k context, cancellation and several concurrent agents; single-request probes passed while those sessions failed.
+
+Checks: preflight: `agent-capacity`; replay: `agent*`, `agent-overlap`, `midstream-cancel`, `after-cancel`, `deep-context`, `session-metrics`, `recorded-*`.
+
+Profile fields: `concurrency`, `replay_images`, `replay_context_tokens`, `replay_max_tokens`.
+
+### N13 — Prior assistant reasoning sent back in history reaches the rendered prompt where the template keeps it, through the actual listener.
+
+Motivation: An evaluation harness omitted prior assistant reasoning from resent history while measuring a published tool-calling score; clients, servers and gateways can strip the same field while replies still look fine.
+
+**Status:** Rebuilt to close the four false-PASS paths of the earlier gating review (client-shaped requests, rendered-prompt proof, terminal-completion check, crashed probe = FAIL). Count-only evidence is WARN at best. Promotion to a hard gate awaits an independent review.
+
+Checks: preflight: `tokenizer`; live: `reasoning-history`.
+
+Profile fields: `reasoning_history`, `reasoning_history_reason`, `reasoning_history_field`, `reasoning_history_budget_s`, `client_request`, `tokenizer`, `reasoning_parser`.
+
+### N18 — A server that also offers Anthropic's Messages API serves it as Claude Code uses it: streamed thinking blocks, tool_use blocks and prompt-cache reads in usage.
+
+Motivation: Compatibility routes are often thinner than the OpenAI route they sit beside: reasoning arrives as text with its tags instead of a thinking block, tool calls as text instead of tool_use, and cache hits go unreported, so the agent misbehaves or shows no cache at all while the chat route checks clean.
+
+The rows run only when the profile declares `anthropic` (route `anthropic.path`, default `/v1/messages`, with the `anthropic-version` header). Every request streams and the events are rebuilt into content blocks. `messages-thinking` asks with `thinking` enabled for a known answer: a non-empty thinking block, the exact answer in the text, and no reasoning tags in it (`anthropic.thinking: false` for a model without reasoning drops the thinking block requirement). `messages-tool-use` needs a `tool_use` block named `read_file` with an id, input `{"path": "README.md"}` and stop reason `tool_use`. `messages-cache-read` sends a cacheable system prompt of `anthropic.cache_tokens` twice and needs `usage.cache_read_input_tokens` above zero on the second.
+
+Checks: live: `messages-thinking`, `messages-tool-use`, `messages-cache-read`.
+
+Profile fields: `anthropic.path`, `anthropic.version`, `anthropic.thinking`, `anthropic.cache_tokens`.
+
+## Correctness
+
+Answers stay right at full speed and at depth.
+
+### N12 — Fast decode still produces correct, nonrepetitive answers.
+
+Motivation: A kernel defect produced garbage while speed probes scored fast.
+
+The six known answers run in `gate --smoke` too, so a kernel, quantization or KV cache that corrupts decode fails on the first boot; each also rejects degenerate repetition: a span repeated back to back (three copies over at least eight words), four-word phrases seen four times or more covering half of the last 64 words (a loop with a counter, `Step 7: …`, of any unit length), or a short unit or punctuation mark run. A coherent answer that restates a phrase a few times among other words (a raw continuation that says "the capital of France is" four times in 64 tokens) is not a loop. `deep-needle` asks, over the cached prefix of N14's long prompt, for a four-digit code stated once a tenth of the way in: recall at depth fails when the cache or the long-context attention is corrupted, which short prompts never reach.
+
+`stop-sequence` sends one streamed raw completion whose obvious continuation runs into the stop sequence `STOP_HERE` (six identical lines, the seventh cut short), with `stop: ["STOP_HERE"]`: it must finish on `stop`, carry the text before the stop sequence, and nothing at or after it, not even its first characters. A model that runs on without ever writing the stop sequence is soft (WARN in auto mode, FAIL against a profile), not a leak. A speculative decoder can accept the stop sequence and the tokens after it in one step; an engine that checks for stops once per step, not per token, then sends them, and a harness that ends a turn on a marker acts on what leaked. It runs in `check`, `gate` and `gate --smoke`; a server without the raw completions route is SKIP in auto mode.
+
+`identity record` sends six frozen greedy prompts one at a time and keeps each output's generated token IDs (vLLM's `return_token_ids`), else the sampled tokens of `logprobs`, else the text; `identity compare` diffs a candidate record against a baseline and names, per prompt, the first divergence: the index in the evidence both records carry and the two values there, with the text around it. A token list covers the whole output only when its length equals the output's `completion_tokens`; otherwise (a server whose logprobs cover the answer but not the reasoning, or a record without the count) the text is compared too, and the evidence reads `token_ids+text` or `logprobs+text`. A divergence or a missing prompt fails; identity proven on text alone, or partly on text, warns; records of another prompt set or token budget do not compare.
+
+`kl record` scores a frozen corpus (two items each of code, math and reasoning, JSON and tool syntax, prose) teacher-forced on `/v1/completions`: vLLM's `prompt_logprobs`, else `echo` with `logprobs`. At every corpus token it keeps the token, its logprob, and the top-k next tokens given everything before it. `kl compare` measures a candidate against a reference at the same positions: mean and p95 forward KL(P_ref ‖ P_cand) over the reference's top-k plus one bucket for the rest of each distribution (a reference token absent from the candidate's top-k gets at most the candidate's k-th probability), top-1 and top-5 agreement, the mean shift of each corpus token's logprob, and the five positions diverging most with the text before them. Identity stops comparing at the first fork; teacher forcing compares every position in the same context, so a quantization or kernel that shifts probabilities without flipping a greedy choice still shows. A breached `--max-kl` or `--min-top1` fails; positions with logprobs on one side only warn; records of another corpus or another tokenization do not compare. A server without prompt logprobs (a chat-only one), or whose prompt logprobs leave a token without its own logprob (no prompt token IDs, no `/tokenize`), is refused with that reason, never scored on something weaker; `identity` still compares its greedy output. `bench --kl-report` attaches the comparison to the receipt, refuses one that scored another image than `--image-digest`, and renders a comparison without thresholds as measured, not judged.
+
+Checks: live: `raw-paris`, `raw-apollo`, `raw-fib`, `chat-mult`, `chat-canberra`, `chat-reverse`, `stop-sequence`; replay: `deep-context`, `agent*.turn*`; cliff: `deep-needle`; bench: `determinism`; identity: `identity`; kl: `kl`.
+
+Profile fields: `bench.reference_digest` (names its evidence, `token_ids:sha256:…` or `text:sha256:…`; a reference of another kind is not comparable and is reported, never passed), `bench.determinism_advisory` (the reason greedy output may differ on this engine, such as kernels that are not batch-invariant: bench's `determinism` row then reads WARN with that reason instead of FAIL when the repeat or the reference differs, and the receipt records the reason and stays publishable; identical output still passes, and the declaration proves nothing).
+
+### N19 — A prefix-cache hit gives the same output as the cold prefill.
+
+Motivation: A published serving-engine study found a one-token shift in a restored recurrent-state checkpoint that raised state error from 0.85 % to 57 % on cache hits while cold prefills stayed correct; only a gate comparing a hit with its cold prefill caught it.
+
+N04's pair (`prefix-cache`) sends one nonce-unique document cold, then warm, at temperature 0, and asks for one of its records copied back, so the warm answer is decoded over the restored prefix. The `prefix-cache` row always reports the comparison in its detail and in `metrics.warm_vs_cold`: identical, or the first divergence with both values, on the evidence the pair returned, ranked and compared as `identity compare` does (token IDs, else logprob tokens, else text, with `+text` when the tokens cover part of the output), and the prompt's size in tokens and cache pages; N04's own three criteria do not depend on it. `cache_identity_gate: true` adds the `prefix-cache-identity` row. It passes only when the hit is proven (warm `cached_tokens` at least 0.9 × `prompt_tokens`), both completions are terminal, and the two outputs are identical on token IDs that cover every generated token: ask for them in `cache_request` (`return_token_ids: true` where the server offers it). A divergence, text-only or partial evidence, or an unproven hit fails; when the pair times out, errors or panics, the row is still emitted, as a FAIL, never left out.
+
+A correct engine can fork here: a quantized KV cache, or a warm request that recomputes only the tail in another chunk shape, can flip a near tie. Opt in only for a recipe whose pairs matched over repeated runs; the others keep the comparison in N04's detail.
+
+Checks: live: `prefix-cache-identity`.
+
+Profile fields: `cache_identity_gate`, `cache_request`, `cache_records`.
+
+## Interactivity
+
+Time to first token and stream continuity under agent traffic: cached prefixes come back fast and a cold prefill does not freeze running streams.
+
+### N04 — Repeated agent prefixes actually reuse the cache and give materially lower TTFT.
+
+Motivation: Agents resend a growing history on every turn; a wrapper that fell back to serving without prefix caching still reported SERVING.
+
+At depth: once N14's long stream has ended, `deep-prefix-reuse` sends its prompt again for one token; the warm TTFT must stay within `cliff.deep_warm_ttft_ratio` (default 0.5) of N14's cold prefill, which catches a long prefix that was not kept or not restored, and under `cliff.deep_warm_ttft_max_s` when set. Usage's cached tokens are reported beside it.
+
+The live pair's answer is one record copied from the document; its row also compares the warm output with the cold one, as detail only unless the profile opts into N19. A proven hit whose TTFT is not under `cache_ttft_ratio` × cold is sent once more and timed on that second hit: an engine can compile its cached-prefill kernels on the first prefix hit after boot (a Triton JIT of about a second, then a tenth of that). The detail and `metrics.warm_again` keep the first hit's TTFT; a second hit that is no faster still fails.
+
+Checks: preflight: `prefix-caching`, `fallback`; live: `prefix-cache`; replay: `session-metrics`; cliff: `telemetry`, `deep-prefix-reuse`.
+
+Profile fields: `cache_ttft_ratio`, `cache_records`, `cache_request` (the pair's request fields; it may ask for token IDs), `cache_identity_gate` (N19), `fallback_patterns`, `telemetry.cache_hit_floor`, `cliff.deep_warm_ttft_ratio`, `cliff.deep_warm_ttft_max_s`.
+
+### N15 — A cold prefill arriving during active decode does not stall the running streams.
+
+Motivation: Prefill/decode overlap cost about a quarter of decode throughput and froze streams while a long cold prompt was processed.
+
+`mixed-prefill` bounds the gaps of (concurrency − 1) streams during a cold prefill: a frozen stream fails. `prefill-contention` measures how much one stream slows: its pace inside another request's cold deep prefill (`cliff.contention_prefill_tokens`, 60K by default) over its own pace just before, in tokens when every frame carries usage, else in engine steps. Engines that run a long prefill chunk inside each decode step measured 0.19–0.32× with a single-agent client in November; fair prefill scheduling keeps it near 1. A declared `cliff.prefill_contention_min` fails a lower ratio; without one, a ratio under 0.5 warns, so an owner states the floor the engine meets. `gate --smoke` leaves this row out.
+
+Checks: cliff: `mixed-prefill`, `prefill-contention`.
+
+Profile fields: `concurrency`, `cliff.prefill_tokens`, `cliff.itl_p99_max_ms`, `cliff.stall_s`, `cliff.contention_prefill_tokens`, `cliff.prefill_contention_min`.
+
+## Speed
+
+Aggregate decode holds when contexts grow.
+
+### N14 — Aggregate decode does not collapse when one long-context stream joins short concurrent streams.
+
+Motivation: Aggregate decode fell from about 400 to 85 tok/s once one stream passed the captured graph bucket and the engine fell back to eager execution for the whole batch.
+
+Both phases are measured over the window in which all their streams decode together, and every short stream carries `bench.length_field` at its own length. On a fast engine a `cliff.decode_tokens` answer can end before the last of the c streams has finished its prefill: when the baseline's streams decode together for less than half their decode time, the baseline runs once more with answers eight times longer, the short streams that join the long one get that length too, and the detail says so. Overlap still under half after that is WARN, never a ratio.
+
+Checks: cliff: `long-concurrency`.
+
+Profile fields: `concurrency`, `cliff.long_tokens`, `cliff.long_fraction`, `cliff.min_ratio`, `cliff.short_tokens`, `cliff.decode_tokens`.
+
+## Hardware health
+
+GPUs, VRAM, ECC, Xids, preemptions and host memory stay healthy under the load.
+
+### N16 — Server and GPU health invariants hold across the probes: no preemptions, prefix reuse above its floor, VRAM headroom, no ECC errors or Xids.
+
+Motivation: Throughput regressions traced to KV preemption and to GPUs stuck after an Xid were invisible in request-level results.
+
+VRAM is read during the load, not only after it: with `telemetry.nvidia_smi`, a task of its own samples nvidia-smi about once a second from N14's cold long prefill until the deep prefix reuse ends (a slow command only yields fewer samples), and each GPU's lowest free memory over the samples must stay at or above `telemetry.min_free_mib`, besides the reading after the cliff. No usable sample is WARN, never a PASS on the reading after alone.
+
+Any uncorrected volatile ECC error on a board fails `gpu-health`; a board that reports no ECC (most consumer cards) is named in the detail, never counted as clean. With `telemetry.host_memory`, `host-memory` reads the host's /proc/meminfo (through `telemetry.command_prefix`) before and after the cliff: RAM still available after it below `telemetry.min_host_available_mib` fails, and swap taken during it warns, since a host that swaps slows every request while every GPU counter looks healthy.
+
+`boot-audit` flags what a boot log shows of the same health: an out-of-memory event (even one an autotuner recovered from), host memory that could not be pinned, KV memory lost to layer padding, and, against a baseline boot, a smaller KV pool.
+
+Checks: cliff: `telemetry`, `gpu-health`, `host-memory`; boot: `pinned-memory`, `oom`, `kv-padding`, `kv-pool-shrank`.
+
+Profile fields: `telemetry.metrics_url`, `telemetry.metrics_model`, `telemetry.max_preemptions`, `telemetry.cache_hit_floor`, `telemetry.nvidia_smi`, `telemetry.min_free_mib`, `telemetry.xid_check`, `telemetry.host_memory`, `telemetry.min_host_available_mib`.
+
+## Operations
+
+The operator checks the listener actually serving and starts a new model from the settings that always win.
+
+### N10 — The operator checks the actual listener and can see when serving configuration is unknown.
+
+Motivation: A dashboard watched the wrong port; wrapper scripts delegated to launchers that were not inspected, so their effective argv could not be certified.
+
+`boot-audit` reads the listener's own boot log: an ERROR line or traceback, no line saying the server is ready, a log it recognises nothing in, environment variables the engine does not know, and, against a baseline boot, weights, engine init or time to ready grown past the thresholds (25 % and 5 s by default).
+
+Checks: preflight: `serving-port`, `dashboard-port`, `launcher-boundary`, `unresolved-arguments`, `fixture.*`; discovery: `models`; boot: `error`, `not-ready`, `nothing-recognised`, `unknown-env`, `phase-regression`.
+
+Profile fields: `server_port`, `dashboard_port`, `env`, `delegated_env`, `launcher_commands`, `sourced_files`, `fixtures`.
+
+### N17 — A new model's first boot already has the serving settings that always win, or the profile states why one is off.
+
+Motivation: Every new model bring-up rediscovered the same settings over several boots: a compile cache shared across images loaded a stale ahead-of-time artifact and the server died at warmup on every boot for weeks; a Triton cache outside the mounted cache recompiled every kernel at each boot (195 s to ready instead of 38 s); a CUDA graph capture cap below the decode batch left mixed steps uncaptured (c8 time per output token 10.1 to 18.6 ms); custom all-reduce turned off on a two-GPU PCIe host fell back to NCCL rings.
+
+The rows read the launcher before Boot #1. vLLM: an 8-bit or narrower `--kv-cache-dtype`, an explicit `--async-scheduling`, chunked prefill not turned off, custom all-reduce kept under tensor parallelism (the detail names the profile's `interconnect`), CUDA graphs on (no `--enforce-eager`, `cudagraph_mode` NONE or optimization level 0) with any capture cap at or above `--max-num-seqs` × (1 + `num_speculative_tokens`), and, for a `docker run`, the compile cache root bind-mounted from a host path keyed by the image (12 hex characters of its digest, or its tag other than `latest`) and `TRITON_CACHE_DIR` inside a mount. TabbyAPI: a `cache_mode` of 8 bits or fewer, and `tensor_parallel: true` when `gpu_split` spans more than one GPU. Both: a reasoning model's profile declares `reasoning_history`, so N13 enforces it. A missed setting is WARN, a disabled or undersized CUDA graph FAIL; `day0_accept` turns a deliberate deviation into PASS with its reason echoed, and an acceptance the launcher no longer needs says it passes without it. Delegated launchers have none of these rows.
+
+After a boot, `boot-audit` shows whether the settings held: graphs compiled rather than loaded from the compile cache (a warning when the baseline boot loaded them), recompilations, Triton cache misses, eager decode, a fast all-reduce path turned off, and, against a baseline, compile, warmup, autotune or CUDA graph capture grown past the thresholds.
+
+Checks: preflight: `day0-kv-dtype`, `day0-async-scheduling`, `day0-chunked-prefill`, `day0-allreduce`, `day0-cuda-graphs`, `day0-compile-cache`, `day0-triton-cache`, `day0-reasoning-history`, `day0-tensor-parallel`; boot: `compile-cold`, `recompile`, `triton-cache-miss`, `eager`, `allreduce-fallback`, `phase-regression`.
+
+Profile fields: `interconnect`, `day0_accept`, `reasoning_history`.
+
+Scope: preflight proves only the inspected configuration subset; live proves the exercised API behaviour; replay proves the bounded synthetic (and optional recorded) requests; cliff and telemetry prove behaviour under the configured load on this run. Nothing here ranks engines or tunes GPUs.

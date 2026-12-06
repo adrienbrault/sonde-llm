@@ -1,0 +1,151 @@
+{
+  "id": "example-recipe",
+  "logo": {
+    "file": "example",
+    "alt": "Example"
+  },
+  "model": "Example 27B",
+  "short": "Example",
+  "engine": "example-engine 1.0",
+  "ctx": "262k",
+  "sub": "A synthetic recipe: every field the card data does not own must come back unchanged",
+  "repo": "example.invalid/recipe",
+  "source": "2026-01-01",
+  "method": "typed by hand",
+  "pool": null,
+  "poolNote": "kept",
+  "one": {
+    "agents": 1,
+    "metric": "old metric",
+    "matchChart": false,
+    "kinds": [
+      [
+        "old kind",
+        1.5,
+        "old note"
+      ]
+    ],
+    "kindsNote": "kept kinds note",
+    "rate": 1.5,
+    "ttft": "9 s"
+  },
+  "many": {
+    "agents": 2,
+    "sum": 3.0,
+    "metric": "kept metric",
+    "each": null,
+    "ttft": "9 s",
+    "eachLabel": "kept each label",
+    "seriesLabel": "kept series label",
+    "style": "lines"
+  },
+  "conc": {
+    "x": [
+      1,
+      2
+    ],
+    "sum": [
+      1.5,
+      3.0
+    ],
+    "peak": {
+      "label": "stale peak",
+      "sum": [
+        4.0,
+        5.0
+      ]
+    },
+    "each": [
+      1.5,
+      1.5
+    ],
+    "comment": "kept, after the stale peak"
+  },
+  "depth": {
+    "src": "old source",
+    "prefillLabel": "kept prefill label",
+    "prefill": [
+      [
+        100,
+        1.0
+      ]
+    ],
+    "decode": [
+      [
+        1000,
+        2.0
+      ]
+    ],
+    "decodeNote": [
+      "kept",
+      "decode note"
+    ]
+  },
+  "mem": {
+    "src": "kept",
+    "vram": {
+      "total": 10.0,
+      "segs": [
+        [
+          "weights",
+          4.0
+        ],
+        [
+          "kv",
+          5.0,
+          "KV pool"
+        ]
+      ]
+    },
+    "dram": {
+      "total": 8.0,
+      "segs": []
+    }
+  },
+  "energy": {
+    "at": "none",
+    "basis": "kept basis"
+  },
+  "setup": [
+    [
+      "kept",
+      "setup row"
+    ]
+  ],
+  "evals": {
+    "kind": "kept",
+    "items": []
+  },
+  "power": {
+    "g0": 300,
+    "g1": 300,
+    "total": 999,
+    "approx": true,
+    "note": "stale draw",
+    "at": {
+      "one": [
+        "≈",
+        600
+      ],
+      "many": [
+        "≈",
+        600
+      ]
+    }
+  },
+  "cpuRole": "host",
+  "facts": [],
+  "stack": [
+    "kept"
+  ],
+  "patches": 0,
+  "provenance": {
+    "sourceRun": "kept run",
+    "receiptSha256": "stale",
+    "qualityBasis": "kept basis"
+  },
+  "zLast": {
+    "b": 1,
+    "a": 2
+  }
+}

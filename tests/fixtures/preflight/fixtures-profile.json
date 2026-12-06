@@ -1,0 +1,10 @@
+{
+  "fixtures": [
+    {"path": "files/data.jsonl", "sha256": "eb834e8051649d9132190ab2cc3f3c3a28df10944be676edbcbf58554b193ca3"},
+    {"path": "files/data.jsonl", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"},
+    {"path": "files/missing.jsonl"},
+    {"path": "files"}
+  ],
+  "tokenizer": "files/tokenizer.json",
+  "chat_template": "files/template.jinja"
+}

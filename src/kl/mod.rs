@@ -1,0 +1,902 @@
+//! Teacher-forced logprob divergence (N12). `record` scores a frozen corpus (code, math and reasoning, JSON and tool
+//! syntax, prose) through `/v1/completions` and keeps, at every corpus token, the token's own logprob and the top-k
+//! next-token logprobs given everything before it. `compare` measures how far a candidate's distributions sit from a
+//! reference's at the same positions: forward KL(P_ref || P_cand) (mean and p95), top-1 and top-5 agreement, the mean
+//! shift of each corpus token's logprob, and the positions that diverge most.
+//!
+//! Teacher forcing feeds both servers the same tokens, so every position compares the same context, where greedy
+//! output stops comparing at its first fork. It needs prompt logprobs: vLLM's `prompt_logprobs`, else `echo` with
+//! `logprobs` (the legacy completions API). A server with neither (a chat-only one) cannot be scored this way, and
+//! `record` says so instead of measuring something weaker under the same name.
+
+pub mod corpus;
+
+use std::collections::{BTreeMap, HashMap};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::check::Ctx;
+use crate::http::ApiError;
+use crate::schema::{Status, ToolInfo};
+pub use corpus::{CORPUS, corpus_sha256};
+
+pub const SCHEMA: &str = "sonde-llm/kl/v1";
+pub const COMPARE_SCHEMA: &str = "sonde-llm/kl-compare/v1";
+pub const NEED: &str = "N12";
+pub const DEFAULT_TOP_LOGPROBS: u32 = 20;
+/// Top-5 agreement needs five alternatives on each side.
+pub const MIN_TOP_LOGPROBS: u32 = 5;
+/// vLLM's `prompt_logprobs` on the completions route.
+pub const PROMPT_LOGPROBS: &str = "prompt_logprobs";
+/// `echo` with `logprobs`: the legacy completions API returning the prompt's tokens with their logprobs.
+pub const ECHO: &str = "echo";
+/// Positions listed as diverging most, and the corpus tokens shown before each.
+const WORST: usize = 5;
+const CONTEXT_TOKENS: usize = 12;
+/// The least probability a term may use, so a token one side never ranked keeps the divergence finite.
+const FLOOR: f64 = 1e-10;
+
+/// One candidate next token.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Alt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    pub logprob: f64,
+}
+
+/// One corpus token: the token, its logprob given everything before it, and the top-k next tokens there.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Position {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logprob: Option<f64>,
+    /// Most likely first; empty where the server gave none (the first token has no context).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top: Vec<Alt>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Item {
+    pub id: String,
+    pub category: String,
+    pub positions: Vec<Position>,
+}
+
+/// `kl record` output.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Record {
+    pub schema: String,
+    pub tool: ToolInfo,
+    pub created_utc: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    /// [`PROMPT_LOGPROBS`] or [`ECHO`].
+    pub method: String,
+    pub corpus_sha256: String,
+    /// Alternatives asked for at each position.
+    pub top_logprobs: u32,
+    pub items: Vec<Item>,
+}
+
+/// The request that scores `text` by `method`: one generated token, greedy.
+fn request(model: &str, text: &str, method: &str, k: u32) -> Value {
+    let mut b = json!({"model": model, "prompt": text, "max_tokens": 1, "temperature": 0, "stream": false});
+    if method == PROMPT_LOGPROBS {
+        b["prompt_logprobs"] = json!(k);
+    } else {
+        b["echo"] = json!(true);
+        b["logprobs"] = json!(k);
+    }
+    b
+}
+
+fn ids_of(v: &Value) -> Option<Vec<u64>> {
+    v.as_array()?.iter().map(Value::as_u64).collect()
+}
+
+/// vLLM's `choices[0].prompt_logprobs`: per prompt token, null (the first) or `{token_id: {logprob, rank,
+/// decoded_token}}`, the top-k by rank plus the prompt token itself when it ranks below them. `ids` are the prompt's
+/// token IDs when known; otherwise a token is known only where it ranked below the top-k (the one entry past them).
+pub fn parse_prompt_logprobs(body: &Value, k: u32, ids: Option<&[u64]>) -> Option<Vec<Position>> {
+    let list = body.pointer("/choices/0/prompt_logprobs")?.as_array()?;
+    if list.len() < 2 {
+        return None;
+    }
+    let ids = ids.filter(|ids| ids.len() == list.len());
+    let mut out = Vec::with_capacity(list.len());
+    for (i, entry) in list.iter().enumerate() {
+        let known = ids.map(|ids| ids[i]);
+        let Some(map) = entry.as_object() else {
+            out.push(Position { id: known, ..Default::default() });
+            continue;
+        };
+        let mut entries: Vec<(u64, Option<u64>, Alt)> = Vec::with_capacity(map.len());
+        for (key, v) in map {
+            let id: u64 = key.parse().ok()?;
+            let logprob = v.get("logprob")?.as_f64()?;
+            let rank = v.get("rank").and_then(Value::as_u64);
+            let text = v.get("decoded_token").and_then(Value::as_str).map(str::to_string);
+            entries.push((id, rank, Alt { id: Some(id), text, logprob }));
+        }
+        entries.sort_by(|a, b| b.2.logprob.total_cmp(&a.2.logprob));
+        let in_top = |rank: Option<u64>, at: usize| rank.map_or(at < k as usize, |r| r <= k as u64);
+        let top: Vec<Alt> = entries
+            .iter()
+            .enumerate()
+            .filter(|(at, e)| in_top(e.1, *at))
+            .map(|(_, e)| e.2.clone())
+            .take(k as usize)
+            .collect();
+        let below: Vec<&(u64, Option<u64>, Alt)> =
+            entries.iter().enumerate().filter(|(at, e)| !in_top(e.1, *at)).map(|(_, e)| e).collect();
+        let actual = known.or_else(|| (below.len() == 1).then(|| below[0].0));
+        let own = actual.and_then(|a| entries.iter().find(|e| e.0 == a)).map(|e| &e.2);
+        out.push(Position { id: actual, text: own.and_then(|a| a.text.clone()), logprob: own.map(|a| a.logprob), top });
+    }
+    Some(out)
+}
+
+/// The legacy completions `logprobs` of an `echo` request: `tokens`, `token_logprobs` and `top_logprobs` (text to
+/// logprob) over the prompt, then the generated token. The prompt is the first `usage.prompt_tokens` entries.
+pub fn parse_echo(body: &Value, k: u32) -> Option<Vec<Position>> {
+    let lp = body.pointer("/choices/0/logprobs")?;
+    let tokens = lp.get("tokens")?.as_array()?;
+    let values = lp.get("token_logprobs")?.as_array()?;
+    let tops = lp.get("top_logprobs")?.as_array()?;
+    if tokens.len() != values.len() || tokens.len() != tops.len() {
+        return None;
+    }
+    let prompt = body.pointer("/usage/prompt_tokens").and_then(Value::as_u64).map(|n| n as usize);
+    let generated = body.pointer("/usage/completion_tokens").and_then(Value::as_u64).map(|n| n as usize);
+    let n = match (prompt, generated) {
+        (Some(p), _) if p <= tokens.len() => p,
+        (Some(_), _) => return None,
+        (None, Some(g)) if g < tokens.len() => tokens.len() - g,
+        _ => tokens.len().saturating_sub(1),
+    };
+    if n < 2 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut top: Vec<Alt> = match &tops[i] {
+            Value::Object(m) => m
+                .iter()
+                .filter_map(|(t, v)| Some(Alt { id: None, text: Some(t.clone()), logprob: v.as_f64()? }))
+                .collect(),
+            _ => Vec::new(),
+        };
+        top.sort_by(|a, b| b.logprob.total_cmp(&a.logprob));
+        top.truncate(k as usize);
+        out.push(Position { id: None, text: tokens[i].as_str().map(str::to_string), logprob: values[i].as_f64(), top });
+    }
+    Some(out)
+}
+
+/// One corpus item scored by `method`: every position after the first with its top-k and its own token and logprob,
+/// or `Ok(Err(reason))` when the response carried no prompt logprobs or left tokens unplaced.
+async fn score(ctx: &Ctx, text: &str, method: &str, k: u32) -> Result<Result<Vec<Position>, String>, ApiError> {
+    let req = request(&ctx.client.model, text, method, k);
+    let positions = if method == PROMPT_LOGPROBS {
+        // The prompt's token IDs place each position's own token when it ranks inside the top-k: vLLM's
+        // return_token_ids (dropped on a 400 or 422), else /tokenize as the completions route encodes a prompt.
+        let mut with_ids = req.clone();
+        with_ids["return_token_ids"] = json!(true);
+        let body = match ctx.client.post_json("/completions", &with_ids).await {
+            Err(e) if matches!(e.status(), Some(400 | 422)) => ctx.client.post_json("/completions", &req).await?,
+            other => other?,
+        };
+        let mut ids =
+            ["/choices/0/prompt_token_ids", "/prompt_token_ids"].iter().find_map(|p| body.pointer(p).and_then(ids_of));
+        if ids.is_none() {
+            ids = ctx.client.tokenize_prompt(text).await.ok().and_then(|t| t.tokens);
+        }
+        parse_prompt_logprobs(&body, k, ids.as_deref())
+    } else {
+        parse_echo(&ctx.client.post_json("/completions", &req).await?, k)
+    };
+    let Some(ps) = positions else {
+        return Ok(Err(format!("{method}: no prompt logprobs in the response")));
+    };
+    let unplaced = ps.iter().skip(1).filter(|p| p.top.is_empty() || p.logprob.is_none()).count();
+    if unplaced > 0 {
+        return Ok(Err(format!(
+            "{method}: {unplaced} of {} prompt tokens came back without their top-k or their own logprob (no prompt \
+             token IDs in the response, none from /tokenize)",
+            ps.len() - 1
+        )));
+    }
+    Ok(Ok(ps))
+}
+
+/// Scores the corpus, one item at a time. The first item decides the method: `prefer` first (a reference's, so a
+/// candidate scores the same way), then [`PROMPT_LOGPROBS`], then [`ECHO`]. `Ok(Err(reason))` when the server offers
+/// no teacher-forced prompt logprobs; transport and server errors are `Err`.
+pub async fn record(
+    ctx: &Ctx,
+    k: u32,
+    label: Option<String>,
+    image_digest: Option<String>,
+    prefer: Option<&str>,
+) -> Result<Result<Record, String>, ApiError> {
+    let mut methods = vec![PROMPT_LOGPROBS, ECHO];
+    if let Some(p) = prefer.filter(|p| *p == ECHO) {
+        methods = vec![p, PROMPT_LOGPROBS];
+    }
+    let (first_id, first_category, first_text) = CORPUS[0];
+    let mut tried = Vec::new();
+    let mut chosen = None;
+    for m in methods {
+        match score(ctx, first_text, m, k).await {
+            Ok(Ok(ps)) => {
+                chosen = Some((m, ps));
+                break;
+            }
+            Ok(Err(reason)) => tried.push(reason),
+            Err(e) if matches!(e.status(), Some(404 | 405 | 501)) => {
+                return Ok(Err(format!(
+                    "the server has no /v1/completions route (HTTP {}): teacher-forced KL scores the corpus there; a \
+                     chat-only server can be compared on greedy output with `identity`",
+                    e.status().unwrap_or_default()
+                )));
+            }
+            Err(e) if matches!(e.status(), Some(400 | 422)) => tried.push(format!("{m}: refused ({e})")),
+            Err(e) => return Err(e),
+        }
+    }
+    let Some((method, first)) = chosen else {
+        return Ok(Err(format!(
+            "no teacher-forced prompt logprobs on /v1/completions ({}): KL needs the model's distribution at every corpus \
+             token; a server without them can be compared on greedy output with `identity`",
+            tried.join("; ")
+        )));
+    };
+    let mut items = vec![Item { id: first_id.into(), category: first_category.into(), positions: first }];
+    for (id, category, text) in &CORPUS[1..] {
+        match score(ctx, text, method, k).await? {
+            Ok(positions) => items.push(Item { id: (*id).into(), category: (*category).into(), positions }),
+            Err(reason) => return Ok(Err(format!("{id}: {reason}"))),
+        }
+    }
+    Ok(Ok(Record {
+        schema: SCHEMA.into(),
+        tool: ToolInfo::default(),
+        created_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        model: ctx.client.model.clone(),
+        label,
+        image_digest,
+        method: method.into(),
+        corpus_sha256: corpus_sha256(),
+        top_logprobs: k,
+        items,
+    }))
+}
+
+/// `kl compare` limits; each one absent is not judged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Thresholds {
+    /// The highest accepted mean KL, in nats.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_kl: Option<f64>,
+    /// The lowest accepted top-1 agreement, a fraction in [0, 1].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_top1: Option<f64>,
+}
+
+impl Thresholds {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.max_kl.is_some_and(|m| !m.is_finite() || m < 0.0) {
+            return Err("--max-kl must be a finite number of nats, at least 0".into());
+        }
+        if self.min_top1.is_some_and(|m| !(0.0..=1.0).contains(&m)) {
+            return Err("--min-top1 must be a fraction in [0, 1] (0.95 for 95 %)".into());
+        }
+        Ok(())
+    }
+}
+
+/// One token as shown in a report: its text, else its ID.
+fn shown(id: Option<u64>, text: Option<&str>) -> String {
+    match (text, id) {
+        (Some(t), _) => t.to_string(),
+        (None, Some(i)) => format!("#{i}"),
+        (None, None) => "?".into(),
+    }
+}
+
+/// An alternative and its probability, as listed beside a diverging position.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Shown {
+    pub token: String,
+    pub prob: f64,
+}
+
+/// A position among those diverging most.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Worst {
+    pub item: String,
+    pub category: String,
+    pub position: usize,
+    pub kl: f64,
+    /// The corpus token at this position, and the text of the tokens before it.
+    pub token: String,
+    pub context: String,
+    pub reference_top: Vec<Shown>,
+    pub candidate_top: Vec<Shown>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CategoryStats {
+    pub category: String,
+    pub positions: usize,
+    pub mean_kl: f64,
+    pub top1_agreement: f64,
+}
+
+/// `kl compare` output.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Comparison {
+    pub schema: String,
+    pub need: String,
+    /// FAIL: a threshold breached; WARN: a position after the first lacked logprobs on a side, or none compared;
+    /// PASS otherwise (measured, not judged, without thresholds: see `thresholds`).
+    pub status: Status,
+    pub reference_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_label: Option<String>,
+    pub candidate_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_image_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_image_digest: Option<String>,
+    pub corpus_sha256: String,
+    /// [method of the reference, method of the candidate].
+    pub methods: [String; 2],
+    /// Alternatives compared at each position: the smaller of the two records' top_logprobs.
+    pub top_logprobs: u32,
+    /// Alternatives matched by token ID, else by token text.
+    pub matched_by: String,
+    pub positions: usize,
+    /// Positions after the first where either side had no logprobs.
+    pub uncovered: usize,
+    pub mean_kl: f64,
+    pub p95_kl: f64,
+    pub max_kl: f64,
+    pub top1_agreement: f64,
+    /// Mean share of the reference's top 5 tokens also in the candidate's top 5.
+    pub top5_agreement: f64,
+    /// Mean |logprob_ref - logprob_cand| of each corpus token, over the positions where both gave it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_abs_delta_logprob: Option<f64>,
+    pub delta_positions: usize,
+    pub categories: Vec<CategoryStats>,
+    pub worst: Vec<Worst>,
+    pub thresholds: Thresholds,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub breaches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Key {
+    Id(u64),
+    Text(String),
+}
+
+/// One side's top-k as (key, probability), merged by key (two IDs can decode alike), most likely first.
+fn distribution(alts: &[Alt], k: usize, by_id: bool) -> Option<Vec<(Key, f64)>> {
+    let mut merged: BTreeMap<Key, f64> = BTreeMap::new();
+    for a in alts.iter().take(k) {
+        let key = if by_id { Key::Id(a.id?) } else { Key::Text(a.text.clone()?) };
+        *merged.entry(key).or_insert(0.0) += a.logprob.exp();
+    }
+    let mut v: Vec<(Key, f64)> = merged.into_iter().collect();
+    v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    Some(v)
+}
+
+/// Forward KL(P || Q) over P's top-k and one bucket for the rest of each distribution. A P token missing from Q's top-k
+/// gets at most Q's k-th probability, and at most an even share of the mass Q left outside its top-k; the remainder is
+/// Q's tail bucket. Both bucketings sum to one, so the result is a proper divergence (never below zero).
+fn kl_divergence(p: &[(Key, f64)], q: &[(Key, f64)]) -> f64 {
+    let p_sum: f64 = p.iter().map(|x| x.1).sum();
+    let scale = if p_sum > 1.0 { 1.0 / p_sum } else { 1.0 };
+    let p_tail = (1.0 - p_sum * scale).max(0.0);
+    let qs: HashMap<&Key, f64> = q.iter().map(|(k, v)| (k, *v)).collect();
+    let q_sum: f64 = q.iter().map(|x| x.1).sum::<f64>().min(1.0);
+    let q_kth = q.last().map_or(0.0, |x| x.1);
+    let missing = p.iter().filter(|(k, _)| !qs.contains_key(k)).count();
+    let unseen = ((1.0 - q_sum) / (missing as f64 + 1.0)).min(q_kth);
+    let mut covered = 0.0;
+    let mut kl = 0.0;
+    for (key, prob) in p {
+        let pi = prob * scale;
+        let qi = qs.get(key).copied().unwrap_or(unseen).max(FLOOR);
+        covered += qi;
+        if pi > 0.0 {
+            kl += pi * (pi / qi).ln();
+        }
+    }
+    if p_tail > 0.0 {
+        kl += p_tail * (p_tail / (1.0 - covered).max(FLOOR)).ln();
+    }
+    kl.max(0.0)
+}
+
+fn same_token(a: &Position, b: &Position) -> Option<bool> {
+    match (a.id, b.id, &a.text, &b.text) {
+        (Some(x), Some(y), _, _) => Some(x == y),
+        (_, _, Some(x), Some(y)) => Some(x == y),
+        _ => None,
+    }
+}
+
+/// Compares a candidate record with a reference. Records of another corpus, or tokenized differently (another token
+/// count, or another token at any position where both name it), are not comparable: an error.
+pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, String> {
+    for (x, which) in [(r, "reference"), (c, "candidate")] {
+        if x.schema != SCHEMA {
+            return Err(format!("the {which} is not a {SCHEMA} record (schema {:?})", x.schema));
+        }
+    }
+    t.validate()?;
+    if r.corpus_sha256 != c.corpus_sha256 {
+        return Err(format!("not comparable: corpus {} vs {}", r.corpus_sha256, c.corpus_sha256));
+    }
+    let k = r.top_logprobs.min(c.top_logprobs) as usize;
+    let by_id = |x: &Record| x.items.iter().flat_map(|i| &i.positions).flat_map(|p| &p.top).all(|a| a.id.is_some());
+    let ids = by_id(r) && by_id(c);
+    let mut notes = Vec::new();
+    if r.model != c.model {
+        notes.push(format!("model {} vs {}", r.model, c.model));
+    }
+    if r.method != c.method {
+        notes.push(format!("scored by {} vs {}", r.method, c.method));
+    }
+    let (mut kls, mut top1, mut top5, mut deltas) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut cats: BTreeMap<String, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    let mut ranked: Vec<(f64, usize, usize)> = Vec::new();
+    let (mut uncovered, mut unverified) = (0usize, 0usize);
+    for (ii, ri) in r.items.iter().enumerate() {
+        let ci =
+            c.items.iter().find(|x| x.id == ri.id).ok_or_else(|| format!("the candidate has no item {}", ri.id))?;
+        if ri.positions.len() != ci.positions.len() {
+            return Err(format!(
+                "tokenized differently: {} is {} tokens in the reference and {} in the candidate",
+                ri.id,
+                ri.positions.len(),
+                ci.positions.len()
+            ));
+        }
+        for (pi, (a, b)) in ri.positions.iter().zip(&ci.positions).enumerate() {
+            match same_token(a, b) {
+                Some(false) => {
+                    return Err(format!(
+                        "tokenized differently: {} token {pi} is {:?} in the reference and {:?} in the candidate",
+                        ri.id,
+                        shown(a.id, a.text.as_deref()),
+                        shown(b.id, b.text.as_deref())
+                    ));
+                }
+                None => unverified += 1,
+                Some(true) => {}
+            }
+            if let (Some(x), Some(y)) = (a.logprob, b.logprob) {
+                deltas.push((x - y).abs());
+            }
+            // Only the first token has no context; any other position without logprobs is a gap.
+            if a.top.is_empty() || b.top.is_empty() {
+                uncovered += usize::from(pi > 0 || a.top.is_empty() != b.top.is_empty());
+                continue;
+            }
+            let (Some(p), Some(q)) = (distribution(&a.top, k, ids), distribution(&b.top, k, ids)) else {
+                uncovered += 1;
+                continue;
+            };
+            let d = kl_divergence(&p, &q);
+            let same1 = p.first().map(|x| &x.0) == q.first().map(|x| &x.0);
+            let n5 = p.len().min(q.len()).clamp(1, 5);
+            let shared5 = p.iter().take(5).filter(|(key, _)| q.iter().take(5).any(|(o, _)| o == key)).count();
+            kls.push(d);
+            top1.push(f64::from(u8::from(same1)));
+            top5.push((shared5 as f64 / n5 as f64).min(1.0));
+            let e = cats.entry(ri.category.clone()).or_default();
+            e.0.push(d);
+            e.1.push(f64::from(u8::from(same1)));
+            ranked.push((d, ii, pi));
+        }
+    }
+    if unverified > 0 {
+        notes.push(format!(
+            "{unverified} positions name no token on one side: tokenization checked on the token count there"
+        ));
+    }
+    if !ids {
+        notes.push("alternatives matched by token text (a record without token IDs)".into());
+    }
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let worst = ranked
+        .iter()
+        .take(WORST)
+        .map(|&(d, ii, pi)| {
+            let (ri, ci) = (&r.items[ii], c.items.iter().find(|x| x.id == r.items[ii].id).expect("matched above"));
+            let at = &ri.positions[pi];
+            let context: String = ri.positions[pi.saturating_sub(CONTEXT_TOKENS)..pi]
+                .iter()
+                .map(|p| p.text.as_deref().unwrap_or_default())
+                .collect();
+            let top3 = |p: &Position| {
+                p.top
+                    .iter()
+                    .take(3)
+                    .map(|a| Shown {
+                        token: shown(a.id, a.text.as_deref()),
+                        prob: crate::http::round3(a.logprob.exp()),
+                    })
+                    .collect()
+            };
+            Worst {
+                item: ri.id.clone(),
+                category: ri.category.clone(),
+                position: pi,
+                kl: d,
+                token: shown(at.id, at.text.as_deref()),
+                context,
+                reference_top: top3(at),
+                candidate_top: top3(&ci.positions[pi]),
+            }
+        })
+        .collect();
+    let mean = |v: &[f64]| crate::stats::mean(v).unwrap_or(0.0);
+    let (mean_kl, top1_agreement) = (mean(&kls), mean(&top1));
+    let mut breaches = Vec::new();
+    if kls.is_empty() {
+        notes.push("no position carried logprobs on both sides".into());
+    } else {
+        if let Some(m) = t.max_kl.filter(|m| mean_kl > *m) {
+            breaches.push(format!("mean KL {mean_kl:.4} nats above --max-kl {m}"));
+        }
+        if let Some(m) = t.min_top1.filter(|m| top1_agreement < *m) {
+            breaches.push(format!("top-1 agreement {:.2} % below --min-top1 {m}", top1_agreement * 100.0));
+        }
+    }
+    if t.max_kl.is_none() && t.min_top1.is_none() {
+        notes.push("no --max-kl or --min-top1: measured, not judged".into());
+    }
+    let status = if !breaches.is_empty() {
+        Status::Fail
+    } else if kls.is_empty() || uncovered > 0 {
+        Status::Warn
+    } else {
+        Status::Pass
+    };
+    Ok(Comparison {
+        schema: COMPARE_SCHEMA.into(),
+        need: NEED.into(),
+        status,
+        reference_model: r.model.clone(),
+        reference_label: r.label.clone(),
+        candidate_model: c.model.clone(),
+        candidate_label: c.label.clone(),
+        reference_image_digest: r.image_digest.clone(),
+        candidate_image_digest: c.image_digest.clone(),
+        corpus_sha256: r.corpus_sha256.clone(),
+        methods: [r.method.clone(), c.method.clone()],
+        top_logprobs: k as u32,
+        matched_by: if ids { "token_id" } else { "token_text" }.into(),
+        positions: kls.len(),
+        uncovered,
+        mean_kl,
+        p95_kl: crate::stats::percentile(&kls, 0.95).unwrap_or(0.0),
+        max_kl: kls.iter().copied().fold(0.0, f64::max),
+        top1_agreement,
+        top5_agreement: mean(&top5),
+        mean_abs_delta_logprob: crate::stats::mean(&deltas),
+        delta_positions: deltas.len(),
+        categories: cats
+            .into_iter()
+            .map(|(category, (d, t1))| CategoryStats {
+                category,
+                positions: d.len(),
+                mean_kl: mean(&d),
+                top1_agreement: mean(&t1),
+            })
+            .collect(),
+        worst,
+        thresholds: t,
+        breaches,
+        notes,
+    })
+}
+
+impl Comparison {
+    pub fn terminal(&self) -> String {
+        let side = |m: &str, l: &Option<String>| match l {
+            Some(l) => format!("{m} ({l})"),
+            None => m.to_string(),
+        };
+        let mut s = format!(
+            "kl: candidate {} against reference {}, corpus {}, top-{} by {}\n",
+            side(&self.candidate_model, &self.candidate_label),
+            side(&self.reference_model, &self.reference_label),
+            self.corpus_sha256,
+            self.top_logprobs,
+            self.matched_by
+        );
+        s += &format!(
+            "positions {}{}: mean KL {:.4} nats, p95 {:.4}, max {:.4}; top-1 agreement {:.2} %, top-5 {:.2} %",
+            self.positions,
+            if self.uncovered > 0 {
+                format!(" ({} more without logprobs on a side)", self.uncovered)
+            } else {
+                String::new()
+            },
+            self.mean_kl,
+            self.p95_kl,
+            self.max_kl,
+            self.top1_agreement * 100.0,
+            self.top5_agreement * 100.0
+        );
+        if let Some(d) = self.mean_abs_delta_logprob {
+            s += &format!("; mean |Δ logprob| {d:.4} over {} corpus tokens", self.delta_positions);
+        }
+        s += "\n";
+        for c in &self.categories {
+            s += &format!(
+                "  {:<11} {:>5} positions  mean KL {:.4}  top-1 {:.2} %\n",
+                c.category,
+                c.positions,
+                c.mean_kl,
+                c.top1_agreement * 100.0
+            );
+        }
+        let list =
+            |v: &[Shown]| v.iter().map(|a| format!("{:?} {:.3}", a.token, a.prob)).collect::<Vec<_>>().join(", ");
+        for w in &self.worst {
+            s += &format!(
+                "  KL {:.4} at {} token {} {:?} after {:?}: reference {} | candidate {}\n",
+                w.kl,
+                w.item,
+                w.position,
+                w.token,
+                w.context,
+                list(&w.reference_top),
+                list(&w.candidate_top)
+            );
+        }
+        for n in &self.notes {
+            s += &format!("note: {n}\n");
+        }
+        for b in &self.breaches {
+            s += &format!("breach: {b}\n");
+        }
+        let verdict = if !self.breaches.is_empty() {
+            "threshold breached"
+        } else if self.thresholds.max_kl.is_none() && self.thresholds.min_top1.is_none() {
+            "measured, not judged"
+        } else {
+            "within the thresholds"
+        };
+        s += &format!("{}: {verdict} (need {NEED})\n", self.status);
+        s
+    }
+}
+
+/// A `kl compare` report as `bench --kl-report` attaches it to a receipt: the candidate's divergence beside its speed.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KlSummary {
+    pub status: Status,
+    pub reference_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_label: Option<String>,
+    pub candidate_model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_image_digest: Option<String>,
+    pub corpus_sha256: String,
+    pub top_logprobs: u32,
+    /// What `status` was judged against; both absent: measured, not judged.
+    pub thresholds: Thresholds,
+    pub positions: usize,
+    pub uncovered: usize,
+    pub mean_kl: f64,
+    pub p95_kl: f64,
+    pub top1_agreement: f64,
+    pub top5_agreement: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_abs_delta_logprob: Option<f64>,
+}
+
+impl From<&Comparison> for KlSummary {
+    fn from(c: &Comparison) -> Self {
+        KlSummary {
+            status: c.status,
+            reference_model: c.reference_model.clone(),
+            reference_label: c.reference_label.clone(),
+            candidate_model: c.candidate_model.clone(),
+            candidate_label: c.candidate_label.clone(),
+            candidate_image_digest: c.candidate_image_digest.clone(),
+            corpus_sha256: c.corpus_sha256.clone(),
+            top_logprobs: c.top_logprobs,
+            thresholds: c.thresholds,
+            positions: c.positions,
+            uncovered: c.uncovered,
+            mean_kl: c.mean_kl,
+            p95_kl: c.p95_kl,
+            top1_agreement: c.top1_agreement,
+            top5_agreement: c.top5_agreement,
+            mean_abs_delta_logprob: c.mean_abs_delta_logprob,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alts(ps: &[(u64, f64)]) -> Vec<Alt> {
+        ps.iter().map(|&(id, p)| Alt { id: Some(id), text: Some(format!("t{id}")), logprob: p.ln() }).collect()
+    }
+
+    fn dist(ps: &[(u64, f64)]) -> Vec<(Key, f64)> {
+        distribution(&alts(ps), 20, true).unwrap()
+    }
+
+    #[test]
+    fn divergence_is_zero_on_itself_and_exact_when_the_top_k_covers_everything() {
+        let p = dist(&[(1, 0.5), (2, 0.3), (3, 0.2)]);
+        assert!(kl_divergence(&p, &p).abs() < 1e-12);
+        // Both top-ks cover all the mass: the textbook value.
+        let q = dist(&[(1, 0.3), (2, 0.5), (3, 0.2)]);
+        let exact = 0.5 * (0.5f64 / 0.3).ln() + 0.3 * (0.3f64 / 0.5).ln();
+        assert!((kl_divergence(&p, &q) - exact).abs() < 1e-12);
+    }
+
+    #[test]
+    fn a_token_missing_from_the_other_top_k_is_bounded_and_finite() {
+        // Q's top-2 left 0.2 outside it; token 3 gets at most Q's 2nd probability and an even share of that mass.
+        let p = dist(&[(1, 0.5), (2, 0.3), (3, 0.15)]);
+        let q = dist(&[(1, 0.5), (2, 0.3)]);
+        let d = kl_divergence(&p, &q);
+        let unseen = 0.2 / 2.0;
+        let tail_q = 1.0 - (0.5 + 0.3 + unseen);
+        let expect = 0.15 * (0.15f64 / unseen).ln() + 0.05 * (0.05f64 / tail_q).ln();
+        assert!((d - expect).abs() < 1e-12, "{d} vs {expect}");
+        // A candidate that gives the reference's top token nothing: large, still finite.
+        let q = dist(&[(7, 0.6), (8, 0.399_999_999_99)]);
+        let d = kl_divergence(&p, &q);
+        assert!(d.is_finite() && d > 5.0, "{d}");
+    }
+
+    #[test]
+    fn prompt_logprobs_place_the_token_by_id_or_by_its_rank_below_the_top_k() {
+        let body = json!({"choices": [{"prompt_logprobs": [
+            null,
+            {"5": {"logprob": -0.1, "rank": 1, "decoded_token": "a"}, "6": {"logprob": -2.5, "rank": 2, "decoded_token": "b"},
+             "9": {"logprob": -4.0, "rank": 7, "decoded_token": "z"}},
+            {"5": {"logprob": -0.2, "rank": 1, "decoded_token": "a"}, "6": {"logprob": -1.9, "rank": 2, "decoded_token": "b"}}
+        ]}]});
+        // Without IDs: the entry past the top-2 is the token itself; inside the top-2 it is unknown.
+        let ps = parse_prompt_logprobs(&body, 2, None).unwrap();
+        assert_eq!(ps.len(), 3);
+        assert_eq!((ps[1].id, ps[1].logprob, ps[1].top.len()), (Some(9), Some(-4.0), 2));
+        assert_eq!((ps[2].id, ps[2].logprob), (None, None));
+        // With the prompt's IDs every token is placed.
+        let ps = parse_prompt_logprobs(&body, 2, Some(&[1, 9, 6])).unwrap();
+        assert_eq!((ps[2].id, ps[2].text.as_deref(), ps[2].logprob), (Some(6), Some("b"), Some(-1.9)));
+        assert!(ps[0].top.is_empty());
+        // A response without the field, or with only one token, carries no prompt logprobs.
+        assert!(parse_prompt_logprobs(&json!({"choices": [{"text": "x"}]}), 2, None).is_none());
+    }
+
+    #[test]
+    fn echo_keeps_the_prompt_part_only() {
+        let body = json!({
+            "choices": [{"logprobs": {
+                "tokens": ["The", " cat", " sat", " down"],
+                "token_logprobs": [null, -1.0, -0.5, -0.2],
+                "top_logprobs": [null, {" cat": -1.0, " dog": -1.5}, {" sat": -0.5, " ran": -1.2}, {" down": -0.2}]
+            }}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 1}
+        });
+        let ps = parse_echo(&body, 5).unwrap();
+        assert_eq!(ps.len(), 3);
+        assert_eq!((ps[1].text.as_deref(), ps[1].logprob), (Some(" cat"), Some(-1.0)));
+        assert_eq!(ps[1].top[0].text.as_deref(), Some(" cat"));
+        // Logprobs for the generated token only: no prompt coverage.
+        let gen_only = json!({"choices": [{"logprobs": {"tokens": ["x"], "token_logprobs": [-0.1], "top_logprobs": [{"x": -0.1}]}}],
+                              "usage": {"prompt_tokens": 3, "completion_tokens": 1}});
+        assert!(parse_echo(&gen_only, 5).is_none());
+    }
+
+    fn record(shift: f64) -> Record {
+        let pos = |i: u64| Position {
+            id: Some(i),
+            text: Some(format!("t{i}")),
+            logprob: Some(-0.5 - shift),
+            top: alts(&[(i, 0.6 - shift), (i + 100, 0.3 + shift), (i + 200, 0.05)]),
+        };
+        Record {
+            schema: SCHEMA.into(),
+            tool: ToolInfo::default(),
+            created_utc: "2026-01-01T00:00:00Z".into(),
+            model: "m".into(),
+            label: None,
+            image_digest: None,
+            method: PROMPT_LOGPROBS.into(),
+            corpus_sha256: corpus_sha256(),
+            top_logprobs: 20,
+            items: vec![Item {
+                id: "code-python".into(),
+                category: "code".into(),
+                positions: std::iter::once(Position { id: Some(0), ..Default::default() })
+                    .chain((1..40).map(pos))
+                    .collect(),
+            }],
+        }
+    }
+
+    #[test]
+    fn compare_measures_judges_and_refuses_what_is_not_comparable() {
+        let (r, same) = (record(0.0), record(0.0));
+        let c = compare(&r, &same, Thresholds { max_kl: Some(0.01), min_top1: Some(0.99) }).unwrap();
+        assert_eq!((c.status, c.positions, c.uncovered, c.top1_agreement), (Status::Pass, 39, 0, 1.0));
+        assert!(c.mean_kl.abs() < 1e-12 && c.mean_abs_delta_logprob == Some(0.0));
+        // The top two swap places: every position disagrees on top-1 and diverges.
+        let swapped = record(0.31);
+        let c = compare(&r, &swapped, Thresholds { max_kl: Some(0.01), min_top1: None }).unwrap();
+        assert_eq!((c.status, c.top1_agreement, c.top5_agreement), (Status::Fail, 0.0, 1.0));
+        assert!(c.mean_kl > 0.01 && c.breaches[0].contains("above --max-kl"), "{c:?}");
+        assert_eq!(c.worst.len(), WORST);
+        let w = &c.worst[0];
+        assert_eq!((w.token.clone(), w.context.as_str()), (format!("t{}", w.position), ""), "{w:?}");
+        let later = c.worst.iter().find(|w| w.position == 5).unwrap();
+        assert_eq!(later.context, "t1t2t3t4");
+        // Without thresholds: measured, not judged.
+        let c = compare(&r, &swapped, Thresholds::default()).unwrap();
+        assert_eq!(c.status, Status::Pass);
+        assert!(c.terminal().contains("measured, not judged"));
+        // Logprobs on one side only: WARN.
+        let mut gap = record(0.0);
+        gap.items[0].positions[5].top.clear();
+        assert_eq!(compare(&r, &gap, Thresholds::default()).unwrap().status, Status::Warn);
+        // Even on both sides: only the first token goes without.
+        let mut both = record(0.0);
+        both.items[0].positions[5].top.clear();
+        let c = compare(&gap, &both, Thresholds::default()).unwrap();
+        assert_eq!((c.status, c.uncovered), (Status::Warn, 1));
+        // Another token, another length, another corpus: not comparable.
+        let mut other = record(0.0);
+        other.items[0].positions[3].id = Some(999);
+        assert!(compare(&r, &other, Thresholds::default()).unwrap_err().contains("tokenized differently"));
+        other.items[0].positions.pop();
+        assert!(compare(&r, &other, Thresholds::default()).unwrap_err().contains("tokens in the reference"));
+        other.corpus_sha256 = "sha256:00".into();
+        assert!(compare(&r, &other, Thresholds::default()).unwrap_err().contains("corpus"));
+        assert!(
+            compare(&r, &same, Thresholds { max_kl: None, min_top1: Some(95.0) }).unwrap_err().contains("fraction")
+        );
+    }
+
+    #[test]
+    fn the_corpus_covers_its_four_kinds_with_unique_ids() {
+        let ids: std::collections::BTreeSet<&str> = CORPUS.iter().map(|c| c.0).collect();
+        assert_eq!(ids.len(), CORPUS.len());
+        let kinds: std::collections::BTreeSet<&str> = CORPUS.iter().map(|c| c.1).collect();
+        assert_eq!(kinds.into_iter().collect::<Vec<_>>(), ["code", "math", "prose", "structured"]);
+        assert!(corpus_sha256().starts_with("sha256:"));
+    }
+}

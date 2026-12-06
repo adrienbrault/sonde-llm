@@ -1,0 +1,6 @@
+{"question_id": 1, "category": "writing", "turns": ["Write a two-line note thanking a neighbour for watering the plants.", "Now make it rhyme."]}
+{"question_id": 2, "category": "math", "turns": ["What is 15 percent of 240?"]}
+{"category": "qa", "prompt": "Why is the sky blue on a clear day?"}
+
+{"category": "coding", "prompt": "Write a function that reverses the words in a sentence."}
+{"category": "math", "prompt": "How many minutes are there in three and a half hours?"}

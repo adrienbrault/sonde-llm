@@ -1,0 +1,12 @@
+providers:
+  local:
+    compat:
+      supportsUsageInStreaming: true
+      supportsReasoningEffort: true
+    models:
+      - id: example-model
+        input: [text, image]
+        contextWindow: 100000
+        reasoningEfforts:
+          low: low
+          high: high

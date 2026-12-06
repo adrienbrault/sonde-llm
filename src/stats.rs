@@ -1,0 +1,131 @@
+//! Small, explicit statistics (no interpolation surprises), and the paired rule a speed verdict applies ([`rule`]).
+
+pub mod rule;
+
+pub fn median(xs: &[f64]) -> Option<f64> {
+    let mut v: Vec<f64> = xs.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    Some(if n % 2 == 1 { v[n / 2] } else { (v[n / 2 - 1] + v[n / 2]) / 2.0 })
+}
+
+/// Nearest-rank percentile on `round(q * (n - 1))`, q in [0, 1].
+pub fn percentile(xs: &[f64], q: f64) -> Option<f64> {
+    let mut v: Vec<f64> = xs.iter().copied().filter(|x| x.is_finite()).collect();
+    if v.is_empty() {
+        return None;
+    }
+    v.sort_by(f64::total_cmp);
+    let i = (q.clamp(0.0, 1.0) * (v.len() - 1) as f64).round() as usize;
+    Some(v[i])
+}
+
+pub fn mean(xs: &[f64]) -> Option<f64> {
+    (!xs.is_empty()).then(|| xs.iter().sum::<f64>() / xs.len() as f64)
+}
+
+/// Sample standard deviation.
+pub fn stdev(xs: &[f64]) -> Option<f64> {
+    if xs.len() < 2 {
+        return None;
+    }
+    let m = mean(xs)?;
+    Some((xs.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (xs.len() - 1) as f64).sqrt())
+}
+
+/// Relative standard error of the mean (stdev / mean / sqrt(n)): how far the mean of these samples may sit from the
+/// true one, as a fraction of it.
+pub fn rse(xs: &[f64]) -> Option<f64> {
+    cv(xs).map(|c| c.abs() / (xs.len() as f64).sqrt())
+}
+
+/// Coefficient of variation (stdev / mean).
+pub fn cv(xs: &[f64]) -> Option<f64> {
+    let m = mean(xs)?;
+    (m != 0.0).then(|| stdev(xs).map(|s| s / m)).flatten()
+}
+
+/// Lag-1 autocorrelation: the lagged cross-products around the mean over the total sum of squares. None under three
+/// values or without spread.
+pub fn lag1_autocorrelation(xs: &[f64]) -> Option<f64> {
+    if xs.len() < 3 || xs.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    let m = mean(xs)?;
+    let ss: f64 = xs.iter().map(|x| (x - m).powi(2)).sum();
+    (ss > 0.0).then(|| xs.windows(2).map(|w| (w[0] - m) * (w[1] - m)).sum::<f64>() / ss)
+}
+
+/// Whether paired differences are credibly above zero: a one-sided Student t test at 5 %. None under two values.
+pub fn credibly_positive(d: &[f64]) -> Option<bool> {
+    let (m, s) = (mean(d)?, stdev(d)?);
+    if s == 0.0 {
+        return Some(m > 0.0);
+    }
+    let df = (d.len() - 1) as f64;
+    let t = statrs::distribution::StudentsT::new(0.0, 1.0, df).ok()?;
+    Some(m / (s / (d.len() as f64).sqrt()) > statrs::distribution::ContinuousCDF::inverse_cdf(&t, 0.95))
+}
+
+/// One-sided 95 % normal quantile.
+const Z95: f64 = 1.644_853_626_951_472_2;
+
+/// Whether a `candidate` count exceeds a `base` count by more than chance, one-sided at 5 %. Under equal rates their
+/// difference has a variance of at most `dispersion` × their sum when each event adds at most `dispersion` to a count
+/// (a compound Poisson count: one engine stall is one stall gap per stream).
+pub fn count_excess(candidate: f64, base: f64, dispersion: f64) -> bool {
+    candidate - base > Z95 * (dispersion.max(1.0) * (candidate + base)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn basics() {
+        assert_eq!(median(&[3.0, 1.0, 2.0]), Some(2.0));
+        assert_eq!(median(&[1.0, 2.0, 3.0, 4.0]), Some(2.5));
+        assert_eq!(percentile(&[1.0, 2.0, 3.0, 4.0, 5.0], 0.9), Some(5.0));
+        assert_eq!(median(&[]), None);
+        assert!(cv(&[1.0, 1.0]).unwrap().abs() < 1e-12);
+        // Sample stdev sqrt(4/3) around a mean of 10, over sqrt(4) samples.
+        let r = rse(&[9.0, 11.0, 9.0, 11.0]).unwrap();
+        assert!((r - (4.0f64 / 3.0).sqrt() / 10.0 / 2.0).abs() < 1e-12, "{r}");
+        assert_eq!(rse(&[5.0]), None);
+    }
+
+    #[test]
+    fn lag1_autocorrelation_signs() {
+        // Alternating values are perfectly anti-correlated at lag 1 (up to the estimator's (n-1)/n shrinkage).
+        let alt = lag1_autocorrelation(&[1.0, -1.0, 1.0, -1.0]).unwrap();
+        assert!((alt + 0.75).abs() < 1e-12, "{alt}");
+        // A trend is positively correlated.
+        assert!(lag1_autocorrelation(&[1.0, 2.0, 3.0, 4.0, 5.0]).unwrap() > 0.3);
+        assert_eq!(lag1_autocorrelation(&[1.0, 2.0]), None);
+        assert_eq!(lag1_autocorrelation(&[2.0, 2.0, 2.0]), None);
+    }
+
+    #[test]
+    fn credibly_positive_is_a_one_sided_t_test() {
+        // t = 1 / (1 / √3) = 1.73 against t(0.95, 2) = 2.92; then 2 / (0.82 / √4) = 4.9 against t(0.95, 3) = 2.35.
+        assert_eq!(credibly_positive(&[0.0, 1.0, 2.0]), Some(false));
+        assert_eq!(credibly_positive(&[1.0, 2.0, 3.0, 2.0]), Some(true));
+        assert_eq!(credibly_positive(&[1.0; 4]), Some(true));
+        assert_eq!(credibly_positive(&[0.0; 4]), Some(false));
+        assert_eq!(credibly_positive(&[1.0]), None);
+    }
+
+    #[test]
+    fn count_excess_needs_more_than_chance() {
+        // One stall against none is chance; three against none is not, unless each event can stall four streams.
+        assert!(!count_excess(1.0, 0.0, 1.0));
+        assert!(count_excess(3.0, 0.0, 1.0));
+        assert!(!count_excess(3.0, 0.0, 4.0));
+        assert!(count_excess(12.0, 0.0, 4.0));
+        assert!(!count_excess(34.0, 24.0, 1.0) && count_excess(40.0, 24.0, 1.0));
+        assert!(!count_excess(0.0, 5.0, 1.0));
+    }
+}

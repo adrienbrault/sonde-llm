@@ -1,0 +1,752 @@
+//! The binary end to end: each command's exit code and artefacts, against the mock where it needs a server.
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use common::{MODEL, Mode, healthy_profile, start};
+use serde_json::{Value, json};
+
+struct Run {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+impl std::fmt::Display for Run {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit {}\n--- stdout\n{}--- stderr\n{}", self.code, self.out, self.err)
+    }
+}
+
+fn run(args: Vec<String>) -> Run {
+    let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(&args).output().unwrap();
+    Run {
+        code: out.status.code().unwrap_or(-1),
+        out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+/// A prefill slow enough that a warm turn is measurably faster than a cold one, as in the check tests.
+fn checked_mock() -> Mode {
+    Mode { prefill_us_per_token: 10, ..Default::default() }
+}
+
+/// The binary blocks; the mock needs the runtime meanwhile.
+async fn run_async(args: &[&str]) -> Run {
+    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    tokio::task::spawn_blocking(move || run(args)).await.unwrap()
+}
+
+fn fixture(rel: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(rel)
+}
+
+fn write_json(dir: &Path, name: &str, v: &Value) -> String {
+    let p = dir.join(name);
+    std::fs::write(&p, serde_json::to_string_pretty(v).unwrap()).unwrap();
+    p.to_str().unwrap().to_string()
+}
+
+fn sample_receipt() -> Value {
+    serde_json::from_str(&std::fs::read_to_string(fixture("sample_receipt.json")).unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_stops_before_the_server_when_preflight_fails() {
+    let server = start(Mode::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut p: Value =
+        serde_json::from_str(&std::fs::read_to_string(fixture("preflight/profile.json")).unwrap()).unwrap();
+    p["concurrency"] = json!(9); // more agents than the launcher's slots
+    let profile = write_json(dir.path(), "profile.json", &p);
+    let launcher = fixture("preflight/vllm-docker.sh");
+    // The smoke runs preflight too when it is given a launcher.
+    for smoke in [&[][..], &["--smoke"][..]] {
+        let mut args = vec!["gate", "--base-url", &server.base, "--profile", &profile, "--launcher"];
+        args.push(launcher.to_str().unwrap());
+        args.extend(smoke);
+        let r = run_async(&args).await;
+        assert_eq!(r.code, 1, "{r}");
+        assert!(r.out.contains("gate stopped after preflight"), "{r}");
+        assert!(server.state.auth_seen.lock().unwrap().is_empty(), "the server was contacted:\n{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_without_a_profile_is_invalid_input() {
+    let server = start(Mode::default()).await;
+    let r = run_async(&["gate", "--base-url", &server.base]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(server.state.auth_seen.lock().unwrap().is_empty(), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_runs_check_and_cliff_under_one_report() {
+    let server = start(checked_mock()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = healthy_profile();
+    p["cliff"] = json!({
+        "long_tokens": 160_000, "short_tokens": 200, "decode_tokens": 256, "prefill_tokens": 8000,
+        "stall_s": 1.0, "itl_p99_max_ms": 500.0, "request": {"ignore_eos": true}
+    });
+    p["telemetry"] = json!({"cache_hit_floor": 0.0});
+    let profile = write_json(dir.path(), "profile.json", &p);
+    let report = dir.path().join("gate.json");
+    let r =
+        run_async(&["gate", "--base-url", &server.base, "--profile", &profile, "--json-out", report.to_str().unwrap()])
+            .await;
+    assert_eq!(r.code, 0, "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(saved["command"], "gate", "{saved}");
+    let ids: Vec<&str> = saved["findings"].as_array().unwrap().iter().filter_map(|f| f["id"].as_str()).collect();
+    for id in ["models", "long-concurrency", "mixed-prefill", "telemetry"] {
+        assert!(ids.contains(&id), "{id} missing from {ids:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_smoke_runs_its_rows_only_and_is_never_gate_evidence() {
+    let server = start(checked_mock()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = healthy_profile();
+    p["cliff"] = json!({
+        "long_tokens": 160_000, "short_tokens": 200, "decode_tokens": 256, "prefill_tokens": 8000,
+        "stall_s": 1.0, "itl_p99_max_ms": 500.0, "request": {"ignore_eos": true}
+    });
+    p["telemetry"] = json!({"cache_hit_floor": 0.0});
+    let profile = write_json(dir.path(), "profile.json", &p);
+    let report = dir.path().join("smoke.json");
+    let r = run_async(&[
+        "gate",
+        "--smoke",
+        "--base-url",
+        &server.base,
+        "--profile",
+        &profile,
+        "--json-out",
+        report.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.lines().last().unwrap().contains("smoke: not the full gate"), "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(saved["command"], "gate --smoke", "{saved}");
+    let rows: Vec<&str> = saved["findings"].as_array().unwrap().iter().filter_map(|f| f["id"].as_str()).collect();
+    if std::env::var_os("SONDE_LLM_TEST_VERBOSE").is_some() {
+        eprintln!("smoke rows {rows:?} in {}s", saved["elapsed_s"]);
+    }
+    // No launcher: no preflight; no replay; the reduced live set; the cliff layer without prefill-contention.
+    let expected = [
+        "models",
+        "raw-paris",
+        "raw-apollo",
+        "raw-fib",
+        "chat-mult",
+        "chat-canberra",
+        "chat-reverse",
+        "stop-sequence",
+        "image-read",
+        "prefix-cache",
+        "effort-and-reasoning",
+        "tools-json",
+        "reasoning-history",
+        "long-concurrency",
+        "deep-prefix-reuse",
+        "deep-needle",
+        "mixed-prefill",
+        "telemetry",
+        "gpu-health",
+        "host-memory",
+    ];
+    assert_eq!(rows, expected, "{r}");
+
+    // Attached to a receipt as gate evidence, the smoke report is refused.
+    let smoke: sonde_llm::schema::GateReport = serde_json::from_value(saved).unwrap();
+    let mut receipt: sonde_llm::bench::receipt::Receipt = serde_json::from_value(sample_receipt()).unwrap();
+    receipt.gates = vec![sonde_llm::bench::receipt::GateSummary::from(&smoke)];
+    let why = receipt.unpublishable();
+    assert_eq!(why.len(), 1, "{why:?}");
+    assert!(why[0].contains("no `sonde-llm gate` report") && why[0].contains("--smoke"), "{why:?}");
+
+    // The smoke never replays and always loads the server.
+    for flag in ["--replay", "--no-cliff"] {
+        let r = run_async(&["gate", "--smoke", flag, "--base-url", &server.base, "--profile", &profile]).await;
+        assert_eq!(r.code, 2, "{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_writes_a_receipt_that_diff_and_render_read() {
+    let server = start(checked_mock()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = json!({
+        "model": MODEL,
+        "bench": {
+            "dataset": fixture("bench/prompts.jsonl"),
+            "floor_requests_c1": 4, "floor_requests": 8, "floor_max_tokens": 24, "floor_prefix_tokens": 200,
+            "code_ctx_tokens": 2000, "code_gen_tokens": 48, "prefill_tokens": 3000, "long_ctx_tokens": 20000,
+            "concurrency": [4, 1], "request": {"ignore_eos": true}
+        }
+    });
+    let profile = write_json(dir.path(), "profile.json", &profile);
+    let check_profile = write_json(dir.path(), "check-profile.json", &healthy_profile());
+    let gate = dir.path().join("gate.json");
+    let gate = gate.to_str().unwrap();
+    let checked =
+        run_async(&["check", "--base-url", &server.base, "--profile", &check_profile, "--json-out", gate]).await;
+    assert_eq!(checked.code, 0, "{checked}");
+    let receipt = dir.path().join("receipt.json");
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let r = run_async(&[
+        "bench",
+        "--base-url",
+        &server.base,
+        "--profile",
+        &profile,
+        "--mode",
+        "qualify",
+        "--image-digest",
+        &digest,
+        "--gate-report",
+        gate,
+        "--receipt-out",
+        receipt.to_str().unwrap(),
+    ])
+    .await;
+    assert!(receipt.exists(), "{r}");
+    // A check report is attached, but only a full gate qualifies.
+    assert!(r.out.contains("not publishable: no `sonde-llm gate` report"), "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+    assert_eq!((saved["mode"].as_str(), saved["recipe"]["image_digest"].as_str()), (Some("qualify"), Some(&*digest)));
+    assert_eq!(saved["gates"][0]["status"], "PASS", "{saved}");
+
+    // The same receipt against itself: no regression.
+    let path = receipt.to_str().unwrap();
+    let same = run(vec!["diff".into(), path.into(), path.into()]);
+    assert_eq!(same.code, 0, "{same}");
+    // Every rate halved: a regression in every cell that has one.
+    let mut worse = saved.clone();
+    for c in worse["cells"].as_array_mut().unwrap() {
+        for k in ["decode_tok_s_p50", "decode_aggregate_tok_s", "prefill_tok_s"] {
+            if let Some(v) = c[k].as_f64() {
+                c[k] = json!(v / 2.0);
+            }
+        }
+    }
+    let worse = write_json(dir.path(), "worse.json", &worse);
+    let md = dir.path().join("diff.md");
+    let regressed = run(vec!["diff".into(), path.into(), worse, "--markdown-out".into(), md.to_str().unwrap().into()]);
+    assert_eq!(regressed.code, 1, "{regressed}");
+    assert!(md.exists(), "{regressed}");
+
+    #[cfg(feature = "render")]
+    {
+        let out = dir.path().join("render");
+        let rendered =
+            run(vec!["render".into(), "--receipt".into(), path.into(), "--out".into(), out.to_str().unwrap().into()]);
+        assert_eq!(rendered.code, 0, "{rendered}");
+        assert!(rendered.out.lines().count() >= 3, "{rendered}");
+        assert!(rendered.out.lines().all(|l| Path::new(l).exists()), "{rendered}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_sweep_prints_its_curve_and_diff_and_render_read_it() {
+    let server = start(Mode { load: Some(common::Load::default()), ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = json!({
+        "model": MODEL,
+        "bench": {
+            "floor_prefix_tokens": 50, "request": {"ignore_eos": true},
+            "sweep": {"levels": [1, 2, 4], "max_tokens": 40, "settle_s": 0.05, "sub_window_s": 0.1, "window_min_s": 0.6,
+                      "window_max_s": 1.5}
+        }
+    });
+    let profile = write_json(dir.path(), "profile.json", &profile);
+    let receipt = dir.path().join("sweep.json");
+    let path = receipt.to_str().unwrap();
+    let r = run_async(&[
+        "bench",
+        "--base-url",
+        &server.base,
+        "--profile",
+        &profile,
+        "--mode",
+        "sweep",
+        "--receipt-out",
+        path,
+    ])
+    .await;
+    // The last level ran out without a bend: a complete curve, exit 0, with the knee above it.
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.starts_with(" conc window s throughput decode agg stream p50"), "{r}");
+    assert!(r.out.contains("tok/s: throughput = every token in the window"), "{r}");
+    assert!(r.out.contains("knee not reached at c4 · peak c4") && r.out.contains("stop: levels_exhausted"), "{r}");
+    assert!(r.out.trim_end().ends_with(&format!("receipt: {path}")), "{r}");
+
+    let same = run(vec!["diff".into(), path.into(), path.into()]);
+    assert_eq!(same.code, 0, "{same}");
+    // A halved peak and a sweep that broke off: regressions, exit 1.
+    let mut worse: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+    worse["sweep"]["stop_reason"] = json!("budget");
+    for l in worse["sweep"]["levels"].as_array_mut().unwrap().iter_mut().filter(|l| l["concurrency"] == 4) {
+        l["throughput_tok_s"] = json!(l["throughput_tok_s"].as_f64().unwrap() / 2.0);
+    }
+    let worse = write_json(dir.path(), "worse.json", &worse);
+    let regressed = run(vec!["diff".into(), path.into(), worse]);
+    assert_eq!(regressed.code, 1, "{regressed}");
+    assert!(regressed.out.contains("sweep peak throughput") && regressed.out.contains("REGRESSION"), "{regressed}");
+    assert!(regressed.out.contains("levels_exhausted -> budget"), "{regressed}");
+    // Sweeps under other settings measure other things: refused as invalid input, the difference named.
+    let mut other: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+    other["sweep"]["settings"]["min_gain"] = json!(0.2);
+    let other = write_json(dir.path(), "other.json", &other);
+    let refused = run(vec!["diff".into(), path.into(), other]);
+    assert_eq!(refused.code, 2, "{refused}");
+    assert!(
+        refused.err.contains("not comparable") && refused.err.contains("settings.min_gain (0.05 vs 0.2)"),
+        "{refused}"
+    );
+
+    #[cfg(feature = "render")]
+    {
+        let out = dir.path().join("render");
+        let rendered =
+            run(vec!["render".into(), "--receipt".into(), path.into(), "--out".into(), out.to_str().unwrap().into()]);
+        assert_eq!(rendered.code, 0, "{rendered}");
+        let files: Vec<String> =
+            rendered.out.lines().map(|l| Path::new(l).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(files, ["sweep.svg", "sweep-dark.svg", "recipe.md"], "{rendered}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sweep_that_breaks_off_exits_nonzero() {
+    // Errors above two streams: the receipt is written, but an incomplete curve is never a pass.
+    let load = common::Load { errors_above: Some(2), ..Default::default() };
+    let server = start(Mode { load: Some(load), ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = json!({
+        "model": MODEL,
+        "bench": {
+            "floor_prefix_tokens": 50, "request": {"ignore_eos": true},
+            "sweep": {"levels": [1, 2, 4], "max_tokens": 40, "settle_s": 0.05, "sub_window_s": 0.1, "window_min_s": 0.6,
+                      "window_max_s": 1.5}
+        }
+    });
+    let profile = write_json(dir.path(), "profile.json", &profile);
+    let receipt = dir.path().join("sweep.json");
+    let path = receipt.to_str().unwrap();
+    let args = ["bench", "--base-url", &server.base, "--profile", &profile, "--mode", "sweep", "--receipt-out", path];
+    let r = run_async(&args).await;
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("stop: errors") && receipt.exists(), "{r}");
+}
+
+#[test]
+fn diff_rejects_a_broken_receipt_as_invalid_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut bad = sample_receipt();
+    bad["schema"] = json!("something/else");
+    let bad = write_json(dir.path(), "bad.json", &bad);
+    let good = fixture("sample_receipt.json");
+    let r = run(vec!["diff".into(), good.to_str().unwrap().into(), bad]);
+    assert_eq!(r.code, 2, "{r}");
+}
+
+#[test]
+fn publish_and_promote_refuse_an_unqualified_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let receipt = fixture("sample_receipt.json");
+    let receipt = receipt.to_str().unwrap();
+    let other = format!("sha256:{}", "ef".repeat(32));
+    let record = dir.path().join("publish.json");
+    let record = record.to_str().unwrap();
+    // No receipt at all.
+    let r = run(vec![
+        "release".into(),
+        "publish".into(),
+        "--image-id".into(),
+        other.clone(),
+        "--repo".into(),
+        "example.invalid/x".into(),
+        "--record-out".into(),
+        record.into(),
+    ]);
+    assert_eq!(r.code, 2, "{r}");
+    // A receipt for another image: refused before docker runs.
+    let r = run(vec![
+        "release".into(),
+        "publish".into(),
+        "--image-id".into(),
+        other.clone(),
+        "--repo".into(),
+        "example.invalid/x".into(),
+        "--receipt".into(),
+        receipt.into(),
+        "--record-out".into(),
+        record.into(),
+        "--docker-host".into(),
+        "tcp://127.0.0.1:9".into(),
+    ]);
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.err.contains("refusing an unqualified image") && r.err.contains("not this image"), "{r}");
+    assert!(!Path::new(record).exists());
+
+    // A screen receipt of the right image is still refused for promotion.
+    let mut screen = sample_receipt();
+    screen["mode"] = json!("screen");
+    let screen = write_json(dir.path(), "screen.json", &screen);
+    let image = format!("example.invalid/x@{}", screen_digest());
+    let r = run(vec![
+        "release".into(),
+        "promote".into(),
+        "--pin-file".into(),
+        dir.path().join("pin").to_str().unwrap().into(),
+        "--image".into(),
+        image,
+        "--base-url".into(),
+        "http://127.0.0.1:9/v1".into(),
+        "--receipt".into(),
+        screen,
+        "--docker-host".into(),
+        "tcp://127.0.0.1:9".into(),
+        "--".into(),
+        "true".into(),
+    ]);
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.err.contains("mode screen"), "{r}");
+    assert!(!dir.path().join("pin").exists(), "the pin was written:\n{r}");
+}
+
+fn screen_digest() -> String {
+    sample_receipt()["recipe"]["image_digest"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn hygiene_exit_codes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("a.txt"), "nothing here\n").unwrap();
+    let deny = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(deny.path(), "example-internal\n").unwrap();
+    let args = |root: &Path| -> Vec<String> {
+        vec![
+            "hygiene".into(),
+            root.to_str().unwrap().into(),
+            "--deny-file".into(),
+            deny.path().to_str().unwrap().into(),
+        ]
+    };
+    let empty = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(empty.path(), "# nothing yet\n\n").unwrap();
+    let no_patterns = run(vec![
+        "hygiene".into(),
+        dir.path().to_str().unwrap().into(),
+        "--deny-file".into(),
+        empty.path().to_str().unwrap().into(),
+    ]);
+    assert_eq!(no_patterns.code, 2, "{no_patterns}");
+    let clean = run(args(dir.path()));
+    assert_eq!(clean.code, 0, "{clean}");
+    assert!(clean.out.starts_with("HYGIENE_OK"), "{clean}");
+    std::fs::write(dir.path().join("b.txt"), "one\nhost example-internal\n").unwrap();
+    let dirty = run(args(dir.path()));
+    assert_eq!(dirty.code, 1, "{dirty}");
+    assert_eq!(dirty.out.trim(), "b.txt:2: deny-file pattern 1", "{dirty}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn measure_writes_a_block_and_its_frames_that_only_verdict_reads() {
+    let load = common::Load { token_ms: 2.0, slowdown: 0.0, ..Default::default() };
+    let server = start(Mode { load: Some(load), ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    // nvidia-smi answered by a stand-in through the command prefix: one GPU at a 575 W limit.
+    let gpu = "echo '0, Example GPU, 32607, 575.00, 120.50, 45, 2100, 14001, 0x0000000000000000'";
+    let mut profile = json!({
+        "model": MODEL,
+        "telemetry": {"nvidia_smi": true, "command_prefix": ["sh", "-c", gpu]},
+        "bench": {
+            "request": {"ignore_eos": true}, "continuous_usage": true,
+            "shapes": [{"id": "decode@c2", "concurrency": 2, "context_tokens": 100, "content": "code",
+                        "answer_tokens": 64, "passes": 2}]
+        }
+    });
+    let path = write_json(dir.path(), "profile.json", &profile);
+    let receipt = dir.path().join("b1-base.json");
+    let raw = dir.path().join("b1-base.jsonl");
+    let (receipt_s, raw_s) = (receipt.to_str().unwrap(), raw.to_str().unwrap());
+    let args = |profile: &str| {
+        [
+            "measure",
+            "--base-url",
+            &server.base,
+            "--profile",
+            profile,
+            "--seed",
+            "7",
+            "--block",
+            "1",
+            "--arm",
+            "base",
+            "--class",
+            "identical",
+            "--boot-id",
+            "boot-a",
+            "--receipt-out",
+            receipt_s,
+            "--raw-out",
+            raw_s,
+        ]
+        .map(str::to_string)
+        .to_vec()
+    };
+    let r = tokio::task::spawn_blocking({
+        let a = args(&path);
+        move || run(a)
+    })
+    .await
+    .unwrap();
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.starts_with("shape ") && r.out.contains("decode@c2"), "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+    assert_eq!((saved["mode"].as_str(), saved["cells"].as_array().map(Vec::len)), (Some("measure"), Some(0)));
+    let block = &saved["measure"];
+    assert_eq!(
+        (block["seed"].as_str(), block["block"].as_u64(), block["class"].as_str()),
+        (Some("7"), Some(1), Some("identical"))
+    );
+    assert_eq!(block["boot"], json!({"id": "boot-a", "source": "argument"}));
+    assert_eq!(block["key"]["power_limits_w"], json!([575.0]));
+    assert_eq!(
+        (block["gpu_before"][0]["sm_clock_mhz"].as_f64(), block["gpu_after"].as_array().map(Vec::len)),
+        (Some(2100.0), Some(1))
+    );
+    assert_eq!(saved["hardware"]["gpus"][0]["name"], "Example GPU");
+    let shape = &block["shapes"][0];
+    assert_eq!(shape["passes"].as_array().unwrap().len(), 2, "{shape}");
+    assert!(shape["summary"]["step_ms"].as_f64().is_some_and(|v| v > 0.0), "{shape}");
+    // One JSON line per timed request: two passes of two streams, every output frame.
+    let lines: Vec<Value> =
+        std::fs::read_to_string(&raw).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(lines.len(), 4);
+    for l in &lines {
+        assert_eq!((l["shape"].as_str(), l["frames_s"].as_array().map(Vec::len)), (Some("decode@c2"), Some(64)), "{l}");
+        assert_eq!(l["step_tokens"].as_array().map(Vec::len), Some(64), "{l}");
+    }
+
+    // A block pairs only with a block, through verdict: diff and render refuse it as input.
+    let diffed = run(vec!["diff".into(), receipt_s.into(), receipt_s.into()]);
+    assert_eq!(diffed.code, 2, "{diffed}");
+    assert!(diffed.err.contains("sonde-llm verdict"), "{diffed}");
+    #[cfg(feature = "render")]
+    {
+        let out = dir.path().join("render");
+        let rendered = run(vec![
+            "render".into(),
+            "--receipt".into(),
+            receipt_s.into(),
+            "--out".into(),
+            out.to_str().unwrap().into(),
+        ]);
+        assert_eq!(rendered.code, 2, "{rendered}");
+        assert!(rendered.err.contains("sonde-llm verdict"), "{rendered}");
+    }
+
+    // No forced length: the shape is unmeasured, the receipt still written, and the run exits 1.
+    profile["bench"]["request"] = json!({});
+    let path = write_json(dir.path(), "short.json", &profile);
+    let r = tokio::task::spawn_blocking({
+        let a = args(&path);
+        move || run(a)
+    })
+    .await
+    .unwrap();
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("unmeasured: warm-up pass") && receipt.exists(), "{r}");
+    // A profile without shapes is invalid input.
+    let none = write_json(dir.path(), "none.json", &json!({"model": MODEL}));
+    let r = tokio::task::spawn_blocking({
+        let a = args(&none);
+        move || run(a)
+    })
+    .await
+    .unwrap();
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("bench.shapes lists no shape"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kl_records_compares_scores_and_travels_with_a_receipt() {
+    let (reference, shifted) =
+        (start(Mode::default()).await, start(Mode { faults: vec!["kl_shift"], ..Default::default() }).await);
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+    let (ref_rec, same_rec, cand_rec) = (path("ref.json"), path("same.json"), path("cand.json"));
+    for (server, out) in [(&reference, &ref_rec), (&reference, &same_rec), (&shifted, &cand_rec)] {
+        let r = run_async(&["kl", "record", "--base-url", &server.base, "--top-logprobs", "8", "--out", out]).await;
+        assert_eq!(r.code, 0, "{r}");
+        assert!(r.out.contains("method prompt_logprobs, top-8"), "{r}");
+    }
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&ref_rec).unwrap()).unwrap();
+    assert_eq!((rec["schema"].as_str(), rec["items"].as_array().unwrap().len()), (Some("sonde-llm/kl/v1"), 8));
+    // Every scored position names its token (IDs from /tokenize), its logprob and eight alternatives.
+    let p = &rec["items"][0]["positions"][1];
+    assert!(p["id"].is_u64() && p["logprob"].is_f64() && p["top"].as_array().unwrap().len() == 8, "{p}");
+
+    // The same server against itself: zero divergence, within the thresholds.
+    let r = run_async(&["kl", "compare", &ref_rec, &same_rec, "--max-kl", "0.001", "--min-top1", "0.99"]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("mean KL 0.0000 nats") && r.out.contains("top-1 agreement 100.00 %"), "{r}");
+    assert!(r.out.trim_end().ends_with("PASS: within the thresholds (need N12)"), "{r}");
+
+    // A candidate whose top two swap at every fourth token: diverges, and fails a top-1 floor.
+    let report = path("kl.json");
+    let r = run_async(&["kl", "compare", &ref_rec, &cand_rec, "--min-top1", "0.9", "--json-out", &report]).await;
+    if std::env::var_os("SONDE_LLM_TEST_VERBOSE").is_some() {
+        eprintln!("{r}");
+    }
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("breach: top-1 agreement") && r.out.contains("KL 0."), "{r}");
+    let cmp: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    let top1 = cmp["top1_agreement"].as_f64().unwrap();
+    assert!((0.7..0.8).contains(&top1) && cmp["mean_kl"].as_f64().unwrap() > 0.0, "{cmp}");
+    assert_eq!(cmp["worst"].as_array().unwrap().len(), 5, "{cmp}");
+    // `score` records and compares in one step, the way the reference was recorded.
+    let r = run_async(&["kl", "score", "--ref", &ref_rec, "--base-url", &shifted.base, "--max-kl", "10"]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("top-8 by token_id"), "{r}");
+
+    // Another tokenization, or another corpus: not comparable (exit 2).
+    let mut other = rec.clone();
+    other["items"][0]["positions"][3]["id"] = json!(1);
+    let other_rec = write_json(dir.path(), "other.json", &other);
+    let r = run_async(&["kl", "compare", &ref_rec, &other_rec]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("tokenized differently"), "{r}");
+    other["corpus_sha256"] = json!("sha256:00");
+    let other_rec = write_json(dir.path(), "other.json", &other);
+    assert_eq!(run_async(&["kl", "compare", &ref_rec, &other_rec]).await.code, 2);
+
+    // The report travels with a receipt.
+    let profile = json!({
+        "model": MODEL,
+        "bench": {"floor_prefix_tokens": 50, "request": {"ignore_eos": true},
+                  "sweep": {"levels": [1], "max_tokens": 20, "settle_s": 0.05, "sub_window_s": 0.1, "window_min_s": 0.3,
+                            "window_max_s": 0.6}}
+    });
+    let profile = write_json(dir.path(), "profile.json", &profile);
+    let receipt = path("receipt.json");
+    let r = run_async(&[
+        "bench",
+        "--base-url",
+        &shifted.base,
+        "--profile",
+        &profile,
+        "--mode",
+        "sweep",
+        "--kl-report",
+        &report,
+        "--receipt-out",
+        &receipt,
+    ])
+    .await;
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+    assert_eq!(saved["kl"]["top1_agreement"].as_f64(), Some(top1), "{r}");
+    assert_eq!(saved["kl"]["status"], "FAIL", "{saved}");
+    assert!(saved["notes"].to_string().contains("names no image digest"), "{saved}");
+    // A report of another image is refused; one of this image attaches without that note.
+    let (scored, served) = (format!("sha256:{}", "aa".repeat(32)), format!("sha256:{}", "bb".repeat(32)));
+    let tied = path("tied.json");
+    let r = run_async(&[
+        "kl",
+        "score",
+        "--ref",
+        &ref_rec,
+        "--base-url",
+        &shifted.base,
+        "--image-digest",
+        &scored,
+        "--json-out",
+        &tied,
+    ])
+    .await;
+    assert_eq!(r.code, 0, "{r}");
+    let bench = |digest: String| {
+        let (base, profile, tied, receipt) = (shifted.base.clone(), profile.clone(), tied.clone(), receipt.clone());
+        async move {
+            run_async(&[
+                "bench",
+                "--base-url",
+                &base,
+                "--profile",
+                &profile,
+                "--mode",
+                "sweep",
+                "--image-digest",
+                &digest,
+                "--kl-report",
+                &tied,
+                "--receipt-out",
+                &receipt,
+            ])
+            .await
+        }
+    };
+    let r = bench(served).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("scored image"), "{r}");
+    bench(scored).await;
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+    assert!(
+        saved["kl"]["candidate_image_digest"].is_string() && !saved["notes"].to_string().contains("names no image"),
+        "{saved}"
+    );
+    // A reference of another corpus is refused before anything is recorded.
+    let mut old = rec.clone();
+    old["corpus_sha256"] = json!("sha256:00");
+    let old_rec = write_json(dir.path(), "old.json", &old);
+    let r = run_async(&["kl", "score", "--ref", &old_rec, "--base-url", &shifted.base]).await;
+    assert_eq!(r.code, 2, "{r}");
+    // A gate report is no KL report.
+    let not_kl = write_json(dir.path(), "gate.json", &json!({"schema": "x"}));
+    let r = run_async(&["bench", "--base-url", &shifted.base, "--kl-report", &not_kl, "--receipt-out", &receipt]).await;
+    assert_eq!(r.code, 2, "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kl_record_falls_back_to_echo_and_refuses_a_server_without_prompt_logprobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("r.json");
+    let out = out.to_str().unwrap();
+    // A server that refuses prompt_logprobs but echoes the prompt with logprobs: scored by echo, matched by text.
+    let echo = start(Mode { faults: vec!["echo_only"], ..Default::default() }).await;
+    let r = run_async(&["kl", "record", "--base-url", &echo.base, "--out", out]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("method echo, top-20"), "{r}");
+    let reference = start(Mode::default()).await;
+    let vllm = dir.path().join("v.json");
+    let r = run_async(&["kl", "record", "--base-url", &reference.base, "--out", vllm.to_str().unwrap()]).await;
+    assert_eq!(r.code, 0, "{r}");
+    let r = run_async(&["kl", "compare", vllm.to_str().unwrap(), out]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("by token_text") && r.out.contains("scored by prompt_logprobs vs echo"), "{r}");
+    // Prompt logprobs whose tokens cannot be placed (no IDs in the response, no /tokenize): echo instead.
+    let untokenized = start(Mode { faults: vec!["no_tokenize"], ..Default::default() }).await;
+    let r = run_async(&["kl", "record", "--base-url", &untokenized.base, "--out", out]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("method echo"), "{r}");
+    // No prompt logprobs at all, or no completions route: exit 1, no record, and the reason.
+    for fault in ["no_prompt_logprobs", "no_completions"] {
+        let server = start(Mode { faults: vec![fault], ..Default::default() }).await;
+        let none = dir.path().join(format!("{fault}.json"));
+        let r = run_async(&["kl", "record", "--base-url", &server.base, "--out", none.to_str().unwrap()]).await;
+        assert_eq!(r.code, 1, "{fault}: {r}");
+        assert!(r.err.contains("FAIL: kl record:") && r.err.contains("identity"), "{fault}: {r}");
+        assert!(!none.exists(), "{fault}");
+    }
+    let r = run_async(&["kl", "record", "--base-url", &reference.base, "--top-logprobs", "4", "--out", out]).await;
+    assert_eq!(r.code, 2, "{r}");
+}

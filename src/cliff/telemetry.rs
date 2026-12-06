@@ -1,0 +1,641 @@
+//! N16: server and GPU health around the cliff probes. Prometheus counters (vLLM names) are read before and
+//! after, so preemptions and prefix reuse are attributed to this run; nvidia-smi and the kernel log are read only
+//! when the profile asks, optionally through a command prefix (e.g. a remote shell) for a server elsewhere. VRAM is
+//! also sampled while N14's deep prefill runs, where a card ran short although it recovered by the end.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::check::{Ctx, row};
+use crate::schema::{Findings, Status};
+
+const PREEMPTIONS: &[&str] = &["vllm:num_preemptions_total", "vllm:num_preemptions"];
+const PREFIX_HITS: &[&str] = &["vllm:prefix_cache_hits_total", "vllm:gpu_prefix_cache_hits_total"];
+const PREFIX_QUERIES: &[&str] = &["vllm:prefix_cache_queries_total", "vllm:gpu_prefix_cache_queries_total"];
+const KV_USAGE: &[&str] = &["vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"];
+/// Requests the server finished: their growth proves the exposition belongs to the server the probes loaded.
+const REQUESTS: &[&str] = &["vllm:request_success_total", "vllm:prompt_tokens_total"];
+
+/// Tokens the engine generated, to reconcile with the summed usage of a measured pass.
+const GENERATED: &[&str] = &["vllm:generation_tokens_total"];
+/// Per-request engine outputs after each request's first (one inter-token latency observation each): with nothing
+/// merged on the way, one per client frame gap.
+const OUTPUTS: &[&str] = &["vllm:inter_token_latency_seconds_count", "vllm:time_per_output_token_seconds_count"];
+/// When the serving process started (prometheus_client's process collector): one value per boot.
+const PROCESS_START: &[&str] = &["process_start_time_seconds"];
+
+const NVIDIA_QUERY: &str = "index,name,memory.total,memory.free,ecc.errors.uncorrected.volatile.total,power.limit,clocks_throttle_reasons.active";
+
+/// Per-metric sums over all label sets.
+pub type Samples = BTreeMap<String, f64>;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Gpu {
+    pub index: u32,
+    pub name: String,
+    pub total_mib: u64,
+    pub free_mib: u64,
+    /// None when the board does not report ECC.
+    pub ecc_uncorrected: Option<u64>,
+}
+
+pub struct Snapshot {
+    /// Seconds since the Unix epoch, for the kernel-log window.
+    pub epoch_s: i64,
+    pub metrics: Result<Samples, String>,
+    pub gpus: Option<Result<Vec<Gpu>, String>>,
+    /// The host's memory, with telemetry.host_memory.
+    pub host: Option<Result<HostMemory, String>>,
+}
+
+/// The host's available RAM and swap, from /proc/meminfo (MiB).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HostMemory {
+    pub available_mib: u64,
+    pub swap_total_mib: u64,
+    pub swap_free_mib: u64,
+}
+
+impl HostMemory {
+    pub fn swap_used_mib(&self) -> u64 {
+        self.swap_total_mib.saturating_sub(self.swap_free_mib)
+    }
+}
+
+/// MemAvailable, SwapTotal and SwapFree of a /proc/meminfo text (kB lines).
+pub fn parse_meminfo(text: &str) -> Result<HostMemory, String> {
+    let kib = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key)?.strip_prefix(':')?.split_whitespace().next()?.parse::<u64>().ok())
+            .ok_or_else(|| format!("/proc/meminfo has no {key}"))
+    };
+    Ok(HostMemory {
+        available_mib: kib("MemAvailable")? / 1024,
+        swap_total_mib: kib("SwapTotal")? / 1024,
+        swap_free_mib: kib("SwapFree")? / 1024,
+    })
+}
+
+/// Per-metric sums over the label sets that belong to `model`. A gateway can answer `/metrics` for another
+/// backend, so samples labelled with another `model_name` never count, and an exposition whose labelled samples
+/// all name other models is an error rather than an empty (healthy-looking) result.
+pub fn parse_metrics(text: &str, model: &str) -> Result<Samples, String> {
+    let scrape = prometheus_parse::Scrape::parse(text.lines().map(|l| Ok(l.to_string()))).map_err(|e| e.to_string())?;
+    let mut out = Samples::new();
+    let mut others = std::collections::BTreeSet::new();
+    let mut ours = false;
+    for s in scrape.samples {
+        let v = match s.value {
+            prometheus_parse::Value::Counter(v)
+            | prometheus_parse::Value::Gauge(v)
+            | prometheus_parse::Value::Untyped(v) => v,
+            _ => continue,
+        };
+        match s.labels.get("model_name") {
+            Some(m) if m != model => {
+                others.insert(m.to_string());
+                continue;
+            }
+            Some(_) => ours = true,
+            None => {}
+        }
+        *out.entry(s.metric).or_default() += v;
+    }
+    if !ours && !others.is_empty() {
+        let names = others.into_iter().collect::<Vec<_>>().join(", ");
+        return Err(format!(
+            "the metrics describe other models ({names}), not {model}: point telemetry.metrics_url at this server"
+        ));
+    }
+    Ok(out)
+}
+
+fn first_of(s: &Samples, names: &[&str]) -> Option<f64> {
+    names.iter().find_map(|n| s.get(*n).copied())
+}
+
+/// A field nvidia-smi filled in, or None for its non-values: bracketed (`[N/A]`, `[Not Supported]`, `[Unknown Error]`,
+/// …), a bare `N/A`, or empty.
+pub(crate) fn smi_value(field: &str) -> Option<&str> {
+    let f = field.trim();
+    (!f.is_empty() && !f.starts_with('[') && f != "N/A").then_some(f)
+}
+
+pub fn parse_nvidia_smi(csv: &str) -> Result<Vec<Gpu>, String> {
+    let num = |s: &str| smi_value(s)?.parse::<f64>().ok();
+    csv.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.split(',').map(str::trim).collect();
+            if f.len() < 5 {
+                return Err(format!("unexpected nvidia-smi row ({} fields)", f.len()));
+            }
+            Ok(Gpu {
+                index: f[0].parse().map_err(|_| "unexpected nvidia-smi index".to_string())?,
+                name: f[1].to_string(),
+                total_mib: num(f[2]).unwrap_or(0.0) as u64,
+                free_mib: num(f[3]).unwrap_or(0.0) as u64,
+                ecc_uncorrected: num(f[4]).map(|v| v as u64),
+            })
+        })
+        .collect()
+}
+
+/// NVIDIA Xid lines in a kernel log excerpt.
+pub fn xid_lines(log: &str) -> Vec<String> {
+    log.lines().filter(|l| l.contains("NVRM: Xid")).map(|l| l.trim().chars().take(160).collect()).collect()
+}
+
+pub(crate) async fn command(ctx: &Ctx, argv: &[&str]) -> Result<String, String> {
+    let prefix = &ctx.profile.telemetry.command_prefix;
+    let full: Vec<String> = prefix.iter().cloned().chain(argv.iter().map(|s| s.to_string())).collect();
+    let mut cmd = tokio::process::Command::new(&full[0]);
+    cmd.args(&full[1..]).kill_on_drop(true).stdin(std::process::Stdio::null());
+    let out = tokio::time::timeout(Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| format!("{} timed out", argv[0]))?
+        .map_err(|e| format!("{} could not start: {e}", full[0]))?;
+    if !out.status.success() {
+        return Err(format!("{} exited with {}", argv[0], out.status));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn metrics_model(ctx: &Ctx) -> &str {
+    ctx.profile.telemetry.metrics_model.as_deref().unwrap_or(&ctx.client.model)
+}
+
+fn metrics_url(ctx: &Ctx) -> String {
+    ctx.profile.telemetry.metrics_url.clone().unwrap_or_else(|| format!("{}/metrics", ctx.client.root))
+}
+
+async fn gpus(ctx: &Ctx) -> Result<Vec<Gpu>, String> {
+    let q = format!("--query-gpu={NVIDIA_QUERY}");
+    command(ctx, &["nvidia-smi", &q, "--format=csv,noheader,nounits"]).await.and_then(|o| parse_nvidia_smi(&o))
+}
+
+pub async fn snapshot(ctx: &Ctx) -> Snapshot {
+    let epoch_s = chrono::Utc::now().timestamp();
+    let metrics = match ctx.client.get_url(&metrics_url(ctx)).await {
+        Ok((200, Value::String(text))) => parse_metrics(&text, metrics_model(ctx)),
+        Ok((200, _)) => Err("metrics endpoint returned JSON, not Prometheus text".into()),
+        Ok((status, _)) => Err(format!("metrics endpoint returned HTTP {status}")),
+        Err(e) => Err(e.to_string()),
+    };
+    let gpus = if ctx.profile.telemetry.nvidia_smi { Some(gpus(ctx).await) } else { None };
+    let host = if ctx.profile.telemetry.host_memory {
+        Some(command(ctx, &["cat", "/proc/meminfo"]).await.and_then(|t| parse_meminfo(&t)))
+    } else {
+        None
+    };
+    Snapshot { epoch_s, metrics, gpus, host }
+}
+
+/// Time between the starts of two VRAM samples.
+const SAMPLE_EVERY: Duration = Duration::from_secs(1);
+
+/// What the VRAM sampler read: usable samples, each GPU's lowest free MiB over them, and failed reads.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Sampled {
+    pub samples: usize,
+    pub min_free_mib: BTreeMap<u32, u64>,
+    pub errors: usize,
+    pub last_error: Option<String>,
+}
+
+impl Sampled {
+    fn record(&mut self, read: Result<Vec<Gpu>, String>) {
+        match read {
+            Ok(gpus) if !gpus.is_empty() => {
+                self.samples += 1;
+                for g in gpus {
+                    let m = self.min_free_mib.entry(g.index).or_insert(g.free_mib);
+                    *m = (*m).min(g.free_mib);
+                }
+            }
+            Ok(_) => (self.errors, self.last_error) = (self.errors + 1, Some("nvidia-smi listed no GPUs".into())),
+            Err(e) => (self.errors, self.last_error) = (self.errors + 1, Some(e)),
+        }
+    }
+}
+
+/// Reads nvidia-smi about once a second on a task of its own while the deep prefill runs: a slow command (a remote
+/// shell) only yields fewer samples, and stopping abandons a read in flight, so sampling never delays a probe.
+#[derive(Clone, Default)]
+pub struct Sampler {
+    stop: CancellationToken,
+    task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    sampled: Arc<Mutex<Sampled>>,
+}
+
+impl Sampler {
+    /// Starts sampling when the profile asks for nvidia-smi; a second start, or one after `stop`, does nothing.
+    pub fn start(&self, ctx: &Ctx) {
+        let Ok(mut task) = self.task.lock() else { return };
+        if !ctx.profile.telemetry.nvidia_smi || task.is_some() || self.stop.is_cancelled() {
+            return;
+        }
+        let (ctx, stop, sampled) = (ctx.clone(), self.stop.clone(), self.sampled.clone());
+        *task = Some(tokio::spawn(async move {
+            loop {
+                let started = tokio::time::Instant::now();
+                let read = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    read = gpus(&ctx) => read,
+                };
+                if let Ok(mut s) = sampled.lock() {
+                    s.record(read);
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    _ = tokio::time::sleep(SAMPLE_EVERY.saturating_sub(started.elapsed())) => {}
+                }
+            }
+        }));
+    }
+
+    /// Ends sampling at once: a read in flight is dropped (its process killed), never waited for.
+    pub async fn stop(&self) {
+        self.stop.cancel();
+        let task = self.task.lock().ok().and_then(|mut t| t.take());
+        if let Some(t) = task {
+            let _ = t.await;
+        }
+    }
+
+    pub fn sampled(&self) -> Sampled {
+        self.sampled.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+pub async fn run(ctx: &Ctx, before: Snapshot, vram: &Sampler, f: &mut Findings) {
+    let after = snapshot(ctx).await;
+    let warm = if after.metrics.is_ok() { warm_hit_rate(ctx).await } else { Err("no metrics".into()) };
+    f.items.push(server_row(ctx, &before, &after, warm));
+    f.items.push(gpu_row(ctx, &before, &after, &vram.sampled()).await);
+    f.items.push(host_row(ctx, &before, &after));
+}
+
+/// N16 on the host: RAM still available after the cliff and no swap taken during it. An engine that pins host
+/// memory (offload tiers, pinned buffers) can push the host into swap, which slows every request without any GPU
+/// counter showing it.
+fn host_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot) -> crate::schema::Finding {
+    let t = &ctx.profile.telemetry;
+    let fix = "Leave host RAM headroom: lower the engine's host-memory tiers or pinned buffers, or the container's \
+               memory limit, so the host never swaps under load.";
+    let (Some(b), Some(a)) = (&before.host, &after.host) else {
+        return row("cliff", "host-memory", "N16", Status::Skip, "not requested (telemetry.host_memory)", fix);
+    };
+    let (b, a) = match (b, a) {
+        (Ok(b), Ok(a)) => (b, a),
+        (Err(e), _) | (_, Err(e)) => {
+            return row("cliff", "host-memory", "N16", Status::Warn, format!("host memory unreadable: {e}"), fix);
+        }
+    };
+    let grew = a.swap_used_mib().saturating_sub(b.swap_used_mib());
+    let mut detail = format!(
+        "host RAM available {} MiB before, {} MiB after; swap used {} MiB before, {} MiB after",
+        b.available_mib,
+        a.available_mib,
+        b.swap_used_mib(),
+        a.swap_used_mib()
+    );
+    let low = t.min_host_available_mib.filter(|m| a.available_mib < *m);
+    let status = if let Some(m) = low {
+        detail.push_str(&format!(" (< {m} MiB)"));
+        Status::Fail
+    } else if grew > 0 {
+        detail.push_str(&format!("; the host swapped {grew} MiB during the cliff"));
+        Status::Warn
+    } else {
+        Status::Pass
+    };
+    let mut r = row("cliff", "host-memory", "N16", status, detail, fix);
+    r.metrics = Some(json!({
+        "available_mib_before": b.available_mib, "available_mib_after": a.available_mib,
+        "swap_used_mib_before": b.swap_used_mib(), "swap_used_mib_after": a.swap_used_mib(),
+        "min_host_available_mib": t.min_host_available_mib,
+    }));
+    r
+}
+
+/// The engine's generated-token and output counters, each None when not exported.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct EngineCounts {
+    pub generated: Option<f64>,
+    pub outputs: Option<f64>,
+}
+
+impl EngineCounts {
+    pub fn of(s: &Samples) -> Self {
+        EngineCounts { generated: first_of(s, GENERATED), outputs: first_of(s, OUTPUTS) }
+    }
+}
+
+/// The serving process's start time, when its exposition carries one.
+pub(crate) fn process_start(s: &Samples) -> Option<f64> {
+    first_of(s, PROCESS_START)
+}
+
+pub(crate) async fn scrape(ctx: &Ctx) -> Result<Samples, String> {
+    match ctx.client.get_url(&metrics_url(ctx)).await {
+        Ok((200, Value::String(text))) => parse_metrics(&text, metrics_model(ctx)),
+        Ok((status, _)) => Err(format!("metrics endpoint returned HTTP {status}")),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// The server's preemption counter, read like N16 reads it (metrics URL, model filter); None when not exported.
+pub(crate) async fn preemptions(ctx: &Ctx) -> Result<Option<f64>, String> {
+    scrape(ctx).await.map(|s| first_of(&s, PREEMPTIONS))
+}
+
+/// Prefix reuse on a warm turn, as an agent's resent history sees it: one prompt twice, with the second send's
+/// hits over its lookups read from the counters around it. The cliff traffic is mostly cold by design, so a rate
+/// over the whole run would describe the harness, not the server.
+async fn warm_hit_rate(ctx: &Ctx) -> Result<Option<f64>, String> {
+    let p = super::prompt(1500, &format!("{}-warm", crate::workload::nonce()));
+    ctx.client.chat(p.clone(), super::request(ctx, 1)).await.map_err(|e| e.to_string())?;
+    let m1 = scrape(ctx).await?;
+    ctx.client.chat(p, super::request(ctx, 1)).await.map_err(|e| e.to_string())?;
+    let m2 = scrape(ctx).await?;
+    let delta = |names: &[&str]| Some(first_of(&m2, names)? - first_of(&m1, names)?);
+    Ok(match (delta(PREFIX_HITS), delta(PREFIX_QUERIES)) {
+        (Some(h), Some(q)) if q > 0.0 => Some(h / q),
+        _ => None,
+    })
+}
+
+fn server_row(
+    ctx: &Ctx,
+    before: &Snapshot,
+    after: &Snapshot,
+    warm: Result<Option<f64>, String>,
+) -> crate::schema::Finding {
+    let t = &ctx.profile.telemetry;
+    let fix = "Size KV for the recipe's concurrency (no preemption), keep prefix caching on, and export Prometheus \
+               metrics at telemetry.metrics_url.";
+    let (b, a) = match (&before.metrics, &after.metrics) {
+        (Ok(b), Ok(a)) => (b, a),
+        (Err(e), _) | (_, Err(e)) => {
+            // A configured endpoint must answer; the default one is optional (SKIP without a profile).
+            let status = if t.metrics_url.is_some() {
+                Status::Fail
+            } else if ctx.auto {
+                Status::Skip
+            } else {
+                Status::Warn
+            };
+            return row(
+                "cliff",
+                "telemetry",
+                "N16,N04",
+                status,
+                format!("no Prometheus metrics at {}: {e}", metrics_url(ctx)),
+                fix,
+            );
+        }
+    };
+    let delta = |names: &[&str]| Some(first_of(a, names)? - first_of(b, names)?);
+    let served = delta(REQUESTS);
+    let preempt = delta(PREEMPTIONS);
+    let hit_rate = warm.as_ref().ok().copied().flatten();
+    let kv = first_of(a, KV_USAGE);
+    let mut failed = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    // A same-name replica or a stale exposition reports zero preemptions without having seen the run.
+    match served {
+        Some(n) if n > 0.0 => {}
+        Some(_) => unknown.push("the request counters did not grow: these metrics saw none of the run".into()),
+        None => unknown.push("no request counter exported: cannot tell these metrics saw the run".into()),
+    }
+    match preempt {
+        Some(p) if p < 0.0 => {
+            unknown.push("the preemption counter went backwards: the server restarted mid-run".into())
+        }
+        Some(p) if p > t.max_preemptions as f64 => failed.push(format!("{p} preemption(s) > {}", t.max_preemptions)),
+        Some(_) => {}
+        None => unknown.push("no preemption counter exported".into()),
+    }
+    if let Some(floor) = t.cache_hit_floor {
+        match &warm {
+            Ok(Some(r)) if *r < floor => failed.push(format!("warm prefix hit rate {r:.3} < {floor}")),
+            Ok(Some(_)) => {}
+            Ok(None) => unknown.push("no prefix-cache counters exported".into()),
+            Err(e) => unknown.push(format!("warm-turn probe failed: {e}")),
+        }
+    }
+    let detail = format!(
+        "preemptions during the run: {}; warm-turn prefix hit rate {}; KV usage after {}",
+        preempt.map_or("unknown".into(), |p| p.to_string()),
+        hit_rate.map_or("unknown".into(), |r| format!("{r:.3}")),
+        kv.map_or("unknown".into(), |k| format!("{:.1} %", k * 100.0)),
+    );
+    let status = if !failed.is_empty() {
+        Status::Fail
+    } else if !unknown.is_empty() {
+        Status::Warn
+    } else {
+        Status::Pass
+    };
+    let detail = match (failed.is_empty(), unknown.is_empty()) {
+        (true, true) => detail,
+        _ => format!("{detail}; {}", failed.iter().chain(&unknown).map(String::as_str).collect::<Vec<_>>().join("; ")),
+    };
+    let mut r = row("cliff", "telemetry", "N16,N04", status, detail, fix);
+    r.metrics =
+        Some(json!({"preemptions": preempt, "prefix_hit_rate": hit_rate, "kv_usage": kv, "requests_counted": served,
+               "metrics_url": metrics_url(ctx), "metrics_model": metrics_model(ctx)}));
+    r
+}
+
+async fn gpu_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot, sampled: &Sampled) -> crate::schema::Finding {
+    let t = &ctx.profile.telemetry;
+    let fix = "Free VRAM headroom (lower gpu-memory-utilization), replace or reseat a board reporting ECC errors, and \
+               investigate Xid events before trusting results.";
+    if !t.nvidia_smi && !t.xid_check {
+        return row(
+            "cliff",
+            "gpu-health",
+            "N16",
+            Status::Skip,
+            "not requested (telemetry.nvidia_smi, telemetry.xid_check)",
+            fix,
+        );
+    }
+    let mut failed = Vec::new();
+    let mut unknown = Vec::new();
+    let mut no_ecc: Vec<u32> = Vec::new();
+    let mut gpus_json = Value::Null;
+    if let (Some(b), Some(a)) = (&before.gpus, &after.gpus) {
+        match (b, a) {
+            (Ok(b), Ok(a)) => {
+                let (seen_b, seen_a): (Vec<u32>, Vec<u32>) =
+                    (b.iter().map(|g| g.index).collect(), a.iter().map(|g| g.index).collect());
+                if seen_a.is_empty() {
+                    unknown.push("nvidia-smi listed no GPUs".into());
+                } else if seen_a != seen_b {
+                    failed.push(format!("GPUs {seen_b:?} before the run, {seen_a:?} after: a board dropped out"));
+                }
+                for g in a {
+                    if g.free_mib < t.min_free_mib {
+                        failed.push(format!("GPU {} free {} MiB < {}", g.index, g.free_mib, t.min_free_mib));
+                    }
+                    // Volatile counters reset at boot: any uncorrected error since then disqualifies the board.
+                    match g.ecc_uncorrected {
+                        Some(n) if n > 0 => {
+                            failed.push(format!("GPU {} reports {n} uncorrected ECC error(s)", g.index))
+                        }
+                        Some(_) => {}
+                        None => no_ecc.push(g.index),
+                    }
+                }
+                gpus_json = json!(a.iter().map(|g| json!({"index": g.index, "name": g.name, "total_mib": g.total_mib, "free_mib": g.free_mib, "ecc_uncorrected": g.ecc_uncorrected})).collect::<Vec<_>>());
+            }
+            (Err(e), _) | (_, Err(e)) => unknown.push(format!("nvidia-smi: {e}")),
+        }
+    }
+    // The deep prefill is where a card ran short: its minimum counts besides the reading after the run, and no
+    // sample at all is missing coverage, never a pass on the after-snapshot alone.
+    let mut sampled_line = None;
+    if t.nvidia_smi {
+        if sampled.samples == 0 {
+            let why = sampled.last_error.as_ref().map_or(String::new(), |e| format!(" (last error: {e})"));
+            unknown.push(format!("VRAM not sampled during the deep prefill: no nvidia-smi reading completed{why}"));
+        }
+        for (index, free) in &sampled.min_free_mib {
+            if *free < t.min_free_mib {
+                failed
+                    .push(format!("GPU {index} free fell to {free} MiB < {} during the deep prefill", t.min_free_mib));
+            }
+        }
+        let mins: Vec<String> = sampled.min_free_mib.iter().map(|(i, m)| format!("GPU {i} {m} MiB")).collect();
+        if !mins.is_empty() {
+            sampled_line = Some(format!(
+                "lowest VRAM free over {} sample(s) during the deep prefill: {}",
+                sampled.samples,
+                mins.join(", ")
+            ));
+        }
+    }
+    let mut xids = Vec::new();
+    if t.xid_check {
+        let since = format!("@{}", before.epoch_s);
+        // The kernel log is never empty since boot: an empty read means no access, not a clean log.
+        let readable = command(ctx, &["journalctl", "-k", "-n", "1", "-q", "--no-pager"]).await;
+        match readable {
+            Ok(line) if !line.trim().is_empty() => {
+                match command(ctx, &["journalctl", "-k", "--no-pager", "-o", "short-iso", "--since", &since]).await {
+                    Ok(log) => xids = xid_lines(&log),
+                    Err(e) => unknown.push(format!("kernel log: {e}")),
+                }
+            }
+            Ok(_) => unknown.push("kernel log unreadable (empty journal: no access?)".into()),
+            Err(e) => unknown.push(format!("kernel log: {e}")),
+        }
+        if !xids.is_empty() {
+            failed.push(format!("{} Xid event(s)", xids.len()));
+        }
+    }
+    let status = if !failed.is_empty() {
+        Status::Fail
+    } else if !unknown.is_empty() {
+        Status::Warn
+    } else {
+        Status::Pass
+    };
+    let detail = if failed.is_empty() && unknown.is_empty() {
+        // Say only what was read: a board without ECC reporting and an unread kernel log are not "clean".
+        let mut parts = vec![format!(
+            "VRAM free >= {} MiB on every GPU{}, same GPUs after",
+            t.min_free_mib,
+            if t.nvidia_smi { " during the deep prefill and after the run" } else { "" }
+        )];
+        parts.push(if no_ecc.is_empty() {
+            "no uncorrected ECC errors".into()
+        } else {
+            format!("ECC not reported by GPU(s) {no_ecc:?}")
+        });
+        parts.push(if t.xid_check { "no Xids".into() } else { "Xids not checked".into() });
+        parts.extend(sampled_line);
+        parts.join(", ")
+    } else {
+        failed.into_iter().chain(unknown).chain(sampled_line).collect::<Vec<_>>().join("; ")
+    };
+    let mut r = row("cliff", "gpu-health", "N16", status, detail, fix);
+    let mut metrics = json!({"gpus": gpus_json, "xid": xids});
+    if t.nvidia_smi {
+        metrics["vram_sampled"] = json!({"samples": sampled.samples, "min_free_mib": sampled.min_free_mib,
+                                         "errors": sampled.errors, "last_error": sampled.last_error});
+    }
+    r.metrics = Some(metrics);
+    r
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meminfo_gives_available_ram_and_swap() {
+        let m = parse_meminfo(
+            "MemTotal: 64000000 kB\nMemAvailable:  2097152 kB\nSwapTotal: 1048576 kB\nSwapFree: 524288 kB\n",
+        )
+        .unwrap();
+        assert_eq!((m.available_mib, m.swap_used_mib()), (2048, 512));
+        assert!(parse_meminfo("MemTotal: 1 kB\n").unwrap_err().contains("MemAvailable"));
+    }
+
+    #[test]
+    fn prometheus_sums_label_sets() {
+        let text = "# TYPE vllm:num_preemptions_total counter\nvllm:num_preemptions_total{engine=\"0\"} 2\n\
+                    vllm:num_preemptions_total{engine=\"1\"} 3\n# TYPE vllm:kv_cache_usage_perc gauge\n\
+                    vllm:kv_cache_usage_perc 0.5\n";
+        let s = parse_metrics(text, "m").unwrap();
+        assert_eq!(first_of(&s, PREEMPTIONS), Some(5.0));
+        assert_eq!(first_of(&s, KV_USAGE), Some(0.5));
+    }
+
+    #[test]
+    fn only_this_models_samples_count() {
+        let text =
+            "vllm:num_preemptions_total{model_name=\"m\"} 2\nvllm:num_preemptions_total{model_name=\"other\"} 7\n";
+        assert_eq!(first_of(&parse_metrics(text, "m").unwrap(), PREEMPTIONS), Some(2.0));
+        // A gateway answering with another backend's metrics: not this server's health.
+        let err = parse_metrics(text, "absent").unwrap_err();
+        assert!(err.contains("other models (m, other)"), "{err}");
+    }
+
+    #[test]
+    fn nvidia_smi_rows() {
+        let g = parse_nvidia_smi(
+            "0, NVIDIA RTX A, 32607, 1500, 0, 600.00, 0x0\n1, NVIDIA RTX A, 32607, 900, [N/A], 600.00, 0x0\n",
+        )
+        .unwrap();
+        assert_eq!(g.len(), 2);
+        assert_eq!((g[0].free_mib, g[0].ecc_uncorrected), (1500, Some(0)));
+        assert_eq!(g[1].ecc_uncorrected, None);
+    }
+
+    #[test]
+    fn nvidia_smi_non_values_are_unknown() {
+        for v in ["[N/A]", " [Not Supported] ", "[Unknown Error]", "N/A", "", "  "] {
+            assert_eq!(smi_value(v), None, "{v:?}");
+        }
+        assert_eq!(smi_value(" 610.57.04 "), Some("610.57.04"));
+        let g = parse_nvidia_smi("0, Example GPU, 32607, 900, [Not Supported], 600.00, 0x0\n").unwrap();
+        assert_eq!(g[0].ecc_uncorrected, None);
+    }
+
+    #[test]
+    fn xids() {
+        let log = "kernel: NVRM: Xid (PCI:0000:01:00): 79, pid=1, GPU has fallen off the bus.\nkernel: other\n";
+        assert_eq!(xid_lines(log).len(), 1);
+    }
+}

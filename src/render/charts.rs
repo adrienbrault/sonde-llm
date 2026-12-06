@@ -1,0 +1,677 @@
+//! Deterministic SVG charts from receipt cells, each on a rounded card, in light and dark.
+//!
+//! One y-scale per plot: per-stream decode and decode aggregate are two panels, never two axes on one plot. Colours are fixed
+//! per cell kind, values are labelled at the marks (leader lines when neighbours would collide), grids are hairlines,
+//! and every mark carries a `<title>` tooltip. The Markdown numbers table is the table view of every chart.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use svg::Document;
+use svg::node::element::path::Data;
+use svg::node::element::{Circle, Element, Group, Line, Path, Rectangle, Title};
+
+use super::{
+    DARK, LIGHT, Set, Theme, cell_label, ellipsize, failed_cells, fit_size, fmt_num, fmt_rate, fmt_secs, kind_label,
+    measured_on, px, sorted_cells, streams, text, text_width,
+};
+use crate::bench::receipt::{Cell, CellKind, Receipt, SweepLevel};
+
+/// Decode series in colour-slot order (see [`Theme::series`]).
+pub const DECODE_KINDS: [CellKind; 3] = [CellKind::Floor, CellKind::Ceiling, CellKind::FloorLong];
+
+const W: f64 = 800.0;
+const PAD: f64 = 24.0;
+/// The reader's system sans first; DejaVu Sans, whose metrics drive the layout, as the fallback.
+const FONTS: &str = "system-ui, -apple-system, 'Segoe UI', 'DejaVu Sans', sans-serif";
+const LABEL: f64 = 11.5;
+const SMALL: f64 = 11.0;
+
+type Chart = fn(&Receipt, &Theme) -> Option<String>;
+
+/// `(file name, SVG)` for every chart the receipt has data for, light then dark.
+pub fn all(r: &Receipt) -> Vec<(String, String)> {
+    let charts: [(&str, Chart); 4] =
+        [("decode", decode_svg), ("ttft", ttft_svg), ("prefill", prefill_svg), ("sweep", sweep_svg)];
+    let mut out = Vec::new();
+    for (stem, chart) in charts {
+        for theme in [&LIGHT, &DARK] {
+            if let Some(svg) = chart(r, theme) {
+                out.push((format!("{stem}{}.svg", theme.suffix), svg));
+            }
+        }
+    }
+    out
+}
+
+/// The card a chart sits on: rounded surface, title, subtitle, and a provenance caption at the foot naming the mode,
+/// with a line above it for cells with failed requests (the card grows to hold it).
+fn frame(r: &Receipt, t: &Theme, h: f64, title: &str, subtitle: &str) -> Document {
+    let caption = format!("{} · {} · {} mode · measured {}", r.recipe.name, r.recipe.model, r.mode, measured_on(r));
+    let failed = failed_cells(r);
+    let h = if failed.is_empty() { h } else { h + 18.0 };
+    let doc = Document::new()
+        .set("width", W)
+        .set("height", h)
+        .set("viewBox", (0, 0, W, h))
+        .set("font-family", FONTS)
+        .set("role", "img")
+        .add(Title::new(format!("{title}: {}", r.recipe.name)))
+        .add(
+            Rectangle::new()
+                .set("x", 0.5)
+                .set("y", 0.5)
+                .set("width", W - 1.0)
+                .set("height", h - 1.0)
+                .set("rx", 10)
+                .set("ry", 10)
+                .set("fill", t.surface)
+                .set("stroke", t.border)
+                .set("stroke-opacity", 0.1),
+        )
+        .add(text(PAD, 34.0, 16.0, t.ink, title).set("font-weight", 600))
+        .add(text(PAD, 54.0, 12.5, t.ink2, subtitle))
+        .add(text(PAD, h - 16.0, SMALL, t.ink2, ellipsize(&caption, SMALL, W - 2.0 * PAD)));
+    if failed.is_empty() {
+        return doc;
+    }
+    let line = format!("Failed requests: {}", failed.join("; "));
+    doc.add(text(PAD, h - 34.0, SMALL, t.ink, ellipsize(&line, SMALL, W - 2.0 * PAD)).set("font-weight", 600))
+}
+
+fn line(x1: f64, y1: f64, x2: f64, y2: f64, stroke: &str, width: f64) -> Line {
+    Line::new()
+        .set("x1", px(x1))
+        .set("y1", px(y1))
+        .set("x2", px(x2))
+        .set("y2", px(y2))
+        .set("stroke", stroke)
+        .set("stroke-width", width)
+}
+
+/// Filled mark with a 2 px ring in the surface colour, so overlapping marks stay distinct.
+fn dot(x: f64, y: f64, r: f64, fill: &str, t: &Theme) -> Circle {
+    Circle::new()
+        .set("cx", px(x))
+        .set("cy", px(y))
+        .set("r", r)
+        .set("fill", fill)
+        .set("stroke", t.surface)
+        .set("stroke-width", 2)
+}
+
+/// Invisible hover target larger than the mark it explains.
+fn hit(x: f64, y: f64) -> Circle {
+    Circle::new().set("cx", px(x)).set("cy", px(y)).set("r", 12).set("fill", "#000000").set("fill-opacity", 0)
+}
+
+/// A value label haloed in the surface colour so gridlines never cut through it.
+fn value_label(x: f64, y: f64, anchor: &str, content: String, t: &Theme) -> Element {
+    text(x, y, LABEL, t.ink, content)
+        .set("text-anchor", anchor)
+        .set("stroke", t.surface)
+        .set("stroke-width", 3)
+        .set("stroke-linejoin", "round")
+        .set("paint-order", "stroke")
+}
+
+fn path(points: &[(f64, f64)]) -> Data {
+    let mut data = Data::new();
+    for (i, (x, y)) in points.iter().enumerate() {
+        let p = (px(*x) as f32, px(*y) as f32);
+        data = if i == 0 { data.move_to(p) } else { data.line_to(p) };
+    }
+    data
+}
+
+enum Key {
+    Line(&'static str),
+    Dot(&'static str),
+    Band,
+    /// The dashed vertical rule that marks a sweep's knee.
+    Rule,
+    /// A hollow mark: a flagged sweep level.
+    Hollow(&'static str),
+}
+
+/// One row of legend keys: a mark of each series' shape beside its name in text ink.
+fn legend(mut doc: Document, t: &Theme, y: f64, items: &[(Key, String)]) -> Document {
+    let mut x = PAD;
+    for (key, name) in items {
+        doc = match key {
+            Key::Line(colour) => doc
+                .add(line(x, y, x + 16.0, y, colour, 2.0).set("stroke-linecap", "round"))
+                .add(Circle::new().set("cx", px(x + 8.0)).set("cy", px(y)).set("r", 3.5).set("fill", *colour)),
+            Key::Dot(colour) => doc.add(dot(x + 8.0, y, 5.0, colour, t)),
+            Key::Band => doc.add(
+                Rectangle::new()
+                    .set("x", px(x))
+                    .set("y", px(y - 5.0))
+                    .set("width", 16)
+                    .set("height", 10)
+                    .set("rx", 2)
+                    .set("fill", t.ink2)
+                    .set("fill-opacity", 0.18),
+            ),
+            Key::Rule => doc.add(knee_rule(x + 8.0, y - 6.0, y + 6.0, t)),
+            Key::Hollow(colour) => doc.add(hollow(x + 8.0, y, 4.0, colour, t)),
+        };
+        doc = doc.add(text(x + 22.0, y + 4.0, 12.0, t.ink2, name.as_str()));
+        x += 22.0 + text_width(name, 12.0) + 20.0;
+    }
+    doc
+}
+
+/// A ring in the series colour around the surface colour: the mark of a level to read with caution.
+fn hollow(x: f64, y: f64, r: f64, colour: &str, t: &Theme) -> Circle {
+    Circle::new()
+        .set("cx", px(x))
+        .set("cy", px(y))
+        .set("r", r)
+        .set("fill", t.surface)
+        .set("stroke", colour)
+        .set("stroke-width", 2)
+}
+
+fn knee_rule(x: f64, top: f64, bottom: f64, t: &Theme) -> Line {
+    line(x, top, x, bottom, t.ink2, 1.0).set("stroke-dasharray", "4 3")
+}
+
+fn max_width(labels: impl IntoIterator<Item = String>, size: f64) -> f64 {
+    labels.into_iter().map(|s| text_width(&s, size)).fold(0.0, f64::max)
+}
+
+/// Top and step of a zero-based axis with clean ticks (1, 2, 2.5 or 5 × 10^k).
+fn nice_axis(max: f64) -> (f64, f64) {
+    if max <= 0.0 {
+        return (1.0, 0.25);
+    }
+    let raw = max / 4.0;
+    let mag = 10f64.powf(raw.log10().floor());
+    let step = [1.0, 2.0, 2.5, 5.0, 10.0].iter().map(|m| m * mag).find(|s| *s >= raw).unwrap_or(10.0 * mag);
+    ((max / step).ceil() * step, step)
+}
+
+/// Decimals needed to print every multiple of `step` exactly (at most 3).
+fn decimals(step: f64) -> usize {
+    (0..3).find(|d| ((step * 10f64.powi(*d as i32)).fract()).abs() < 1e-9).unwrap_or(3)
+}
+
+/// Axis tick text: in full under 10,000, compact (`12.5K`) on an axis that reaches it.
+fn tick_label(v: f64, top: f64, step: f64) -> String {
+    if top >= 10_000.0 {
+        format!("{}K", fmt_num(v / 1000.0, decimals(step / 1000.0)))
+    } else {
+        fmt_num(v, decimals(step))
+    }
+}
+
+/// Label centres at least `gap` apart inside `[top, bottom]`, in input order, as close as possible to `desired`.
+fn spread(desired: &[f64], gap: f64, top: f64, bottom: f64) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..desired.len()).collect();
+    order.sort_by(|&a, &b| desired[a].total_cmp(&desired[b]).then(a.cmp(&b)));
+    let mut placed = desired.to_vec();
+    let mut prev = f64::NEG_INFINITY;
+    for &i in &order {
+        placed[i] = desired[i].max(prev + gap).max(top);
+        prev = placed[i];
+    }
+    let mut next = f64::INFINITY;
+    for &i in order.iter().rev() {
+        placed[i] = placed[i].min(next - gap).min(bottom);
+        next = placed[i];
+    }
+    placed
+}
+
+/// One point of a decode trace: streams, the plotted value, the p10 below it (per-stream panel) and its tooltip.
+struct Point {
+    n: u32,
+    value: f64,
+    low: Option<f64>,
+    tip: String,
+    /// Drawn hollow: a sweep level whose numbers carry a caution flag.
+    flagged: bool,
+}
+
+struct Trace {
+    colour: &'static str,
+    points: Vec<Point>,
+}
+
+const PANEL_TITLE_Y: f64 = 110.0;
+const PLOT_TOP: f64 = 124.0;
+const PLOT_BOTTOM: f64 = 344.0;
+const DECODE_H: f64 = 412.0;
+
+/// Per-stream decode p50 (band to p10) and decode aggregate (the sum of the concurrent streams' rates) by
+/// concurrency, one panel each, one line per bound.
+pub fn decode_svg(r: &Receipt, t: &Theme) -> Option<String> {
+    let cells = sorted_cells(r);
+    let mut per_stream = Vec::new();
+    let mut aggregate = Vec::new();
+    let mut keys = Vec::new();
+    for (kind, colour) in DECODE_KINDS.iter().zip(t.series) {
+        let of_kind: Vec<&&Cell> = cells.iter().filter(|c| c.kind == *kind).collect();
+        let decode: Vec<Point> = of_kind
+            .iter()
+            .filter_map(|c| {
+                let p50 = c.decode_tok_s_p50?;
+                let p10 = c.decode_tok_s_p10.map(|v| format!(" (p10 {})", fmt_rate(v))).unwrap_or_default();
+                let tip = format!("{}: {} tok/s per stream{p10}", cell_label(c), fmt_rate(p50));
+                Some(Point { n: c.concurrency, value: p50, low: c.decode_tok_s_p10, tip, flagged: false })
+            })
+            .collect();
+        let agg: Vec<Point> = of_kind
+            .iter()
+            .filter_map(|c| {
+                let v = c.decode_aggregate_tok_s?;
+                let tip =
+                    format!("{}: {} tok/s decode aggregate (sum of the streams' rates)", cell_label(c), fmt_rate(v));
+                Some(Point { n: c.concurrency, value: v, low: None, tip, flagged: false })
+            })
+            .collect();
+        if decode.is_empty() && agg.is_empty() {
+            continue;
+        }
+        keys.push((Key::Line(colour), kind_label(*kind).to_string()));
+        if !decode.is_empty() {
+            per_stream.push(Trace { colour, points: decode });
+        }
+        if !agg.is_empty() {
+            aggregate.push(Trace { colour, points: agg });
+        }
+    }
+    if keys.is_empty() {
+        return None;
+    }
+    if per_stream.iter().any(|tr| tr.points.iter().any(|p| p.low.is_some())) {
+        keys.push((Key::Band, "p10 to p50 range".into()));
+    }
+    let xs: BTreeSet<u32> = per_stream.iter().chain(&aggregate).flat_map(|tr| tr.points.iter().map(|p| p.n)).collect();
+    let xs: Vec<u32> = xs.into_iter().collect();
+
+    let mut doc = frame(
+        r,
+        t,
+        DECODE_H,
+        "Decode throughput",
+        "Output tokens per second by concurrent streams: per stream (median, shaded down to p10) and decode aggregate",
+    );
+    doc = legend(doc, t, 80.0, &keys);
+    let panel_w = (W - 2.0 * PAD - 40.0) / 2.0;
+    doc = panel(doc, t, PAD, panel_w, "Per stream · tok/s", &per_stream, &xs, None);
+    doc = panel(doc, t, PAD + panel_w + 40.0, panel_w, "Decode aggregate · tok/s", &aggregate, &xs, None);
+    Some(doc.to_string())
+}
+
+/// A sweep's curve against concurrent streams: throughput (every token in the window, the saturation signal) and the
+/// decode aggregate (the sum of the rates of streams decoding together) in one panel, per-stream decode p50 shaded down to p10 in
+/// the other, the knee marked in both and flagged levels drawn hollow.
+pub fn sweep_svg(r: &Receipt, t: &Theme) -> Option<String> {
+    let s = r.sweep.as_ref()?;
+    let levels: Vec<&SweepLevel> = s.sorted().into_iter().filter(|l| l.throughput_tok_s.is_some()).collect();
+    if levels.is_empty() {
+        return None;
+    }
+    let (thr_colour, decode_colour) = (t.series[0], t.series[1]);
+    let point = |l: &SweepLevel, value: f64, low: Option<f64>, what: String| {
+        let flags = s.quality_flags(l);
+        let refined = if l.refinement { " (refinement)" } else { "" };
+        let flagged = if flags.is_empty() { String::new() } else { format!(" · flagged: {}", flags.join(", ")) };
+        let tip = format!("{}{refined}: {} tok/s {what}{flagged}", streams(l.concurrency), fmt_rate(value));
+        Point { n: l.concurrency, value, low, tip, flagged: !flags.is_empty() }
+    };
+    let trace = |colour: &'static str, get: fn(&SweepLevel) -> Option<f64>, what: &str| Trace {
+        colour,
+        points: levels.iter().filter_map(|l| Some(point(l, get(l)?, None, what.to_string()))).collect(),
+    };
+    let throughput =
+        trace(thr_colour, |l| l.throughput_tok_s, "throughput (every token in the window over its length)");
+    let aggregate = trace(decode_colour, |l| l.decode_aggregate_tok_s, "decode aggregate (streams decoding together)");
+    let per_stream = Trace {
+        colour: decode_colour,
+        points: levels
+            .iter()
+            .filter_map(|l| {
+                let p50 = l.decode_tok_s_p50?;
+                let p10 = l.decode_tok_s_p10.map(|v| format!(" (p10 {})", fmt_rate(v))).unwrap_or_default();
+                Some(point(l, p50, l.decode_tok_s_p10, format!("per-stream decode p50{p10}")))
+            })
+            .collect(),
+    };
+    let xs: Vec<u32> = levels.iter().map(|l| l.concurrency).collect();
+    let knee = match (s.knee, s.knee_not_reached_above) {
+        (Some(k), _) => format!("Knee at {}", streams(k)),
+        (None, Some(c)) => format!("Knee not reached at c{c}"),
+        (None, None) => "No knee".into(),
+    };
+    let mut facts = vec![knee];
+    if let Some((c, v)) = s.peak.and_then(|c| Some((c, s.level(c)?.throughput_tok_s?))) {
+        facts.push(format!("peak {} tok/s throughput at {}", fmt_rate(v), streams(c)));
+    }
+    let unconfirmed = if s.stop_confirmed { "" } else { " (not confirmed)" };
+    facts.push(format!("stopped: {}{unconfirmed}", s.stop_reason));
+    let mut doc = frame(r, t, DECODE_H, "Concurrency sweep", &facts.join(" · "));
+    let mut keys = vec![
+        (Key::Line(thr_colour), "Throughput".to_string()),
+        (Key::Line(decode_colour), "Decode (aggregate, per stream)".to_string()),
+    ];
+    if per_stream.points.iter().any(|p| p.low.is_some()) {
+        keys.push((Key::Band, "p10 to p50 range".into()));
+    }
+    if s.knee.is_some() {
+        keys.push((Key::Rule, "Knee".into()));
+    }
+    if levels.iter().any(|l| !s.quality_flags(l).is_empty()) {
+        keys.push((Key::Hollow(thr_colour), "Flagged level (see table)".into()));
+    }
+    doc = legend(doc, t, 80.0, &keys);
+    let panel_w = (W - 2.0 * PAD - 40.0) / 2.0;
+    let left: Vec<Trace> = [throughput, aggregate].into_iter().filter(|tr| !tr.points.is_empty()).collect();
+    let right: Vec<Trace> = [per_stream].into_iter().filter(|tr| !tr.points.is_empty()).collect();
+    doc = panel(doc, t, PAD, panel_w, "Throughput and decode aggregate · tok/s", &left, &xs, s.knee);
+    doc = panel(doc, t, PAD + panel_w + 40.0, panel_w, "Per-stream decode p50 · tok/s", &right, &xs, s.knee);
+    Some(doc.to_string())
+}
+
+/// One small-multiple: its own zero-based y-scale, a log2 x-scale over `xs`, values labelled at both line ends, and a
+/// dashed rule at `knee` streams when given.
+#[allow(clippy::too_many_arguments)]
+fn panel(
+    mut doc: Document,
+    t: &Theme,
+    x0: f64,
+    w: f64,
+    title: &str,
+    traces: &[Trace],
+    xs: &[u32],
+    knee: Option<u32>,
+) -> Document {
+    doc = doc.add(text(x0, PANEL_TITLE_Y, 12.5, t.ink, title));
+    if traces.is_empty() {
+        let mid = (PLOT_TOP + PLOT_BOTTOM) / 2.0;
+        return doc.add(text(x0 + w / 2.0, mid, 12.0, t.ink2, "Not measured").set("text-anchor", "middle"));
+    }
+    let max =
+        traces.iter().flat_map(|tr| &tr.points).flat_map(|p| [Some(p.value), p.low]).flatten().fold(0.0, f64::max);
+    let (top, step) = nice_axis(max);
+    let ticks: Vec<f64> = (0..=(top / step).round() as usize).map(|i| step * i as f64).collect();
+    let tick_w = max_width(ticks.iter().map(|v| tick_label(*v, top, step)), SMALL);
+    let plot_left = x0 + tick_w + 8.0;
+    let plot_right = x0 + w;
+
+    // Start labels only on lines with somewhere to go; every line gets an end label.
+    let starts: Vec<&Point> = traces.iter().filter(|tr| tr.points.len() > 1).map(|tr| &tr.points[0]).collect();
+    let ends: Vec<&Point> = traces.iter().filter_map(|tr| tr.points.last()).collect();
+    let gutter = |labels: &[&Point]| max_width(labels.iter().map(|p| fmt_rate(p.value)), LABEL) + 22.0;
+    let xa = plot_left + gutter(&starts);
+    let xb = plot_right - gutter(&ends);
+    let (lo, hi) = (f64::from(xs[0].max(1)).log2(), f64::from(xs[xs.len() - 1].max(1)).log2());
+    let x =
+        |n: u32| if hi > lo { xa + (f64::from(n.max(1)).log2() - lo) / (hi - lo) * (xb - xa) } else { (xa + xb) / 2.0 };
+    let y = |v: f64| PLOT_BOTTOM - v / top * (PLOT_BOTTOM - PLOT_TOP);
+
+    for v in &ticks {
+        let stroke = if *v == 0.0 { t.axis } else { t.grid };
+        doc = doc.add(line(plot_left, y(*v), plot_right, y(*v), stroke, 1.0)).add(
+            text(plot_left - 8.0, y(*v) + 4.0, SMALL, t.ink2, tick_label(*v, top, step)).set("text-anchor", "end"),
+        );
+    }
+    // A tick label that would touch the previous one is left out (a refinement level between close neighbours).
+    let mut drawn_to = f64::NEG_INFINITY;
+    for n in xs {
+        let half = text_width(&n.to_string(), SMALL) / 2.0;
+        if x(*n) - half < drawn_to + 4.0 {
+            continue;
+        }
+        drawn_to = x(*n) + half;
+        doc = doc.add(text(x(*n), PLOT_BOTTOM + 16.0, SMALL, t.ink2, n.to_string()).set("text-anchor", "middle"));
+    }
+    doc = doc.add(
+        text((xa + xb) / 2.0, PLOT_BOTTOM + 32.0, SMALL, t.ink2, "Concurrent streams").set("text-anchor", "middle"),
+    );
+    if let Some(k) = knee {
+        let kx = x(k);
+        // The label sits on the side of the rule with more room, so it never leaves the panel.
+        let (lx, anchor) = if kx > (xa + xb) / 2.0 { (kx - 5.0, "end") } else { (kx + 5.0, "start") };
+        doc = doc.add(knee_rule(kx, PLOT_TOP, PLOT_BOTTOM, t)).add(value_label(
+            lx,
+            PLOT_TOP + 10.0,
+            anchor,
+            format!("Knee · {k}"),
+            t,
+        ));
+    }
+
+    for tr in traces {
+        let ranged: Vec<(f64, f64, f64)> =
+            tr.points.iter().filter_map(|p| Some((x(p.n), y(p.low?), y(p.value)))).collect();
+        if ranged.len() > 1 {
+            let outline: Vec<(f64, f64)> = ranged
+                .iter()
+                .map(|(bx, _, hi)| (*bx, *hi))
+                .chain(ranged.iter().rev().map(|(bx, lo, _)| (*bx, *lo)))
+                .collect();
+            doc = doc.add(Path::new().set("d", path(&outline).close()).set("fill", tr.colour).set("fill-opacity", 0.1));
+        } else if let Some((bx, lo, hi)) = ranged.first() {
+            // A lone point has no band to draw, so its p10 range becomes a whisker.
+            doc = doc.add(
+                line(*bx, *lo, *bx, *hi, tr.colour, 2.0).set("stroke-opacity", 0.5).set("stroke-linecap", "round"),
+            );
+        }
+    }
+    for tr in traces.iter().filter(|tr| tr.points.len() > 1) {
+        let pts: Vec<(f64, f64)> = tr.points.iter().map(|p| (x(p.n), y(p.value))).collect();
+        doc = doc.add(
+            Path::new()
+                .set("d", path(&pts))
+                .set("fill", "none")
+                .set("stroke", tr.colour)
+                .set("stroke-width", 2)
+                .set("stroke-linejoin", "round")
+                .set("stroke-linecap", "round"),
+        );
+    }
+    for tr in traces {
+        for p in &tr.points {
+            let (cx, cy) = (x(p.n), y(p.value));
+            let group = Group::new().add(Title::new(p.tip.as_str())).add(hit(cx, cy));
+            doc = doc.add(if p.flagged {
+                group.add(hollow(cx, cy, 4.0, tr.colour, t))
+            } else {
+                group.add(dot(cx, cy, 4.0, tr.colour, t))
+            });
+        }
+    }
+
+    // Labels that share a column are spread apart; a displaced label keeps a leader line to its mark.
+    // Keyed by (end of line?, mark x in tenths of a pixel), so the iteration order is fixed.
+    let mut columns: BTreeMap<(bool, i64), Vec<&Point>> = BTreeMap::new();
+    for (is_end, labels) in [(false, &starts), (true, &ends)] {
+        for p in labels.iter() {
+            columns.entry((is_end, (x(p.n) * 10.0).round() as i64)).or_default().push(p);
+        }
+    }
+    for ((is_end, _), labels) in columns {
+        let desired: Vec<f64> = labels.iter().map(|p| y(p.value)).collect();
+        let placed = spread(&desired, 14.0, PLOT_TOP, PLOT_BOTTOM + 4.0);
+        let (dir, anchor) = if is_end { (1.0, "start") } else { (-1.0, "end") };
+        let moved = |ly: f64, cy: f64| (ly - cy).abs() > 1.5;
+        let offset = if placed.iter().zip(&desired).any(|(ly, cy)| moved(*ly, *cy)) { 17.0 } else { 9.0 };
+        for ((p, cy), ly) in labels.into_iter().zip(desired).zip(placed) {
+            let cx = x(p.n);
+            if moved(ly, cy) {
+                doc = doc.add(line(cx + dir * 6.0, cy, cx + dir * (offset - 3.0), ly, t.ink2, 1.0));
+            }
+            doc = doc.add(value_label(cx + dir * offset, ly + 4.0, anchor, fmt_rate(p.value), t));
+        }
+    }
+    doc
+}
+
+const ROW_TOP: f64 = 100.0;
+const ROW_H: f64 = 30.0;
+
+/// Time to first token per cell as a p50–p99 dumbbell on a log-seconds axis, so a 38 s tail and a 0.4 s median
+/// both stay readable.
+pub fn ttft_svg(r: &Receipt, t: &Theme) -> Option<String> {
+    let rows: Vec<&Cell> =
+        sorted_cells(r).into_iter().filter(|c| c.ttft_s_p50.is_some() || c.ttft_s_p99.is_some()).collect();
+    if rows.is_empty() {
+        return None;
+    }
+    let values: Vec<f64> =
+        rows.iter().flat_map(|c| [c.ttft_s_p50, c.ttft_s_p99]).flatten().filter(|v| *v > 0.0).collect();
+    let lo_exp = values.iter().copied().reduce(f64::min).map_or(-1.0, |v| v.log10().floor());
+    let hi_exp = values.iter().copied().reduce(f64::max).map_or(0.0, |v| v.log10().ceil()).max(lo_exp + 1.0);
+
+    let names: Vec<String> = rows.iter().map(|c| cell_label(c)).collect();
+    let name_w = max_width(names.iter().cloned(), 12.0);
+    let p50_w = max_width(rows.iter().filter_map(|c| c.ttft_s_p50).map(secs_label), LABEL);
+    let p99_w = max_width(rows.iter().filter_map(|c| c.ttft_s_p99).map(secs_label), LABEL);
+    let xa = PAD + name_w + 24.0 + p50_w + 12.0;
+    let xb = W - PAD - p99_w - 12.0;
+    let x = |v: f64| xa + (v.max(10f64.powf(lo_exp)).log10() - lo_exp) / (hi_exp - lo_exp) * (xb - xa);
+    let bottom = ROW_TOP + rows.len() as f64 * ROW_H;
+    let h = bottom + 58.0;
+
+    let mut doc = frame(
+        r,
+        t,
+        h,
+        "Time to first token",
+        "Median (p50) and 99th percentile (p99) per cell, seconds on a log scale",
+    );
+    doc = legend(doc, t, 80.0, &[(Key::Dot(t.p50), "p50".into()), (Key::Dot(t.p99), "p99".into())]);
+    for e in lo_exp as i32..=hi_exp as i32 {
+        let v = 10f64.powi(e);
+        doc = doc.add(line(x(v), ROW_TOP - 4.0, x(v), bottom, t.grid, 1.0)).add(
+            text(x(v), bottom + 16.0, SMALL, t.ink2, format!("{} s", fmt_num(v, (-e).max(0) as usize)))
+                .set("text-anchor", "middle"),
+        );
+    }
+    for (i, (c, name)) in rows.iter().zip(names).enumerate() {
+        let cy = ROW_TOP + (i as f64 + 0.5) * ROW_H;
+        let tip: Vec<String> = [("p50", c.ttft_s_p50), ("p99", c.ttft_s_p99)]
+            .into_iter()
+            .filter_map(|(q, v)| v.map(|v| format!("{q} {}", secs_label(v))))
+            .collect();
+        let mut row = Group::new()
+            .add(Title::new(format!("{name}: time to first token {}", tip.join(", "))))
+            .add(
+                Rectangle::new()
+                    .set("x", PAD)
+                    .set("y", px(cy - ROW_H / 2.0))
+                    .set("width", W - 2.0 * PAD)
+                    .set("height", ROW_H)
+                    .set("fill", "#000000")
+                    .set("fill-opacity", 0),
+            )
+            .add(text(PAD, cy + 4.0, 12.0, t.ink, name));
+        if let (Some(a), Some(b)) = (c.ttft_s_p50, c.ttft_s_p99) {
+            row = row.add(line(x(a), cy, x(b), cy, t.axis, 2.0).set("stroke-linecap", "round"));
+        }
+        if let Some(v) = c.ttft_s_p50 {
+            row =
+                row.add(dot(x(v), cy, 5.0, t.p50, t)).add(value_label(x(v) - 10.0, cy + 4.0, "end", secs_label(v), t));
+        }
+        if let Some(v) = c.ttft_s_p99 {
+            row = row.add(dot(x(v), cy, 5.0, t.p99, t)).add(value_label(
+                x(v) + 10.0,
+                cy + 4.0,
+                "start",
+                secs_label(v),
+                t,
+            ));
+        }
+        doc = doc.add(row);
+    }
+    Some(doc.to_string())
+}
+
+fn secs_label(v: f64) -> String {
+    format!("{} s", fmt_secs(v))
+}
+
+const TILE_W: f64 = 240.0;
+const TILE_H: f64 = 104.0;
+const TILE_GAP: f64 = 16.0;
+const TILES_PER_ROW: usize = 3;
+
+/// Cold prefill input rate as stat tiles: usually one cell, and a one-bar bar chart would only restate its number.
+pub fn prefill_svg(r: &Receipt, t: &Theme) -> Option<String> {
+    let cells: Vec<(&Cell, f64)> = sorted_cells(r)
+        .into_iter()
+        .filter(|c| c.kind == CellKind::Prefill)
+        .filter_map(|c| Some((c, c.prefill_tok_s?)))
+        .collect();
+    if cells.is_empty() {
+        return None;
+    }
+    let tile_rows = cells.len().div_ceil(TILES_PER_ROW);
+    let top = 76.0;
+    let h = top + tile_rows as f64 * (TILE_H + TILE_GAP) - TILE_GAP + 52.0;
+    let mut doc = frame(
+        r,
+        t,
+        h,
+        "Cold prefill",
+        "Input tokens per second of time to first token, on a prompt with no cached prefix",
+    );
+    for (i, (c, rate)) in cells.into_iter().enumerate() {
+        let tx = PAD + (i % TILES_PER_ROW) as f64 * (TILE_W + TILE_GAP);
+        let ty = top + (i / TILES_PER_ROW) as f64 * (TILE_H + TILE_GAP);
+        let rate = fmt_rate(rate);
+        let prompt = c.prompt_tokens_p50.map_or_else(|| c.id.clone(), |n| format!("{}-token prompt", fmt_num(n, 0)));
+        let ttft = c.ttft_s_p50.map(|v| format!(" · TTFT p50 {}", secs_label(v))).unwrap_or_default();
+        let size = fit_size(&rate, 30.0, 18.0, TILE_W - 32.0);
+        doc = doc.add(
+            Group::new()
+                .add(Title::new(format!("{}: {rate} tok/s input{ttft}", cell_label(c))))
+                .add(
+                    Rectangle::new()
+                        .set("x", px(tx))
+                        .set("y", px(ty))
+                        .set("width", TILE_W)
+                        .set("height", TILE_H)
+                        .set("rx", 8)
+                        .set("ry", 8)
+                        .set("fill", t.page),
+                )
+                .add(text(tx + 16.0, ty + 26.0, 12.0, t.ink2, ellipsize(&prompt, 12.0, TILE_W - 32.0)))
+                .add(text(tx + 16.0, ty + 66.0, size, t.ink, rate.as_str()))
+                .add(text(
+                    tx + 16.0,
+                    ty + 90.0,
+                    12.0,
+                    t.ink2,
+                    ellipsize(&format!("tok/s input{ttft}"), 12.0, TILE_W - 32.0),
+                )),
+        );
+    }
+    Some(doc.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn axes_get_clean_ticks() {
+        assert_eq!(nice_axis(171.2), (200.0, 50.0));
+        assert_eq!(nice_axis(561.0), (600.0, 200.0));
+        assert_eq!(nice_axis(0.0), (1.0, 0.25));
+        assert_eq!(decimals(0.25), 2);
+        assert_eq!(decimals(50.0), 0);
+        assert_eq!(tick_label(15_000.0, 20_000.0, 5_000.0), "15K");
+        assert_eq!(tick_label(1_000.0, 2_000.0, 500.0), "1,000");
+    }
+
+    #[test]
+    fn crowded_labels_spread_without_leaving_the_plot() {
+        let placed = spread(&[100.0, 104.0, 300.0], 14.0, 0.0, 400.0);
+        assert_eq!(placed, vec![100.0, 114.0, 300.0]);
+        let placed = spread(&[395.0, 398.0], 14.0, 0.0, 400.0);
+        assert_eq!(placed, vec![386.0, 400.0]);
+    }
+}

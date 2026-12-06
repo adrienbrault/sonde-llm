@@ -1,0 +1,33 @@
+<svg font-family="DejaVu Sans" height="900" viewBox="0 0 1600 900" width="1600" xmlns="http://www.w3.org/2000/svg">
+<rect fill="#f9f9f9" height="900" width="1600"/>
+<rect fill="#ffffff" height="820" rx="20" ry="20" stroke="#0b0b0b" stroke-opacity="0.1" stroke-width="2" width="1520" x="40" y="40"/>
+<g>
+<rect fill="#0aac23" fill-opacity="0.12" height="56" rx="28" ry="28" width="232.6" x="1263.4" y="92"/>
+<circle cx="1293.4" cy="120" fill="#0aac23" r="16"/>
+<path d="M1286.4,120 L1291.4,125 L1300.4,115" fill="none" stroke="#ffffff" stroke-linecap="round" stroke-linejoin="round" stroke-width="3.5"/>
+<text fill="#191919" font-size="26" x="1319.4" y="129">Gates PASS</text>
+</g>
+<text fill="#191919" font-size="60" x="104" y="140">Example 27B on two GPUs</text>
+<text fill="#666666" font-size="30" x="104" y="196">example/Model-27B · vllm-0.31.0</text>
+<line stroke="#e7e7e7" stroke-width="2" x1="104" x2="1496" y1="244" y2="244"/>
+<text fill="#666666" font-size="26" x="104" y="316">Ceiling · 1 stream</text>
+<text fill="#191919" font-size="104" x="104" y="426">171.2</text>
+<text fill="#666666" font-size="26" x="104" y="476">tok/s per stream</text>
+<line stroke="#e7e7e7" stroke-width="2" x1="452" x2="452" y1="284" y2="496"/>
+<text fill="#666666" font-size="26" x="492" y="316">Ceiling · 8 streams</text>
+<text fill="#191919" font-size="99" x="492" y="426">561.0</text>
+<text fill="#666666" font-size="23" x="492" y="476">tok/s decode aggregate</text>
+<line stroke="#e7e7e7" stroke-width="2" x1="800" x2="800" y1="284" y2="496"/>
+<text fill="#666666" font-size="26" x="840" y="316">Floor · 8 streams</text>
+<text fill="#191919" font-size="99" x="840" y="426">331.7</text>
+<text fill="#666666" font-size="23" x="840" y="476">tok/s decode aggregate</text>
+<line stroke="#e7e7e7" stroke-width="2" x1="1148" x2="1148" y1="284" y2="496"/>
+<text fill="#666666" font-size="26" x="1188" y="316">Cold prefill</text>
+<text fill="#191919" font-size="99" x="1188" y="426">9,090</text>
+<text fill="#666666" font-size="26" x="1188" y="476">tok/s input</text>
+<line stroke="#e7e7e7" stroke-width="2" x1="104" x2="1496" y1="548" y2="548"/>
+<text fill="#666666" font-size="22" x="104" y="604">Hardware</text>
+<text fill="#191919" font-size="30" x="104" y="650">2 × Example GPU 32GB (32,607 MiB, 575 W) · PCIe 5.0 x8/x8</text>
+<text fill="#666666" font-size="26" x="104" y="800">Measured 2026-12-03</text>
+<text fill="#666666" font-size="26" text-anchor="end" x="1496" y="800">sonde-llm 0.1.0 · qualify run</text>
+</svg>

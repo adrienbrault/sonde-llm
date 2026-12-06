@@ -1,0 +1,1113 @@
+//! `receipt.json`: everything a published recipe claims, from one run against one image digest. Rendered charts,
+//! cards and tables are pure functions of receipts, so no number is ever typed by hand.
+
+use serde::{Deserialize, Serialize};
+
+use crate::schema::{Counts, GateReport, Status};
+
+pub const RECEIPT_SCHEMA: &str = "sonde-llm/receipt/v1";
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Receipt {
+    pub schema: String,
+    /// `sonde-llm <version>`.
+    pub tool: String,
+    /// RFC 3339, UTC.
+    pub created_utc: String,
+    pub recipe: Recipe,
+    pub hardware: Hardware,
+    /// `qualify` (full counts, publishable), `sweep` (a concurrency curve) or `measure` (one block of a comparison).
+    /// Receipts written before screen mode was removed may say `screen` (reduced counts); they stay readable.
+    pub mode: String,
+    /// Gate reports run against the same digest (check, cliff, gate), summarised.
+    #[serde(default)]
+    pub gates: Vec<GateSummary>,
+    pub cells: Vec<Cell>,
+    #[serde(default)]
+    pub determinism: Option<Determinism>,
+    /// What the run skipped or could not measure (a cell left out, requests that failed and why).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+    /// The concurrency curve of a `sweep` run (which has no cells).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep: Option<Sweep>,
+    /// One block of a `measure` run (which has no cells).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measure: Option<Block>,
+    /// `bench --kl-report`: the served model's teacher-forced divergence from a reference, beside its speed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kl: Option<crate::kl::KlSummary>,
+}
+
+/// One `sonde-llm measure` block: every shape of `bench.shapes` measured once, on prompts that (seed, block, shape,
+/// pass, stream) fix. Blocks of two arms with the same seed and index sent byte-identical prompts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Block {
+    pub seed: String,
+    pub block: u32,
+    /// The arm's label (e.g. `base`, `candidate`).
+    pub arm: String,
+    pub class: ChangeClass,
+    pub key: Comparability,
+    /// The profile's `bench.verdict` the block was measured under (its hash is `key.verdict_sha256`), so `verdict`
+    /// reads the rule from the blocks themselves. Absent in blocks measured before it was copied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<crate::schema::VerdictConfig>,
+    /// Which boot served the block; absent when neither given nor exported, so no design is assumed from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot: Option<Boot>,
+    /// Seconds since the Unix epoch.
+    pub started_unix_s: f64,
+    pub ended_unix_s: f64,
+    pub skip_steps: usize,
+    /// GPU state read once before and once after the block, never during a pass; empty without
+    /// `telemetry.nvidia_smi`.
+    #[serde(default)]
+    pub gpu_before: Vec<GpuState>,
+    #[serde(default)]
+    pub gpu_after: Vec<GpuState>,
+    pub shapes: Vec<MeasuredShape>,
+}
+
+impl Block {
+    pub fn shape(&self, id: &str) -> Option<&MeasuredShape> {
+        self.shapes.iter().find(|s| s.shape.id == id)
+    }
+}
+
+/// What a change may move, named before the data: `identical` reuses one prompt set across a block's passes (output
+/// bitwise unchanged, so speed is step time); `numerics` draws new prompts per pass (acceptance may move).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeClass {
+    #[default]
+    Identical,
+    Numerics,
+}
+
+impl ChangeClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChangeClass::Identical => "identical",
+            ChangeClass::Numerics => "numerics",
+        }
+    }
+}
+
+impl std::str::FromStr for ChangeClass {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "identical" => Ok(ChangeClass::Identical),
+            "numerics" => Ok(ChangeClass::Numerics),
+            other => Err(format!("change class {other:?} is neither identical nor numerics")),
+        }
+    }
+}
+
+/// A boot's identity and where it came from: `argument` (`--boot-id`) or `process_start_time_seconds` (the server's
+/// own exposition).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Boot {
+    pub id: String,
+    pub source: String,
+}
+
+/// What two blocks must share to be compared, recorded field by field so a verdict can name the difference: arms
+/// may differ by design in model or image, never in the shapes, the rule or the power limits.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Comparability {
+    pub model: String,
+    #[serde(default)]
+    pub image_digest: Option<String>,
+    /// Every GPU's power limit before the block, by index; empty without `telemetry.nvidia_smi`.
+    #[serde(default)]
+    pub power_limits_w: Vec<Option<f64>>,
+    /// sha256 of the canonical shape definitions with `skip_steps` and `continuous_usage`.
+    pub shapes_sha256: String,
+    /// sha256 of the canonical request extras every shape shares (cliff and bench extras, `length_field`).
+    pub request_sha256: String,
+    /// sha256 of the canonical `bench.verdict` section.
+    pub verdict_sha256: String,
+}
+
+/// One GPU as nvidia-smi reports it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuState {
+    pub index: u32,
+    #[serde(default)]
+    pub power_limit_w: Option<f64>,
+    #[serde(default)]
+    pub power_draw_w: Option<f64>,
+    #[serde(default)]
+    pub temperature_c: Option<f64>,
+    #[serde(default)]
+    pub sm_clock_mhz: Option<f64>,
+    #[serde(default)]
+    pub mem_clock_mhz: Option<f64>,
+    /// The active clock throttle reasons bitmask as reported (e.g. `0x0000000000000004`).
+    #[serde(default)]
+    pub throttle_reasons: Option<String>,
+    /// From a second nvidia-smi query, so a field it rejects costs only these four; absent in older blocks. The
+    /// current link generation and width may drop while the GPU idles, so only the after sample's width is compared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pstate: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcie_gen: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcie_width: Option<u32>,
+}
+
+/// Over 5 % of a pass's window frames had no step of their own on the step clock (more frames than the time since a
+/// stream's previous one holds steps): frames arrived in bunches the clock cannot tell from steps.
+pub const FLAG_BUNCHED: &str = "bunched_frames";
+/// The engine counted more outputs than the client's step clock holds steps: the server merged steps into frames for
+/// every stream (or, at one stream, held text back on more than 1 % of its steps).
+pub const FLAG_MERGED: &str = "merged_outputs";
+/// The engine's generated-token counter disagreed with the summed usage (other traffic, or another server behind the
+/// metrics URL): the output check could not be trusted.
+pub const FLAG_COUNTERS: &str = "counter_mismatch";
+/// Over 1 % of the step gaps of streams alone on their step clock (one stream, or interleaved batches) nearest twice
+/// the median, pooled over the shape's passes: skipped frames or steps twice as slow, which such a stream cannot tell
+/// apart.
+pub const FLAG_SKIPPED: &str = "skipped_frames";
+
+/// One shape's passes in a block. A flag means frames may not be steps: such a shape is decided on decode rate, never
+/// on step time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MeasuredShape {
+    pub shape: crate::schema::ShapeConfig,
+    /// Filler words or code lines that sized the context on this server.
+    pub context_units: usize,
+    /// Prompt tokens per timed request (usage), median.
+    #[serde(default)]
+    pub prompt_tokens_p50: Option<f64>,
+    /// sha256 over the timed passes' messages in (pass, stream) order: equal in two blocks exactly when they sent the
+    /// same prompts.
+    pub prompts_sha256: String,
+    /// Timed passes in order; the last one names why the shape stopped, if it did.
+    pub passes: Vec<PassRecord>,
+    /// Absent when any pass (or the warm-up) could not be measured: then `unmeasured` says why.
+    #[serde(default)]
+    pub summary: Option<ShapeSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeasured: Option<String>,
+    /// [`FLAG_BUNCHED`], [`FLAG_MERGED`], [`FLAG_COUNTERS`], [`FLAG_SKIPPED`].
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// Engine counters against client frames over the timed passes; absent when the server exports none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counters: Option<CounterCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PassRecord {
+    pub index: usize,
+    /// Seconds since the Unix epoch, so a verdict can split a run by time.
+    pub started_unix_s: f64,
+    pub ended_unix_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<PassStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unmeasured: Option<String>,
+}
+
+/// One synchronized pass over its steady window: from the latest stream's `skip_steps`-th frame to the earliest
+/// stream's last frame, when exactly c streams decode and nothing prefills. Times are on the engine's step clock,
+/// rebuilt from every stream's frames (frames of one step arrive together).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PassStats {
+    pub window_s: f64,
+    /// Step gaps inside the window (engine steps − 1).
+    pub gaps: u32,
+    /// The window's span over its step gaps (ms): throughput is made of every step, slow ones included.
+    pub step_ms: f64,
+    pub step_ms_p50: f64,
+    /// Step gaps over three times the median: one engine stall is one stall on each step clock.
+    pub stalls: u32,
+    /// Mean step gap without the stalls.
+    pub step_ms_ex_stalls: f64,
+    /// Step clocks the streams' frames were on: 1 when the engine stepped them together; more with interleaved
+    /// batches (pipeline stages) or several replicas.
+    #[serde(default)]
+    pub clocks: u32,
+    /// Share of the window's stream-steps on which a stream sent no frame (its text held back to a later frame),
+    /// counted against the other streams on its clock; a stream alone on one has none to count against.
+    #[serde(default)]
+    pub missing_frames: f64,
+    /// Share of the step gaps of streams alone on their clock nearest twice the median (1.5 to 2.5 ×): a skipped
+    /// frame or a step twice as slow.
+    #[serde(default)]
+    pub double_gaps: f64,
+    /// Step gaps of streams alone on their clock, which `double_gaps` is a share of; absent in blocks measured before
+    /// it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lone_gaps: Option<u32>,
+    /// Share of the window's frames without a step of their own on the step clock: one step's text split over
+    /// frames, or frames closer than steps (a buffering proxy). Frames a client hiccup delivered at once are their
+    /// steps.
+    pub bunched: f64,
+    pub tokens_per_step: f64,
+    /// Tokens per step from usage on every frame over the window; false: the whole requests' tokens over their steps.
+    pub tokens_per_step_exact: bool,
+    /// Per-stream decode, median over the streams: the stream's tokens inside the window over its time there when
+    /// `decode_in_window`, else (n − 1) / (t_last − t_first) over its whole life.
+    pub decode_tok_s_p50: f64,
+    /// Decode counted inside the window (usage on every frame); false: over whole streams, `tail_share` included.
+    #[serde(default)]
+    pub decode_in_window: bool,
+    /// The sum of the concurrent streams' rates: inside the window when `decode_in_window`, else over the instants all
+    /// c decoded.
+    #[serde(default)]
+    pub decode_aggregate_tok_s: Option<f64>,
+    /// Share of the streams' decode time (first to last frame) spent outside the window: the first `skip_steps` steps
+    /// and the tail after the earliest stream ended, when fewer streams ran.
+    #[serde(default)]
+    pub tail_share: f64,
+    /// Time to the first output frame on warmed prompts, median over the streams.
+    pub ttft_s_p50: f64,
+    pub gen_tokens: u64,
+    pub frames: u32,
+    /// Steps each stream took part in after its first frame, summed: the outputs an engine counts. 0 in blocks
+    /// measured before the step clock.
+    #[serde(default)]
+    pub stream_steps: u64,
+}
+
+impl PassStats {
+    /// The double gaps and the one-stream step gaps they were counted among. Blocks measured before `lone_gaps` was
+    /// recorded count every step gap, which is exact at one stream.
+    pub fn double_gap_counts(&self) -> (f64, f64) {
+        let lone = f64::from(self.lone_gaps.unwrap_or(self.gaps));
+        ((self.double_gaps * lone).round(), lone)
+    }
+}
+
+/// Double gaps over one-stream step gaps, pooled over passes: one pass holds too few gaps to tell a skipping stream
+/// from a few late wakes on a loaded host (at one stream, 3 doubles in 290 gaps cross 1 %). None without such gaps.
+pub fn pooled_double_share<'a>(passes: impl IntoIterator<Item = &'a PassStats>) -> Option<f64> {
+    let (doubles, lone) =
+        passes.into_iter().map(PassStats::double_gap_counts).fold((0.0, 0.0), |(d, n), (x, y)| (d + x, n + y));
+    (lone > 0.0).then(|| doubles / lone)
+}
+
+/// A shape's passes together: means over passes, and their spread.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShapeSummary {
+    pub passes: usize,
+    pub step_ms: f64,
+    /// Coefficient of variation of the passes' step times.
+    #[serde(default)]
+    pub step_ms_cv: Option<f64>,
+    pub step_ms_ex_stalls: f64,
+    pub stalls: u32,
+    /// Means of the passes' shares.
+    #[serde(default)]
+    pub missing_frames: f64,
+    #[serde(default)]
+    pub double_gaps: f64,
+    pub tokens_per_step: f64,
+    pub tokens_per_step_exact: bool,
+    /// Mean of the passes' per-stream decode medians.
+    pub decode_tok_s: f64,
+    #[serde(default)]
+    pub decode_tok_s_cv: Option<f64>,
+    /// Every pass counted decode inside its window.
+    #[serde(default)]
+    pub decode_in_window: bool,
+    #[serde(default)]
+    pub decode_aggregate_tok_s: Option<f64>,
+    #[serde(default)]
+    pub tail_share: f64,
+    pub ttft_s_p50: f64,
+}
+
+/// Engine counters read just before and just after each timed pass, summed over the passes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CounterCheck {
+    /// Summed usage.completion_tokens of the timed requests.
+    pub usage_tokens: u64,
+    #[serde(default)]
+    pub generated_tokens: Option<f64>,
+    /// Summed (frames − 1) over the timed requests: the client's outputs after each request's first.
+    pub frame_gaps: u64,
+    /// Summed steps each timed request took part in after its first frame, on its pass's step clock: what the engine
+    /// should count as outputs.
+    #[serde(default)]
+    pub stream_steps: u64,
+    #[serde(default)]
+    pub outputs: Option<f64>,
+}
+
+/// An adaptive concurrency sweep: one closed loop stepped up level by level, each level measured over a window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Sweep {
+    /// Levels in the order they were measured: the climb, then at most one refinement level.
+    pub levels: Vec<SweepLevel>,
+    /// Set only when the curve bent (a saturated, collapse, stream-floor or TTFT-ceiling stop): the highest measured
+    /// concurrency whose throughput gained at least `min_gain` over every lower level, without errors, preemptions
+    /// or a broken floor.
+    pub knee: Option<u32>,
+    /// The curve had not bent at the highest level measured without errors or preemptions: the knee lies above it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knee_not_reached_above: Option<u32>,
+    /// The measured concurrency with the highest throughput among levels without errors.
+    pub peak: Option<u32>,
+    pub stop_reason: StopReason,
+    /// The level and numbers that stopped the sweep, from the final (exact) numbers.
+    pub stop_detail: String,
+    /// The final numbers still satisfy the stop rule the live estimates triggered.
+    pub stop_confirmed: bool,
+    /// `max_tokens` of every request.
+    pub max_tokens: u64,
+    /// Fresh (uncached) prefix tokens on every request.
+    pub prefix_tokens: u64,
+    /// From the first request to the last cancellation.
+    pub wall_s: f64,
+    pub settings: crate::schema::SweepConfig,
+}
+
+impl Sweep {
+    pub fn level(&self, concurrency: u32) -> Option<&SweepLevel> {
+        self.levels.iter().find(|l| l.concurrency == concurrency)
+    }
+
+    /// Levels by concurrency.
+    pub fn sorted(&self) -> Vec<&SweepLevel> {
+        let mut v: Vec<&SweepLevel> = self.levels.iter().collect();
+        v.sort_by_key(|l| l.concurrency);
+        v
+    }
+
+    /// What to read a level's numbers with: `refined`, then the quality flags (see [`Sweep::quality_flags`]).
+    pub fn flags(&self, l: &SweepLevel) -> Vec<&'static str> {
+        let mut f = if l.refinement { vec!["refined"] } else { Vec::new() };
+        f.extend(self.quality_flags(l));
+        f
+    }
+
+    /// Why a level's numbers deserve caution: its final batch throughputs did not settle, its gain
+    /// stayed inside the noise band, errors or queueing or the budget cut it short, requests failed, or the server
+    /// preempted.
+    pub fn quality_flags(&self, l: &SweepLevel) -> Vec<&'static str> {
+        let unsettled = l.window_s > 0.0 && !l.rse.is_some_and(|r| r <= self.settings.rse);
+        [
+            (unsettled, "unsettled"),
+            (l.inconclusive, "inconclusive"),
+            (l.cut, "cut"),
+            (l.errors > 0, "errors"),
+            (l.preemptions.is_some_and(|p| p > 0.0), "preemptions"),
+        ]
+        .into_iter()
+        .filter_map(|(on, f)| on.then_some(f))
+        .collect()
+    }
+}
+
+/// One level's numbers over its window. `throughput_tok_s` is every token emitted inside the window over its length:
+/// prefill, queueing and resubmission included, so it is what saturates. Per-stream decode is a stream's tokens
+/// inside the window over its decode-active time there (each request's first to last output frame); the decode
+/// aggregate is, as in the cells, the sum of the rates of the streams decoding together over the instants when all of
+/// them did, never a per-stream rate times the count.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SweepLevel {
+    pub concurrency: u32,
+    /// Measured after the stop, between the last good level and the first one that stopped the climb.
+    #[serde(default)]
+    pub refinement: bool,
+    /// Window length; 0 when the level ended before its minimum window (errors, queueing, budget).
+    pub window_s: f64,
+    /// Relative standard error of the window's batch throughputs (three batches or more); settled when at most
+    /// `settings.rse`.
+    #[serde(default)]
+    pub rse: Option<f64>,
+    /// Every token inside the window over its length.
+    #[serde(default)]
+    pub throughput_tok_s: Option<f64>,
+    /// As in the cells: the sum of the rates of the streams decoding at each instant, over the instants when all of
+    /// the level's streams decoded together; None when that never happened (above a server's concurrency limit).
+    #[serde(default)]
+    pub decode_aggregate_tok_s: Option<f64>,
+    /// Per-stream decode rate, median and 10th percentile.
+    #[serde(default)]
+    pub decode_tok_s_p50: Option<f64>,
+    #[serde(default)]
+    pub decode_tok_s_p10: Option<f64>,
+    /// Time to the first output frame of the requests submitted during the level, the ramp's burst of new streams
+    /// included; a request still waiting when the sweep stopped counts its wait so far.
+    #[serde(default)]
+    pub ttft_s_p50: Option<f64>,
+    #[serde(default)]
+    pub ttft_s_p90: Option<f64>,
+    /// Requests that finished during the level.
+    pub requests: u32,
+    /// Requests that failed during the level (an error, no terminal finish, no usage or no output frame).
+    pub errors: u32,
+    /// Growth of the server's preemption counter over the level; absent without the counter.
+    #[serde(default)]
+    pub preemptions: Option<f64>,
+    /// Its gain stayed within the noise band of `min_gain` up to `window_max_s`: the stop rule used the point
+    /// estimate.
+    #[serde(default)]
+    pub inconclusive: bool,
+    /// Errors, queueing or the budget ended the level before its window closed normally.
+    #[serde(default)]
+    pub cut: bool,
+}
+
+/// Why a sweep stopped climbing; the first rule that held wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    /// A request failed at the level.
+    Errors,
+    /// The server's preemption counter grew during the level.
+    Preemptions,
+    /// The throughput gained less than `min_gain` and fell past the noise band.
+    Collapse,
+    /// The throughput gained less than `min_gain` over the previous level.
+    Saturated,
+    /// Per-stream decode p50 fell below `min_stream_tok_s`.
+    StreamFloor,
+    /// TTFT p90 rose above `ttft_p90_max_s`.
+    TtftCeiling,
+    /// Some streams produced no output within `window_max_s`: the server queues them.
+    Queued,
+    /// The last of `levels` was measured.
+    LevelsExhausted,
+    /// The time budget ran out.
+    Budget,
+}
+
+impl StopReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StopReason::Errors => "errors",
+            StopReason::Preemptions => "preemptions",
+            StopReason::Collapse => "collapse",
+            StopReason::Saturated => "saturated",
+            StopReason::StreamFloor => "stream_floor",
+            StopReason::TtftCeiling => "ttft_ceiling",
+            StopReason::Queued => "queued",
+            StopReason::LevelsExhausted => "levels_exhausted",
+            StopReason::Budget => "budget",
+        }
+    }
+
+    /// The sweep broke off rather than finding where the curve ends: incomplete, never a pass.
+    pub fn incomplete(self) -> bool {
+        matches!(self, StopReason::Errors | StopReason::Preemptions | StopReason::Queued | StopReason::Budget)
+    }
+
+    /// The curve bent: the knee is defined.
+    pub fn bent(self) -> bool {
+        matches!(self, StopReason::Saturated | StopReason::Collapse | StopReason::StreamFloor | StopReason::TtftCeiling)
+    }
+}
+
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Recipe {
+    /// Human name of the recipe (e.g. the README title).
+    pub name: String,
+    pub model: String,
+    /// Image reference as served, e.g. `ghcr.io/org/recipe:2026-12-03`.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// `sha256:...` of the exact image measured.
+    #[serde(default)]
+    pub image_digest: Option<String>,
+    /// Engine and version string as reported (e.g. a system_fingerprint).
+    #[serde(default)]
+    pub engine: Option<String>,
+    #[serde(default)]
+    pub max_model_len: Option<u64>,
+    /// The profile's `variant` (absent: `base`); written only when set, so older receipts read unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+}
+
+impl Recipe {
+    /// The configuration measured: the profile's `variant`, or `base`.
+    pub fn variant(&self) -> &str {
+        self.variant.as_deref().unwrap_or(BASE_VARIANT)
+    }
+}
+
+/// The variant of a recipe measured without a profile `variant`.
+pub const BASE_VARIANT: &str = "base";
+
+/// A variant label fits a README marker attribute: letters, digits, `.`, `_`, `+` and `-`.
+pub fn valid_variant(v: &str) -> bool {
+    !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Hardware {
+    #[serde(default)]
+    pub gpus: Vec<GpuInfo>,
+    /// Free-text facts the profile declares (CPU, interconnect, power policy).
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct GpuInfo {
+    pub name: String,
+    pub vram_mib: u64,
+    #[serde(default)]
+    pub power_limit_w: Option<f64>,
+    /// The card itself and its PCIe slot (`measure` only); absent when not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uuid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pci_bus_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateSummary {
+    pub command: String,
+    pub status: Status,
+    pub counts: Counts,
+    pub rows: Vec<RowSummary>,
+}
+
+impl GateSummary {
+    /// A report of the whole profile. Only `gate` runs it; a preflight-only, auto-mode, --smoke or --no-cliff PASS
+    /// covers part of it (a smoke report's command is `gate --smoke`).
+    pub fn complete(&self) -> bool {
+        self.command == "gate" && ["live", "cliff"].iter().all(|l| self.rows.iter().any(|r| r.layer == *l))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RowSummary {
+    pub layer: String,
+    pub id: String,
+    pub need: String,
+    pub status: Status,
+}
+
+impl From<&GateReport> for GateSummary {
+    fn from(r: &GateReport) -> Self {
+        GateSummary {
+            command: r.command.clone(),
+            status: r.status,
+            counts: r.counts,
+            rows: r
+                .findings
+                .iter()
+                .map(|f| RowSummary {
+                    layer: f.layer.clone(),
+                    id: f.id.clone(),
+                    need: f.need.clone(),
+                    status: f.status,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Which bound a cell measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CellKind {
+    /// Worst realistic case: fresh prefixes plus reasoning decode at the target concurrency.
+    Floor,
+    /// The floor with one high-context stream in the mix.
+    FloorLong,
+    /// Best case: decode on a cached code prompt, no prefill interference.
+    Ceiling,
+    /// Cold prefill input rate.
+    Prefill,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Cell {
+    /// Stable key, e.g. `floor@c4`, `ceiling@c1`, `prefill`.
+    pub id: String,
+    pub kind: CellKind,
+    pub concurrency: u32,
+    /// Measured requests: a terminal finish, `usage.completion_tokens` and at least one output frame (prefill cells
+    /// also need `usage.prompt_tokens`).
+    pub requests: u32,
+    /// Every other request the cell planned: failed, unfinished, unsent or without usage. A publishable cell has none.
+    pub errors: u32,
+    pub wall_s: f64,
+    /// `max_tokens` each request asked for.
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    /// Generated tokens (`usage.completion_tokens`), median over measured requests.
+    #[serde(default)]
+    pub gen_tokens_p50: Option<f64>,
+    /// Measured requests that stopped before `max_tokens`: their rates come from less work than asked.
+    #[serde(default)]
+    pub early_stops: u32,
+    #[serde(default)]
+    pub prompt_tokens_p50: Option<f64>,
+    /// Per-stream decode rate, (n − 1) / (t_last − t_first) over a request's first and last output frames (first
+    /// token excluded), median and 10th percentile over requests.
+    #[serde(default)]
+    pub decode_tok_s_p50: Option<f64>,
+    #[serde(default)]
+    pub decode_tok_s_p10: Option<f64>,
+    /// Sum of the per-stream decode rates of the streams decoding together, averaged over the time `concurrency`
+    /// streams decoded at once (prefill, queueing and ramps left out).
+    #[serde(default)]
+    pub decode_aggregate_tok_s: Option<f64>,
+    /// End-to-end burst: every measured request's generated tokens over the cell's wall time, prefill, queueing and
+    /// ramps included. Not a decode rate.
+    #[serde(default)]
+    pub burst_tok_s: Option<f64>,
+    /// Time to the first output frame.
+    #[serde(default)]
+    pub ttft_s_p50: Option<f64>,
+    #[serde(default)]
+    pub ttft_s_p99: Option<f64>,
+    /// Median gap between output frames: one engine step (a speculative verify step where enabled).
+    #[serde(default)]
+    pub step_ms_p50: Option<f64>,
+    /// Generated tokens per output frame (> 1 when speculative tokens are accepted).
+    #[serde(default)]
+    pub tokens_per_step: Option<f64>,
+    /// Prompt tokens per second of time to the first output frame (prefill cells).
+    #[serde(default)]
+    pub prefill_tok_s: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Determinism {
+    /// `<evidence>:sha256:<hex>` of the greedy output (token IDs when the server returns them, else text).
+    pub digest: String,
+    /// `token_ids` or `text`.
+    pub evidence: String,
+    /// The same request twice in this run gave the same output.
+    pub repeat_identical: bool,
+    #[serde(default)]
+    pub reference: Option<String>,
+    /// None without a reference, or when the reference came from other evidence (not comparable).
+    #[serde(default)]
+    pub matches_reference: Option<bool>,
+    /// The profile's `bench.determinism_advisory`: why this engine's greedy output may differ. A difference is then
+    /// reported, never a reason to withhold the receipt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub advisory: Option<String>,
+}
+
+impl Receipt {
+    pub fn cell(&self, id: &str) -> Option<&Cell> {
+        self.cells.iter().find(|c| c.id == id)
+    }
+
+    /// Why these numbers may not be published or promoted; empty when they may. Structural validity is
+    /// [`Receipt::validate`]'s job; this is the qualification bar on top of it.
+    pub fn unpublishable(&self) -> Vec<String> {
+        let mut why = Vec::new();
+        if self.mode == "sweep" {
+            why.push("mode sweep (an exploration curve; publishable numbers come from qualify)".into());
+        } else if self.mode == "measure" {
+            why.push("mode measure (one block of a comparison; publishable numbers come from qualify)".into());
+        } else if self.mode != "qualify" {
+            why.push(format!("mode {} (publishable numbers come from qualify)", self.mode));
+        }
+        if !self.recipe.image_digest.as_deref().is_some_and(crate::release::is_digest) {
+            why.push("no sha256 image digest recorded".into());
+        }
+        for c in self.cells.iter().filter(|c| c.errors > 0) {
+            why.push(format!("cell {} has {} failed request(s)", c.id, c.errors));
+        }
+        if self.gates.is_empty() {
+            why.push("no gate report attached".into());
+        } else if !self.gates.iter().any(GateSummary::complete) {
+            why.push(
+                "no `sonde-llm gate` report with live and cliff rows (a check, preflight, --smoke or --no-cliff run)"
+                    .into(),
+            );
+        }
+        for g in self.gates.iter().filter(|g| g.status != Status::Pass) {
+            why.push(format!("the {} report is {}", g.command, g.status));
+        }
+        match &self.determinism {
+            None => why.push("no determinism check".into()),
+            Some(d) if d.advisory.is_none() && (!d.repeat_identical || d.matches_reference == Some(false)) => {
+                why.push("greedy output not deterministic or not matching its reference".into())
+            }
+            // A declared reference that could not be compared leaves the identity unproven.
+            Some(d) if d.reference.is_some() && d.matches_reference.is_none() => {
+                why.push("the reference digest is of another evidence kind and was not compared".into())
+            }
+            Some(_) => {}
+        }
+        why
+    }
+
+    /// Fails on a wrong schema tag or impossible numbers, so a renderer never draws a broken receipt.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema != RECEIPT_SCHEMA {
+            return Err(format!("receipt schema {:?}, expected {RECEIPT_SCHEMA:?}", self.schema));
+        }
+        if !matches!(self.mode.as_str(), "screen" | "qualify" | "sweep" | "measure") {
+            return Err(format!("receipt mode {:?} is none of qualify, sweep, measure or screen", self.mode));
+        }
+        if let Some(v) = self.recipe.variant.as_deref().filter(|v| !valid_variant(v)) {
+            return Err(format!("recipe variant {v:?} must be letters, digits, `.`, `_`, `+` or `-`"));
+        }
+        match (&self.sweep, self.mode == "sweep") {
+            (Some(s), true) if self.cells.is_empty() => s.validate()?,
+            (Some(_), true) => return Err("a sweep receipt carries no cells".into()),
+            (None, true) => return Err("receipt mode sweep without a sweep section".into()),
+            (Some(_), false) => return Err(format!("a sweep section in a {} receipt", self.mode)),
+            (None, false) => {}
+        }
+        match (&self.measure, self.mode == "measure") {
+            (Some(b), true) if self.cells.is_empty() => b.validate()?,
+            (Some(_), true) => return Err("a measure receipt carries no cells".into()),
+            (None, true) => return Err("receipt mode measure without a measure section".into()),
+            (Some(_), false) => return Err(format!("a measure section in a {} receipt", self.mode)),
+            (None, false) => {}
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for c in &self.cells {
+            if !ids.insert(&c.id) {
+                return Err(format!("duplicate cell {}", c.id));
+            }
+            if c.early_stops > c.requests {
+                return Err(format!("cell {} has more early stops than measured requests", c.id));
+            }
+            let nums = [
+                c.gen_tokens_p50,
+                c.prompt_tokens_p50,
+                c.decode_tok_s_p50,
+                c.decode_tok_s_p10,
+                c.decode_aggregate_tok_s,
+                c.burst_tok_s,
+                c.ttft_s_p50,
+                c.ttft_s_p99,
+                c.step_ms_p50,
+                c.tokens_per_step,
+                c.prefill_tok_s,
+            ];
+            if nums.iter().flatten().any(|x| !x.is_finite() || *x < 0.0) || !c.wall_s.is_finite() {
+                return Err(format!("cell {} has a negative or non-finite value", c.id));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Block {
+    /// A shape measured twice, a summary beside a reason it was not measured (or neither), or an impossible number is
+    /// refused.
+    pub fn validate(&self) -> Result<(), String> {
+        let bad = |x: f64| !x.is_finite() || x < 0.0;
+        if bad(self.started_unix_s) || bad(self.ended_unix_s) {
+            return Err("measure block has a negative or non-finite time".into());
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for m in &self.shapes {
+            let id = &m.shape.id;
+            if !ids.insert(id) {
+                return Err(format!("measure shape {id} measured twice"));
+            }
+            if m.summary.is_some() == m.unmeasured.is_some() {
+                return Err(format!("measure shape {id} needs exactly one of a summary and an unmeasured reason"));
+            }
+            let mut nums: Vec<f64> = m.prompt_tokens_p50.into_iter().collect();
+            if let Some(s) = &m.summary {
+                nums.extend([s.step_ms, s.step_ms_ex_stalls, s.tokens_per_step, s.decode_tok_s, s.ttft_s_p50]);
+                nums.extend([s.missing_frames, s.double_gaps, s.tail_share]);
+                nums.extend([s.step_ms_cv, s.decode_tok_s_cv, s.decode_aggregate_tok_s].into_iter().flatten());
+            }
+            for p in m.passes.iter() {
+                nums.extend([p.started_unix_s, p.ended_unix_s]);
+                if let Some(s) = &p.stats {
+                    nums.extend([s.window_s, s.step_ms, s.step_ms_p50, s.step_ms_ex_stalls, s.bunched]);
+                    nums.extend([s.missing_frames, s.double_gaps, s.tail_share]);
+                    nums.extend([s.tokens_per_step, s.decode_tok_s_p50, s.ttft_s_p50]);
+                    nums.extend(s.decode_aggregate_tok_s);
+                }
+            }
+            if nums.into_iter().any(bad) {
+                return Err(format!("measure shape {id} has a negative or non-finite value"));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Sweep {
+    /// Impossible numbers, a level measured twice, a knee or peak that names no measured level, or a knee on a level
+    /// with errors or preemptions are refused.
+    pub fn validate(&self) -> Result<(), String> {
+        let mut seen = std::collections::BTreeSet::new();
+        for l in &self.levels {
+            let c = l.concurrency;
+            if c == 0 || !seen.insert(c) {
+                return Err(format!("sweep level {c} is zero or measured twice"));
+            }
+            let nums = [
+                l.rse,
+                l.throughput_tok_s,
+                l.decode_aggregate_tok_s,
+                l.decode_tok_s_p50,
+                l.decode_tok_s_p10,
+                l.ttft_s_p50,
+                l.ttft_s_p90,
+                l.preemptions,
+            ];
+            if nums.iter().flatten().chain([&l.window_s]).any(|x| !x.is_finite() || *x < 0.0) {
+                return Err(format!("sweep level {c} has a negative or non-finite value"));
+            }
+            let ordered = |lo: Option<f64>, hi: Option<f64>| lo.zip(hi).is_none_or(|(a, b)| a <= b);
+            if !ordered(l.decode_tok_s_p10, l.decode_tok_s_p50) || !ordered(l.ttft_s_p50, l.ttft_s_p90) {
+                return Err(format!("sweep level {c} has decode p10 above p50 or TTFT p50 above p90"));
+            }
+            if (l.throughput_tok_s.is_some() || l.decode_aggregate_tok_s.is_some()) && l.window_s <= 0.0 {
+                return Err(format!("sweep level {c} has a rate without a window"));
+            }
+        }
+        for (name, at) in
+            [("knee", self.knee), ("knee_not_reached_above", self.knee_not_reached_above), ("peak", self.peak)]
+        {
+            if let Some(c) = at
+                && self.level(c).and_then(|l| l.throughput_tok_s).is_none()
+            {
+                return Err(format!("sweep {name} c{c} names no measured level"));
+            }
+        }
+        if let Some(l) = self.knee.and_then(|c| self.level(c))
+            && (l.errors > 0 || l.preemptions.is_some_and(|p| p > 0.0))
+        {
+            return Err(format!("sweep knee c{} is a level with errors or preemptions", l.concurrency));
+        }
+        if self.knee.is_some() && self.knee_not_reached_above.is_some() {
+            return Err("a sweep knee cannot be both found and not reached".into());
+        }
+        if !(self.wall_s.is_finite() && self.wall_s >= 0.0) {
+            return Err("sweep wall_s is negative or non-finite".into());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Receipt {
+        serde_json::from_str(include_str!("../../tests/fixtures/sample_receipt.json")).unwrap()
+    }
+
+    #[test]
+    fn the_sample_is_valid_and_publishable() {
+        let r = sample();
+        r.validate().unwrap();
+        assert!(r.unpublishable().is_empty(), "{:?}", r.unpublishable());
+    }
+
+    #[test]
+    fn every_reason_to_withhold_is_listed() {
+        let mut r = sample();
+        r.mode = "screen".into();
+        r.recipe.image_digest = None;
+        r.cells[0].errors = 2;
+        r.gates[0].status = Status::Warn;
+        r.determinism.as_mut().unwrap().repeat_identical = false;
+        let why = r.unpublishable();
+        assert_eq!(why.len(), 5, "{why:?}");
+        r.gates.clear();
+        assert!(r.unpublishable().iter().any(|w| w.contains("no gate report")));
+    }
+
+    fn sweep() -> Receipt {
+        serde_json::from_str(include_str!("../../tests/fixtures/sweep_receipt.json")).unwrap()
+    }
+
+    #[test]
+    fn a_sweep_receipt_is_valid_but_never_publishable() {
+        let r = sweep();
+        r.validate().unwrap();
+        let why = r.unpublishable();
+        assert!(why[0].starts_with("mode sweep (an exploration curve"), "{why:?}");
+        let s = r.sweep.as_ref().unwrap();
+        assert_eq!(s.sorted().iter().map(|l| l.concurrency).collect::<Vec<_>>(), [1, 2, 4, 8, 12, 14, 16]);
+        assert_eq!(
+            (s.knee, s.peak, s.stop_reason, s.stop_confirmed),
+            (Some(12), Some(16), StopReason::Saturated, true)
+        );
+        // Flags: the refinement level, and the one whose window closed before it settled.
+        assert_eq!(s.flags(s.level(14).unwrap()), ["refined"]);
+        assert_eq!(s.flags(s.level(16).unwrap()), ["unsettled", "inconclusive"]);
+    }
+
+    #[test]
+    fn broken_sweeps_are_refused() {
+        type Spoil = fn(&mut Receipt);
+        let broken: [(&str, Spoil); 10] = [
+            ("without a sweep section", |r| r.sweep = None),
+            ("a sweep section in a qualify receipt", |r| r.mode = "qualify".into()),
+            ("carries no cells", |r| r.cells = sample().cells),
+            ("knee c3 names no measured level", |r| r.sweep.as_mut().unwrap().knee = Some(3)),
+            ("measured twice", |r| r.sweep.as_mut().unwrap().levels[1].concurrency = 1),
+            ("negative or non-finite", |r| r.sweep.as_mut().unwrap().levels[0].ttft_s_p50 = Some(-1.0)),
+            ("p10 above p50", |r| r.sweep.as_mut().unwrap().levels[0].decode_tok_s_p10 = Some(500.0)),
+            ("knee c12 is a level with errors", |r| r.sweep.as_mut().unwrap().levels[4].errors = 1),
+            ("knee c12 is a level with errors or preemptions", |r| {
+                r.sweep.as_mut().unwrap().levels[4].preemptions = Some(2.0)
+            }),
+            ("both found and not reached", |r| r.sweep.as_mut().unwrap().knee_not_reached_above = Some(16)),
+        ];
+        for (needle, spoil) in broken {
+            let mut r = sweep();
+            spoil(&mut r);
+            let e = r.validate().unwrap_err();
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+        // A qualify receipt never holds a sweep, and the sample stays valid.
+        let mut q = sample();
+        q.sweep = sweep().sweep;
+        assert!(q.validate().is_err());
+    }
+
+    /// A block with one measured shape (`decode@c4`) of one pass.
+    fn block() -> Receipt {
+        let stats = PassStats {
+            window_s: 4.0,
+            gaps: 800,
+            step_ms: 20.0,
+            step_ms_p50: 19.9,
+            stalls: 1,
+            step_ms_ex_stalls: 19.95,
+            clocks: 1,
+            missing_frames: 0.003,
+            double_gaps: 0.0,
+            lone_gaps: Some(0),
+            bunched: 0.0,
+            tokens_per_step: 3.0,
+            tokens_per_step_exact: true,
+            decode_tok_s_p50: 150.0,
+            decode_in_window: true,
+            decode_aggregate_tok_s: Some(600.0),
+            tail_share: 0.1,
+            ttft_s_p50: 0.05,
+            gen_tokens: 4096,
+            frames: 1365,
+            stream_steps: 1360,
+        };
+        let summary = ShapeSummary {
+            passes: 1,
+            step_ms: 20.0,
+            step_ms_cv: None,
+            step_ms_ex_stalls: 19.95,
+            stalls: 1,
+            missing_frames: 0.003,
+            double_gaps: 0.0,
+            tokens_per_step: 3.0,
+            tokens_per_step_exact: true,
+            decode_tok_s: 150.0,
+            decode_tok_s_cv: None,
+            decode_in_window: true,
+            decode_aggregate_tok_s: Some(600.0),
+            tail_share: 0.1,
+            ttft_s_p50: 0.05,
+        };
+        let shape: crate::schema::ShapeConfig = serde_json::from_value(serde_json::json!({
+            "id": "decode@c4", "concurrency": 4, "context_tokens": 2000, "content": "prose"
+        }))
+        .unwrap();
+        let mut r = sample();
+        (r.mode, r.cells, r.gates, r.determinism) = ("measure".into(), Vec::new(), Vec::new(), None);
+        r.measure = Some(Block {
+            seed: "7".into(),
+            block: 1,
+            arm: "base".into(),
+            class: ChangeClass::Identical,
+            key: Comparability {
+                model: "m".into(),
+                image_digest: None,
+                power_limits_w: vec![Some(575.0)],
+                shapes_sha256: "sha256:a".into(),
+                request_sha256: "sha256:b".into(),
+                verdict_sha256: "sha256:c".into(),
+            },
+            verdict: Some(crate::schema::VerdictConfig::default()),
+            boot: None,
+            started_unix_s: 1.0,
+            ended_unix_s: 9.0,
+            skip_steps: 16,
+            gpu_before: Vec::new(),
+            gpu_after: Vec::new(),
+            shapes: vec![MeasuredShape {
+                shape,
+                context_units: 2000,
+                prompt_tokens_p50: Some(2050.0),
+                prompts_sha256: "sha256:d".into(),
+                passes: vec![PassRecord {
+                    index: 0,
+                    started_unix_s: 2.0,
+                    ended_unix_s: 8.0,
+                    stats: Some(stats),
+                    unmeasured: None,
+                }],
+                summary: Some(summary),
+                unmeasured: None,
+                flags: Vec::new(),
+                counters: None,
+            }],
+        });
+        r
+    }
+
+    #[test]
+    fn a_measure_block_is_valid_but_never_publishable_and_broken_ones_are_refused() {
+        let r = block();
+        r.validate().unwrap();
+        assert!(r.unpublishable()[0].starts_with("mode measure"), "{:?}", r.unpublishable());
+        let back: Receipt = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
+        assert_eq!(back, r);
+        type Spoil = fn(&mut Receipt);
+        let broken: [(&str, Spoil); 6] = [
+            ("without a measure section", |r| r.measure = None),
+            ("a measure section in a qualify receipt", |r| r.mode = "qualify".into()),
+            ("carries no cells", |r| r.cells = sample().cells),
+            ("measured twice", |r| {
+                let b = r.measure.as_mut().unwrap();
+                b.shapes.push(b.shapes[0].clone())
+            }),
+            ("exactly one of a summary", |r| {
+                r.measure.as_mut().unwrap().shapes[0].unmeasured = Some("pass 0: reset".into())
+            }),
+            ("negative or non-finite", |r| {
+                r.measure.as_mut().unwrap().shapes[0].passes[0].stats.as_mut().unwrap().step_ms = f64::NAN
+            }),
+        ];
+        for (needle, spoil) in broken {
+            let mut r = block();
+            spoil(&mut r);
+            let e = r.validate().unwrap_err();
+            assert!(e.contains(needle), "{needle}: {e}");
+        }
+    }
+
+    #[test]
+    fn only_a_complete_gate_qualifies() {
+        let smoke = crate::schema::SMOKE_COMMAND;
+        for (command, drop_layer) in [("check", None), ("preflight", None), ("gate", Some("cliff")), (smoke, None)] {
+            let mut r = sample();
+            r.gates[0].command = command.into();
+            if let Some(l) = drop_layer {
+                r.gates[0].rows.retain(|row| row.layer != l);
+            }
+            let why = r.unpublishable();
+            assert_eq!(why.len(), 1, "{command} {drop_layer:?}: {why:?}");
+            assert!(why[0].contains("live and cliff rows"), "{why:?}");
+        }
+    }
+}

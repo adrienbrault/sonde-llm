@@ -1,0 +1,24 @@
+# Recipe images
+
+A recipe is three files that travel together: a serving image, the launcher that runs it, and the profile that states what it promises. They live in the recipe's own repository from Day 1 (`sonde-llm recipe init`, then `sonde-llm init --out <recipe>/scripts`), while host glue stays in a private repository that calls the recipe's launcher. This page covers the image: how to lay out its Dockerfile so that the image you measured is the image that serves and the image you publish, and how to use it from the first experiment to the published tag.
+
+## Layout
+
+- **Pin the base by digest.** `FROM <engine image>@sha256:...`, with the tag and the date it was pulled in a comment. An engine built from source pins a commit and checks it: `git checkout --detach "$SHA" && test "$(git rev-parse HEAD)" = "$SHA"`. A tag that moves under you changes the measurement without a diff.
+- **Slow layers first, patches last.** System packages, the engine and its wheels go in the early layers; patches go in the last ones, so changing a patch rebuilds in seconds from the cache.
+- **Every patch asserts it applied.** Keep each patch as a file in the build context, applied by a script that fails the build when its anchor is missing, then `grep -q` for the patched text (and `python -c "import ast; ast.parse(...)"` for Python). A patch that silently matches nothing gives an image that is measured, promoted and published without the change.
+- **Prove the engine at build time.** Import it and print its version and the versions of the libraries it was built against, failing the build on a mismatch, so an ABI mix-up fails on the build host and not on the first boot.
+- **One switch per behaviour change, off by default.** Read an environment variable or a flag, where unset means the previous image's behaviour. Rollback then needs no rebuild, candidates stack in one image, and a switch read per request or at runtime (rather than once at import) lets `measure` compare both arms inside one boot, where boot effects cancel (see `verdict`'s designs in [Comparing builds](docs/comparing.md)).
+- **One Dockerfile, one stage per release.** Each release is a stage built on the previous one; the served release is the last stage, which `docker build` and `release bake` build by default; keep the previous served stage as the rollback target. The header comment lists the stages and what each adds.
+- **Nothing host-specific inside.** Weights, adapters, compile and autotune caches, device pins, ports and credentials are mounts and flags given at run time, so one digest serves every host it was qualified on. Persistent caches are part of the measured state: measure with them mounted as they will be in production, and a cold cache is a different arm.
+- **Label the provenance.** `org.opencontainers.image.source`, `.revision` (the recipe commit) and `.base.digest`, so a registry image leads back to the commit that built it.
+
+## From experiment to published tag
+
+1. **Experiment without building.** Run the pinned base image with the patched files bind-mounted read-only over their installed paths (`-v $PWD/build/patched.py:<path in the image>:ro`). `sonde-llm preflight` reads the launcher, `sonde-llm check` describes the listener, and `measure` and `verdict` compare the overlay with the base: both arms in one boot when the change sits behind a runtime switch, otherwise one boot per arm, which detects only effects larger than the profile's `bench.verdict.boot_floors` allow. Keep the measure blocks: they are the evidence for the change.
+2. **Bake.** `sonde-llm release bake --context <recipe repo> --tag <name:dev> --stage <finished file>=<path in the context> --record-out bake.json` copies the finished files into the build context and builds once; `bake.json` holds the `image_id`. Bake only files you have finished measuring: everything after this step names that ID.
+3. **Qualify that ID.** Boot exactly that image on a staging port and follow the [serve-qualify](skills/serve-qualify/SKILL.md) skill: `gate`, then `bench --image-digest <image_id>`. When the speed comparison ran on an overlay, measure one confirmation block pair with the baked image as the candidate (`measure --image-digest <image_id>`): an overlay is not the built image.
+4. **Promote by digest.** `sonde-llm release promote` swaps the serving unit's pin file to that digest, restarts it, checks it, and restores the previous pin when the check fails.
+5. **Publish that digest.** `sonde-llm release publish` tags the same image ID `YYYY-MM-DD` and `latest`, pushes both and records the registry digest. Quick starts use the dated tag; the `@sha256:` digest goes in the provenance block, and the README's numbers are rendered from the receipt that measured it.
+
+The [serve-release](skills/serve-release/SKILL.md) skill runs steps 2 to 5 with their completion criteria.

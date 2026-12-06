@@ -1,0 +1,521 @@
+//! Copy-pasteable Markdown: the card's headline numbers, every cell's numbers, the gates, determinism, provenance and,
+//! given earlier receipts, the progression of the headline numbers. Tables render on GitHub; each paragraph is one
+//! line.
+
+use super::card_data::{FLOOR_LABEL, Numbers};
+use super::{
+    Headline, cell_label, failed_cells, fmt_num, fmt_rate, fmt_secs, hardware_line, measured_on, sorted_cells, streams,
+};
+use crate::bench::receipt::{Cell, Determinism, Receipt, Sweep};
+use crate::schema::Status;
+
+/// Shown where a value was not measured.
+pub(crate) const ABSENT: &str = "—";
+
+/// What each rate means, under the numbers table (no digits, so every number on the page stays a receipt value).
+const DEFINITIONS: &str = "Decode p50 and p10 are per-stream rates: the tokens after the first over the time from a \
+                           request's first to its last output frame. Decode aggregate sums the rates of the streams \
+                           decoding together, averaged over the time as many streams as the cell runs decoded at \
+                           once. Burst is every generated token over the cell's wall time, prefill and queueing \
+                           included: an end-to-end figure, not a decode rate. TTFT is the time to the first output \
+                           frame. Early stops are answers that ended before max tokens.";
+
+/// What the Headline rows are (no digits, as above).
+const HEADLINE_DEFINITIONS: &str = "One-agent rates are per-stream decode p50 at one stream; the summed rate is the \
+                                    decode aggregate of the floor cell with the most streams, and each is its \
+                                    per-stream p50. First token is TTFT p50. These are the numbers of card-data.json, \
+                                    rounded the same way.";
+
+/// What a sweep's columns mean (no digits, as above).
+const SWEEP_DEFINITIONS: &str = "Each level adds streams to one closed loop without draining it. A level's window \
+                                 opens once each of its streams has produced output, plus a settling time, and closes \
+                                 once the throughputs of at least three equal batches (each at least one request long) \
+                                 settle, or at the maximum window. Throughput is every token emitted inside the window \
+                                 over its length, prefill, queueing and resubmission included: what saturates. A \
+                                 stream's decode rate is its tokens after each request's first frame over the time \
+                                 between its first and last frames inside the window; per-stream p50 and p10 are over \
+                                 the level's streams. The decode aggregate is, as in the cells, the sum of the rates of the \
+                                 streams decoding together, over the instants when all of them did (none above a \
+                                 server's concurrency limit). TTFT covers the requests submitted during the level, to \
+                                 their first output frame; one still \
+                                 waiting when the sweep stopped counts its wait so far. The knee is set only when the \
+                                 curve bent: the highest level that still gained the minimum throughput over every \
+                                 lower level without errors, preemptions or a broken floor. The peak is the highest \
+                                 throughput. Flags: unsettled (the window closed before its batches settled), \
+                                 inconclusive (the gain stayed inside the noise band, so the stop used the point \
+                                 estimate), cut (errors, queueing or the budget ended the level early), errors, \
+                                 preemptions, refined (measured between two climbed levels after the stop). A sweep \
+                                 explores a server; it is not a qualification.";
+
+struct Column {
+    header: &'static str,
+    value: fn(&Cell) -> Option<String>,
+}
+
+/// Every numeric field of a cell, in reading order; a column nobody measured is left out.
+const COLUMNS: &[Column] = &[
+    Column { header: "Requests", value: |c| Some(c.requests.to_string()) },
+    Column { header: "Errors", value: |c| Some(c.errors.to_string()) },
+    Column { header: "Prompt tokens p50", value: |c| c.prompt_tokens_p50.map(|v| fmt_num(v, 0)) },
+    Column { header: "Max tokens", value: |c| c.max_tokens.map(|v| fmt_num(v as f64, 0)) },
+    Column { header: "Generated p50", value: |c| c.gen_tokens_p50.map(|v| fmt_num(v, 0)) },
+    Column { header: "Early stops", value: |c| c.max_tokens.map(|_| c.early_stops.to_string()) },
+    Column { header: "Decode p50 (tok/s)", value: |c| c.decode_tok_s_p50.map(fmt_rate) },
+    Column { header: "Decode p10 (tok/s)", value: |c| c.decode_tok_s_p10.map(fmt_rate) },
+    Column { header: "Decode aggregate (tok/s)", value: |c| c.decode_aggregate_tok_s.map(fmt_rate) },
+    Column { header: "Burst, end to end (tok/s)", value: |c| c.burst_tok_s.map(fmt_rate) },
+    Column { header: "TTFT p50 (s)", value: |c| c.ttft_s_p50.map(fmt_secs) },
+    Column { header: "TTFT p99 (s)", value: |c| c.ttft_s_p99.map(fmt_secs) },
+    Column { header: "Step p50 (ms)", value: |c| c.step_ms_p50.map(|v| fmt_num(v, 1)) },
+    Column { header: "Tokens per step", value: |c| c.tokens_per_step.map(|v| fmt_num(v, 2)) },
+    Column { header: "Prefill (tok/s)", value: |c| c.prefill_tok_s.map(fmt_rate) },
+];
+
+/// The whole Markdown document for `r`; `history` (other receipts, any order) adds the progression table.
+pub fn render(r: &Receipt, history: &[Receipt]) -> String {
+    let mut out = vec![format!("## {}", md(&r.recipe.name)), String::new()];
+    let screen = match r.mode.as_str() {
+        "screen" => " (reduced counts: for comparisons, not for publication)",
+        "sweep" => " (an exploration curve, not a qualification)",
+        _ => "",
+    };
+    out.push(format!("Measured {} with {} in {} mode{screen}.", measured_on(r), md(&r.tool), md(&r.mode)));
+    let why = r.unpublishable();
+    if !why.is_empty() {
+        out.extend(["".into(), format!("**Not publishable:** {}.", md(&why.join("; ")))]);
+    }
+    // The card's numbers, for a README's top; a receipt the card cannot be drawn from has none.
+    if let Ok(Some(n)) = Numbers::of(r) {
+        out.extend(["".into(), "### Headline".into(), "".into()]);
+        out.extend(headline(&n));
+        out.extend(["".into(), HEADLINE_DEFINITIONS.into()]);
+    }
+    if let Some(s) = &r.sweep {
+        out.extend(["".into(), "### Concurrency sweep".into(), "".into()]);
+        out.extend(sweep(s, &r.notes));
+        out.extend(["".into(), SWEEP_DEFINITIONS.into()]);
+    }
+    // A sweep holds no cells: its curve replaces the numbers table.
+    if r.sweep.is_none() || !r.cells.is_empty() {
+        out.extend(["".into(), "### Numbers".into(), "".into()]);
+        out.extend(numbers(r));
+        out.extend(["".into(), DEFINITIONS.into()]);
+    }
+    out.extend(["".into(), "### Gates".into(), "".into()]);
+    out.extend(gates(r));
+    out.extend(["".into(), "### Determinism".into(), "".into(), determinism(r.determinism.as_ref())]);
+    if let Some(k) = &r.kl {
+        out.extend(["".into(), "### Logprob divergence".into(), "".into(), kl(k)]);
+    }
+    out.extend(["".into(), "### Provenance".into(), "".into()]);
+    out.extend(provenance(r));
+    if !history.is_empty() {
+        out.extend(["".into(), "### Progression".into(), "".into()]);
+        out.extend(progression(r, history));
+    }
+    out.push(String::new());
+    out.join("\n")
+}
+
+/// A recipe README's numbers block: when, how and on which image the receipt measured, the headline table, and
+/// every cell's numbers folded under it. `receipt_sha8` names the receipt file the numbers came from.
+pub(crate) fn readme_numbers(r: &Receipt, receipt_sha8: &str) -> String {
+    let mut lead = format!("Measured {} with {} in {} mode", measured_on(r), md(&r.tool), md(&r.mode));
+    if let Some(d) = &r.recipe.image_digest {
+        lead.push_str(&format!(" on {}", code(&pinned(r.recipe.image.as_deref(), d))));
+    }
+    lead.push_str(&format!(", variant {}, receipt sha256 {}.", code(r.recipe.variant()), code(receipt_sha8)));
+    let hardware = hardware_line(r);
+    if !hardware.is_empty() {
+        lead.push_str(&format!(" Hardware: {}.", md(&hardware)));
+    }
+    let mut out = vec![lead];
+    let why = r.unpublishable();
+    if !why.is_empty() {
+        out.extend(["".into(), format!("**Not publishable:** {}.", md(&why.join("; ")))]);
+    }
+    if let Ok(Some(n)) = Numbers::of(r) {
+        out.extend(["".into()]);
+        out.extend(headline(&n));
+        out.extend(["".into(), HEADLINE_DEFINITIONS.into()]);
+    }
+    out.extend(["".into(), "<details>".into(), "<summary>Every cell</summary>".into(), "".into()]);
+    out.extend(numbers(r));
+    out.extend(["".into(), DEFINITIONS.into(), "".into(), "</details>".into()]);
+    out.join("\n")
+}
+
+fn table_row(cells: &[String]) -> String {
+    format!("| {} |", cells.join(" | "))
+}
+
+/// One agent, many agents, cold prefill and first token, as on the card.
+fn headline(n: &Numbers) -> Vec<String> {
+    let agents = |k: u32| if k == 1 { "1 agent".to_string() } else { format!("{k} agents") };
+    let tok_s = |v: f64| format!("{} tok/s", fmt_rate(v));
+    let many = n.many();
+    let mut rows: Vec<[String; 2]> = n.one.iter().map(|b| [format!("1 agent · {}", b.label), tok_s(b.rate)]).collect();
+    rows.push(["1 agent · first token".into(), n.one_ttft.clone()]);
+    rows.push([format!("{} · {FLOOR_LABEL}, summed", agents(many.agents)), tok_s(many.sum)]);
+    rows.push([format!("{} · {FLOOR_LABEL}, each", agents(many.agents)), tok_s(many.each)]);
+    rows.push([format!("{} · first token", agents(many.agents)), n.many_ttft.clone()]);
+    rows.extend(n.prefill.iter().map(|(t, v)| [format!("Cold prefill · {} tokens", fmt_num(*t as f64, 0)), tok_s(*v)]));
+    let mut out =
+        vec![table_row(&["Headline", "Value"].map(String::from)), table_row(&["---", "---:"].map(String::from))];
+    out.extend(rows.iter().map(|r| table_row(r)));
+    out
+}
+
+fn numbers(r: &Receipt) -> Vec<String> {
+    let cells = sorted_cells(r);
+    let columns: Vec<&Column> = COLUMNS.iter().filter(|col| cells.iter().any(|c| (col.value)(c).is_some())).collect();
+    let mut header = vec!["Cell".to_string()];
+    header.extend(columns.iter().map(|col| col.header.to_string()));
+    let mut align = vec!["---".to_string()];
+    align.extend(columns.iter().map(|_| "---:".to_string()));
+    let mut out = vec![table_row(&header), table_row(&align)];
+    for c in cells {
+        let mut row = vec![md(&cell_label(c))];
+        row.extend(columns.iter().map(|col| (col.value)(c).unwrap_or_else(|| ABSENT.into())));
+        out.push(table_row(&row));
+    }
+    out
+}
+
+/// One row per level by concurrency, then the knee, the peak and why the sweep stopped, then the run's notes.
+fn sweep(s: &Sweep, notes: &[String]) -> Vec<String> {
+    let header = [
+        "Streams",
+        "Window (s)",
+        "Throughput (tok/s)",
+        "Decode aggregate (tok/s)",
+        "Per stream p50 (tok/s)",
+        "Per stream p10 (tok/s)",
+        "TTFT p50 (s)",
+        "TTFT p90 (s)",
+        "Requests",
+        "Errors",
+        "Preemptions",
+        "Flags",
+    ];
+    let align = |i: usize| if i == 0 || i == header.len() - 1 { "---" } else { "---:" };
+    let mut out = vec![
+        table_row(&header.map(String::from)),
+        table_row(&(0..header.len()).map(|i| align(i).to_string()).collect::<Vec<_>>()),
+    ];
+    let opt = |v: Option<f64>, f: fn(f64) -> String| v.map_or_else(|| ABSENT.to_string(), f);
+    for l in s.sorted() {
+        out.push(table_row(&[
+            l.concurrency.to_string(),
+            if l.window_s > 0.0 { fmt_num(l.window_s, 1) } else { ABSENT.into() },
+            opt(l.throughput_tok_s, fmt_rate),
+            opt(l.decode_aggregate_tok_s, fmt_rate),
+            opt(l.decode_tok_s_p50, fmt_rate),
+            opt(l.decode_tok_s_p10, fmt_rate),
+            opt(l.ttft_s_p50, fmt_secs),
+            opt(l.ttft_s_p90, fmt_secs),
+            l.requests.to_string(),
+            l.errors.to_string(),
+            opt(l.preemptions, |v| fmt_num(v, 0)),
+            s.flags(l).join(", "),
+        ]));
+    }
+    let knee = match (s.knee, s.knee_not_reached_above) {
+        (Some(c), _) => streams(c),
+        (None, Some(c)) => format!("not reached at c{c}"),
+        (None, None) => "none".into(),
+    };
+    let peak = match s.peak.and_then(|c| Some((c, s.level(c)?.throughput_tok_s?))) {
+        Some((c, v)) => format!("{} tok/s throughput at {}", fmt_rate(v), streams(c)),
+        None => "none".into(),
+    };
+    let unconfirmed = if s.stop_confirmed { "" } else { ", **not confirmed** on the final numbers" };
+    out.push(String::new());
+    out.push(format!("Knee: {knee}. Peak: {peak}. Stopped: {}{unconfirmed} ({}).", s.stop_reason, md(&s.stop_detail)));
+    if !notes.is_empty() {
+        out.extend(["".into(), "Notes:".into(), "".into()]);
+        out.extend(notes.iter().map(|n| format!("- {}", md(n))));
+    }
+    out
+}
+
+fn gates(r: &Receipt) -> Vec<String> {
+    if r.gates.is_empty() {
+        return vec!["No gate report in this receipt.".into()];
+    }
+    let mut out: Vec<String> = r
+        .gates
+        .iter()
+        .map(|g| {
+            let n = &g.counts;
+            format!(
+                "- {}: **{}** ({} pass, {} fail, {} warn, {} skip)",
+                md(&g.command),
+                g.status,
+                n.pass,
+                n.fail,
+                n.warn,
+                n.skip
+            )
+        })
+        .collect();
+    out.push(String::new());
+    let flagged: Vec<String> = r
+        .gates
+        .iter()
+        .flat_map(|g| g.rows.iter().map(move |row| (g, row)))
+        .filter(|(_, row)| row.status != Status::Pass)
+        .map(|(g, row)| {
+            table_row(&[md(&g.command), md(&row.layer), md(&row.id), md(&row.need), row.status.to_string()])
+        })
+        .collect();
+    if flagged.is_empty() {
+        out.push("Every gate row passed.".into());
+    } else {
+        out.push(table_row(&["Gate", "Layer", "Check", "Need", "Status"].map(String::from)));
+        out.push(table_row(&["---"; 5].map(String::from)));
+        out.extend(flagged);
+    }
+    out
+}
+
+fn determinism(d: Option<&Determinism>) -> String {
+    let Some(d) = d else {
+        return "Not measured in this run.".into();
+    };
+    let repeat = if d.repeat_identical {
+        "The same greedy request gave identical output twice in this run"
+    } else {
+        "The same greedy request gave **different** output on repeat in this run"
+    };
+    let evidence = match d.evidence.as_str() {
+        "token_ids" => "token IDs".to_string(),
+        other => md(other),
+    };
+    let reference = match (&d.reference, d.matches_reference) {
+        (Some(_), Some(true)) => "It matches the reference digest.".to_string(),
+        (Some(reference), Some(false)) => format!("It **differs** from the reference {}.", code(reference)),
+        (Some(reference), None) => {
+            format!("The reference {} names other evidence, so it was not compared.", code(reference))
+        }
+        (None, _) => "No reference digest was given.".to_string(),
+    };
+    let advisory = d.advisory.as_ref().map_or_else(String::new, |r| {
+        format!(" The profile declares greedy determinism advisory on this engine: {}.", md(r))
+    });
+    format!("{repeat} (compared by {evidence}, digest {}). {reference}{advisory}", code(&d.digest))
+}
+
+fn provenance(r: &Receipt) -> Vec<String> {
+    let mut out = vec![
+        format!("- Tool: {}", md(&r.tool)),
+        format!("- Created: {}", code(&r.created_utc)),
+        format!("- Model: {}", md(&r.recipe.model)),
+    ];
+    out.extend(r.recipe.engine.as_ref().map(|e| format!("- Engine: {}", md(e))));
+    out.extend(r.recipe.max_model_len.map(|n| format!("- Max context: {} tokens", fmt_num(n as f64, 0))));
+    out.extend(r.recipe.image.as_ref().map(|i| format!("- Image: {}", code(i))));
+    out.extend(
+        r.recipe.image_digest.as_ref().map(|d| format!("- Digest: {}", code(&pinned(r.recipe.image.as_deref(), d)))),
+    );
+    let hardware = hardware_line(r);
+    if !hardware.is_empty() {
+        out.push(format!("- Hardware: {}", md(&hardware)));
+    }
+    out
+}
+
+/// `repo@sha256:…` for `docker pull`: the image reference with its tag swapped for the measured digest.
+fn pinned(image: Option<&str>, digest: &str) -> String {
+    let Some(image) = image else {
+        return digest.to_string();
+    };
+    format!("{}@{digest}", split_tag(image).0)
+}
+
+/// An image reference without its digest, split into the repository and its tag, if it has one.
+pub(crate) fn split_tag(image: &str) -> (&str, Option<&str>) {
+    let repo = image.split_once('@').map_or(image, |(repo, _)| repo);
+    // A colon after the last slash starts a tag; one before it belongs to a registry port.
+    match (repo.rfind(':'), repo.rfind('/')) {
+        (Some(colon), slash) if slash.is_none_or(|s| colon > s) => (&repo[..colon], Some(&repo[colon + 1..])),
+        _ => (repo, None),
+    }
+}
+
+fn progression(r: &Receipt, history: &[Receipt]) -> Vec<String> {
+    let mut runs: Vec<(&Receipt, bool)> = history.iter().filter(|h| *h != r).map(|h| (h, false)).collect();
+    runs.push((r, true));
+    runs.sort_by_key(|(run, _)| chrono::DateTime::parse_from_rfc3339(&run.created_utc).ok());
+    let mut out = vec![
+        "Headline numbers per measurement; this run in bold.".to_string(),
+        String::new(),
+        table_row(
+            &[
+                "Measured",
+                "Mode",
+                "Ceiling · 1 stream (tok/s)",
+                "Ceiling decode aggregate (tok/s)",
+                "Floor decode aggregate (tok/s)",
+                "Cold prefill (tok/s)",
+                "Failed requests",
+                "Gates",
+            ]
+            .map(String::from),
+        ),
+        table_row(&["---", "---", "---:", "---:", "---:", "---:", "---", "---"].map(String::from)),
+    ];
+    let rate = |v: Option<f64>| v.map_or_else(|| ABSENT.to_string(), fmt_rate);
+    let widest = |v: Option<(u32, f64)>| {
+        v.map_or_else(|| ABSENT.to_string(), |(n, v)| format!("{} ({})", fmt_rate(v), streams(n)))
+    };
+    for (run, current) in runs {
+        let h = Headline::of(run);
+        let date = if current { format!("**{}**", md(measured_on(run))) } else { md(measured_on(run)) };
+        let failed = failed_cells(run);
+        out.push(table_row(&[
+            date,
+            md(&run.mode),
+            rate(h.ceiling_decode_c1),
+            widest(h.ceiling_decode_aggregate),
+            widest(h.floor_decode_aggregate),
+            rate(h.cold_prefill),
+            if failed.is_empty() { "none".into() } else { md(&failed.join("; ")) },
+            h.gate.map_or_else(|| ABSENT.to_string(), |s| s.to_string()),
+        ]));
+    }
+    out
+}
+
+/// Receipt text as inert Markdown: HTML-significant characters become entities, Markdown punctuation is
+/// backslash-escaped (including `|`, so a value never splits a table cell), and line breaks become spaces.
+pub(crate) fn md(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\n' | '\r' => out.push(' '),
+            '\\' | '`' | '*' | '_' | '[' | ']' | '|' | '#' | '~' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+/// `bench --kl-report`: the served model's teacher-forced divergence from its reference.
+fn kl(k: &crate::kl::KlSummary) -> String {
+    let side = |m: &str, l: &Option<String>| match l {
+        Some(l) => format!("{} ({})", code(m), md(l)),
+        None => code(m),
+    };
+    let delta = k.mean_abs_delta_logprob.map_or_else(String::new, |d| format!(", mean |Δ logprob| {d:.4}"));
+    let limits: Vec<String> = [
+        k.thresholds.max_kl.map(|m| format!("mean KL at most {m}")),
+        k.thresholds.min_top1.map(|m| format!("top-1 agreement at least {:.2} %", m * 100.0)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let judged = if limits.is_empty() {
+        "measured, not judged (no thresholds)".to_string()
+    } else {
+        format!("**{}** against {}", k.status, limits.join(" and "))
+    };
+    let gaps =
+        if k.uncovered > 0 { format!(" ({} more without logprobs on a side)", k.uncovered) } else { String::new() };
+    format!(
+        "Teacher-forced on {} corpus positions{gaps} against {}: mean KL {:.4} nats (p95 {:.4}), top-1 agreement \
+         {:.2} %, top-5 {:.2} %{delta}; {judged}. Measured on {}, corpus {}.",
+        k.positions,
+        side(&k.reference_model, &k.reference_label),
+        k.mean_kl,
+        k.p95_kl,
+        k.top1_agreement * 100.0,
+        k.top5_agreement * 100.0,
+        side(&k.candidate_model, &k.candidate_label),
+        code(&k.corpus_sha256)
+    )
+}
+
+/// Inline code that survives backticks in the value (CommonMark: a longer fence, padded with spaces).
+fn code(s: &str) -> String {
+    let s = s.replace(['\n', '\r'], " ");
+    let longest = s.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest + 1);
+    let pad = if s.starts_with('`') || s.ends_with('`') { " " } else { "" };
+    format!("{fence}{pad}{s}{pad}{fence}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_advisory_fork_is_shown_with_its_reason() {
+        let d = Determinism {
+            digest: "token_ids:sha256:ab".into(),
+            evidence: "token_ids".into(),
+            repeat_identical: false,
+            reference: None,
+            matches_reference: None,
+            advisory: Some("kernels not batch-invariant".into()),
+        };
+        let text = determinism(Some(&d));
+        assert!(text.contains("**different**") && text.contains("advisory on this engine: kernels"), "{text}");
+        assert!(!determinism(Some(&Determinism { advisory: None, ..d })).contains("advisory"));
+    }
+
+    #[test]
+    fn a_kl_summary_reads_as_one_paragraph() {
+        let k = crate::kl::KlSummary {
+            status: crate::schema::Status::Pass,
+            reference_model: "ref-bf16".into(),
+            reference_label: None,
+            candidate_model: "cand-q4".into(),
+            candidate_label: Some("4-bit <weights>".into()),
+            candidate_image_digest: None,
+            corpus_sha256: "sha256:ab".into(),
+            top_logprobs: 20,
+            thresholds: crate::kl::Thresholds { max_kl: Some(0.05), min_top1: None },
+            positions: 1800,
+            uncovered: 0,
+            mean_kl: 0.0123,
+            p95_kl: 0.05,
+            top1_agreement: 0.971,
+            top5_agreement: 0.93,
+            mean_abs_delta_logprob: Some(0.04),
+        };
+        let text = kl(&k);
+        assert!(text.contains("mean KL 0.0123 nats (p95 0.0500), top-1 agreement 97.10 %"), "{text}");
+        assert!(
+            text.contains("**PASS** against mean KL at most 0.05") && text.contains("4-bit &lt;weights&gt;"),
+            "{text}"
+        );
+        let unjudged = kl(&crate::kl::KlSummary { thresholds: crate::kl::Thresholds::default(), ..k });
+        assert!(unjudged.contains("measured, not judged") && !unjudged.contains("PASS"), "{unjudged}");
+    }
+
+    #[test]
+    fn untrusted_text_stays_inert() {
+        assert_eq!(md("a <b>&\"x\" | *y*"), "a &lt;b&gt;&amp;\"x\" \\| \\*y\\*");
+        assert_eq!(code("plain"), "`plain`");
+        assert_eq!(code("a`b"), "``a`b``");
+        assert_eq!(code("`edge"), "`` `edge ``");
+    }
+
+    #[test]
+    fn digest_replaces_the_tag() {
+        let d = "sha256:ab";
+        assert_eq!(pinned(Some("ghcr.io/org/r:2026-12-03"), d), "ghcr.io/org/r@sha256:ab");
+        assert_eq!(pinned(Some("localhost:5000/r"), d), "localhost:5000/r@sha256:ab");
+        assert_eq!(pinned(Some("r@sha256:old"), d), "r@sha256:ab");
+        assert_eq!(pinned(None, d), "sha256:ab");
+        assert_eq!(split_tag("localhost:5000/r:v1@sha256:ab"), ("localhost:5000/r", Some("v1")));
+        assert_eq!(split_tag("localhost:5000/r"), ("localhost:5000/r", None));
+    }
+}

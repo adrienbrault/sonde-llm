@@ -1,0 +1,242 @@
+//! Promote: point the serving unit at a qualified digest by swapping its pin file atomically, restart it, wait
+//! for health, check the container runs that image, verify, and put the previous pin back (or remove the pin when
+//! there was none) and restart again if anything fails.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use serde::{Deserialize, Serialize};
+
+use super::{Docker, QUICK, is_digest, is_pinned};
+use crate::http::{Client, Deadline};
+use crate::schema::{GateReport, Status};
+
+pub const PROMOTE_SCHEMA: &str = "sonde-llm/promote/v1";
+
+#[derive(Debug, Clone)]
+pub struct PromoteOptions {
+    /// File the serving unit reads its image reference from.
+    pub pin_file: PathBuf,
+    /// Digest-pinned reference (`name@sha256:...` or an image ID).
+    pub image: String,
+    /// Argv that restarts the serving unit (no shell).
+    pub restart: Vec<String>,
+    /// A restart still running after this is killed and counts as a failed cutover.
+    pub restart_timeout: Duration,
+    pub health_timeout: Duration,
+    /// Container the unit runs; after the restart it must run the promoted image. None leaves that unverified.
+    pub container: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PromoteRecord {
+    pub schema: String,
+    pub image: String,
+    /// The pin before the cutover; None when there was no pin file.
+    pub previous: Option<String>,
+    /// `promoted`, `rolled-back` or `rollback-failed`.
+    pub outcome: String,
+    pub verify_status: Option<Status>,
+    pub detail: String,
+}
+
+/// Write-then-rename in the same directory, so a reader sees the old pin or the new one, never half of either.
+/// The pin keeps its mode (a new one is 0644 on unix): the unit may read it as another user.
+pub fn write_pin(path: &Path, value: &str) -> anyhow::Result<()> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).with_context(|| format!("cannot write in {}", dir.display()))?;
+    match std::fs::metadata(path) {
+        Ok(m) => {
+            // Owner and group too: a root promote must leave a service-owned pin readable by the service.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let t = tmp.as_file().metadata()?;
+                if (t.uid(), t.gid()) != (m.uid(), m.gid()) {
+                    std::os::unix::fs::fchown(tmp.as_file(), Some(m.uid()), Some(m.gid()))
+                        .with_context(|| format!("cannot give the new pin the owner of {}", path.display()))?;
+                }
+            }
+            tmp.as_file().set_permissions(m.permissions())?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                tmp.as_file().set_permissions(std::fs::Permissions::from_mode(0o644))?;
+            }
+        }
+        Err(e) => return Err(e).with_context(|| format!("cannot read the mode of {}", path.display())),
+    }
+    writeln!(tmp, "{value}")?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).with_context(|| format!("cannot replace {}", path.display()))?;
+    Ok(())
+}
+
+/// Polls /models until it answers 200 or `timeout` passes, on a deadline of its own: a rollback must not inherit
+/// the budget a slow verify used up.
+pub async fn wait_healthy(client: &Client, timeout: Duration) -> anyhow::Result<()> {
+    let deadline = Deadline::after(timeout.as_secs_f64());
+    let client = client.scoped(deadline);
+    loop {
+        if let Ok((200, _)) = client.get("/models", false).await {
+            return Ok(());
+        }
+        let left = deadline.remaining_s();
+        if left <= 0.0 {
+            bail!("listener not healthy within {timeout:?}");
+        }
+        tokio::time::sleep(Duration::from_secs_f64(left.min(2.0))).await;
+    }
+}
+
+async fn restart(docker: &Docker<'_>, client: &Client, o: &PromoteOptions) -> anyhow::Result<()> {
+    docker.runner.run(&o.restart, o.restart_timeout).await?;
+    wait_healthy(client, o.health_timeout).await
+}
+
+/// A restart that missed the pin (wrong unit, a no-op) leaves the old server answering, and verify would pass
+/// against it; the container's image ID is the evidence that the promoted image is what answers.
+async fn running_image(docker: &Docker<'_>, o: &PromoteOptions) -> anyhow::Result<String> {
+    let Some(container) = &o.container else {
+        return Ok("running image not verified (no container named)".into());
+    };
+    let want = if is_digest(&o.image) { o.image.clone() } else { docker.image_id(&o.image).await? };
+    let running =
+        docker.run(&["container", "inspect", "--format", "{{.Image}}", container], QUICK).await?.trim().to_string();
+    if running != want {
+        bail!("container {container} runs {running}, not {want}");
+    }
+    Ok(format!("container {container} runs {want}"))
+}
+
+/// `verify` runs after the restart (normally `check`, or `gate`) and decides whether the cutover stands.
+/// `docker` runs the restart through its runner and, with `container`, inspects the engine that serves.
+pub async fn promote<V>(
+    docker: &Docker<'_>,
+    client: &Client,
+    o: &PromoteOptions,
+    verify: V,
+) -> anyhow::Result<PromoteRecord>
+where
+    V: AsyncFn() -> anyhow::Result<GateReport>,
+{
+    if !is_pinned(&o.image) {
+        bail!("{} is not digest-pinned (name@sha256:... or sha256:...): a tag can drift after qualification", o.image);
+    }
+    if o.restart.is_empty() {
+        bail!("no restart command given");
+    }
+    // Only a missing file means "no previous pin"; a pin that cannot be read could not be restored either.
+    let previous = match std::fs::read_to_string(&o.pin_file) {
+        Ok(s) => Some(s.trim().to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e).with_context(|| format!("cannot read {}; nothing changed", o.pin_file.display())),
+    };
+    let record = |outcome: &str, verify_status, detail: String| PromoteRecord {
+        schema: PROMOTE_SCHEMA.into(),
+        image: o.image.clone(),
+        previous: previous.clone(),
+        outcome: outcome.into(),
+        verify_status,
+        detail,
+    };
+
+    write_pin(&o.pin_file, &o.image)?;
+    let cutover = async {
+        restart(docker, client, o).await?;
+        let running = running_image(docker, o).await?;
+        anyhow::Ok((verify().await?, running))
+    };
+    let failure = match cutover.await {
+        Ok((report, running)) => {
+            // A WARN verify is missing evidence (timed-out or unrun probes), so only PASS keeps the new image.
+            if report.status == Status::Pass {
+                return Ok(record("promoted", Some(report.status), format!("verify {}; {running}", report.status)));
+            }
+            (Some(report.status), format!("verify {} after cutover", report.status))
+        }
+        Err(e) => (None, format!("cutover failed: {e:#}")),
+    };
+
+    let (restoring, restored) = match &previous {
+        Some(prev) => (format!("restoring {prev}"), format!("restored {prev}")),
+        None => ("removing the pin (there was none before)".into(), "removed the pin (there was none before)".into()),
+    };
+    let rollback = async {
+        match &previous {
+            Some(prev) => write_pin(&o.pin_file, prev)?,
+            None => remove_pin(&o.pin_file)?,
+        }
+        restart(docker, client, o).await
+    };
+    Ok(match rollback.await {
+        Ok(()) => record("rolled-back", failure.0, format!("{}; {restored}", failure.1)),
+        Err(e) => record("rollback-failed", failure.0, format!("{}; {restoring} failed: {e:#}", failure.1)),
+    })
+}
+
+fn remove_pin(path: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("cannot remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pin_writes_are_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("image.pin");
+        write_pin(&p, "a@sha256:1").unwrap();
+        write_pin(&p, "b@sha256:2").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "b@sha256:2\n");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no temp files left behind");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pin_writes_keep_the_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("new.pin");
+        write_pin(&fresh, "a@sha256:1").unwrap();
+        assert_eq!(mode(&fresh), 0o644, "a new pin is readable by the unit's user");
+        let kept = dir.path().join("kept.pin");
+        std::fs::write(&kept, "old\n").unwrap();
+        std::fs::set_permissions(&kept, std::fs::Permissions::from_mode(0o640)).unwrap();
+        write_pin(&kept, "a@sha256:1").unwrap();
+        assert_eq!(mode(&kept), 0o640);
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_pin_aborts_before_anything_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        // A directory where the pin should be: it exists, so it is not "no previous pin", and it cannot be read.
+        let pin = dir.path().join("image.pin");
+        std::fs::create_dir(&pin).unwrap();
+        let fake = crate::release::fake::Fake::default();
+        let docker = Docker { runner: &fake, target: vec![] };
+        let client = Client::new("http://127.0.0.1:9/v1", "m", None, 1.0, Deadline::after(1.0)).unwrap();
+        let o = PromoteOptions {
+            pin_file: pin.clone(),
+            image: format!("sha256:{}", "a".repeat(64)),
+            restart: vec!["true".into()],
+            restart_timeout: QUICK,
+            health_timeout: Duration::from_secs(1),
+            container: None,
+        };
+        let verify = async || -> anyhow::Result<GateReport> { unreachable!() };
+        assert!(promote(&docker, &client, &o, verify).await.is_err());
+        assert!(pin.is_dir() && fake.calls().is_empty());
+    }
+}

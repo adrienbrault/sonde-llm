@@ -1,0 +1,313 @@
+//! `sonde-llm history`: every receipt under a results directory as one Markdown table, newest first (the progression
+//! a recipe README keeps), and a JSON index of the same fields with each file's path and sha256. A pure function of
+//! the files: no clock, and rows sort by measurement time then path, so two scans of one tree give the same bytes.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use super::markdown::{ABSENT, md, split_tag};
+use super::{fmt_rate, fmt_secs};
+use crate::bench::receipt::{CellKind, RECEIPT_SCHEMA, Receipt};
+use crate::schema::Status;
+
+/// What the table's columns hold (no digits, so every number on the page is a receipt value).
+const LEGEND: &str = "Floor columns hold the floor cell's decode aggregate with its per-stream decode p50 in \
+                      parentheses (tok/s); on a sweep row, the level's throughput. TTFT is the p50 at that \
+                      concurrency (a sweep's at its level). Gate is the attached full gate report's status; \
+                      Publishable is yes or the first reason the receipt is not.";
+
+/// Every receipt under a directory, and what was left out.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct History {
+    /// The floor cells' concurrencies over every listed receipt, ascending: one column each.
+    pub floor_concurrency: Vec<u32>,
+    /// Newest first; ties by path.
+    pub receipts: Vec<Entry>,
+    /// JSON files whose top-level `schema` is not the receipt schema.
+    pub skipped: usize,
+    /// Measure blocks, which `verdict` reads.
+    pub measure_blocks: usize,
+    /// Files that could not be read, and receipts that failed to parse or validate, by path.
+    pub unreadable: Vec<Unreadable>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Unreadable {
+    pub path: String,
+    pub error: String,
+}
+
+/// One receipt's row.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Entry {
+    /// Relative to the scanned directory, `/`-separated.
+    pub path: String,
+    /// Hex sha256 of the file's bytes.
+    pub sha256: String,
+    pub created_utc: String,
+    pub mode: String,
+    pub model: String,
+    /// The recipe's name as the receipt records it (bench's --recipe-name, else the served model).
+    pub recipe: String,
+    /// The recipe variant measured (`base` unless the profile named one).
+    pub variant: String,
+    /// The image reference as recorded.
+    pub image: Option<String>,
+    pub image_digest: Option<String>,
+    /// One per [`History::floor_concurrency`], in its order.
+    pub floor: Vec<AtConcurrency>,
+    /// The attached full gate report's status (the worst, if several); None without one.
+    pub gate: Option<Status>,
+    pub publishable: bool,
+    /// The first reason the receipt is not publishable ([`Receipt::unpublishable`]).
+    pub unpublishable: Option<String>,
+    #[serde(skip)]
+    measured: DateTime<Utc>,
+}
+
+/// A receipt's numbers at one floor concurrency: its floor cell's, or a sweep level's throughput and TTFT.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AtConcurrency {
+    pub concurrency: u32,
+    pub decode_aggregate_tok_s: Option<f64>,
+    pub decode_tok_s_p50: Option<f64>,
+    /// Sweep rows only.
+    pub throughput_tok_s: Option<f64>,
+    pub ttft_s_p50: Option<f64>,
+}
+
+enum Found {
+    Other,
+    Measure,
+    Receipt(Box<Receipt>, DateTime<Utc>),
+}
+
+/// Reads every `*.json` under `dir` (symlinked directories are not followed). Fails only when `dir` is not a
+/// directory: an unreadable file or a receipt that fails to parse or validate is listed, never fatal.
+pub fn scan(dir: &Path) -> Result<History, String> {
+    if !dir.is_dir() {
+        return Err(format!("{} is not a directory", dir.display()));
+    }
+    let (mut files, mut failed) = (Vec::new(), Vec::new());
+    walk(dir, &mut files, &mut failed);
+    let mut unreadable: Vec<Unreadable> =
+        failed.into_iter().map(|(p, error)| Unreadable { path: relative(dir, &p), error }).collect();
+    let (mut skipped, mut measure_blocks, mut found) = (0, 0, Vec::new());
+    for file in files {
+        let path = relative(dir, &file);
+        let read = std::fs::read(&file).map_err(|e| e.to_string());
+        match read.and_then(|bytes| Ok((classify(&bytes)?, bytes))) {
+            Ok((Found::Other, _)) => skipped += 1,
+            Ok((Found::Measure, _)) => measure_blocks += 1,
+            Ok((Found::Receipt(r, measured), bytes)) => {
+                found.push((path, hex::encode(Sha256::digest(&bytes)), r, measured))
+            }
+            Err(error) => unreadable.push(Unreadable { path, error }),
+        }
+    }
+    let floor_concurrency: Vec<u32> = found
+        .iter()
+        .flat_map(|(_, _, r, _)| r.cells.iter().filter(|c| c.kind == CellKind::Floor).map(|c| c.concurrency))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    let mut receipts: Vec<Entry> = found
+        .into_iter()
+        .map(|(path, sha256, r, measured)| {
+            let why = r.unpublishable();
+            Entry {
+                path,
+                sha256,
+                created_utc: r.created_utc.clone(),
+                mode: r.mode.clone(),
+                model: r.recipe.model.clone(),
+                recipe: r.recipe.name.clone(),
+                variant: r.recipe.variant().to_string(),
+                image: r.recipe.image.clone(),
+                image_digest: r.recipe.image_digest.clone(),
+                floor: floor_concurrency.iter().map(|&c| at(&r, c)).collect(),
+                gate: r.gates.iter().filter(|g| g.complete()).map(|g| g.status).max(),
+                publishable: why.is_empty(),
+                unpublishable: why.into_iter().next(),
+                measured,
+            }
+        })
+        .collect();
+    receipts.sort_by(|a, b| b.measured.cmp(&a.measured).then_with(|| a.path.cmp(&b.path)));
+    unreadable.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(History { floor_concurrency, receipts, skipped, measure_blocks, unreadable })
+}
+
+fn walk(dir: &Path, files: &mut Vec<PathBuf>, failed: &mut Vec<(PathBuf, String)>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return failed.push((dir.to_path_buf(), e.to_string())),
+    };
+    for entry in entries {
+        // The entry's own type: a symlinked directory is not entered, so a link cycle cannot loop.
+        match entry.and_then(|e| Ok((e.path(), e.file_type()?))) {
+            Ok((path, t)) if t.is_dir() => walk(&path, files, failed),
+            Ok((path, _)) if path.extension().is_some_and(|x| x == "json") => files.push(path),
+            Ok(_) => {}
+            Err(e) => failed.push((dir.to_path_buf(), e.to_string())),
+        }
+    }
+}
+
+/// A receipt only by its top-level `schema`; past that, a parse or validation failure is the receipt's error. A file
+/// that is not JSON at all cannot say what it is, so it is an error too rather than silently skipped.
+fn classify(bytes: &[u8]) -> Result<Found, String> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
+    if v.get("schema").and_then(serde_json::Value::as_str) != Some(RECEIPT_SCHEMA) {
+        return Ok(Found::Other);
+    }
+    let r: Receipt = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    r.validate()?;
+    if r.measure.is_some() {
+        return Ok(Found::Measure);
+    }
+    let measured = DateTime::parse_from_rfc3339(&r.created_utc)
+        .map_err(|e| format!("created_utc {:?} is not RFC 3339: {e}", r.created_utc))?
+        .with_timezone(&Utc);
+    Ok(Found::Receipt(Box::new(r), measured))
+}
+
+fn relative(dir: &Path, path: &Path) -> String {
+    let rel = path.strip_prefix(dir).unwrap_or(path);
+    let parts: Vec<_> = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect();
+    if parts.is_empty() { ".".into() } else { parts.join("/") }
+}
+
+fn at(r: &Receipt, concurrency: u32) -> AtConcurrency {
+    let mut a = AtConcurrency {
+        concurrency,
+        decode_aggregate_tok_s: None,
+        decode_tok_s_p50: None,
+        throughput_tok_s: None,
+        ttft_s_p50: None,
+    };
+    if let Some(s) = &r.sweep {
+        if let Some(l) = s.level(concurrency) {
+            (a.throughput_tok_s, a.ttft_s_p50) = (l.throughput_tok_s, l.ttft_s_p50);
+        }
+    } else if let Some(c) = r.cells.iter().find(|c| c.kind == CellKind::Floor && c.concurrency == concurrency) {
+        (a.decode_aggregate_tok_s, a.decode_tok_s_p50, a.ttft_s_p50) =
+            (c.decode_aggregate_tok_s, c.decode_tok_s_p50, c.ttft_s_p50);
+    }
+    a
+}
+
+/// The table, newest first, then the legend, what was skipped and what could not be read.
+pub fn to_markdown(h: &History) -> String {
+    let concurrency = &h.floor_concurrency;
+    // TTFT at one stream and at the highest floor concurrency, each only where some receipt has that floor cell.
+    let mut ttft: Vec<u32> = concurrency.iter().copied().filter(|&c| c == 1).collect();
+    ttft.extend(concurrency.last().copied().filter(|&c| c != 1));
+    let mut header: Vec<String> = ["Measured (UTC)", "Mode", "Model", "Image"].map(String::from).into();
+    header.extend(concurrency.iter().map(|c| format!("Floor c{c} (tok/s)")));
+    header.extend(ttft.iter().map(|c| format!("TTFT p50 c{c} (s)")));
+    header.extend(["Gate", "Publishable", "File"].map(String::from));
+    let numeric = 4..4 + concurrency.len() + ttft.len();
+    let align: Vec<String> =
+        (0..header.len()).map(|i| if numeric.contains(&i) { "---:" } else { "---" }.to_string()).collect();
+    let mut out = vec![row(&header), row(&align)];
+    for e in &h.receipts {
+        let mut cells = vec![e.measured.format("%Y-%m-%d %H:%M").to_string(), md(&e.mode), md(&e.model), image(e)];
+        cells.extend(e.floor.iter().map(floor_value));
+        cells.extend(ttft.iter().map(|&c| {
+            let v = e.floor.iter().find(|a| a.concurrency == c).and_then(|a| a.ttft_s_p50);
+            v.map_or_else(|| ABSENT.to_string(), fmt_secs)
+        }));
+        cells.push(e.gate.map_or_else(|| "none".to_string(), |s| s.to_string()));
+        cells.push(e.unpublishable.as_deref().map_or_else(|| "yes".to_string(), md));
+        cells.push(md(&e.path));
+        out.push(row(&cells));
+    }
+    out.extend(["".into(), LEGEND.into(), "".into()]);
+    out.push(format!(
+        "{} receipt(s) listed; skipped {} other JSON file(s) and {} measure block(s), which `sonde-llm verdict` reads.",
+        h.receipts.len(),
+        h.skipped,
+        h.measure_blocks
+    ));
+    if !h.unreadable.is_empty() {
+        out.extend(["".into(), format!("Unreadable ({}):", h.unreadable.len()), "".into()]);
+        out.extend(h.unreadable.iter().map(|u| format!("- {}: {}", md(&u.path), md(&u.error))));
+    }
+    out.push(String::new());
+    out.join("\n")
+}
+
+/// What the README progression's columns hold (no digits, as above).
+const README_LEGEND: &str = "Floor columns hold the floor cell's decode aggregate with its per-stream decode p50 in \
+                             parentheses (tok/s); TTFT is the p50 at that concurrency. Receipt is the first eight hex \
+                             digits of the receipt file's sha256.";
+
+/// A README's progression: the qualify receipts of one recipe and variant (publishable ones only unless
+/// `allow_unpublishable`), newest first, without the results-directory paths a public README cannot resolve. Floor
+/// columns no kept receipt measured are dropped. None when no receipt is kept.
+pub fn readme_table(h: &History, recipe: &str, variant: &str, allow_unpublishable: bool) -> Option<(String, usize)> {
+    let kept: Vec<&Entry> = (h.receipts.iter())
+        .filter(|e| e.mode == "qualify" && e.recipe == recipe && e.variant == variant)
+        .filter(|e| e.publishable || allow_unpublishable)
+        .collect();
+    let rows = kept.len();
+    if kept.is_empty() {
+        return None;
+    }
+    let measured =
+        |i: usize| kept.iter().any(|e| e.floor[i].decode_aggregate_tok_s.or(e.floor[i].decode_tok_s_p50).is_some());
+    let columns: Vec<usize> = (0..h.floor_concurrency.len()).filter(|&i| measured(i)).collect();
+    let concurrency: Vec<u32> = columns.iter().map(|&i| h.floor_concurrency[i]).collect();
+    let mut ttft: Vec<usize> = columns.iter().copied().filter(|&i| h.floor_concurrency[i] == 1).collect();
+    ttft.extend(columns.last().copied().filter(|&i| h.floor_concurrency[i] != 1));
+    let mut header: Vec<String> = ["Measured (UTC)", "Model", "Image"].map(String::from).into();
+    header.extend(concurrency.iter().map(|c| format!("Floor c{c} (tok/s)")));
+    header.extend(ttft.iter().map(|&i| format!("TTFT p50 c{} (s)", h.floor_concurrency[i])));
+    header.push("Receipt".into());
+    let numeric = 3..3 + columns.len() + ttft.len();
+    let align: Vec<String> =
+        (0..header.len()).map(|i| if numeric.contains(&i) { "---:" } else { "---" }.to_string()).collect();
+    let mut out = vec![row(&header), row(&align)];
+    for e in kept {
+        let mut cells = vec![e.measured.format("%Y-%m-%d %H:%M").to_string(), md(&e.model), image(e)];
+        cells.extend(columns.iter().map(|&i| floor_value(&e.floor[i])));
+        cells.extend(ttft.iter().map(|&i| e.floor[i].ttft_s_p50.map_or_else(|| ABSENT.to_string(), fmt_secs)));
+        cells.push(format!("`{}`", &e.sha256[..8]));
+        out.push(row(&cells));
+    }
+    out.extend(["".into(), README_LEGEND.into()]);
+    Some((out.join("\n"), rows))
+}
+
+fn row(cells: &[String]) -> String {
+    format!("| {} |", cells.join(" | "))
+}
+
+/// The tag when the reference has one, else the digest's first 12 hex digits.
+fn image(e: &Entry) -> String {
+    if let Some(tag) = e.image.as_deref().and_then(|i| split_tag(i).1) {
+        return md(tag);
+    }
+    match e.image_digest.as_deref() {
+        Some(d) => {
+            let hex = d.strip_prefix("sha256:").unwrap_or(d);
+            md(hex.get(..12).unwrap_or(hex))
+        }
+        None => ABSENT.into(),
+    }
+}
+
+/// A floor cell's decode aggregate with its per-stream p50 in parentheses, or a sweep level's throughput.
+fn floor_value(a: &AtConcurrency) -> String {
+    let rate = |v: Option<f64>| v.map_or_else(|| ABSENT.to_string(), fmt_rate);
+    match (a.throughput_tok_s, a.decode_tok_s_p50) {
+        (Some(t), _) => fmt_rate(t),
+        (None, Some(p50)) => format!("{} ({})", rate(a.decode_aggregate_tok_s), fmt_rate(p50)),
+        (None, None) => rate(a.decode_aggregate_tok_s),
+    }
+}

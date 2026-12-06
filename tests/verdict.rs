@@ -1,0 +1,509 @@
+//! `verdict` end to end: two arms measured on mock servers through `measure`, in the seed's arm order, then decided by
+//! the binary from the receipts alone. A candidate inside the margin is flat, a 10 % slower one regresses and a 10 %
+//! faster one gains; too few pairs ask for the next one; incomparable blocks exit 2; drift, stalls and moved
+//! acceptance refuse a PASS; the design follows the boot ids; a guard rule reaches the blocks, and `--guard` reads a
+//! flatness rule's blocks as one.
+//!
+//! These test the plumbing, on short blocks with effects far from the margin, so real timers on a busy host cannot
+//! move a decision: the rule's error rates are `stats::rule`'s tests, its decisions `verdict`'s unit tests. A candidate
+//! "equal" to the base would be called a gain at the rule's α level, so the flat cases run one 1 % slower against a 5 %
+//! margin.
+
+mod common;
+
+use std::path::Path;
+use std::process::Command;
+
+use common::{Load, MODEL, Mock, Mode, profile, start};
+use serde_json::{Value, json};
+use sonde_llm::bench::measure::{MeasureOptions, run};
+use sonde_llm::bench::receipt::ChangeClass;
+use sonde_llm::check::Ctx;
+use sonde_llm::stats::rule::{ArmOrder, pair_order};
+
+const SEED: &str = "verdict-seed";
+
+/// The margin every comparison here decides against, unless a test names its own.
+const MARGIN: f64 = 0.05;
+
+/// The mock engine's step: long enough that a busy host's late timer wakes, a few milliseconds, rarely move a frame by
+/// half a step, where the clock could lose a step and flag one arm.
+const STEP_MS: f64 = 10.0;
+
+/// The card's identity, driver and PCIe link as the second nvidia-smi query reports them.
+const LINK: &str = "0, GPU-0a, 00000000:01:00.0, 500.10.01, P1, 5, 8";
+
+/// A stand-in for nvidia-smi: one GPU at a fixed power limit on its software power cap, and `link` for the second
+/// query (identity and link); without it, nvidia-smi rejects that query as an unknown field.
+fn smi(limit: f64, link: Option<&str>) -> Value {
+    let row = format!("0, Example GPU, 32607, {limit:.2}, 500.00, 60, 2500, 14001, 0x0000000000000004");
+    let link = link.map_or("echo 'Field is not a valid field to query.' >&2; exit 2".into(), |l| format!("echo '{l}'"));
+    // The command prefix's script sees nvidia-smi's own arguments from $1 on.
+    json!(["sh", "-c", format!("case \"$1\" in *uuid*) {link} ;; *) echo '{row}' ;; esac")])
+}
+
+fn gpu(limit: f64) -> Value {
+    smi(limit, Some(LINK))
+}
+
+/// One small shape: two streams, two passes of `answer_tokens`, the window opening at the fourth frame.
+fn verdict_profile(answer_tokens: u64, mut verdict: Value) -> Value {
+    if verdict.get("margin").is_none() {
+        verdict["margin"] = json!(MARGIN);
+    }
+    json!({
+        "model": MODEL,
+        "telemetry": {"nvidia_smi": true, "command_prefix": gpu(575.0)},
+        "bench": {
+            "request": {"ignore_eos": true}, "continuous_usage": true, "skip_steps": 4,
+            "shapes": [{"id": "decode@c2", "concurrency": 2, "context_tokens": 100, "content": "prose",
+                        "answer_tokens": answer_tokens, "passes": 2}],
+            "verdict": verdict
+        }
+    })
+}
+
+fn steady(token_ms: f64, speed: f64) -> Load {
+    Load { token_ms, slowdown: 0.0, speed, ..Default::default() }
+}
+
+async fn mock(load: Load) -> Mock {
+    start(Mode { load: Some(load), ..Default::default() }).await
+}
+
+/// An arm: its label, the server it measures, and the boot id it reports (None: the server's process start time).
+struct Arm<'a> {
+    label: &'a str,
+    server: &'a Mock,
+    boot: Option<&'a str>,
+}
+
+/// Measures one block and writes its receipt as `<arm>-<block>.json`.
+async fn block(dir: &Path, p: &Value, arm: &Arm<'_>, k: u32) -> String {
+    let ctx = Ctx::new(common::client(arm.server, 120.0), profile(p.clone()), false, Some(300_000));
+    let opts = MeasureOptions {
+        seed: SEED.into(),
+        block: k,
+        arm: arm.label.into(),
+        class: ChangeClass::Identical,
+        boot_id: arm.boot.map(str::to_string),
+        ..Default::default()
+    };
+    let measured = run(&ctx, &opts).await.unwrap();
+    let b = measured.block();
+    assert!(b.shapes.iter().all(|s| s.summary.is_some()), "{:#?}", b.shapes);
+    let path = dir.join(format!("{}-{k}.json", arm.label));
+    std::fs::write(&path, serde_json::to_string_pretty(&measured.receipt).unwrap()).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+/// Pairs `from..to`, each in the arm order the seed gives it.
+async fn pairs(dir: &Path, p: &Value, base: &Arm<'_>, cand: &Arm<'_>, from: u32, to: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    for k in from..to {
+        let (first, second) = match pair_order(SEED, k as usize) {
+            ArmOrder::BaseFirst => (base, cand),
+            ArmOrder::CandidateFirst => (cand, base),
+        };
+        out.push(block(dir, p, first, k).await);
+        out.push(block(dir, p, second, k).await);
+    }
+    out
+}
+
+struct Run {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+impl std::fmt::Display for Run {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "exit {}\n--- stdout\n{}--- stderr\n{}", self.code, self.out, self.err)
+    }
+}
+
+async fn verdict(paths: &[String], extra: &[&str]) -> Run {
+    let mut args = vec!["verdict".to_string()];
+    args.extend(paths.iter().cloned());
+    args.extend(extra.iter().map(|s| s.to_string()));
+    tokio::task::spawn_blocking(move || {
+        let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(&args).output().unwrap();
+        Run {
+            code: out.status.code().unwrap_or(-1),
+            out: String::from_utf8_lossy(&out.stdout).into_owned(),
+            err: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    })
+    .await
+    .unwrap()
+}
+
+/// The decision column of a shape's row.
+fn decision(r: &Run, shape: &str) -> String {
+    let row = r.out.lines().find(|l| l.starts_with(shape)).unwrap_or_else(|| panic!("no row for {shape}:\n{r}"));
+    row.split_whitespace().nth(1).unwrap().to_string()
+}
+
+/// Both arms in one process (a runtime switch): the same boot id on both.
+async fn same_boot(candidate_speed: f64) -> (tempfile::TempDir, Vec<String>, Value, Mock, Mock) {
+    let (base, cand) = (mock(steady(STEP_MS, 1.0)).await, mock(steady(STEP_MS, candidate_speed)).await);
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(64, json!({}));
+    let paths = {
+        let (b, c) = (
+            Arm { label: "base", server: &base, boot: Some("switch") },
+            Arm { label: "candidate", server: &cand, boot: Some("switch") },
+        );
+        pairs(dir.path(), &p, &b, &c, 0, 2).await
+    };
+    (dir, paths, p, base, cand)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_inside_the_margin_is_flat_after_three_pairs_and_two_ask_for_the_third() {
+    // Before any block, the first pair's order, as `pairs` measures it.
+    let first = verdict(&[], &["--seed", SEED]).await;
+    let order = match pair_order(SEED, 0) {
+        ArmOrder::BaseFirst => "base, then candidate",
+        ArmOrder::CandidateFirst => "candidate, then base",
+    };
+    assert_eq!(first.code, 3, "{first}");
+    assert!(first.out.contains(&format!("next: block 0: measure {order}\n")), "{first}");
+    let (dir, mut paths, p, base, cand) = same_boot(1.01).await;
+    // Two pairs: no look yet, so MORE with the third pair's arm order, never a PASS.
+    let r = verdict(&paths, &[]).await;
+    assert_eq!(r.code, 3, "{r}");
+    let order = match pair_order(SEED, 2) {
+        ArmOrder::BaseFirst => "base, then candidate",
+        ArmOrder::CandidateFirst => "candidate, then base",
+    };
+    assert!(r.out.contains(&format!("next: block 2: measure {order}")), "{r}");
+    assert_eq!(decision(&r, "decode@c2"), "pending");
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("switch") },
+        Arm { label: "candidate", server: &cand, boot: Some("switch") },
+    );
+    paths.extend(pairs(dir.path(), &p, &b, &c, 2, 3).await);
+    let (md, js) = (dir.path().join("verdict.md"), dir.path().join("verdict.json"));
+    let r = verdict(&paths, &["--markdown-out", md.to_str().unwrap(), "--json-out", js.to_str().unwrap()]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(decision(&r, "decode@c2"), "flat", "{r}");
+    assert!(r.out.contains("same boot (switch)") && r.out.contains("outcome: PASS"), "{r}");
+    // Three blocks per arm leave no same-arm control, which is the only warning.
+    let warnings: Vec<&str> = r.out.lines().filter(|l| l.starts_with("warning:")).collect();
+    assert_eq!(warnings.len(), 1, "{r}");
+    assert!(warnings[0].starts_with("warning: no same-arm control: blocks base 3, candidate 3 against the 6"), "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
+    assert_eq!((saved["outcome"].as_str(), saved["pairs"].as_u64()), (Some("pass"), Some(3)));
+    assert_eq!(saved["shapes"][0]["statistic"], "step_ms_ex_stalls");
+    assert!(std::fs::read_to_string(&md).unwrap().starts_with("# Verdict: PASS"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_pair_names_the_candidate_label_given() {
+    // Arms labelled off and on: the order names them, as the seed chose it.
+    let r = verdict(&[], &["--seed", SEED, "--base", "off", "--candidate", "on"]).await;
+    let order = match pair_order(SEED, 0) {
+        ArmOrder::BaseFirst => "off, then on",
+        ArmOrder::CandidateFirst => "on, then off",
+    };
+    assert_eq!(r.code, 3, "{r}");
+    assert!(r.out.contains(&format!("next: block 0: measure {order}\n")), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ten_percent_slower_candidate_regresses() {
+    let (dir, mut paths, p, base, cand) = same_boot(1.10).await;
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("switch") },
+        Arm { label: "candidate", server: &cand, boot: Some("switch") },
+    );
+    paths.extend(pairs(dir.path(), &p, &b, &c, 2, 3).await);
+    let r = verdict(&paths, &[]).await;
+    assert_eq!(r.code, 1, "{r}");
+    assert_eq!(decision(&r, "decode@c2"), "regression", "{r}");
+    assert!(r.out.contains("outcome: FAIL\n  - decode@c2: regression (-"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_ten_percent_faster_candidate_gains() {
+    let (dir, mut paths, p, base, cand) = same_boot(1.0 / 1.10).await;
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("switch") },
+        Arm { label: "candidate", server: &cand, boot: Some("switch") },
+    );
+    paths.extend(pairs(dir.path(), &p, &b, &c, 2, 3).await);
+    let r = verdict(&paths, &[]).await;
+    assert_eq!((r.code, decision(&r, "decode@c2")), (0, "gain".to_string()), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acceptance_moved_under_class_identical_is_reported() {
+    // Steps inside the margin; the candidate accepts 1.5 tokens per step where the base accepts 2.
+    let base = mock(Load { tokens_per_frame: 2, ..steady(STEP_MS, 1.0) }).await;
+    let cand = mock(Load { accept: vec![1, 2], ..steady(STEP_MS, 1.01) }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(128, json!({}));
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("one") },
+        Arm { label: "candidate", server: &cand, boot: Some("one") },
+    );
+    let paths = pairs(dir.path(), &p, &b, &c, 0, 3).await;
+    let r = verdict(&paths, &[]).await;
+    // Step time decides class identical and is flat; the loss of tokens per step is reported and refuses the PASS.
+    assert_eq!((r.code, decision(&r, "decode@c2")), (1, "flat".to_string()), "{r}");
+    // ln(1.5 / 2) is −28.8 %.
+    let moved = |after: &str| -> f64 {
+        let at = r.out.find(after).unwrap_or_else(|| panic!("no {after:?}:\n{r}")) + after.len();
+        r.out[at..].split_whitespace().next().unwrap().parse().unwrap()
+    };
+    let warned = moved("warning: decode@c2: tokens per step moved under class identical (");
+    let refused = moved("  - decode@c2: tokens per step fell ");
+    assert!((-33.0..-25.0).contains(&warned) && warned == refused, "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn incomparable_blocks_exit_2_naming_the_difference() {
+    let server = mock(steady(STEP_MS, 1.0)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(32, json!({}));
+    let arm = |label| Arm { label, server: &server, boot: Some("one") };
+    let base = block(dir.path(), &p, &arm("base"), 0).await;
+    let cand = block(dir.path(), &p, &arm("candidate"), 0).await;
+    let ok = verdict(&[base.clone(), cand.clone()], &[]).await;
+    assert_eq!(ok.code, 3, "{ok}");
+    // Another seed, another rule, another power limit, no GPU state, another driver, card or link width: each a
+    // separate candidate block 0.
+    let link = |l: &str| {
+        let mut q = p.clone();
+        q["telemetry"]["command_prefix"] = smi(575.0, Some(l));
+        q
+    };
+    let variants: [(&str, Value, &str); 7] = [
+        ("rule", verdict_profile(32, json!({"margin": 0.02})), "the verdict rule (verdict_sha256) differs"),
+        (
+            "power",
+            {
+                let mut q = p.clone();
+                q["telemetry"]["command_prefix"] = gpu(450.0);
+                q
+            },
+            "the GPU power limits (W) differs: [Some(575.0)]",
+        ),
+        (
+            "nogpu",
+            {
+                let mut q = p.clone();
+                q["telemetry"] = json!({});
+                q
+            },
+            "no GPU state recorded",
+        ),
+        ("seed", p.clone(), "the seed differs"),
+        ("driver", link("0, GPU-0a, 00000000:01:00.0, 500.20.02, P1, 5, 8"), "the GPU driver differs: 500.10.01 in "),
+        (
+            "card",
+            link("0, GPU-0b, 00000000:01:00.0, 500.10.01, P1, 5, 8"),
+            "card set (UUIDs by bus ID) differs: GPU-0a in ",
+        ),
+        (
+            "width",
+            link("0, GPU-0a, 00000000:01:00.0, 500.10.01, P1, 5, 4"),
+            "the after-pass PCIe link width differs: x8 in ",
+        ),
+    ];
+    for (name, q, needle) in variants {
+        let sub = dir.path().join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        let other = if name == "seed" {
+            let ctx = Ctx::new(common::client(&server, 120.0), profile(q), false, Some(300_000));
+            let opts = MeasureOptions {
+                seed: "another-seed".into(),
+                arm: "candidate".into(),
+                boot_id: Some("one".into()),
+                ..Default::default()
+            };
+            let r = run(&ctx, &opts).await.unwrap();
+            let path = sub.join("candidate-0.json");
+            std::fs::write(&path, serde_json::to_string(&r.receipt).unwrap()).unwrap();
+            path.to_str().unwrap().to_string()
+        } else {
+            block(&sub, &q, &arm("candidate"), 0).await
+        };
+        let r = verdict(&[base.clone(), other], &[]).await;
+        assert_eq!(r.code, 2, "{name}: {r}");
+        assert!(r.err.contains(needle), "{name}: {r}");
+    }
+    // Unknown GPU state passes comparability only when waived.
+    let mut q = p.clone();
+    q["telemetry"] = json!({});
+    let bare = (block(&dir.path().join("nogpu"), &q, &arm("base"), 0).await, dir.path().join("nogpu/candidate-0.json"));
+    let both = [bare.0, bare.1.to_str().unwrap().to_string()];
+    assert_eq!(verdict(&both, &[]).await.code, 2);
+    let waived = verdict(&both, &["--waive-gpu-state"]).await;
+    assert_eq!(waived.code, 3, "{waived}");
+    // nvidia-smi rejects the second query: the block keeps its GPU state, its hardware is unknown, and verdict warns
+    // naming each field instead of refusing, without --waive-gpu-state.
+    let mut q = p.clone();
+    q["telemetry"]["command_prefix"] = smi(575.0, None);
+    let sub = dir.path().join("nolink");
+    std::fs::create_dir_all(&sub).unwrap();
+    let rejected = block(&sub, &q, &arm("candidate"), 0).await;
+    let receipt = |path: &str| serde_json::from_str::<Value>(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let saved = receipt(&rejected);
+    assert_eq!(saved["measure"]["key"]["power_limits_w"], json!([575.0]));
+    let after = &saved["measure"]["gpu_after"][0];
+    assert_eq!((&after["throttle_reasons"], after.get("pcie_width")), (&json!("0x0000000000000004"), None), "{after}");
+    assert_eq!(saved["hardware"]["gpus"][0].get("uuid"), None);
+    let notes = saved["notes"].as_array().unwrap();
+    for when in ["before", "after"] {
+        let note = format!("GPU identity, driver and PCIe link {when} the block not recorded (nvidia-smi exited with");
+        assert!(notes.iter().any(|n| n.as_str().unwrap().starts_with(&note)), "{notes:?}");
+    }
+    let r = verdict(&[base.clone(), rejected], &[]).await;
+    assert_eq!(r.code, 3, "{r}");
+    for field in ["the GPU driver", "the GPU card set (UUIDs by bus ID)", "the after-pass PCIe link width"] {
+        let warned = format!("warning: {field} unknown in 0 of 1 base, 1 of 1 candidate blocks");
+        assert!(r.out.lines().any(|l| l.starts_with(&warned)), "{field}: {r}");
+    }
+    // The base block recorded all of it.
+    let known = receipt(&base);
+    assert_eq!(known["hardware"]["gpus"][0]["pci_bus_id"], "00000000:01:00.0");
+    assert_eq!(
+        (&known["measure"]["gpu_after"][0]["driver"], &known["measure"]["gpu_after"][0]["pcie_gen"]),
+        (&json!("500.10.01"), &json!(5))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn drift_in_one_arm_makes_the_comparison_void() {
+    // The base's server slows 20 % after three blocks (a GPU heating up); the candidate's does not. Same boot id
+    // throughout: the arms are switched inside one process. The shape freezes flat (or gains) at three pairs, both a
+    // PASS that the base's own A/A then contradicts.
+    let (early, late, cand) =
+        (mock(steady(STEP_MS, 1.0)).await, mock(steady(STEP_MS, 1.2)).await, mock(steady(STEP_MS, 1.01)).await);
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(64, json!({}));
+    let c = Arm { label: "candidate", server: &cand, boot: Some("one") };
+    let mut paths = pairs(dir.path(), &p, &Arm { label: "base", server: &early, boot: Some("one") }, &c, 0, 3).await;
+    paths.extend(pairs(dir.path(), &p, &Arm { label: "base", server: &late, boot: Some("one") }, &c, 3, 6).await);
+    let r = verdict(&paths, &[]).await;
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("outcome: VOID\n  - base A/A, decode@c2: its later 3 blocks ran -"), "{r}");
+    assert!(r.out.contains("  - otherwise PASS\n"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn candidate_only_stalls_refuse_a_pass() {
+    // A 40 ms hiccup every 10th engine step of the candidate's: its stall-free step time is inside the margin.
+    let base = mock(steady(STEP_MS, 1.0)).await;
+    let cand = mock(Load { stall_every: Some(10), stall_ms: 40.0, ..steady(STEP_MS, 1.01) }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(64, json!({}));
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("one") },
+        Arm { label: "candidate", server: &cand, boot: Some("one") },
+    );
+    let paths = pairs(dir.path(), &p, &b, &c, 0, 3).await;
+    let r = verdict(&paths, &[]).await;
+    // The stall-free steps decide flat, or on a busy host may still want pairs (exit 3); either way no PASS.
+    assert!(matches!(r.code, 1 | 3), "{r}");
+    assert!(r.out.contains("decode@c2: the candidate stalled "), "{r}");
+    assert!(r.out.contains("decode@c2: stalls cost the candidate "), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_boot_per_arm_needs_floors_and_boot_ids() {
+    // Two servers, no --boot-id: each block carries its server's process start time, so the arms are two boots.
+    let (base, cand) = (mock(steady(STEP_MS, 1.0)).await, mock(steady(STEP_MS, 1.01)).await);
+    let dir = tempfile::tempdir().unwrap();
+    let (b, c) =
+        (Arm { label: "base", server: &base, boot: None }, Arm { label: "candidate", server: &cand, boot: None });
+    let bare = verdict_profile(32, json!({}));
+    std::fs::create_dir_all(dir.path().join("bare")).unwrap();
+    let one = pairs(&dir.path().join("bare"), &bare, &b, &c, 0, 1).await;
+    let r = verdict(&one, &[]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("boot_floors.decode@c2") && r.err.contains("To calibrate"), "{r}");
+    // With a floor from thirty boots in the profile, three pairs inside the margin are flat across boots.
+    let floored = verdict_profile(64, json!({"boot_floors": {"decode@c2": {"sd": 0.001, "boots": 30}}}));
+    let paths = pairs(dir.path(), &floored, &b, &c, 0, 3).await;
+    let r = verdict(&paths, &[]).await;
+    assert_eq!((r.code, decision(&r, "decode@c2")), (0, "flat".to_string()), "{r}");
+    assert!(r.out.contains("one boot per arm (base "), "{r}");
+    // A block without a boot id: the design needs an explicit assumption, and that one contradicts the others.
+    let mut receipt: Value = serde_json::from_str(&std::fs::read_to_string(&paths[0]).unwrap()).unwrap();
+    receipt["measure"].as_object_mut().unwrap().remove("boot");
+    std::fs::write(&paths[0], receipt.to_string()).unwrap();
+    let r = verdict(&paths, &[]).await;
+    assert!(r.code == 2 && r.err.contains("carry no boot id"), "{r}");
+    let r = verdict(&paths, &["--assume-same-boot"]).await;
+    assert!(r.code == 2 && r.err.contains("--assume-same-boot contradicts"), "{r}");
+    assert_eq!(verdict(&paths, &["--assume-different-boots"]).await.code, 0);
+}
+
+/// A block receipt's `measure` section.
+fn measured(path: &str) -> Value {
+    serde_json::from_str::<Value>(&std::fs::read_to_string(path).unwrap()).unwrap()["measure"].clone()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guard_rule_reaches_the_blocks_and_a_rule_without_it_keeps_its_hash() {
+    let server = mock(steady(STEP_MS, 1.0)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let arm = Arm { label: "base", server: &server, boot: Some("one") };
+    let at = |name: &str| {
+        let sub = dir.path().join(name);
+        std::fs::create_dir_all(&sub).unwrap();
+        sub
+    };
+    // The rule `verdict_profile` writes (a 5 % margin and the defaults), as sonde-llm hashed it before `guard` existed.
+    let plain = measured(&block(&at("plain"), &verdict_profile(32, json!({})), &arm, 0).await);
+    let before = "sha256:fd00397859dbae19aecb86b2c30a13d25315189c905feb5749c0391ddf7870d4";
+    assert_eq!(plain["key"]["verdict_sha256"], before, "{plain:#}");
+    assert!(plain["verdict"].get("guard").is_none(), "{plain:#}");
+    // `guard` alone: the guard's 4 % margin is copied into the block; a margin written beside it wins.
+    let mut p = verdict_profile(32, json!({"guard": true}));
+    p["bench"]["verdict"].as_object_mut().unwrap().remove("margin");
+    let guard = measured(&block(&at("guard"), &p, &arm, 0).await);
+    assert_eq!((&guard["verdict"]["guard"], &guard["verdict"]["margin"]), (&json!(true), &json!(0.04)));
+    let explicit =
+        measured(&block(&at("explicit"), &verdict_profile(32, json!({"guard": true, "margin": 0.02})), &arm, 0).await);
+    assert_eq!(explicit["verdict"]["margin"], json!(0.02));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verdict_guard_reads_flatness_blocks_as_a_guard_and_says_so() {
+    // Both arms on one boot at one speed under a 1 % flatness rule; then tokens per step swing between the arms block
+    // by block, as a greedy decode that forks on near-ties makes them.
+    let (base, cand) = (mock(steady(STEP_MS, 1.0)).await, mock(steady(STEP_MS, 1.0)).await);
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(64, json!({"margin": 0.01}));
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("switch") },
+        Arm { label: "candidate", server: &cand, boot: Some("switch") },
+    );
+    let paths = pairs(dir.path(), &p, &b, &c, 0, 3).await;
+    for (k, f) in [1.10, 0.85, 1.05].iter().enumerate() {
+        let path = dir.path().join(format!("candidate-{k}.json"));
+        let mut receipt: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let tps = &mut receipt["measure"]["shapes"][0]["summary"]["tokens_per_step"];
+        *tps = json!(tps.as_f64().unwrap() * f);
+        std::fs::write(&path, receipt.to_string()).unwrap();
+    }
+    // The flatness rule needs those tokens per step decided: never a PASS.
+    let r = verdict(&paths, &[]).await;
+    assert!(r.code != 0 && !r.out.contains("rule: regression guard"), "{r}");
+    let (md, js) = (dir.path().join("verdict.md"), dir.path().join("verdict.json"));
+    let r =
+        verdict(&paths, &["--guard", "--markdown-out", md.to_str().unwrap(), "--json-out", js.to_str().unwrap()]).await;
+    assert_eq!(r.code, 0, "{r}");
+    let rule = "rule: regression guard, margin 4.00 % (read with --guard; the blocks' rule: flat within 1.00 %)";
+    assert!(r.out.contains(&format!("\n{rule}\n")), "{r}");
+    assert!(r.out.contains("note: decode@c2: tokens per step undecided ("), "{r}");
+    assert!(std::fs::read_to_string(&md).unwrap().contains(rule));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
+    assert_eq!(saved["guard"], json!({"margin": 0.04, "source": "--guard", "blocks_margin": 0.01}));
+    assert_eq!((saved["shapes"][0]["margin"].as_f64(), saved["outcome"].as_str()), (Some(0.04), Some("pass")));
+}

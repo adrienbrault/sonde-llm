@@ -1,0 +1,80 @@
+# Benchmarking, Sweeps, and Rendering
+
+`sonde-llm` separates **qualification** (fixed-work, publishable receipts), **exploration** (adaptive concurrency sweeps to find the knee), and **A/B comparison** (paired sequential blocks — see [Comparing builds](comparing.md)).
+
+Every published table, chart, and recipe card is rendered directly from JSON receipts so numbers are never typed by hand.
+
+## Qualifying a recipe (`bench --mode qualify`)
+
+Rather than an arbitrary grid, `bench` measures two honest operating bounds plus a greedy determinism digest:
+
+1. **Floor** — fresh prefixes with reasoning decode at the target concurrency (`c1`, `c4`, `c8`, …), plus a mixed-depth cell with one high-context stream alongside the others.
+2. **Ceiling** — steady-state decode on cached code prompts (one distinct prompt per stream) at one stream and at full concurrency, plus cold prefill throughput.
+
+### Honest metrics
+
+- **Per-stream decode**: median of `(n - 1) / (t_last - t_first)` across streams.
+- **Decode aggregate**: the actual sum of concurrently decoding streams' rates over the overlap window — **never** `per-stream median × stream count`.
+- **Secondary metrics**: TTFT p50/p99, engine step time, tokens per step, and end-to-end burst (generated tokens / wall time) are reported separately.
+
+### Fixed-length generation
+
+Answers that stop early before `max_tokens` cover less work than requested and are counted and flagged. To force fixed-length decode:
+
+- Set `cliff.request: {"ignore_eos": true}` (or your engine's equivalent).
+- If the engine ignores `ignore_eos` and honors a minimum-length parameter instead, set `bench.length_field` (for example `"min_tokens"`). Every bench cell and sweep request will set that field to its own `max_tokens` (avoiding HTTP 500 errors from engines like TabbyAPI when a static `min_tokens` exceeds a cell's `max_tokens`). The gate's cliff decode streams (every stream of `cliff/long-concurrency`, the N15 decode streams of `cliff/mixed-prefill` and `cliff/prefill-contention`) set it too: they must still be decoding when their window ends, and a model that stops on its own (a fast drafter counts a hundred numbers in under a second) leaves the window uncovered and the row at WARN. When `cliff/long-concurrency`'s short streams decode together for less than half their time (a fast engine finishing a short answer before the last stream's prefill ends), its baseline runs once more with answers eight times longer.
+
+## Concurrency sweeps (`bench --mode sweep`)
+
+`bench --mode sweep` finds a server's saturation knee in a few minutes using one closed-loop climb across concurrency levels without draining between them. Sweep receipts have `mode: "sweep"` and are never publishable.
+
+### How a sweep runs
+
+- Each stream sends short floor-style requests with a fresh prefix per request (preventing prefix-cache inflation) and immediately resubmits when a request finishes.
+- A level's measurement window opens once every stream has emitted output plus `settle_s`.
+- The window splits into equal batches (each at least `sub_window_s` and at least the level's median request duration) and settles once at least 3 batches have relative standard error `<= rse` and total duration `>= window_min_s` (or closes at `window_max_s`, flagged `unsettled`).
+- Every level reports three distinct rates:
+  - **Throughput**: all generated tokens inside the window divided by window duration (includes prefill, queueing, and resubmission; drives stop rules and knee detection).
+  - **Per-stream decode (p50 / p10)**: each stream's decode tokens over its decode-active time inside the window.
+  - **Decode aggregate**: sum of active streams' decode rates during instants when all `c` streams decode together.
+- After the sweep ends, every level is recomputed from complete request data and the stop rule is re-verified (`stop_confirmed`).
+
+### Stop rules and knee detection
+
+The climb stops on the first matching condition (`stop_reason`):
+
+| Stop reason | Trigger | Exit code |
+|---|---|---|
+| `saturated` | Throughput gained less than `min_gain` over the previous level. | `0` |
+| `collapse` | Throughput dropped past the noise band (2× combined RSE). | `0` |
+| `stream_floor` | Per-stream decode p50 fell below `min_stream_tok_s`. | `0` |
+| `ttft_ceiling` | TTFT p90 exceeded `ttft_p90_max_s`. | `0` |
+| `levels_exhausted` | Reached the last configured concurrency level. | `0` |
+| `errors` | Any request failed during or approaching the level. | `1` |
+| `preemptions` | Prometheus preemption counter increased (`telemetry.metrics_url`). | `1` |
+| `queued` | Some streams emitted no output within `window_max_s`. | `1` |
+| `budget` | Wall-clock `--budget` (default 15 min) expired. | `1` |
+
+When `saturated` or `collapse` occurs more than two streams above the last good level, `sonde-llm` automatically refines the midpoint once by ramping streams down. The **knee** is the highest level that gained at least `min_gain` over every lower level without errors, preemptions, or floor violations.
+
+### Profile settings (`bench.sweep`)
+
+| Key | Default | Description |
+|---|---|---|
+| `levels` | `[1, 2, 4, 8, 12, 16, 24, 32, 48, 64]` | Concurrency ladder (last value is the cap). |
+| `max_tokens` | `256` | Output tokens per sweep request. |
+| `settle_s` | `3` | Warm-up seconds after all streams emit output. |
+| `sub_window_s` | `2` | Minimum sub-window duration. |
+| `window_min_s` / `window_max_s` | `15` / `60` | Minimum and maximum measurement window per level. |
+| `rse` | `0.03` | Target relative standard error to settle early. |
+| `min_gain` | `0.05` | Minimum fractional throughput gain to avoid saturation. |
+| `min_stream_tok_s` | *(none)* | Optional per-stream p50 floor. |
+| `ttft_p90_max_s` | *(none)* | Optional TTFT p90 ceiling. |
+
+## Rendering, history, and diffs
+
+- **`sonde-llm render`**: deterministically generates SVG charts (`sweep.svg` for sweeps, floor/ceiling charts for qualify receipts), a `1600x900` PNG recipe card, Markdown tables, and `card-data.json`.
+  - `--card-recipe <recipe.json>` updates the measured fields of an existing card JSON in place while preserving field order and enforcing card invariants (exits 2 without writing on failure).
+  - `--readme README.md [--history-dir <results>]` rewrites only the managed marker blocks (`card`, `numbers`, `progression`) of a recipe README. It refuses unpublishable receipts or mismatched `variant` labels unless overridden.
+- **`sonde-llm history <results-dir>`**: scans a results directory recursively and outputs one deterministic, newest-first Markdown progression table (plus optional `--json-out` index with file SHA-256s), skipping `measure` blocks and flagging unreadable receipts.
+- **`sonde-llm diff <base> <new>`**: compares two receipts cell by cell (or two sweeps with matching settings by knee and peak) and exits `1` if throughput, decode, or prefill drops past `--threshold-pct`.

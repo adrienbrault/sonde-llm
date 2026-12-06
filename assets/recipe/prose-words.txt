@@ -1,0 +1,145 @@
+# Words and phrases recipe prose avoids: evaluative, promotional or rhetorical. One extended regular expression
+# fragment per line, matched on the lowercased line between non-letter boundaries; # starts a comment.
+blazing
+robust
+battle-tested
+seamless
+powerful
+gold standard
+huge
+excited
+exciting
+honest
+honestly
+in anger
+worthy
+dumb
+dumber
+in this house
+the job the box exists for
+in the same class
+the one that matters
+that matters
+read it as
+provably
+confident wrong
+confidently wrong
+coin-flip
+the equal of
+for good measure
+needless to say
+it turns out
+as it happens
+in short
+simply put
+truly
+frankly
+to be fair
+of course
+arguably
+remarkably
+surprisingly
+impressive
+impressively
+elegant
+beautiful
+clever
+magic
+the good news
+the bad news
+the catch
+the kicker
+punchline
+make no mistake
+worth noting
+notably
+interestingly
+unfortunately
+fortunately
+sadly
+happily
+no surprise
+not a surprise
+painful
+cheap trick
+sanity
+insane
+crazy
+wild
+nasty
+ugly
+pretty much
+pretty good
+pretty fast
+a lot of
+lots of
+tons of
+massive
+massively
+dramatic
+dramatically
+drastic
+drastically
+whopping
+merely
+the whole point
+the point is
+what this means is
+in other words
+put differently
+wins
+winner
+loses
+loser
+beats
+in its favour
+in this seat.s favour
+had it backwards
+blamed the engine
+in flight
+in the hunt
+the hunt
+felt fine
+looks exactly like
+exactly like
+no reason to
+there is no reason
+the answer is
+answer:
+question was whether
+the question is
+so the verdict
+the verdict is
+strengthens rather than weakens
+not a tuning miss
+structural, not
+different worlds
+a world
+another world
+world-class
+state of the art
+state-of-the-art
+cutting-edge
+next-level
+game-changer
+no-brainer
+low-hanging
+silver bullet
+holy grail
+rabbit hole
+under the hood
+at the end of the day
+moving parts
+sweet spot
+knee
+cliff
+free lunch
+the trick
+tricks
+hack
+hacky
+kludge
+band-aid
+bandaid
+footgun
+foot-gun

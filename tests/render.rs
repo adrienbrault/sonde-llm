@@ -1,0 +1,518 @@
+//! Golden snapshots and contracts of the `render` module.
+//!
+//! After a deliberate rendering change, `UPDATE_GOLDEN=1 cargo test --test render` rewrites the files under
+//! `tests/fixtures/render/`; review their diff before committing.
+#![cfg(feature = "render")]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use fancy_regex::Regex;
+use resvg::usvg;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use sonde_llm::bench::receipt::{CellKind, Hardware, Receipt, StopReason};
+use sonde_llm::render::{self, Artefact, card, card_data, markdown};
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures")
+}
+
+fn receipt(name: &str) -> Receipt {
+    serde_json::from_str(&std::fs::read_to_string(fixtures().join(name)).unwrap()).unwrap()
+}
+
+fn sample() -> Receipt {
+    receipt("sample_receipt.json")
+}
+
+fn history() -> Vec<Receipt> {
+    vec![receipt("render/previous_receipt.json")]
+}
+
+/// Compares `actual` with the committed golden file, or rewrites it under `UPDATE_GOLDEN=1`.
+fn golden(name: &str, actual: &[u8]) {
+    let path = fixtures().join("render").join(name);
+    if std::env::var_os("UPDATE_GOLDEN").is_some() {
+        std::fs::write(&path, actual).unwrap();
+        return;
+    }
+    let expected = std::fs::read(&path)
+        .unwrap_or_else(|_| panic!("no golden file {name}: run UPDATE_GOLDEN=1 cargo test --test render"));
+    if expected != actual {
+        let (e, a) = (String::from_utf8_lossy(&expected), String::from_utf8_lossy(actual));
+        let line =
+            e.lines().zip(a.lines()).position(|(x, y)| x != y).unwrap_or(e.lines().count().min(a.lines().count()));
+        panic!("{name} differs from its golden file at line {}; if intended, rerun with UPDATE_GOLDEN=1", line + 1);
+    }
+}
+
+fn find<'a>(artefacts: &'a [Artefact], name: &str) -> &'a str {
+    let a = artefacts.iter().find(|a| a.file_name == name).unwrap_or_else(|| panic!("no artefact {name}"));
+    std::str::from_utf8(&a.bytes).unwrap()
+}
+
+fn parse_svg(svg: &str) {
+    usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+}
+
+#[test]
+fn artefacts_match_their_golden_files() {
+    let r = sample();
+    let artefacts = render::artefacts(&r, &history()).unwrap();
+    let names: Vec<&str> = artefacts.iter().map(|a| a.file_name.as_str()).collect();
+    let card_name = names.iter().find(|n| n.ends_with(".png")).unwrap().to_string();
+    assert_eq!(
+        names,
+        [
+            "decode.svg",
+            "decode-dark.svg",
+            "ttft.svg",
+            "ttft-dark.svg",
+            "prefill.svg",
+            "prefill-dark.svg",
+            card_name.as_str(),
+            "recipe.md"
+        ]
+    );
+    for a in &artefacts {
+        if a.file_name.ends_with(".png") {
+            let sha = hex::encode(Sha256::digest(&a.bytes));
+            assert_eq!(a.file_name, format!("recipe-card-{}.png", &sha[..8]));
+            // Pinned on the platform that wrote it: tiny-skia's float pipelines may round differently on another
+            // CPU architecture, while the card SVG golden below holds everywhere.
+            golden("recipe-card.png.sha256", format!("{sha}\n").as_bytes());
+        } else {
+            if a.file_name.ends_with(".svg") {
+                parse_svg(std::str::from_utf8(&a.bytes).unwrap());
+            }
+            golden(&a.file_name, &a.bytes);
+        }
+    }
+    let card_svg = card::svg(&r);
+    parse_svg(&card_svg);
+    golden("recipe-card.svg", card_svg.as_bytes());
+}
+
+#[test]
+fn card_png_is_1600_by_900_and_byte_identical_across_renders() {
+    let r = sample();
+    let first = card::png(&r).unwrap();
+    assert_eq!(first, card::png(&r).unwrap());
+    let reader = png::Decoder::new(std::io::Cursor::new(&first)).read_info().unwrap();
+    assert_eq!((reader.info().width, reader.info().height), (1600, 900));
+}
+
+#[test]
+fn render_all_writes_every_artefact_and_returns_its_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let paths = render::render_all(&sample(), &[], &out).unwrap();
+    let artefacts = render::artefacts(&sample(), &[]).unwrap();
+    assert_eq!(paths.len(), artefacts.len());
+    for (path, a) in paths.iter().zip(&artefacts) {
+        assert_eq!(path, &out.join(&a.file_name));
+        assert_eq!(std::fs::read(path).unwrap(), a.bytes);
+    }
+}
+
+#[test]
+fn invalid_receipts_are_refused_before_anything_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out");
+    let mut negative = sample();
+    negative.cells[0].decode_tok_s_p50 = Some(-1.0);
+    let mut schema = sample();
+    schema.schema = "sonde-llm/receipt/v0".into();
+    let mut date = sample();
+    date.created_utc = "yesterday".into();
+    for bad in [&negative, &schema, &date] {
+        assert!(render::render_all(bad, &[], &out).is_err());
+    }
+    let err = render::render_all(&sample(), &[negative], &out).unwrap_err();
+    assert!(format!("{err:#}").contains("history receipt 1"), "{err:#}");
+    assert!(!out.exists());
+}
+
+#[test]
+fn a_receipt_without_optional_cells_still_renders() {
+    let mut r = sample();
+    r.cells.retain(|c| !matches!(c.kind, CellKind::FloorLong | CellKind::Prefill));
+    r.determinism = None;
+    r.gates.clear();
+    r.recipe.engine = None;
+    r.recipe.image = None;
+    r.recipe.image_digest = None;
+    r.recipe.max_model_len = None;
+    r.hardware = Hardware::default();
+    let artefacts = render::artefacts(&r, &[]).unwrap();
+    assert!(!artefacts.iter().any(|a| a.file_name.starts_with("prefill")));
+    let decode = find(&artefacts, "decode.svg");
+    parse_svg(decode);
+    assert!(decode.contains("Ceiling") && !decode.contains("Floor + long context"));
+    let md = find(&artefacts, "recipe.md");
+    assert!(md.contains("Not measured in this run."));
+    assert!(md.contains("No gate report in this receipt."));
+    assert!(!md.contains("Prefill (tok/s)") && !md.contains("Digest:"));
+    let card = card::svg(&r);
+    assert!(card.contains("No gate report") && !card.contains("Cold prefill") && !card.contains("Hardware"));
+}
+
+#[test]
+fn a_receipt_without_rates_still_renders_the_same_bytes() {
+    let mut r = sample();
+    for c in &mut r.cells {
+        (c.max_tokens, c.gen_tokens_p50, c.prompt_tokens_p50) = (None, None, None);
+        (c.decode_tok_s_p50, c.decode_tok_s_p10, c.decode_aggregate_tok_s, c.burst_tok_s) = (None, None, None, None);
+        (c.step_ms_p50, c.tokens_per_step, c.prefill_tok_s) = (None, None, None);
+    }
+    let artefacts = render::artefacts(&r, &[]).unwrap();
+    assert_eq!(artefacts, render::artefacts(&r, &[]).unwrap());
+    assert!(!artefacts.iter().any(|a| a.file_name.starts_with("decode") || a.file_name.starts_with("prefill")));
+    assert!(!find(&artefacts, "recipe.md").contains("Decode aggregate (tok/s)"));
+}
+
+#[test]
+fn mode_and_failed_requests_are_shown_and_only_a_publishable_receipt_is_green() {
+    let mut screen = sample();
+    screen.mode = "screen".into();
+    screen.cells.iter_mut().for_each(|c| c.errors = 3);
+    for a in render::artefacts(&screen, &[]).unwrap().iter().filter(|a| a.file_name.ends_with(".svg")) {
+        let svg = std::str::from_utf8(&a.bytes).unwrap();
+        parse_svg(svg);
+        assert!(svg.contains("screen mode"), "{} omits the mode", a.file_name);
+        assert!(svg.contains("Failed requests: 3 failed in Floor · 1 stream"), "{} omits the errors", a.file_name);
+    }
+    let svg = find(&render::artefacts(&sample(), &[]).unwrap(), "decode.svg").to_string();
+    assert!(svg.contains("qualify mode") && !svg.contains("Failed requests"));
+
+    // Green (GOOD) only when nothing withholds the receipt; passing gates alone are not enough.
+    const GOOD: &str = "#0aac23";
+    let card = card::svg(&sample());
+    assert!(card.contains("Gates PASS") && card.contains(GOOD) && !card.contains("Not publishable"));
+    let mut undigested = sample();
+    undigested.recipe.image_digest = None;
+    for r in [&screen, &undigested] {
+        let card = card::svg(r);
+        parse_svg(&card);
+        assert!(!card.contains(GOOD) && !card.contains("Gates PASS") && card.contains(">Not publishable<"));
+        assert!(card.contains(&format!("Not publishable: {}", r.unpublishable()[0])), "{card}");
+    }
+
+    // The Markdown says so too, and says nothing for a publishable receipt.
+    assert!(markdown::render(&undigested, &[]).contains("**Not publishable:** no sha256 image digest recorded"));
+    assert!(!markdown::render(&sample(), &[]).contains("Not publishable"));
+
+    // The progression names each run's mode and failed requests.
+    let md = markdown::render(&sample(), &[screen]);
+    let row = md.lines().find(|l| l.starts_with("| 2026-12-03 | screen |")).unwrap_or_else(|| panic!("{md}"));
+    assert!(row.contains("3 failed in Floor · 1 stream"), "{row}");
+    assert!(md.lines().any(|l| l.starts_with("| **2026-12-03** | qualify |") && l.contains("| none |")), "{md}");
+}
+
+#[test]
+fn untrusted_text_is_escaped_in_every_artefact() {
+    let mut r = sample();
+    r.recipe.name = r#"Evil <script>&"quoted"</script>"#.into();
+    r.hardware.notes = vec!["a | b <i>".into()];
+    let artefacts = render::artefacts(&r, &[]).unwrap();
+    for a in artefacts.iter().filter(|a| !a.file_name.ends_with(".png")) {
+        let text = std::str::from_utf8(&a.bytes).unwrap();
+        assert!(!text.contains("<script>") && !text.contains("<i>"), "{} leaks markup", a.file_name);
+        if a.file_name.ends_with(".svg") {
+            parse_svg(text);
+            assert!(text.contains(r#"Evil &lt;script&gt;&amp;"quoted"&lt;/script&gt;"#), "{}", a.file_name);
+        }
+    }
+    let md = find(&artefacts, "recipe.md");
+    assert!(md.contains(r#"## Evil &lt;script&gt;&amp;"quoted"&lt;/script&gt;"#));
+    assert!(md.contains(r"a \| b &lt;i&gt;"));
+    let card = card::svg(&r);
+    parse_svg(&card);
+    assert!(card.contains("&lt;script&gt;&amp;") && !card.contains("<script>"));
+}
+
+#[test]
+fn every_number_in_the_markdown_comes_from_a_receipt() {
+    let (r, history) = (sample(), history());
+    let md = markdown::render(&r, &history);
+    let shown = numbers_from_receipts(&md, std::iter::once(&r).chain(&history));
+    assert!(shown.contains(&"9,090.2".to_string()) && shown.contains(&"38.2".to_string()), "no measured values");
+}
+
+/// Every number `md` shows, after checking each is a value of one of `receipts`.
+fn numbers_from_receipts<'a>(md: &str, receipts: impl Iterator<Item = &'a Receipt>) -> Vec<String> {
+    // A number is a run of digits not glued to a word (`p50`, `c8`, `N13`, `sha256` are names, not values).
+    let number = Regex::new(r"(?<![\w.,])\d+(?:,\d{3})*(?:\.\d+)?").unwrap();
+    let mut allowed = BTreeSet::new();
+    for receipt in receipts {
+        printable(&serde_json::to_value(receipt).unwrap(), &number, &mut allowed);
+    }
+    let shown: Vec<String> = number.find_iter(md).map(|m| m.unwrap().as_str().to_string()).collect();
+    for n in &shown {
+        assert!(allowed.contains(n), "{n} in the Markdown is not a receipt value");
+    }
+    shown
+}
+
+#[test]
+fn a_sweep_receipt_renders_its_curve_and_no_card() {
+    let r = receipt("sweep_receipt.json");
+    let artefacts = render::artefacts(&r, &[]).unwrap();
+    let names: Vec<&str> = artefacts.iter().map(|a| a.file_name.as_str()).collect();
+    assert_eq!(names, ["sweep.svg", "sweep-dark.svg", "recipe.md"]);
+    for a in &artefacts {
+        let text = std::str::from_utf8(&a.bytes).unwrap();
+        if a.file_name.ends_with(".svg") {
+            parse_svg(text);
+            // Both panels carry the dashed knee rule and its label; the subtitle names the peak and the stop.
+            assert_eq!(text.matches("Knee · 12").count(), 2, "{}", a.file_name);
+            assert!(text.contains("stroke-dasharray") && text.contains("Throughput and decode aggregate · tok/s"));
+            assert!(text.contains("Per-stream decode p50 · tok/s"), "{}", a.file_name);
+            assert!(text.contains("peak 786.9 tok/s throughput at 16 streams · stopped: saturated"), "{}", a.file_name);
+            assert!(text.contains("14 streams (refinement): 776.2 tok/s throughput (every token"), "{}", a.file_name);
+            assert!(
+                text.contains("16 streams: 841.6 tok/s decode aggregate (streams decoding together"),
+                "{}",
+                a.file_name
+            );
+            // The unsettled, inconclusive level is drawn hollow in all three of its marks, and the legend says so.
+            assert!(text.contains("Flagged level (see table)"), "{}", a.file_name);
+            assert_eq!(text.matches(" · flagged: unsettled, inconclusive").count(), 3, "{}", a.file_name);
+            golden(&a.file_name, &a.bytes);
+        } else {
+            golden("sweep-recipe.md", &a.bytes);
+        }
+    }
+    let md = find(&artefacts, "recipe.md");
+    assert!(md.contains("### Concurrency sweep") && !md.contains("### Numbers"), "{md}");
+    assert!(md.contains("| Throughput (tok/s) | Decode aggregate (tok/s) | Per stream p50 (tok/s)"), "{md}");
+    assert!(md.contains("| 14 | 20.0 | 776.2 | 828.8 | 59.2 |") && md.contains("| refined |"), "{md}");
+    assert!(md.contains("| unsettled, inconclusive |"), "{md}");
+    assert!(md.contains("Knee: 12 streams. Peak: 786.9 tok/s throughput at 16 streams. Stopped: saturated"), "{md}");
+    assert!(md.contains("Notes:\n\n- c16: the window closed at 60 s"), "{md}");
+    assert!(md.contains("**Not publishable:** mode sweep"), "{md}");
+    let shown = numbers_from_receipts(md, std::iter::once(&r));
+    assert!(shown.contains(&"750.6".to_string()) && shown.contains(&"802.8".to_string()), "{shown:?}");
+
+    // A sweep whose curve never bent still draws it, with no rule, and says where the knee was not reached.
+    let mut flat = r.clone();
+    let s = flat.sweep.as_mut().unwrap();
+    (s.knee, s.knee_not_reached_above, s.stop_reason) = (None, Some(16), StopReason::LevelsExhausted);
+    s.stop_confirmed = false;
+    let svg = render::charts::sweep_svg(&flat, &render::LIGHT).unwrap();
+    parse_svg(&svg);
+    assert!(svg.contains("Knee not reached at c16") && !svg.contains("stroke-dasharray"), "{svg}");
+    assert!(svg.contains("stopped: levels_exhausted (not confirmed)"), "{svg}");
+    let md = render::markdown::render(&flat, &[]);
+    assert!(md.contains("Knee: not reached at c16.") && md.contains("**not confirmed** on the final numbers"), "{md}");
+    // Non-sweep receipts draw no sweep chart.
+    assert!(render::charts::sweep_svg(&sample(), &render::LIGHT).is_none());
+}
+
+/// Every way a receipt value may be printed: numbers at 0 to 3 decimals, grouped or not (TTFT in milliseconds too);
+/// digit runs inside receipt strings (dates, tags, notes); and list lengths (folded GPU counts).
+fn printable(v: &Value, number: &Regex, out: &mut BTreeSet<String>) {
+    fn decimals(x: f64, out: &mut BTreeSet<String>) {
+        for d in 0..=3 {
+            let plain = format!("{x:.d$}");
+            out.insert(grouped(&plain));
+            out.insert(plain);
+        }
+    }
+    match v {
+        Value::Number(n) => decimals(n.as_f64().unwrap(), out),
+        Value::String(s) => out.extend(number.find_iter(s).map(|m| m.unwrap().as_str().to_string())),
+        Value::Array(items) => {
+            out.insert(items.len().to_string());
+            items.iter().for_each(|i| printable(i, number, out));
+        }
+        Value::Object(map) => {
+            for (key, value) in map {
+                if let (true, Some(s)) = (key.starts_with("ttft"), value.as_f64()) {
+                    decimals(s * 1000.0, out);
+                }
+                printable(value, number, out);
+            }
+        }
+        Value::Null | Value::Bool(_) => {}
+    }
+}
+
+fn grouped(plain: &str) -> String {
+    let (int, frac) = plain.split_once('.').map_or((plain, None), |(i, f)| (i, Some(f)));
+    let digits: Vec<char> = int.chars().collect();
+    let mut out = String::new();
+    for (i, ch) in digits.iter().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(*ch);
+    }
+    frac.map_or(out.clone(), |f| format!("{out}.{f}"))
+}
+
+fn fixture_bytes(name: &str) -> Vec<u8> {
+    std::fs::read(fixtures().join(name)).unwrap()
+}
+
+fn card_recipe() -> Value {
+    serde_json::from_slice(&fixture_bytes("render/card_recipe.json")).unwrap()
+}
+
+/// The binary's exit code and stderr.
+fn sonde_llm(args: &[&str]) -> (Option<i32>, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(args).output().unwrap();
+    (out.status.code(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn card_data_matches_its_golden_file_and_the_headline_table_prints_its_numbers() {
+    let (r, bytes) = (sample(), fixture_bytes("sample_receipt.json"));
+    let (files, note) = card_data::files(&r, &bytes, None).unwrap();
+    assert_eq!((files.len(), files[0].file_name.as_str(), note), (1, "card-data.json", None));
+    assert_eq!(files, card_data::files(&r, &bytes, None).unwrap().0, "deterministic");
+    golden("card-data.json", &files[0].bytes);
+    let card: Value = serde_json::from_slice(&files[0].bytes).unwrap();
+    assert_eq!(card["provenance"]["receiptSha256"], hex::encode(Sha256::digest(&bytes)));
+    assert_eq!(card_data::invariants(&card), Vec::<String>::new());
+
+    let md = markdown::render(&r, &[]);
+    let rate = |v: &Value| format!("{} tok/s", grouped(&format!("{:.1}", v.as_f64().unwrap())));
+    let text = |v: &Value| v.as_str().unwrap().to_string();
+    let many = format!("{} agents", card["many"]["agents"]);
+    let mut rows: Vec<(String, String)> = card["one"]["kinds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| (format!("1 agent · {}", text(&k[0])), rate(&k[1])))
+        .collect();
+    rows.extend([
+        ("1 agent · first token".into(), text(&card["one"]["ttft"])),
+        (format!("{many} · fresh prompts, summed"), rate(&card["many"]["sum"])),
+        (format!("{many} · fresh prompts, each"), rate(&card["many"]["each"])),
+        (format!("{many} · first token"), text(&card["many"]["ttft"])),
+    ]);
+    for p in card["depth"]["prefill"].as_array().unwrap() {
+        rows.push((format!("Cold prefill · {} tokens", grouped(&p[0].to_string())), rate(&p[1])));
+    }
+    for (label, value) in rows {
+        let row = format!("| {label} | {value} |");
+        assert!(md.contains(&row), "{row} missing from\n{md}");
+    }
+    assert!(md.find("### Headline").unwrap() < md.find("### Numbers").unwrap());
+}
+
+#[test]
+fn the_peak_series_needs_a_ceiling_at_every_floor_level() {
+    let mut r = sample();
+    let mut c4 = r.cell("ceiling@c8").unwrap().clone();
+    (c4.id, c4.concurrency, c4.decode_aggregate_tok_s, c4.decode_tok_s_p50) =
+        ("ceiling@c4".into(), 4, Some(400.0), Some(100.0));
+    r.cells.push(c4);
+    let card = card_data::data(&r, b"").unwrap().unwrap();
+    let peak = json!({ "label": "cached code", "sum": [168.9, 400.0, 561.0], "each": [171.2, 100.0, 71.5] });
+    assert_eq!(card["conc"]["peak"], peak);
+    // A ceiling cell without its rates is not measured: no second bar, no peak.
+    r.cells.iter_mut().filter(|c| c.id == "ceiling@c1").for_each(|c| c.decode_tok_s_p50 = None);
+    let card = card_data::data(&r, b"").unwrap().unwrap();
+    assert_eq!((card["one"]["kinds"].as_array().unwrap().len(), card["conc"].get("peak")), (1, None));
+    // No power limits recorded: no power section.
+    r.hardware.gpus[0].power_limit_w = None;
+    assert_eq!(card_data::data(&r, b"").unwrap().unwrap().get("power"), None);
+}
+
+#[test]
+fn card_recipe_replaces_only_the_measured_fields_and_keeps_the_rest_in_place() {
+    let original = card_recipe();
+    let (files, note) =
+        card_data::files(&sample(), &fixture_bytes("sample_receipt.json"), Some(original.clone())).unwrap();
+    let names: Vec<&str> = files.iter().map(|a| a.file_name.as_str()).collect();
+    assert_eq!((names, note), (vec!["card-data.json", "example-recipe.json"], None));
+    golden("card-recipe-merged.json", &files[1].bytes);
+    let card: Value = serde_json::from_slice(&files[0].bytes).unwrap();
+    let merged: Value = serde_json::from_slice(&files[1].bytes).unwrap();
+    let keys = |v: &Value| v.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
+    // The fixture has every object the card data fills, so no key is added and none moves.
+    assert_eq!(keys(&merged), keys(&original));
+    let owned: BTreeMap<&str, &[&str]> = card_data::OWNED.into_iter().collect();
+    for (key, value) in original.as_object().unwrap() {
+        match (key.as_str(), owned.get(key.as_str())) {
+            ("source" | "method" | "power", _) => assert_eq!(merged[key], card[key], "{key}"),
+            (_, Some(fields)) => {
+                for f in *fields {
+                    assert_eq!(merged[key].get(f), card[key].get(f), "{key}.{f}");
+                }
+                // Every other key keeps its value and its place among the kept keys.
+                let kept = |v: &Value| -> Vec<(String, Value)> {
+                    let map = v.as_object().unwrap();
+                    map.iter()
+                        .filter(|(k, _)| !fields.contains(&k.as_str()))
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect()
+                };
+                assert_eq!(kept(&merged[key]), kept(value), "{key}");
+            }
+            _ => assert_eq!(&merged[key], value, "{key}"),
+        }
+    }
+    // The stale peak is gone without moving the key after it; a key the recipe lacked is appended.
+    assert_eq!(keys(&merged["conc"]), ["x", "sum", "each", "comment"]);
+    assert_eq!(
+        keys(&merged["one"]),
+        ["agents", "metric", "matchChart", "kinds", "kindsNote", "rate", "ttft", "precision"]
+    );
+    assert_eq!((merged["power"].get("total"), &merged["provenance"]["sourceRun"]), (None, &json!("kept run")));
+    assert_eq!(card_data::invariants(&merged), Vec::<String>::new());
+}
+
+#[test]
+fn a_card_recipe_that_cannot_be_filled_exits_2_and_writes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, v: &Value| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, serde_json::to_vec_pretty(v).unwrap()).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let sample_path = fixtures().join("sample_receipt.json").to_str().unwrap().to_string();
+    let recipe = write("recipe.json", &card_recipe());
+    let mut no_floor_c1: Value = serde_json::from_slice(&fixture_bytes("sample_receipt.json")).unwrap();
+    no_floor_c1["cells"].as_array_mut().unwrap().retain(|c| c["id"] != "floor@c1");
+    let no_floor_c1 = write("no-floor-c1.json", &no_floor_c1);
+    let mut match_chart = card_recipe();
+    match_chart["one"]["matchChart"] = json!(true);
+    let mut escape = card_recipe();
+    escape["id"] = json!("../escape");
+    let sweep = fixtures().join("sweep_receipt.json").to_str().unwrap().to_string();
+    let cases = [
+        (&sample_path, write("match-chart.json", &match_chart), "the one-agent rate and bars must match the chart"),
+        (&no_floor_c1, recipe.clone(), "no floor cell at one stream"),
+        (&sample_path, write("escape.json", &escape), "is not a plain file name"),
+        (&sweep, recipe.clone(), "card data comes from a qualify receipt, not mode sweep"),
+    ];
+    for (i, (receipt, recipe, needle)) in cases.iter().enumerate() {
+        let out = dir.path().join(format!("out-{i}"));
+        let (code, err) =
+            sonde_llm(&["render", "--receipt", receipt, "--out", out.to_str().unwrap(), "--card-recipe", recipe]);
+        assert_eq!(code, Some(2), "{needle}: {err}");
+        assert!(err.contains(needle) && err.contains("--card-recipe"), "{needle}: {err}");
+        assert!(!out.exists(), "{needle}: something was written");
+    }
+    // Without a recipe the same receipt renders everything else and says why it has no card data.
+    let out = dir.path().join("plain");
+    let (code, err) = sonde_llm(&["render", "--receipt", &no_floor_c1, "--out", out.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{err}");
+    assert!(err.contains("card-data.json not written: no floor cell at one stream"), "{err}");
+    assert!(!out.join("card-data.json").exists());
+    assert!(!std::fs::read_to_string(out.join("recipe.md")).unwrap().contains("### Headline"));
+}
+
+#[test]
+fn sweep_receipts_get_no_card_data() {
+    let r = receipt("sweep_receipt.json");
+    let bytes = fixture_bytes("sweep_receipt.json");
+    assert_eq!(card_data::data(&r, &bytes), Ok(None));
+    assert_eq!(card_data::files(&r, &bytes, None), Ok((Vec::new(), None)));
+    assert!(!markdown::render(&r, &[]).contains("### Headline"));
+}

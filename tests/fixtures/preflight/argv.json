@@ -1,0 +1,4 @@
+["run", "-d", "--name", "example", "--gpus", "all", "-e", "HF_HUB_OFFLINE=1", "example/vllm:latest", "/model",
+ "--served-model-name", "example-model", "--port", "8000", "--max-model-len", "131072", "--max-num-seqs", "8",
+ "--enable-prefix-caching", "--enable-prompt-tokens-details", "--limit-mm-per-prompt", "{\"image\":16}",
+ "--enable-auto-tool-choice", "--tool-call-parser", "example_tools", "--reasoning-parser", "example_think"]

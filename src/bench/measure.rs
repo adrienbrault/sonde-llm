@@ -1,0 +1,907 @@
+//! `sonde-llm measure`: one block of a comparison. Every shape of `bench.shapes` prefills all of its prompt sets, runs
+//! one short untimed warm-up pass, then its timed steady passes ([`super::pass`]). Every prompt is a function of
+//! (seed, block, shape, pass, stream), so two arms measured with the same seed and block send byte-identical prompts,
+//! and blocks with other indexes share no prefix a cache could serve. GPU state is read once before and once after
+//! the block, never during a pass; engine counters are read just around each timed pass to check that frames are
+//! steps.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+
+use super::pass::{self, BUNCHED_SHARE, DOUBLE_SHARE, Sent, round6};
+use super::receipt::{
+    Block, Boot, ChangeClass, Comparability, CounterCheck, FLAG_BUNCHED, FLAG_COUNTERS, FLAG_MERGED, FLAG_SKIPPED,
+    GpuInfo, GpuState, Hardware, MeasuredShape, PassRecord, PassStats, Receipt, Recipe, ShapeSummary,
+    pooled_double_share,
+};
+use super::runner;
+use super::specbench::{BenchPrompt, PREFIX_LEAD, Strata};
+use super::{bench_request, code_ctx, now_utc, prompts, receipt_for};
+use crate::check::Ctx;
+use crate::cliff::{self, telemetry};
+use crate::http::round3;
+use crate::schema::{ContentKind, ShapeConfig, config_err};
+use crate::stats::{cv, mean, median};
+use crate::workload::{code_text, filler};
+
+/// Warm-up passes prefill and warm the engine at the shape's batch size; their decode is not measured.
+const WARMUP_TOKENS: u64 = 128;
+/// Under this share of a stream's decode steps inside its pass's steady window (every stream decoding), the first
+/// streams ended soon after the last one started, and the window measured little of the shape's load.
+const STEADY_MIN_SHARE: f64 = 0.5;
+/// The largest prefix-cache page met (ExLlamaV3 keeps 256-token pages, vLLM 16-token blocks): a warmed prompt reports
+/// up to one page short of fully cached, so only more than a page uncached is an eviction.
+pub(crate) const CACHE_PAGE_TOKENS: u64 = 256;
+/// A fixed calibration text: two arms on one tokenizer size their prompts identically.
+const SIZING_SEED: &str = "sonde-llm-measure-sizing";
+const GPU_STATE_QUERY: &str = "--query-gpu=index,name,memory.total,power.limit,power.draw,temperature.gpu,clocks.sm,\
+                               clocks.mem,clocks_throttle_reasons.active";
+/// Card identity and PCIe link, asked apart from `GPU_STATE_QUERY`: nvidia-smi refuses a whole query over one field
+/// it does not know, and these fields vary by driver. The index joins its rows to the state query's.
+const GPU_LINK_QUERY: &str =
+    "--query-gpu=index,uuid,pci.bus_id,driver_version,pstate,pcie.link.gen.current,pcie.link.width.current";
+const SMI_CSV: &str = "--format=csv,noheader,nounits";
+
+#[derive(Debug, Clone, Default)]
+pub struct MeasureOptions {
+    pub seed: String,
+    pub block: u32,
+    pub arm: String,
+    pub class: ChangeClass,
+    /// Recipe identity; an empty model and an unknown window are filled from the listener.
+    pub recipe: Recipe,
+    pub hardware_notes: Vec<String>,
+    /// The boot's identity when the caller knows it; else the server's process start time, when exported.
+    pub boot_id: Option<String>,
+}
+
+/// Every output frame of one timed request, in seconds from its pass's submission (`--raw-out`, one JSON line each).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RawStream {
+    pub shape: String,
+    pub pass: usize,
+    pub stream: usize,
+    pub pass_started_unix_s: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub submit_s: Option<f64>,
+    pub frames_s: Vec<f64>,
+    /// Cumulative usage.completion_tokens per frame, when the server sent usage on every frame.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub step_tokens: Vec<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gen_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+pub struct MeasureRun {
+    pub receipt: Receipt,
+    pub raw: Vec<RawStream>,
+}
+
+impl MeasureRun {
+    pub fn block(&self) -> &Block {
+        self.receipt.measure.as_ref().expect("a measure run always holds its block")
+    }
+}
+
+/// One block. A shape that could not be measured carries its reason and no number; the block still completes.
+pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun> {
+    let cfg = &ctx.profile.bench;
+    if cfg.shapes.is_empty() {
+        return Err(config_err("bench.shapes lists no shape: measure needs at least one"));
+    }
+    if opts.arm.trim().is_empty() || opts.seed.trim().is_empty() {
+        return Err(config_err("measure needs a non-empty --seed and --arm"));
+    }
+    let created_utc = now_utc();
+    let mut notes = cfg.verdict.never_flat();
+    let dataset = prompts(ctx)?;
+    let sizing = Sizing::new(ctx, &cfg.shapes).await;
+    let first = telemetry::scrape(ctx).await;
+    let counts = first.as_ref().ok().map(telemetry::EngineCounts::of);
+    let counters_on = counts.is_some_and(|c| c.generated.is_some() || c.outputs.is_some());
+    if !counters_on {
+        notes.push(match &first {
+            Ok(_) => "no engine token or output counters exported: frames checked against steps by timing only".into(),
+            Err(e) => format!("no Prometheus counters ({e}): frames checked against steps by timing only"),
+        });
+    }
+    let boot = match (&opts.boot_id, &first) {
+        (Some(id), _) => Some(Boot { id: id.clone(), source: "argument".into() }),
+        (None, Ok(s)) => {
+            telemetry::process_start(s).map(|t| Boot { id: t.to_string(), source: "process_start_time_seconds".into() })
+        }
+        (None, Err(_)) => None,
+    };
+    let gpus_before = gpu_state(ctx, "before", &mut notes).await;
+    let started_unix_s = pass::unix_now();
+    let mut shapes = Vec::new();
+    let mut raw = Vec::new();
+    for shape in &cfg.shapes {
+        let job = Job { opts, dataset: &dataset, shape, counters_on };
+        shapes.push(measure_shape(ctx, &job, sizing.units(shape), &mut raw, &mut notes).await);
+    }
+    let ended_unix_s = pass::unix_now();
+    let gpus_after = gpu_state(ctx, "after", &mut notes).await;
+    notes.extend(unchecked_gpus(ctx, &gpus_before, &gpus_after));
+    for m in &shapes {
+        if let Some(why) = &m.unmeasured {
+            notes.push(format!("{}: not measured: {why}", m.shape.id));
+        }
+    }
+    let key = Comparability {
+        model: ctx.client.model.clone(),
+        image_digest: opts.recipe.image_digest.clone(),
+        power_limits_w: gpus_before.iter().map(|(_, s)| s.power_limit_w).collect(),
+        shapes_sha256: sha256_json(&json!({
+            "shapes": cfg.shapes, "skip_steps": cfg.skip_steps, "continuous_usage": cfg.continuous_usage
+        })),
+        request_sha256: sha256_json(&json!({
+            "cliff": ctx.profile.cliff.request, "bench": cfg.request, "length_field": cfg.length_field
+        })),
+        verdict_sha256: sha256_json(&cfg.verdict),
+    };
+    let hardware =
+        Hardware { gpus: gpus_before.iter().map(|(g, _)| g.clone()).collect(), notes: opts.hardware_notes.clone() };
+    let mut receipt = receipt_for(ctx, &opts.recipe, "measure", created_utc, hardware, notes);
+    receipt.measure = Some(Block {
+        seed: opts.seed.clone(),
+        block: opts.block,
+        arm: opts.arm.clone(),
+        class: opts.class,
+        key,
+        verdict: Some(cfg.verdict.clone()),
+        boot,
+        started_unix_s: round3(started_unix_s),
+        ended_unix_s: round3(ended_unix_s),
+        skip_steps: cfg.skip_steps,
+        gpu_before: gpus_before.into_iter().map(|(_, s)| s).collect(),
+        gpu_after: gpus_after.into_iter().map(|(_, s)| s).collect(),
+        shapes,
+    });
+    Ok(MeasureRun { receipt, raw })
+}
+
+/// Tokens per filler word and per code line on this server, measured once per block on a fixed text.
+struct Sizing {
+    per_word: Option<Result<f64, String>>,
+    per_line: Option<Result<f64, String>>,
+}
+
+impl Sizing {
+    async fn new(ctx: &Ctx, shapes: &[ShapeConfig]) -> Sizing {
+        let wants = |k: ContentKind| shapes.iter().any(|s| s.content == k);
+        let per_word = match wants(ContentKind::Prose) {
+            true => Some(cliff::tokens_per_word(ctx, SIZING_SEED).await.map(|(t, _)| t).map_err(|e| e.to_string())),
+            false => None,
+        };
+        let per_line = match wants(ContentKind::Code) {
+            true => Some(code_ctx::tokens_per_line(ctx, SIZING_SEED).await.map_err(|e| e.to_string())),
+            false => None,
+        };
+        Sizing { per_word, per_line }
+    }
+
+    /// Filler words or code lines for the shape's context.
+    fn units(&self, shape: &ShapeConfig) -> Result<usize, String> {
+        let rate = match shape.content {
+            ContentKind::Prose => &self.per_word,
+            ContentKind::Code => &self.per_line,
+        };
+        match rate {
+            Some(Ok(per)) => Ok(cliff::words_for(shape.context_tokens, *per)),
+            Some(Err(e)) => Err(format!("prompt sizing failed ({e})")),
+            None => Err("prompt sizing was not run".into()),
+        }
+    }
+}
+
+/// A prompt's identity: no two (seed, block, shape, set, stream) share it, and it leads the prompt, so prompts of
+/// different blocks differ from their first token and no prefix cache serves one with another.
+fn tag(seed: &str, block: u32, shape: &str, set: usize, stream: usize) -> String {
+    let d = Sha256::digest(format!("{seed}\u{1f}{block}\u{1f}{shape}\u{1f}{set}\u{1f}{stream}").as_bytes());
+    hex::encode(&d[..8])
+}
+
+fn prompt(kind: ContentKind, units: usize, tag: &str, question: &BenchPrompt) -> Value {
+    let content = match kind {
+        ContentKind::Prose => format!("[{tag}] {PREFIX_LEAD}\n{}\n\n{}", filler(units, tag), question.text),
+        ContentKind::Code => format!("[{tag}]\n```rust\n{}```\n\n{}", code_text(units, tag), code_ctx::TASK),
+    };
+    json!([{"role": "user", "content": content}])
+}
+
+/// Bench request extras, then the shape's own, then continuous usage when the profile asks for it.
+fn request(ctx: &Ctx, shape: &ShapeConfig, max_tokens: u64) -> Map<String, Value> {
+    let mut r = bench_request(ctx, max_tokens);
+    r.extend(shape.request.clone());
+    if ctx.profile.bench.continuous_usage {
+        r.insert("stream_options".into(), json!({"continuous_usage_stats": true}));
+    }
+    r
+}
+
+struct Job<'a> {
+    opts: &'a MeasureOptions,
+    dataset: &'a [BenchPrompt],
+    shape: &'a ShapeConfig,
+    counters_on: bool,
+}
+
+async fn measure_shape(
+    ctx: &Ctx,
+    job: &Job<'_>,
+    units: Result<usize, String>,
+    raw: &mut Vec<RawStream>,
+    notes: &mut Vec<String>,
+) -> MeasuredShape {
+    let (shape, opts) = (job.shape, job.opts);
+    let mut m = MeasuredShape {
+        shape: shape.clone(),
+        context_units: 0,
+        prompt_tokens_p50: None,
+        prompts_sha256: String::new(),
+        passes: Vec::new(),
+        summary: None,
+        unmeasured: None,
+        flags: Vec::new(),
+        counters: None,
+    };
+    let units = match units {
+        Ok(u) => u,
+        Err(e) => {
+            m.unmeasured = Some(e);
+            return m;
+        }
+    };
+    m.context_units = units;
+    let c = shape.concurrency as usize;
+    // `identical` reuses one prompt set, so nothing prefills again; `numerics` draws a set per pass.
+    let set_of = |p: usize| match opts.class {
+        ChangeClass::Identical => 0,
+        ChangeClass::Numerics => p,
+    };
+    let strata = Strata::new(job.dataset);
+    let sets: BTreeMap<usize, Vec<Value>> = (0..shape.passes)
+        .map(set_of)
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .map(|set| {
+            let prompts = (0..c)
+                .map(|i| {
+                    let question = strata.nth(set * c + i).expect("a dataset holds prompts");
+                    prompt(shape.content, units, &tag(&opts.seed, opts.block, &shape.id, set, i), question)
+                })
+                .collect();
+            (set, prompts)
+        })
+        .collect();
+    let mut digest = Sha256::new();
+    for p in 0..shape.passes {
+        digest.update(serde_json::to_vec(&sets[&set_of(p)]).unwrap_or_default());
+    }
+    m.prompts_sha256 = format!("sha256:{}", hex::encode(digest.finalize()));
+
+    // Every prompt set is prefilled before the warm-up, so what runs just before each timed pass is the same in both
+    // arms of a same-boot pair, whichever ran first (the second one's prefills hit the cache the first one filled).
+    for (set, prompts) in &sets {
+        let pre = pass::send(ctx, prompts.clone(), &request(ctx, shape, 1)).await;
+        if let Err(why) = pass::complete(&pre.done, 1) {
+            m.unmeasured = Some(format!("prefill of prompt set {set}: {why}"));
+            return m;
+        }
+    }
+    let warm_tokens = WARMUP_TOKENS.min(shape.answer_tokens);
+    let warm = pass::send(ctx, sets[&set_of(0)].clone(), &request(ctx, shape, warm_tokens)).await;
+    if let Err(why) = pass::complete(&warm.done, warm_tokens) {
+        m.unmeasured = Some(format!("warm-up pass: {why}"));
+        return m;
+    }
+    let extra = request(ctx, shape, shape.answer_tokens);
+    let mut check = job.counters_on.then_some(CounterCheck {
+        usage_tokens: 0,
+        generated_tokens: Some(0.0),
+        frame_gaps: 0,
+        stream_steps: 0,
+        outputs: Some(0.0),
+    });
+    let (mut prompt_tokens, mut evicted, mut timed) = (Vec::new(), 0, 0);
+    for p in 0..shape.passes {
+        let set = set_of(p);
+        let before = match check {
+            Some(_) => Some(telemetry::scrape(ctx).await),
+            None => None,
+        };
+        let sent = pass::send(ctx, sets[&set].clone(), &extra).await;
+        let after = match before {
+            Some(_) => Some(telemetry::scrape(ctx).await),
+            None => None,
+        };
+        raw.extend(raw_streams(&shape.id, p, &sent));
+        let mut record = PassRecord {
+            index: p,
+            started_unix_s: round3(sent.started_unix_s),
+            ended_unix_s: round3(sent.ended_unix_s),
+            stats: None,
+            unmeasured: None,
+        };
+        match pass::analyze(&sent.done, shape.answer_tokens, ctx.profile.bench.skip_steps, shape.concurrency) {
+            Ok(stats) => {
+                tally(&mut check, before.zip(after), &sent, &stats, &shape.id, notes);
+                record.stats = Some(stats);
+                let ok: Vec<_> = sent.done.iter().flatten().collect();
+                prompt_tokens.extend(ok.iter().filter_map(|c| c.prompt_tokens()).map(|n| n as f64));
+                let missed = ok.iter().filter(|c| runner::cache_missed_past(c, CACHE_PAGE_TOKENS)).count();
+                (evicted, timed) = (evicted + missed, timed + ok.len());
+                m.passes.push(record);
+            }
+            Err(why) => {
+                record.unmeasured = Some(why.clone());
+                m.passes.push(record);
+                m.unmeasured = Some(format!("pass {p}: {why}"));
+                break;
+            }
+        }
+    }
+    m.prompt_tokens_p50 = median(&prompt_tokens);
+    if evicted > 0 {
+        notes.push(format!(
+            "{}: {evicted} of {timed} timed request(s) left over 10 % of the prompt and more than {CACHE_PAGE_TOKENS} \
+             tokens (a cache page) uncached: their prompts were evicted after the prefill, so their TTFT includes one \
+             (every prompt set of a shape must fit the KV cache together: fewer passes or a shorter context)",
+            shape.id
+        ));
+    }
+    let measured: Vec<&PassStats> = m.passes.iter().filter_map(|p| p.stats.as_ref()).collect();
+    let skip = ctx.profile.bench.skip_steps as u64;
+    if let Some((p, share, window, steps)) = short_window(&measured, c, skip) {
+        notes.push(format!(
+            "{}: short steady window: in pass {p} all {c} streams decoded together for {window} of the {steps} \
+             decode steps each stream had after its first {skip} ({:.0} %), under {:.0} %: the first streams ended \
+             soon after the last one started, so the window measured little of the shape's load; raise its \
+             answer_tokens",
+            shape.id,
+            share * 100.0,
+            STEADY_MIN_SHARE * 100.0
+        ));
+    }
+    if measured.iter().any(|s| s.bunched > BUNCHED_SHARE) {
+        m.flags.push(FLAG_BUNCHED.into());
+    }
+    if let Some(k) = check.as_ref().filter(|k| k.stream_steps > 0) {
+        let usage = k.usage_tokens as f64;
+        let steps = k.stream_steps as f64;
+        if k.generated_tokens.is_some_and(|g| (g - usage).abs() > (0.005 * usage).max(1.0)) {
+            m.flags.push(FLAG_COUNTERS.into());
+        }
+        // Read on its own: a token counter that disagrees does not make merged frames steps. At least one step per
+        // pass for every stream: a clock rebuilt from delivered frames may misplace one.
+        let slack = (0.01 * steps).max((c * measured.len()) as f64);
+        if k.outputs.is_some_and(|o| o - steps > slack) {
+            m.flags.push(FLAG_MERGED.into());
+        }
+    }
+    if frames_skipped(&measured) {
+        m.flags.push(FLAG_SKIPPED.into());
+    }
+    if let Some(n) = measured.iter().map(|s| s.clocks).max().filter(|n| *n > 1) {
+        notes.push(format!(
+            "{}: the streams' frames fell on up to {n} separate step clocks (interleaved batches, or several \
+             replicas), so a frame a stream skipped is counted only against streams on its own clock",
+            shape.id
+        ));
+    }
+    m.counters = check;
+    if m.unmeasured.is_none() {
+        m.summary = Some(summarize(&measured));
+    }
+    m
+}
+
+/// The pass whose steady window held the smallest share of a stream's decode steps past its first `skip` (which no
+/// window holds), when that share is under [`STEADY_MIN_SHARE`]: (pass, share, window steps, those steps per stream).
+/// Window steps are per step clock.
+fn short_window(measured: &[&PassStats], c: usize, skip: u64) -> Option<(usize, f64, u64, u64)> {
+    measured
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.stream_steps > 0)
+        .map(|(p, s)| {
+            let window = u64::from(s.gaps) / u64::from(s.clocks.max(1));
+            let steps = (s.stream_steps / c.max(1) as u64).saturating_sub(skip);
+            (p, window as f64 / steps.max(1) as f64, window, steps)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .filter(|w| w.1 < STEADY_MIN_SHARE)
+}
+
+/// Over [`DOUBLE_SHARE`] of the one-stream step gaps nearest twice the median, pooled over the shape's passes: a
+/// single pass's share is a few gaps, which a loaded host's late wakes can supply.
+fn frames_skipped(measured: &[&PassStats]) -> bool {
+    pooled_double_share(measured.iter().copied()).is_some_and(|share| share > DOUBLE_SHARE)
+}
+
+/// Adds one pass's counter growth and client totals; a failed scrape ends the check for the shape.
+fn tally(
+    check: &mut Option<CounterCheck>,
+    scrapes: Option<(Result<telemetry::Samples, String>, Result<telemetry::Samples, String>)>,
+    sent: &Sent,
+    stats: &PassStats,
+    shape: &str,
+    notes: &mut Vec<String>,
+) {
+    let (Some(k), Some(scrapes)) = (check.as_mut(), scrapes) else { return };
+    let (b, a) = match scrapes {
+        (Ok(b), Ok(a)) => (telemetry::EngineCounts::of(&b), telemetry::EngineCounts::of(&a)),
+        (Err(e), _) | (_, Err(e)) => {
+            notes.push(format!("{shape}: engine counters not read ({e}); frames checked by timing only"));
+            *check = None;
+            return;
+        }
+    };
+    let grow = |sum: Option<f64>, b: Option<f64>, a: Option<f64>| Some(sum? + (a? - b?));
+    k.generated_tokens = grow(k.generated_tokens, b.generated, a.generated);
+    k.outputs = grow(k.outputs, b.outputs, a.outputs);
+    k.stream_steps += stats.stream_steps;
+    for c in sent.done.iter().flatten() {
+        k.usage_tokens += c.gen_tokens().unwrap_or(0);
+        k.frame_gaps += c.step_times.len().saturating_sub(1) as u64;
+    }
+}
+
+/// Means over the passes, and how much they spread.
+fn summarize(s: &[&PassStats]) -> ShapeSummary {
+    let col = |f: fn(&PassStats) -> f64| s.iter().map(|x| f(x)).collect::<Vec<f64>>();
+    let avg = |f: fn(&PassStats) -> f64| round3(mean(&col(f)).unwrap_or(0.0));
+    let (step, decode) = (col(|x| x.step_ms), col(|x| x.decode_tok_s_p50));
+    let aggregates: Vec<f64> = s.iter().filter_map(|x| x.decode_aggregate_tok_s).collect();
+    let share = |f: fn(&PassStats) -> f64| round6(mean(&col(f)).unwrap_or(0.0));
+    ShapeSummary {
+        passes: s.len(),
+        step_ms: avg(|x| x.step_ms),
+        step_ms_cv: cv(&step).map(round6),
+        step_ms_ex_stalls: avg(|x| x.step_ms_ex_stalls),
+        stalls: s.iter().map(|x| x.stalls).sum(),
+        missing_frames: share(|x| x.missing_frames),
+        double_gaps: share(|x| x.double_gaps),
+        tokens_per_step: avg(|x| x.tokens_per_step),
+        tokens_per_step_exact: s.iter().all(|x| x.tokens_per_step_exact),
+        decode_tok_s: avg(|x| x.decode_tok_s_p50),
+        decode_tok_s_cv: cv(&decode).map(round6),
+        decode_in_window: s.iter().all(|x| x.decode_in_window),
+        decode_aggregate_tok_s: mean(&aggregates).map(round3),
+        tail_share: share(|x| x.tail_share),
+        ttft_s_p50: round3(median(&col(|x| x.ttft_s_p50)).unwrap_or(0.0)),
+    }
+}
+
+fn raw_streams<'a>(shape: &'a str, pass: usize, sent: &'a Sent) -> impl Iterator<Item = RawStream> + 'a {
+    sent.done.iter().enumerate().map(move |(stream, r)| {
+        let mut row = RawStream {
+            shape: shape.into(),
+            pass,
+            stream,
+            pass_started_unix_s: round3(sent.started_unix_s),
+            submit_s: None,
+            frames_s: Vec::new(),
+            step_tokens: Vec::new(),
+            gen_tokens: None,
+            error: None,
+        };
+        match r {
+            Ok(c) => {
+                row.submit_s = Some(round6(c.t_submit - sent.t0));
+                row.frames_s = c.step_times.iter().map(|t| round6(t - sent.t0)).collect();
+                row.step_tokens = c.step_tokens.clone();
+                row.gen_tokens = c.gen_tokens();
+            }
+            Err(e) => row.error = Some(e.to_string()),
+        }
+        row
+    })
+}
+
+/// sha256 of a value with every object's keys sorted, so key order in a profile never changes it.
+pub(crate) fn sha256_json<T: Serialize>(v: &T) -> String {
+    fn canonical(v: Value) -> Value {
+        match v {
+            Value::Object(o) => {
+                let mut entries: Vec<(String, Value)> = o.into_iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(&b.0));
+                Value::Object(entries.into_iter().map(|(k, v)| (k, canonical(v))).collect())
+            }
+            Value::Array(a) => Value::Array(a.into_iter().map(canonical).collect()),
+            other => other,
+        }
+    }
+    let text = canonical(serde_json::to_value(v).unwrap_or_default()).to_string();
+    format!("sha256:{}", hex::encode(Sha256::digest(text.as_bytes())))
+}
+
+/// Why the block's power caps or throttling went unchecked, if they did: `verdict` refuses such a block unless told to
+/// waive GPU state, so `measure` says so when it happens.
+fn unchecked_gpus(ctx: &Ctx, before: &[(GpuInfo, GpuState)], after: &[(GpuInfo, GpuState)]) -> Option<String> {
+    let all = || before.iter().chain(after).map(|(_, s)| s);
+    let why = if !ctx.profile.telemetry.nvidia_smi {
+        "telemetry.nvidia_smi is off"
+    } else if before.is_empty() || after.is_empty() {
+        "nvidia-smi gave no GPU state"
+    } else if all().any(|s| s.power_limit_w.is_none()) {
+        "a GPU reported no power limit"
+    } else if all().any(|s| s.throttle_reasons.is_none()) {
+        return Some(
+            "GPU throttling not checked (a GPU reported no throttle reasons): verdict refuses this block \
+                     unless --waive-gpu-state"
+                .into(),
+        );
+    } else {
+        return None;
+    };
+    Some(format!(
+        "GPU power limits not checked ({why}): the block's power caps and throttling are unknown, and verdict refuses \
+         it unless --waive-gpu-state"
+    ))
+}
+
+/// Each GPU's identity and state when the profile enables nvidia-smi (through its command prefix); none otherwise.
+async fn gpu_state(ctx: &Ctx, when: &str, notes: &mut Vec<String>) -> Vec<(GpuInfo, GpuState)> {
+    if !ctx.profile.telemetry.nvidia_smi {
+        return Vec::new();
+    }
+    let out = telemetry::command(ctx, &["nvidia-smi", GPU_STATE_QUERY, SMI_CSV]).await;
+    let mut gpus = match out.and_then(|o| parse_gpu_state(&o)) {
+        Ok(g) => g,
+        Err(e) => {
+            notes.push(format!("GPU state {when} the block not recorded ({e})"));
+            return Vec::new();
+        }
+    };
+    let link = telemetry::command(ctx, &["nvidia-smi", GPU_LINK_QUERY, SMI_CSV]).await;
+    if let Err(e) = link.and_then(|o| add_links(&mut gpus, &o)) {
+        notes.push(format!("GPU identity, driver and PCIe link {when} the block not recorded ({e})"));
+    }
+    gpus
+}
+
+/// Adds the second query's fields to the GPUs of the first, joined by GPU index (never by row order); a malformed
+/// answer, or one that lists other GPUs, changes nothing.
+fn add_links(gpus: &mut [(GpuInfo, GpuState)], csv: &str) -> Result<(), String> {
+    let rows = csv
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let f: Vec<Option<&str>> = l.split(',').map(telemetry::smi_value).collect();
+            let [index, fields @ ..] = <[Option<&str>; 7]>::try_from(f)
+                .map_err(|f| format!("unexpected nvidia-smi row ({} fields)", f.len()))?;
+            let index = index.and_then(|i| i.parse::<u32>().ok()).ok_or("unexpected nvidia-smi index")?;
+            Ok((index, fields))
+        })
+        .collect::<Result<BTreeMap<u32, [Option<&str>; 6]>, String>>()?;
+    if rows.len() != gpus.len() || gpus.iter().any(|(_, s)| !rows.contains_key(&s.index)) {
+        let listed = |i: &mut dyn Iterator<Item = u32>| i.map(|x| x.to_string()).collect::<Vec<_>>().join(", ");
+        return Err(format!(
+            "nvidia-smi listed GPUs [{}] here and [{}] in the state query",
+            listed(&mut rows.keys().copied()),
+            listed(&mut gpus.iter().map(|(_, s)| s.index))
+        ));
+    }
+    let text = |v: Option<&str>| v.map(str::to_string);
+    let num = |v: Option<&str>| v?.parse().ok();
+    for (info, state) in gpus.iter_mut() {
+        let [uuid, bus, driver, pstate, link_gen, width] = rows[&state.index];
+        (info.uuid, info.pci_bus_id, state.driver, state.pstate) = (text(uuid), text(bus), text(driver), text(pstate));
+        (state.pcie_gen, state.pcie_width) = (num(link_gen), num(width));
+    }
+    Ok(())
+}
+
+fn parse_gpu_state(csv: &str) -> Result<Vec<(GpuInfo, GpuState)>, String> {
+    csv.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.split(',').map(str::trim).collect();
+            let &[index, name, vram, limit, draw, temp, sm, mem, throttle] = &f[..] else {
+                return Err(format!("unexpected nvidia-smi row ({} fields)", f.len()));
+            };
+            let num = |s: &str| telemetry::smi_value(s)?.parse::<f64>().ok().filter(|x| x.is_finite());
+            let info = GpuInfo {
+                name: name.into(),
+                vram_mib: num(vram).ok_or_else(|| format!("unexpected nvidia-smi memory.total {vram:?}"))? as u64,
+                power_limit_w: num(limit),
+                ..Default::default()
+            };
+            let state = GpuState {
+                index: index.parse().map_err(|_| format!("unexpected nvidia-smi index {index:?}"))?,
+                power_limit_w: num(limit),
+                power_draw_w: num(draw),
+                temperature_c: num(temp),
+                sm_clock_mhz: num(sm),
+                mem_clock_mhz: num(mem),
+                throttle_reasons: telemetry::smi_value(throttle).map(str::to_string),
+                ..Default::default()
+            };
+            Ok((info, state))
+        })
+        .collect()
+}
+
+/// One line per shape: its pass means and spread, its flags, or why it was not measured; then what the columns mean.
+pub fn terminal(b: &Block) -> String {
+    let mut out = format!(
+        "{:<16} {:>4} {:>5} {:>9} {:>6} {:>9} {:>6} {:>7} {:>8} {:>9} {:>10} {:>6} {:>7}  flags\n",
+        "shape",
+        "conc",
+        "pass",
+        "step ms",
+        "cv %",
+        "ex-stall",
+        "stalls",
+        "miss %",
+        "tok/step",
+        "decode",
+        "decode agg",
+        "tail %",
+        "ttft s"
+    );
+    for m in &b.shapes {
+        let s = &m.shape;
+        match &m.summary {
+            Some(x) => {
+                let pct = |v: Option<f64>| v.map_or_else(|| "—".to_string(), |v| format!("{:.2}", v * 100.0));
+                let agg = x.decode_aggregate_tok_s.map_or_else(|| "—".to_string(), |v| format!("{v:.1}"));
+                let star = |exact: bool| if exact { "" } else { "*" };
+                let tps = format!("{:.3}{}", x.tokens_per_step, star(x.tokens_per_step_exact));
+                let decode = format!("{:.1}{}", x.decode_tok_s, star(x.decode_in_window));
+                let missing = match s.concurrency {
+                    1 => format!("{:.2}~", x.double_gaps * 100.0),
+                    _ => format!("{:.2}", x.missing_frames * 100.0),
+                };
+                let flags = if m.flags.is_empty() { "-".to_string() } else { m.flags.join(",") };
+                out.push_str(&format!(
+                    "{:<16} {:>4} {:>5} {:>9.3} {:>6} {:>9.3} {:>6} {:>7} {:>8} {:>9} {:>10} {:>6.2} {:>7.3}  {flags}\n",
+                    s.id,
+                    s.concurrency,
+                    x.passes,
+                    x.step_ms,
+                    pct(x.step_ms_cv),
+                    x.step_ms_ex_stalls,
+                    x.stalls,
+                    missing,
+                    tps,
+                    decode,
+                    agg,
+                    x.tail_share * 100.0,
+                    x.ttft_s_p50
+                ));
+            }
+            None => out.push_str(&format!(
+                "{:<16} {:>4}  unmeasured: {}\n",
+                s.id,
+                s.concurrency,
+                m.unmeasured.as_deref().unwrap_or("no reason recorded")
+            )),
+        }
+    }
+    out.push_str(
+        "means over passes; step ms: the steady window (all streams decoding) over its engine steps, rebuilt from every \
+         stream's frames, ex-stall without step gaps over 3x the median; miss %: stream-steps without a frame (text \
+         held back), ~ at one stream: gaps of about two steps (a skipped frame or a slow step); decode: per-stream \
+         tokens inside the window over its time, median per pass; decode agg: the sum over the concurrent streams; \
+         tail %: decode time outside the window; * from whole requests (no usage on every frame): tokens over each \
+         stream's steps, decode (n-1)/(t_last-t_first) over each stream, tail included. A flagged shape is decided on \
+         decode, never on step time.\n",
+    );
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_separate_every_coordinate() {
+        let base = tag("s", 1, "decode@c4", 0, 0);
+        assert_eq!(base, tag("s", 1, "decode@c4", 0, 0));
+        let others = [tag("t", 1, "decode@c4", 0, 0), tag("s", 2, "decode@c4", 0, 0), tag("s", 1, "decode@c8", 0, 0)];
+        let others = [others.as_slice(), &[tag("s", 1, "decode@c4", 1, 0), tag("s", 1, "decode@c4", 0, 1)]].concat();
+        assert!(others.iter().all(|o| *o != base && o.len() == 16), "{base} {others:?}");
+        // The separator keeps ("s", 11) and ("s1", 1) apart.
+        assert_ne!(tag("s", 11, "x", 0, 0), tag("s1", 1, "x", 0, 0));
+    }
+
+    /// One pass at one stream: `doubles` of `gaps` step gaps nearest twice the median.
+    fn lone_pass(doubles: u32, gaps: u32) -> PassStats {
+        PassStats {
+            window_s: 3.0,
+            gaps,
+            step_ms: 10.0,
+            step_ms_p50: 10.0,
+            stalls: 0,
+            step_ms_ex_stalls: 10.0,
+            clocks: 1,
+            missing_frames: 0.0,
+            double_gaps: round6(f64::from(doubles) / f64::from(gaps)),
+            lone_gaps: Some(gaps),
+            bunched: 0.0,
+            tokens_per_step: 2.0,
+            tokens_per_step_exact: true,
+            decode_tok_s_p50: 200.0,
+            decode_in_window: true,
+            decode_aggregate_tok_s: Some(200.0),
+            tail_share: 0.05,
+            ttft_s_p50: 0.05,
+            gen_tokens: 2 * u64::from(gaps),
+            frames: gaps + 1,
+            stream_steps: u64::from(gaps),
+        }
+    }
+
+    #[test]
+    fn a_window_under_half_a_streams_steps_is_short() {
+        let pass = |gaps: u32, stream_steps: u64, clocks: u32| PassStats {
+            gaps,
+            stream_steps,
+            clocks,
+            ..lone_pass(0, gaps.max(1))
+        };
+        // 16 streams of 1,000 decode steps each: 900 steps together is enough, 300 is not.
+        let (long, short) = (pass(900, 16_000, 1), pass(300, 16_000, 1));
+        assert!(short_window(&[&long], 16, 0).is_none());
+        let (p, share, window, steps) = short_window(&[&long, &short], 16, 0).unwrap();
+        assert_eq!((p, window, steps), (1, 300, 1_000));
+        assert!((share - 0.3).abs() < 1e-9, "{share}");
+        // Two step clocks over one window count their steps per clock: 600 of 1,000.
+        assert!(short_window(&[&pass(1_200, 16_000, 2)], 16, 0).is_none());
+        // A pass measured before the step clock (no stream steps) is not judged.
+        assert!(short_window(&[&pass(10, 0, 1)], 16, 0).is_none());
+        // One stream of 40 steps with a window of 18: no window holds its first 16, so 18 of 24 is not short.
+        assert!(short_window(&[&pass(18, 40, 1)], 1, 0).is_some());
+        assert!(short_window(&[&pass(18, 40, 1)], 1, 16).is_none());
+    }
+
+    #[test]
+    fn skipped_frames_are_decided_on_the_pooled_share() {
+        // A loaded host's one-stream passes (a live A/A, 277 gaps each): one pass at 1.81 %, the shape at 0.90 %.
+        let scattered: Vec<PassStats> = [5, 2, 1, 2].map(|d| lone_pass(d, 277)).into();
+        let refs: Vec<&PassStats> = scattered.iter().collect();
+        assert!(refs.iter().any(|p| p.double_gaps > DOUBLE_SHARE));
+        assert!(!frames_skipped(&refs));
+        // A stream that skips in every pass.
+        let skipping: Vec<PassStats> = [4, 3, 4, 3].map(|d| lone_pass(d, 277)).into();
+        assert!(frames_skipped(&skipping.iter().collect::<Vec<_>>()));
+        // No one-stream gaps: nothing to count.
+        assert!(!frames_skipped(&[&lone_pass(0, 0)]));
+        // Blocks measured before lone_gaps was recorded count every step gap.
+        let old = PassStats { lone_gaps: None, ..lone_pass(3, 200) };
+        assert_eq!(old.double_gap_counts(), (3.0, 200.0));
+    }
+
+    #[test]
+    fn hashes_ignore_key_order() {
+        let a: Value = serde_json::from_str(r#"{"b": 1, "a": {"y": 2, "x": [3, {"q": 1, "p": 0}]}}"#).unwrap();
+        let b: Value = serde_json::from_str(r#"{"a": {"x": [3, {"p": 0, "q": 1}], "y": 2}, "b": 1}"#).unwrap();
+        assert_eq!(sha256_json(&a), sha256_json(&b));
+        assert_ne!(sha256_json(&a), sha256_json(&json!({"b": 1})));
+    }
+
+    /// Re-analyses a `--raw-out` file pass by pass with this build's estimator: `SONDE_LLM_REPLAY_FRAMES=<file>
+    /// [SONDE_LLM_REPLAY_SKIP=16] cargo test --lib replay_raw_frames -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "reads the raw frames file named by SONDE_LLM_REPLAY_FRAMES"]
+    fn replay_raw_frames() {
+        let Some(path) = std::env::var_os("SONDE_LLM_REPLAY_FRAMES") else { return };
+        let skip = std::env::var("SONDE_LLM_REPLAY_SKIP").ok().and_then(|s| s.parse().ok()).unwrap_or(16);
+        let mut passes: BTreeMap<(String, u64), Vec<Value>> = BTreeMap::new();
+        for line in std::fs::read_to_string(path).unwrap().lines() {
+            let row: Value = serde_json::from_str(line).unwrap();
+            let key = (row["shape"].as_str().unwrap().to_string(), row["pass"].as_u64().unwrap());
+            passes.entry(key).or_default().push(row);
+        }
+        let nums = |v: &Value| -> Vec<f64> { v.as_array().into_iter().flatten().filter_map(Value::as_f64).collect() };
+        for ((shape, p), rows) in passes {
+            let done: Vec<crate::http::ApiResult<crate::http::Completion>> = rows
+                .iter()
+                .map(|r| {
+                    let frames = nums(&r["frames_s"]);
+                    let usage =
+                        crate::http::Usage { completion_tokens: r["gen_tokens"].as_u64(), ..Default::default() };
+                    Ok(crate::http::Completion {
+                        finish: Some("length".into()),
+                        done: true,
+                        usage: Some(usage),
+                        t_submit: r["submit_s"].as_f64().unwrap_or(0.0),
+                        step_tokens: nums(&r["step_tokens"]).into_iter().map(|t| t as u64).collect(),
+                        frame_times: frames.clone(),
+                        step_times: frames,
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            let max = rows.iter().filter_map(|r| r["gen_tokens"].as_u64()).min().unwrap_or(0);
+            match pass::analyze(&done, max, skip, rows.len() as u32) {
+                Ok(s) => println!(
+                    "{shape} pass {p}: step_ms {} p50 {} ex_stalls {} stalls {} gaps {} clocks {} missing {} double {} \
+                     bunched {} tok/step {} decode {} in_window {} tail {}",
+                    s.step_ms,
+                    s.step_ms_p50,
+                    s.step_ms_ex_stalls,
+                    s.stalls,
+                    s.gaps,
+                    s.clocks,
+                    s.missing_frames,
+                    s.double_gaps,
+                    s.bunched,
+                    s.tokens_per_step,
+                    s.decode_tok_s_p50,
+                    s.decode_in_window,
+                    s.tail_share
+                ),
+                Err(e) => println!("{shape} pass {p}: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_state_rows() {
+        let csv = "0, Example GPU, 32607, 575.00, 312.40, 61, 2805, 14001, 0x0000000000000004\n\
+                   1, Example GPU, 32607, [N/A], [N/A], 40, 210, 405, [N/A]\n";
+        let g = parse_gpu_state(csv).unwrap();
+        assert_eq!((g[0].0.vram_mib, g[0].0.power_limit_w), (32607, Some(575.0)));
+        let s = &g[0].1;
+        assert_eq!(
+            (s.index, s.power_draw_w, s.temperature_c, s.sm_clock_mhz),
+            (0, Some(312.4), Some(61.0), Some(2805.0))
+        );
+        assert_eq!(s.throttle_reasons.as_deref(), Some("0x0000000000000004"));
+        assert_eq!((g[1].1.power_limit_w, g[1].1.throttle_reasons.as_deref()), (None, None));
+        assert!(parse_gpu_state("0, x, 1\n").is_err());
+    }
+
+    #[test]
+    fn gpu_link_rows_fill_only_their_own_fields() {
+        let state = "0, Example GPU, 32607, 575.00, 312.40, 61, 2805, 14001, 0x0000000000000004\n\
+                     1, Example GPU, 32607, 600.00, 300.10, 60, 2805, 14001, [Not Supported]\n";
+        let fresh = || parse_gpu_state(state).unwrap();
+        // Any bracketed non-value is unknown, as [N/A] always was.
+        assert_eq!(fresh()[1].1.throttle_reasons, None);
+        let mut g = fresh();
+        // Listed in reverse: rows join by index, not by order.
+        let link = "1, GPU-1a, 00000000:03:00.0, [N/A], [Not Supported], [N/A], [Not Supported]\n\
+                    0, GPU-0a, 00000000:01:00.0, 500.10.01, P1, 5, 8\n";
+        add_links(&mut g, link).unwrap();
+        assert_eq!(
+            (g[0].0.uuid.as_deref(), g[0].0.pci_bus_id.as_deref(), g[1].0.uuid.as_deref()),
+            (Some("GPU-0a"), Some("00000000:01:00.0"), Some("GPU-1a"))
+        );
+        let s = &g[0].1;
+        assert_eq!(
+            (s.driver.as_deref(), s.pstate.as_deref(), s.pcie_gen, s.pcie_width),
+            (Some("500.10.01"), Some("P1"), Some(5), Some(8))
+        );
+        let s = &g[1].1;
+        assert_eq!((s.driver.as_deref(), s.pstate.as_deref(), s.pcie_gen, s.pcie_width), (None, None, None, None));
+        // The state query's evidence is untouched.
+        let old = fresh();
+        assert_eq!(
+            (g[0].1.power_limit_w, &g[0].1.throttle_reasons, g[0].0.vram_mib),
+            (old[0].1.power_limit_w, &old[0].1.throttle_reasons, old[0].0.vram_mib)
+        );
+        // Error text instead of rows (a field nvidia-smi rejects), another GPU count, a short row: nothing changes.
+        for bad in [
+            "Field \"driver_version\" is not a valid field to query.\n",
+            "0, GPU-0a, 00000000:01:00.0, 500.10.01, P1, 5, 8\n",
+            "0, GPU-0a, 00000000:01:00.0, 500.10.01, P1, 5, 8\n1, GPU-1a, 00000000:03:00.0\n",
+            // The right count, but another GPU or the same one twice.
+            "0, GPU-0a, 00000000:01:00.0, 500.10.01, P1, 5, 8\n2, GPU-2a, 00000000:04:00.0, 500.10.01, P1, 5, 8\n",
+            "0, GPU-0a, 00000000:01:00.0, 500.10.01, P1, 5, 8\n0, GPU-0a, 00000000:01:00.0, 500.10.01, P1, 5, 8\n",
+        ] {
+            let mut g = fresh();
+            assert!(add_links(&mut g, bad).is_err(), "{bad}");
+            assert_eq!(g, fresh());
+        }
+    }
+}

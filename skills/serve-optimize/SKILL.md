@@ -1,0 +1,104 @@
+---
+name: serve-optimize
+description: Optimize a new or existing LLM serving recipe end-to-end with sonde-llm: roofline ceiling math, Day-0 boot-time optimization, 60 s smoke gating, Kineto step profiling, isolated microbenchmark hill-climbing, and guarded serving confirmation. Use when bringing up a new model or planning the next performance wave.
+---
+
+# Optimize a serving recipe
+
+Systematic, low-waste optimization loop for OpenAI-compatible LLM servers. Complements `serve-qualify` (contract verification) and `serve-release` (digest bake, promote, publish). Every phase ends on a hard gate so GPU time is spent only on proven bottlenecks.
+
+| Phase | Goal | Typical time |
+|---|---|---|
+| 0. Roofline + Day-0 starter | Know physical ceiling; start at ~85–90% of optimal on Boot #1 | 5 min (CPU) |
+| 1. Boot-time optimization | Shrink restart latency before running dozens of experiment boots | 15–30 min |
+| 2. Smoke & baseline | Prove correctness, cliffs, and VRAM floor on Boot #1 | ~6 min |
+| 3. Profile first | Measure real step-time shares (`c1/c4/c8+`); skip buckets <20% | ~15 min |
+| 4. Isolated hill-climb | Optimize #1 bucket in 5–10 s microbenchmarks before touching full serving | 30–120 min |
+| 5. Guarded confirmation & ship | Confirm end-to-end gain, check regressions, release & render | ~15 min |
+
+## 0. Roofline ceiling, landscape survey, and Day-0 starter (CPU only)
+
+1. **Compute the physical decode roofline** before tuning a single flag:
+   - `weight_floor_ms = active_weight_bytes_per_step / aggregate_HBM_bandwidth_B_per_s × 1000`
+   - `tok_s_ceiling ≈ (1000 / weight_floor_ms) × expected_accepted_tokens_per_step`
+   - Record this number. If Day-0 is at `<50%` of roofline, major kernel/graph/config gains remain; if `>80%`, focus on speculative decoding, KV capacity, concurrency, or collectives instead of minor flags.
+2. **5-minute landscape survey (before writing custom kernels):** check upstream engine PRs/nightlies, existing community/official drafters (`MTP`, `DFlash2`, `EAGLE3`), and proven MoE/GEMM backends (`Humming`, `FlashInfer`, etc.) for this architecture.
+3. **Default to lossless + `c16` from Day 0:**
+   - Optimize **losslessly** on top of the chosen checkpoint and approved KV precision (kernels, scheduling, target-verified drafters); never propose lossy dense/lm_head re-quantization unless the user asks.
+   - Include **`c1 / c4 / c8 / c16`** (`--max-num-seqs 16`) in the Day-0 profile from the start so receipt comparability never breaks mid-sprint.
+   - Whenever raising `--max-num-batched-tokens > 2048`, **always pair `--long-prefill-token-threshold 2048`** so lone prefills run fast without causing decode pauses on concurrent streams.
+4. **Start the recipe as its own repository on Day 1**, before Boot #1, public-ready from its first commit:
+   - `sonde-llm recipe init <recipe> --name "<model> on <hardware>" --author <name> [--engine tabby]` scaffolds README.md in the fixed section order with the managed blocks `render --readme` fills, CLAUDE.md and its AGENTS.md symlink, a Dockerfile with one stage per release, LICENSE, THIRD_PARTY.md, SOURCE-INVENTORY.json, patches/README.md, scripts/host.env.example and .gitignore.
+   - `sonde-llm init --out <recipe>/scripts` (`--engine`, `--model`, `--served-name`, `--tp`, `--interconnect`, parsers, `--image-digest`) writes the Day-0 starter there: `scripts/serve.sh` and `scripts/profile.json`. Add `overlay/` for the bind-mounted patched files of Phase 1 and `bench/results/` for receipts.
+   - Replace every `_To write` line, `git init`, and make commit #1 only once `sonde-llm recipe lint <recipe>` prints `RECIPE_LINT_OK` and `sonde-llm hygiene <recipe> --deny-file <private deny file> --git-history` prints `HYGIENE_OK`; both run again before every later commit.
+   - Private host glue stays in the private infrastructure repository, never in the recipe: the real `scripts/host.env` (git-ignored in the recipe), GPU locks, gateway wrappers, scratch rounds, traces and raw logs. Its wrappers call the recipe's `scripts/serve.sh` rather than copying or editing it. Commit the recipe locally; pushing it public is the owner's call.
+5. **Run static preflight** before stopping any live service:
+   `sonde-llm preflight --launcher <recipe>/scripts/serve.sh --profile <recipe>/scripts/profile.json --strict`
+   Fix every missing Day-0 setting (`fp8` KV, prefix caching, async scheduling, chunked prefill, PCIe IPC all-reduce for TP≥2, reasoning/tool parsers, compile-cache isolation) before Boot #1.
+6. **CPU dry-run on limit/overlay changes:** whenever raising a serving limit (`max_num_seqs`, `max_model_len`, KV offload size) or mounting an overlay, grep the staged image + overlays for that limit and run a `--gpus none` config-init dry-run before taking GPUs down.
+
+## 1. Optimize boot time FIRST (highest compound-interest win)
+
+Do this before running any multi-boot experiment series. Saving 4 minutes per boot saves >1.5 hours over 25 trials.
+
+1. **Measure the first boot's phase breakdown** from server logs: weight load time, `torch.compile` / AOT compile time, Triton/FlashInfer autotune time, CUDA graph capture time, and warmup time.
+2. **Eliminate repeat cold work:**
+   - Mount persistent, **image-digest-isolated** caches for `torch.compile`, Triton, FlashInfer, and autotune tables (never share AOT caches across engine/CUDA upgrades).
+   - Verify **warm boot #2** skips compilation and autotune completely.
+   - Keep weights on fast local NVMe (avoid network/slow-disk reads during load).
+   - Capture only the CUDA graph shapes the workload actually uses; avoid redundant LoRA/bucket graph sets unless needed.
+3. **Iterate without Docker rebuilds:** bind-mount patched `.py` files from the recipe's `overlay/` read-only (`-v overlay/patched.py:<installed>:ro`) over the pinned base image during experiments; bake an image only once a winner is ready to qualify.
+4. **Chain back-to-back experiment windows:** when multiple trials are queued, keep the daily down between successful trials (restoring automatically on failure, abort, or end of batch) rather than paying a full daily restore between every trial.
+
+## 2. Boot #1 smoke and baseline
+
+1. Run `sonde-llm gate --smoke --base-url <url>/v1 --profile <profile.json> --json-out smoke.json`.
+   - Must exit 0 with no FAIL: verifies basic coherence, deep-context recall, prefix reuse, post-262K decode (N14), VRAM headroom sampled *during* deep cold prefill (N16), and `0` uncorrected ECC errors.
+2. Capture a baseline qualification receipt:
+   `sonde-llm bench --mode qualify --base-url <url>/v1 --profile <profile.json> --json-out baseline.json`
+   Compare against Phase 0's roofline ceiling.
+
+## 3. Profile before optimizing (no blind tuning)
+
+Run one short Kineto / profiler capture across target concurrencies (`c1`, `c4`, `c8`, and `c16` if relevant) with fixed draft width, and bucket step time into:
+- MoE / MLP compute (by quant format)
+- Dense GEMMs
+- Collectives (all-reduce transfer vs rank-wait, all-gather)
+- Attention + sparse indexer
+- Speculative drafter + sampling
+- Host / scheduler / GPU idle gap
+
+**Gate:** Do not write custom kernels for any bucket owning `<20%` of the target step time unless a sharp non-linear cliff (e.g. a 2× jump at a specific row count) points to a trivial tile/threshold bug.
+
+**Hypothesis fan-out (optional, recommended before Phase 4):** once the profile table is ready, fan out a short read-only brainstorm in parallel across multiple model families/sub-agents (15 min hard timeout, strict 5-idea cap per agent: target bucket, mechanism, projected % gain, cheapest falsification test). Deduplicate against the ledger, prefer ideas testable via isolated microbenchmarks or **within-boot runtime switches**, and rank the queue by `bucket_share × expected_gain / effort`. Only the driving agent touches GPUs or promotes winners.
+
+## 4. Isolated hill-climbing (fast proxy yardsticks)
+
+Never tune kernels or tile shapes inside a slow, noisy end-to-end speculative serving loop.
+
+1. **Isolate the target op or subsystem:** build a 5–15 second standalone microbenchmark (exact served shapes, CUDA events / `triton.testing.do_bench`, `<0.3%` noise) with a hard exactness/tolerance check (`EXACT=PASS`, `MEDIAN_US=<float>`).
+2. **Run a keep/restore loop:** edit → verify exactness → measure → keep if faster, auto-restore on discard or crash, and log 1 compact JSONL line per trial (never commit dead experiments or multi-MB raw dumps to the repo).
+3. **Only advance winners** whose projected end-to-end step gain clears `≥2–3%` (or fixes a concrete cliff/capacity bottleneck).
+
+## 5. Guarded serving confirmation and release
+
+1. **Confirm on one serving boot:**
+   - For kernel/graph changes: check fixed-draft step time + `sonde-llm gate --smoke` + `sonde-llm verdict --guard` (default 4% regression margin; do not chase `±1%` end-to-end flatness proofs while adaptive speculative decoding is active).
+   - For numerics/quant/attention changes: also run the model's teacher-forced KL / quality gate before promoting.
+2. **Ship cleanly:** follow `serve-release` (`bake` → `gate --strict` → `bench --mode qualify` → `promote` → `publish`) and update public docs/cards deterministically via `sonde-llm render --readme --card-recipe`.
+3. **Record 1-line verdicts** in the track's ledger (winner, key number, receipt link) and archive superseded logs to keep startup context small.
+
+## Execution & reporting discipline
+
+- **Never stall the GPU on non-blocking questions:** keep the next lossless experiment running, bundle optional decisions at the end, **lead every question with your clear recommendation**, and explain jargon in plain English.
+- **Lead with the `qualify` scoreboard, not `measure`:** `sonde-llm measure` (pure cached steady-state decode) is an internal A/B screening instrument. User-facing milestone and promotion reports must lead with a **one-row-per-recipe `sonde-llm bench --mode qualify` table** showing **`per-stream / total`** in every multi-stream cell and a **`KV pool`** column:
+
+  ```markdown
+  | Recipe | c1 | c4 (stream / total) | c8 (stream / total) | c16 (stream / total) | c16 ceiling (stream / total) | Prefill | KV pool |
+  ```
+
+- **Standard 4-line milestone summary** (under the table, after every arm/boot, unprompted):
+  1. **Speed:** `c1 / c4 / c8 / c16` (`per-stream / total`) vs baseline
+  2. **Contract:** `sonde-llm gate` (`PASS / WARN / FAIL`)
+  3. **Memory:** KV pool size + host RAM used/available + min free VRAM
+  4. **Next:** what is running now and any recommendation.

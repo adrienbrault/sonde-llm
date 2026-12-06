@@ -1,0 +1,1930 @@
+//! `sonde-llm` command line. Exit codes: 0 = PASS (or WARN without --strict), 1 = FAIL (or WARN under
+//! --strict), 2 = invalid input or configuration, 3 = `verdict` needs another block pair.
+
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{Duration, Instant};
+
+use clap::{Args, Parser, Subcommand};
+use serde_json::json;
+use sonde_llm::bench::receipt::{GateSummary, Receipt, Recipe};
+use sonde_llm::check::{self, Ctx};
+use sonde_llm::http::{ApiError, Client, Deadline};
+use sonde_llm::hygiene;
+use sonde_llm::release::bake::BakeOptions;
+use sonde_llm::release::promote::PromoteOptions;
+use sonde_llm::release::publish::PublishOptions;
+use sonde_llm::release::{Docker, Process};
+use sonde_llm::schema::{ConfigError, Finding, GateReport, Status, TargetProfile, client_entry};
+
+#[derive(Parser)]
+#[command(name = "sonde-llm", version, about = "Qualify, gate, benchmark and release OpenAI-compatible LLM servers")]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Args, Clone, Default)]
+struct Target {
+    /// Server base URL including /v1 (e.g. http://127.0.0.1:8000/v1).
+    #[arg(long, alias = "url")]
+    base_url: String,
+    /// Model ID; default: the profile's model, else the first model /v1/models lists.
+    #[arg(long)]
+    model: Option<String>,
+    /// Name of an environment variable that holds the API key (never the key itself).
+    #[arg(long)]
+    api_key_env: Option<String>,
+    #[command(flatten)]
+    profile: ProfileArgs,
+}
+
+#[derive(Args, Clone, Default)]
+struct ProfileArgs {
+    /// Target profile (JSON or YAML). Without one, `check` runs in zero-config discovery mode.
+    #[arg(long)]
+    profile: Option<PathBuf>,
+    /// Client config with a providers/models map; selects --provider/--model.
+    #[arg(long, requires = "provider")]
+    client_config: Option<PathBuf>,
+    #[arg(long)]
+    provider: Option<String>,
+}
+
+#[derive(Args, Clone)]
+struct Output {
+    /// Write the full structured report here.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Exit nonzero on WARN (incomplete coverage) too.
+    #[arg(long)]
+    strict: bool,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Capability and contract checklist (N01–N13) against a running server.
+    Check {
+        #[command(flatten)]
+        target: Target,
+        /// Also run the growing multi-agent replay (N09, N11).
+        #[arg(long)]
+        replay: bool,
+        /// Private local JSONL replayed after the synthetic replay (never copied into output).
+        #[arg(long, requires = "replay")]
+        recorded: Option<PathBuf>,
+        /// Hard wall-clock seconds for the whole command.
+        #[arg(long)]
+        budget: Option<f64>,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// Write a Day-0 starter launcher (`serve.sh`) and target profile (`profile.json`).
+    ///
+    /// Writes `<out>/serve.sh` (one detached docker run with the Day-0 serving settings, each with why it is on, the
+    /// image pinned by digest and its cache keyed by it) and `<out>/profile.json`, so the first boot starts from what
+    /// `preflight --strict` accepts. Host glue (GPU locks, gateways, private paths) wraps the starter rather than
+    /// editing it. Exits 2 without writing on invalid options or existing files (see `--force`).
+    Init(InitArgs),
+    /// Static offline checks for launcher flags (never executed), client config, and profile fixtures.
+    ///
+    /// Prints PREFLIGHT_OK last when the exit code is 0.
+    Preflight {
+        /// Launcher shell script, or a JSON argv file (`["run", ..., IMAGE, <engine args>]`).
+        #[arg(long)]
+        launcher: Option<PathBuf>,
+        #[command(flatten)]
+        profile: ProfileArgs,
+        /// Model ID selecting the client config entry; default: the profile's model.
+        #[arg(long)]
+        model: Option<String>,
+        /// Checkpoint config.json (or its directory): a vision_config means the checkpoint can serve images.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// Performance cliffs and hardware health under load (N14–N16).
+    ///
+    /// Tests long-context concurrency, prefill-during-decode contention, Prometheus metrics, and GPU telemetry. Loads
+    /// the server for several minutes.
+    Cliff {
+        #[command(flatten)]
+        target: Target,
+        /// Hard wall-clock seconds; default the profile's cliff.budget_s.
+        #[arg(long)]
+        budget: Option<f64>,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// Run preflight, check (with optional replay), and cliff under one budget (`--smoke` for a ~1 min boot check).
+    ///
+    /// Stops before contacting the server if preflight fails.
+    Gate {
+        #[command(flatten)]
+        target: Target,
+        /// Launcher shell script or JSON argv for the preflight layer.
+        #[arg(long)]
+        launcher: Option<PathBuf>,
+        /// Checkpoint config.json (or its directory) for the preflight vision expectation.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        /// Also run the growing multi-agent replay (N09, N11).
+        #[arg(long)]
+        replay: bool,
+        /// Private local JSONL replayed after the synthetic replay.
+        #[arg(long, requires = "replay")]
+        recorded: Option<PathBuf>,
+        /// Skip the cliff layer (N14–N16).
+        #[arg(long)]
+        no_cliff: bool,
+        /// Broken-boot check after a boot, about a minute where cold prefill is fast (the deep cold prefill
+        /// dominates): preflight only with --launcher or --checkpoint, discovery, the six known answers of N12,
+        /// image-read, prefix-cache, effort-and-reasoning, tools-json and reasoning-history, no replay, and the cliff
+        /// layer (N14 with deep prefix reuse and the deep needle, N15's mixed-prefill, N16 with VRAM sampled during
+        /// the deep prefill). The rest of N01–N13, prefill-contention and the replay stay with the full gate. Its report's command is `gate --smoke`: never gate
+        /// evidence for a publishable receipt.
+        #[arg(long, conflicts_with_all = ["replay", "recorded", "no_cliff"])]
+        smoke: bool,
+        /// Hard wall-clock seconds; default the sum of the layers' budgets (180 with --smoke).
+        #[arg(long)]
+        budget: Option<f64>,
+        #[command(flatten)]
+        out: Output,
+    },
+    /// Fixed-work floor/ceiling measurements and a determinism digest, written to receipt.json; `--mode sweep`
+    /// instead climbs concurrency in one closed loop to the knee.
+    Bench {
+        #[command(flatten)]
+        target: Target,
+        /// `qualify` (the profile's full counts, publishable) or `sweep` (an adaptive concurrency curve with its
+        /// knee; an exploration tool, never publishable). Comparisons between builds use `measure`.
+        #[arg(long, default_value = "qualify")]
+        mode: sonde_llm::bench::Mode,
+        /// Recipe name shown on charts and cards.
+        #[arg(long)]
+        recipe_name: Option<String>,
+        /// Image reference as served (e.g. registry/repo:tag).
+        #[arg(long)]
+        image: Option<String>,
+        /// The exact image measured (`sha256:...`); required for a publishable receipt.
+        #[arg(long)]
+        image_digest: Option<String>,
+        /// Gate or check report (JSON) from the same image, attached to the receipt; repeatable.
+        #[arg(long)]
+        gate_report: Vec<PathBuf>,
+        /// A `kl compare` or `kl score` report (--json-out) of the same image, attached to the receipt so its
+        /// divergence from a reference travels with its speed.
+        #[arg(long)]
+        kl_report: Option<PathBuf>,
+        /// Hardware fact for the receipt (CPU, interconnect, power policy); repeatable.
+        #[arg(long)]
+        hardware_note: Vec<String>,
+        #[arg(long, default_value = "receipt.json")]
+        receipt_out: PathBuf,
+        /// Hard wall-clock seconds; default 2 h for qualify, 15 min for sweep.
+        #[arg(long)]
+        budget: Option<f64>,
+    },
+    /// Collect one synchronized steady-state block for an A/B speed comparison.
+    ///
+    /// Measures every shape of the profile's `bench.shapes` in steady passes on prompts fixed by `--seed` and
+    /// `--block`, written as a receipt (never publishable). Exits 1 when a shape could not be measured.
+    Measure {
+        #[command(flatten)]
+        target: Target,
+        /// With --block, fixes every prompt: the same seed and block send byte-identical prompts in both arms.
+        #[arg(long)]
+        seed: String,
+        /// The block's index; blocks with different indexes share no prompt prefix.
+        #[arg(long)]
+        block: u32,
+        /// The arm's label, e.g. base or candidate.
+        #[arg(long)]
+        arm: String,
+        /// What the change may move, named before the data: `identical` (one prompt set per block; decided on step
+        /// time) or `numerics` (new prompts per pass; decided on decode rate).
+        #[arg(long)]
+        class: sonde_llm::bench::receipt::ChangeClass,
+        /// The serving boot's identity; default the server's process_start_time_seconds when it exports one.
+        #[arg(long)]
+        boot_id: Option<String>,
+        /// Recipe name recorded in the receipt.
+        #[arg(long)]
+        recipe_name: Option<String>,
+        /// Image reference as served.
+        #[arg(long)]
+        image: Option<String>,
+        /// The exact image measured (`sha256:...`), part of the block's comparability key.
+        #[arg(long)]
+        image_digest: Option<String>,
+        /// Hardware fact for the receipt; repeatable.
+        #[arg(long)]
+        hardware_note: Vec<String>,
+        #[arg(long)]
+        receipt_out: PathBuf,
+        /// Also write every timed output frame as JSONL (one line per request).
+        #[arg(long)]
+        raw_out: Option<PathBuf>,
+        /// Hard wall-clock seconds; default 15 min.
+        #[arg(long)]
+        budget: Option<f64>,
+    },
+    /// Decide a paired sequential A/B speed comparison offline from `measure` blocks.
+    ///
+    /// Pairs blocks of two arms by block index, shape by shape. Reads receipts only. Exits 0 PASS, 1 FAIL or VOID,
+    /// 2 not comparable, 3 MORE (measure the printed block in the printed arm order, then run verdict again).
+    Verdict {
+        /// Block receipts of both arms, in any order.
+        #[arg(required_unless_present = "seed")]
+        blocks: Vec<PathBuf>,
+        /// Before any block: print the first pair's arm order for this seed (exit 3).
+        #[arg(long, conflicts_with = "blocks")]
+        seed: Option<String>,
+        /// The base arm's label; the blocks' other label is the candidate.
+        #[arg(long, default_value = "base")]
+        base: String,
+        /// The candidate arm's label: named in the first pair's order (default `candidate`); with blocks, theirs must
+        /// match it.
+        #[arg(long)]
+        candidate: Option<String>,
+        /// The arms' shared request extras may differ: the arm switch is a request field.
+        #[arg(long)]
+        allow_request_diff: bool,
+        /// Accept blocks without GPU state; the arms' power caps and clock throttling then go unchecked.
+        #[arg(long)]
+        waive_gpu_state: bool,
+        /// Blocks that carry no boot id ran on the boot of the others: both arms in one process.
+        #[arg(long, conflicts_with = "assume_different_boots")]
+        assume_same_boot: bool,
+        /// Blocks that carry no boot id ran one boot per arm.
+        #[arg(long)]
+        assume_different_boots: bool,
+        /// Read the blocks as a regression guard even under a flatness rule: every margin at least 4 %; under `class
+        /// identical`, step time decides and tokens per step / decode rate refuse a PASS only on a credible loss; under
+        /// `class numerics`, per-stream decode rate decides directly.
+        #[arg(long, conflicts_with = "seed")]
+        guard: bool,
+        /// Also write the verdict as Markdown.
+        #[arg(long)]
+        markdown_out: Option<PathBuf>,
+        /// Also write the verdict as JSON.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+    /// Compare two receipts cell by cell; exits 1 on a regression beyond the threshold.
+    Diff {
+        /// The receipt to compare against.
+        base: PathBuf,
+        /// The candidate receipt.
+        new: PathBuf,
+        /// Percent drop in decode, aggregate or prefill rate counted as a regression.
+        #[arg(long, default_value_t = sonde_llm::bench::diff::DEFAULT_THRESHOLD_PCT)]
+        threshold_pct: f64,
+        /// Also write the comparison as Markdown.
+        #[arg(long)]
+        markdown_out: Option<PathBuf>,
+    },
+    /// Token-level identity of greedy output (N12): record a frozen prompt set, then compare two records.
+    #[command(subcommand)]
+    Identity(IdentityCmd),
+    /// Teacher-forced logprob divergence (N12): score a frozen corpus's prompt logprobs, then measure a candidate's
+    /// next-token distributions against a reference's.
+    #[command(subcommand)]
+    Kl(KlCmd),
+    /// Audit a vLLM or TabbyAPI boot log offline for phase timings, KV pool size, and warning flags.
+    ///
+    /// Reads raw logs or `docker logs --timestamps`: phase timings (weights, compile, warmup, autotune, CUDA graphs,
+    /// engine init, ready), the KV pool, and flags naming a need (errors, OOM, unpinned host memory, recompiles,
+    /// Triton cache misses, eager mode, cold compile cache). With `--baseline`, also flags phases that grew, a pool
+    /// that shrank, a compile cache that went cold, and warnings the baseline lacked. Exits 1 on a warn flag under
+    /// `--strict`, 2 on unreadable input.
+    BootAudit {
+        /// The boot log.
+        log: PathBuf,
+        /// Another boot's log, or its audit JSON (--json-out), to compare against.
+        #[arg(long)]
+        baseline: Option<PathBuf>,
+        /// With --baseline: a phase this many percent longer (and --min-growth-s longer) is a regression.
+        #[arg(long, default_value_t = sonde_llm::bootaudit::DEFAULT_GROWTH_PCT)]
+        growth_pct: f64,
+        #[arg(long, default_value_t = sonde_llm::bootaudit::DEFAULT_MIN_GROWTH_S)]
+        min_growth_s: f64,
+        /// Also write the audit as JSON.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Print the audit as JSON instead of the table.
+        #[arg(long)]
+        json: bool,
+        /// Exit 1 on any warn flag.
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Render SVG charts, a 1600x900 recipe card PNG, Markdown tables, `card-data.json`, and README managed blocks.
+    #[cfg(feature = "render")]
+    Render {
+        #[arg(long)]
+        receipt: PathBuf,
+        /// Earlier receipts for the progression table; repeatable.
+        #[arg(long)]
+        history: Vec<PathBuf>,
+        /// Write the charts, card, Markdown and card-data.json here (needed unless --readme is given).
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// An existing recipe-cards recipe: also writes <out>/<id>.json with the card-data.json fields replaced and
+        /// every other field kept in order; exits 2 and writes nothing when the result fails the card's checks.
+        #[arg(long, requires = "out")]
+        card_recipe: Option<PathBuf>,
+        /// Rewrite this recipe README's managed blocks (`<!-- sonde-llm:card|numbers|progression:start -->` to its
+        /// `:end`) and nothing else: the card goes to docs/img/recipe-card-<sha8>.png beside the README (the card it
+        /// replaces is deleted), the numbers come from the receipt, the progression from --history-dir. Refuses,
+        /// writing nothing, a receipt of another variant than the README's blocks record, an unpublishable receipt,
+        /// and malformed markers.
+        #[arg(long)]
+        readme: Option<PathBuf>,
+        /// With --readme: the results directory whose qualify receipts of the same variant fill the progression
+        /// block (newest first); without it that block is kept.
+        #[arg(long, requires = "readme")]
+        history_dir: Option<PathBuf>,
+        /// With --readme: a card PNG rendered elsewhere (e.g. a themed recipe card) instead of sonde-llm's own.
+        #[arg(long, requires = "readme")]
+        card: Option<PathBuf>,
+        /// With --readme: render a receipt of another variant than the README records (every block re-renders).
+        #[arg(long, requires = "readme")]
+        force: bool,
+        /// With --readme: render an unpublishable receipt; its numbers block says why it is not publishable.
+        #[arg(long, requires = "readme")]
+        allow_unpublishable: bool,
+    },
+    /// Every receipt under a results directory as one Markdown table, newest first: a recipe's progression table.
+    ///
+    /// Each `*.json` under DIR whose top-level `schema` is the receipt schema is one row (ties by path); other JSON
+    /// files and measure blocks (read by `verdict`) are counted and skipped, and a receipt that fails to parse or
+    /// validate is listed as unreadable with its path. Columns: when it was measured (`created_utc`, UTC, to the
+    /// minute); its mode (`qualify`, `sweep` or the legacy `screen`); the model; the image (its tag, else the first 12
+    /// hex digits of its digest); one column per floor concurrency any listed receipt measured, with the floor cell's
+    /// decode aggregate and its per-stream decode p50 in parentheses (tok/s), or on a sweep row the level's
+    /// throughput; TTFT p50 at one stream and at the highest floor concurrency (a sweep's at its levels); the status
+    /// of the attached full `gate` report (live and cliff rows), or none; publishable (yes, or the first reason it is
+    /// not); and the file's path relative to DIR. — marks a value the receipt does not hold. The JSON index holds the
+    /// same fields per receipt, unrounded, with the image reference and digest in full and the sha256 of the file.
+    #[cfg(feature = "render")]
+    History {
+        /// The results directory, scanned recursively.
+        dir: PathBuf,
+        /// Also write the Markdown here.
+        #[arg(long)]
+        markdown_out: Option<PathBuf>,
+        /// Also write the JSON index here.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
+    /// A public recipe repository: scaffold one, or lint one before a commit.
+    #[command(subcommand)]
+    Recipe(RecipeCmd),
+    /// Zero-drift release: bake one image, promote it by digest, publish that digest.
+    #[command(subcommand)]
+    Release(Release),
+    /// Scan a tree (and the commit messages that touched it) for credentials and private patterns.
+    Hygiene {
+        #[arg(default_value = ".")]
+        root: PathBuf,
+        /// Private patterns, one regex per line; keep this file outside the scanned tree. A line
+        /// `@acknowledged-commit <sha> [why]` lists an already pushed commit whose message is to be reworded when the
+        /// history is published: its hits are printed as acknowledged instead of failing the scan.
+        #[arg(long)]
+        deny_file: Option<PathBuf>,
+        /// Also scan the commit messages of every commit that touched the tree.
+        #[arg(long)]
+        git_history: bool,
+    },
+    /// Internal: run the sandboxed Python judge (stdin: source; stdout: JSON).
+    #[command(name = "__judge-python", hide = true)]
+    JudgePython {
+        #[arg(long)]
+        function: String,
+        #[arg(long, value_delimiter = ',')]
+        inputs: Vec<i64>,
+        #[arg(long, default_value_t = 5.0)]
+        timeout_s: f64,
+    },
+}
+
+#[derive(Args, Clone)]
+struct InitArgs {
+    /// `vllm` or `tabby` (TabbyAPI).
+    #[arg(long)]
+    engine: sonde_llm::init::Engine,
+    /// The checkpoint: an absolute directory, mounted read-only, or (vLLM) a hub id downloaded at the first boot.
+    #[arg(long)]
+    model: String,
+    /// The model name clients use (the profile's model).
+    #[arg(long)]
+    served_name: String,
+    /// Directory that receives serve.sh and profile.json.
+    #[arg(long)]
+    out: PathBuf,
+    /// Tensor-parallel size: the GPUs the container gets.
+    #[arg(long, default_value_t = 1)]
+    tp: u32,
+    /// How the GPUs are linked; required with --tp 2 or more.
+    #[arg(long, value_parser = ["pcie", "nvlink"])]
+    interconnect: Option<String>,
+    /// Listener port, published on 127.0.0.1 only.
+    #[arg(long, default_value_t = 8000)]
+    port: u16,
+    /// Server context length; the profile's client window is this minus its context margin.
+    #[arg(long, default_value_t = 131_072)]
+    max_model_len: u64,
+    /// Concurrent sequences (TabbyAPI: max_batch_size); the profile's concurrency, at most 64.
+    #[arg(long, default_value_t = 8)]
+    max_num_seqs: u32,
+    /// Image repository; default the engine's official public image.
+    #[arg(long)]
+    image: Option<String>,
+    /// The image's digest (`sha256:...`); without it serve.sh carries a placeholder that cannot be pulled.
+    #[arg(long)]
+    image_digest: Option<String>,
+    /// The chat template's reasoning parser (vLLM --reasoning-parser; TabbyAPI's own parser is always on and the name
+    /// is recorded in the profile). Also declares reasoning_history.
+    #[arg(long)]
+    reasoning_parser: Option<String>,
+    /// The chat template's tool-call parser (vLLM --tool-call-parser; TabbyAPI tool_format, default auto).
+    #[arg(long)]
+    tool_parser: Option<String>,
+    /// Serve images; otherwise the recipe is text-only (vLLM --language-model-only).
+    #[arg(long)]
+    vision: bool,
+    /// Overwrite an existing serve.sh or profile.json.
+    #[arg(long)]
+    force: bool,
+}
+
+fn run_init(a: InitArgs) -> anyhow::Result<i32> {
+    let out = a.out.clone();
+    let opts = sonde_llm::init::Options {
+        engine: a.engine,
+        model: a.model,
+        served_name: a.served_name,
+        out: a.out,
+        tp: a.tp,
+        interconnect: a.interconnect,
+        port: a.port,
+        max_model_len: a.max_model_len,
+        max_num_seqs: a.max_num_seqs,
+        image: a.image,
+        image_digest: a.image_digest,
+        reasoning_parser: a.reasoning_parser,
+        tool_parser: a.tool_parser,
+        vision: a.vision,
+        force: a.force,
+    };
+    let starter = sonde_llm::init::write(&opts)?;
+    let (sh, profile) = (out.join("serve.sh"), out.join("profile.json"));
+    println!("wrote {}\nwrote {}", sh.display(), profile.display());
+    for note in &starter.notes {
+        println!("note: {note}");
+    }
+    println!(
+        "next, before the first boot:\n  sonde-llm preflight --launcher {sh} --profile {p} --strict\nthen boot it (serve.sh, or the host wrapper that calls it) and, once /v1/models answers:\n  sonde-llm gate --smoke --base-url http://127.0.0.1:{port}/v1 --profile {p} --launcher {sh}",
+        sh = sh.display(),
+        p = profile.display(),
+        port = opts.port,
+    );
+    Ok(0)
+}
+
+#[derive(Args, Clone, Default)]
+struct DockerArgs {
+    /// Docker context to run against.
+    #[arg(long, conflicts_with = "docker_host")]
+    docker_context: Option<String>,
+    /// Docker engine to run against, e.g. ssh://user@builder.
+    #[arg(long)]
+    docker_host: Option<String>,
+}
+
+impl DockerArgs {
+    fn target(&self) -> Vec<String> {
+        match (&self.docker_context, &self.docker_host) {
+            (Some(c), _) => vec!["--context".into(), c.clone()],
+            (_, Some(h)) => vec!["-H".into(), h.clone()],
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[derive(Args, Clone)]
+struct Qualified {
+    /// receipt.json of the qualification run of this exact image.
+    #[arg(long, required_unless_present = "allow_unqualified")]
+    receipt: Option<PathBuf>,
+    /// Proceed without a publishable receipt (the reasons are printed).
+    #[arg(long)]
+    allow_unqualified: bool,
+}
+
+#[derive(Subcommand)]
+enum IdentityCmd {
+    /// Send the frozen greedy prompt set (temperature 0, one request at a time, the profile's request fields) and
+    /// write each output's generated token IDs, else its logprob tokens, else its text, with a digest. The first
+    /// prompt decides which evidence field the server accepts; the record names it. Exits 1 when discovery fails.
+    Record {
+        #[command(flatten)]
+        target: Target,
+        /// Write the record here.
+        #[arg(long)]
+        out: PathBuf,
+        /// Tokens per prompt; records of another budget do not compare.
+        #[arg(long, default_value_t = sonde_llm::identity::DEFAULT_MAX_TOKENS)]
+        max_tokens: u64,
+        /// A label stored in the record (e.g. the arm or image).
+        #[arg(long)]
+        label: Option<String>,
+        /// Hard wall-clock seconds for the whole command.
+        #[arg(long)]
+        budget: Option<f64>,
+    },
+    /// Diff a candidate record against a baseline: per prompt, identical or its first divergence (index in the
+    /// common evidence, baseline vs candidate value there, and the text around it). Exits 1 on a divergence or a
+    /// missing prompt (and on text-only identity under --strict), 2 when the records are not comparable.
+    Compare {
+        /// The baseline record.
+        base: PathBuf,
+        /// The candidate record.
+        cand: PathBuf,
+        /// Also write the comparison as JSON.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum KlCmd {
+    /// Score the frozen corpus (code, math and reasoning, JSON and tool syntax, prose) on /v1/completions with
+    /// teacher-forced prompt logprobs (vLLM's prompt_logprobs, else echo with logprobs), one item at a time, and write
+    /// every corpus token, its logprob and the top-k next tokens there. Exits 1 when the server offers no prompt
+    /// logprobs (a chat-only server: compare its greedy output with `identity` instead).
+    Record {
+        #[command(flatten)]
+        target: Target,
+        /// Write the record here.
+        #[arg(long)]
+        out: PathBuf,
+        /// Alternatives per position, at least 5 (vLLM refuses more than its --max-logprobs, 20 by default).
+        #[arg(long, default_value_t = sonde_llm::kl::DEFAULT_TOP_LOGPROBS)]
+        top_logprobs: u32,
+        /// A label stored in the record (e.g. the arm or quantization).
+        #[arg(long)]
+        label: Option<String>,
+        /// The exact image scored (`sha256:...`), stored in the record.
+        #[arg(long)]
+        image_digest: Option<String>,
+        /// Hard wall-clock seconds for the whole command.
+        #[arg(long)]
+        budget: Option<f64>,
+    },
+    /// Measure a candidate record against a reference: mean and p95 forward KL(P_ref || P_cand) over each position's
+    /// top-k (the rest of each distribution as one bucket), top-1 and top-5 agreement, the mean |Δ logprob| of the
+    /// corpus tokens, and the five positions diverging most with the text before them. Exits 1 on a breached
+    /// threshold (and on WARN under --strict), 2 when the records are not comparable (another corpus or tokenization).
+    Compare {
+        /// The reference record.
+        reference: PathBuf,
+        /// The candidate record.
+        candidate: PathBuf,
+        #[command(flatten)]
+        limits: KlLimits,
+        /// Also write the comparison as JSON (what `bench --kl-report` attaches).
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Record the server at --base-url as the reference was recorded (its top-k and method) and compare at once.
+    Score {
+        /// The reference record.
+        #[arg(long = "ref")]
+        reference: PathBuf,
+        #[command(flatten)]
+        target: Target,
+        /// Also keep the candidate record.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long)]
+        label: Option<String>,
+        /// The exact image scored (`sha256:...`), stored in the candidate record.
+        #[arg(long)]
+        image_digest: Option<String>,
+        #[command(flatten)]
+        limits: KlLimits,
+        /// Also write the comparison as JSON (what `bench --kl-report` attaches).
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        #[arg(long)]
+        strict: bool,
+        /// Hard wall-clock seconds for the whole command.
+        #[arg(long)]
+        budget: Option<f64>,
+    },
+}
+
+#[derive(Args, Clone, Copy)]
+struct KlLimits {
+    /// The highest accepted mean KL, in nats.
+    #[arg(long)]
+    max_kl: Option<f64>,
+    /// The lowest accepted top-1 agreement, a fraction (0.95 for 95 %).
+    #[arg(long)]
+    min_top1: Option<f64>,
+}
+
+impl From<KlLimits> for sonde_llm::kl::Thresholds {
+    fn from(l: KlLimits) -> Self {
+        sonde_llm::kl::Thresholds { max_kl: l.max_kl, min_top1: l.min_top1 }
+    }
+}
+
+#[derive(Subcommand)]
+enum RecipeCmd {
+    /// Scaffold a new public recipe repository in DIR: README.md in the fixed section order (card, one line, Goal,
+    /// key bullets, Numbers, Quick start, how the configuration fits, the newest-first progression, served
+    /// configuration, hardware, method) with the managed blocks `render --readme` fills, CLAUDE.md and its AGENTS.md
+    /// symlink, a Dockerfile with one stage per release, the MIT LICENSE, THIRD_PARTY.md, an empty
+    /// SOURCE-INVENTORY.json, patches/README.md, scripts/host.env.example and .gitignore; the Dockerfile, host
+    /// settings template and patches/README.md start with an MIT SPDX-License-Identifier header. Text to write is
+    /// marked `_To write`, which `recipe lint` reports. Exits 2 without writing when a file exists (see --force).
+    Init {
+        dir: PathBuf,
+        /// The README title, e.g. "<model> on <hardware>".
+        #[arg(long)]
+        name: String,
+        /// The copyright holder in LICENSE.
+        #[arg(long)]
+        author: String,
+        /// vllm or tabby: the Dockerfile's base image and build-time engine check.
+        #[arg(long, default_value = "vllm")]
+        engine: String,
+        /// The engine image repository, without tag or digest (default: the engine's public image).
+        #[arg(long)]
+        image: Option<String>,
+        /// The copyright year (default: the current UTC year).
+        #[arg(long)]
+        year: Option<i32>,
+        /// Overwrite the scaffold's files where they exist.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Lint a recipe repository before a commit: prose in README.md, THIRD_PARTY.md and docs/*.md (evaluative or
+    /// promotional words, exclamation marks, questions in running text; fenced code, reference link definitions and
+    /// lines carrying `prose-ok: <reason>` are not read), recipe card images named by the first eight hex digits of
+    /// their sha256, card images the README no longer shows, managed-block markers, `_To write` scaffold text
+    /// (CLAUDE.md included), and licences: every file under patches/ and docker/ carries a valid SPDX-License-Identifier
+    /// header in its first 10 lines or is listed by path with its SPDX expression in SOURCE-INVENTORY.json or a
+    /// THIRD_PARTY.md row, plus its upstream and full commit when taken from elsewhere; an inventory entry with
+    /// neither is one original file (rules spdx, spdx-id, inventory). With --file only prose and scaffold text are
+    /// checked. Prints RECIPE_LINT_OK and exits 0 when clean, else one line per finding and exits 1.
+    Lint {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Lint only these files for prose and scaffold text (relative to the current directory); repeatable.
+        #[arg(long)]
+        file: Vec<PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Release {
+    /// Stage files into the recipe's build context and build it once; records the image ID.
+    Bake {
+        #[arg(long)]
+        context: PathBuf,
+        #[arg(long)]
+        dockerfile: Option<PathBuf>,
+        #[arg(long)]
+        tag: String,
+        #[arg(long)]
+        platform: Option<String>,
+        /// KEY=VALUE; repeatable.
+        #[arg(long, value_parser = pair)]
+        build_arg: Vec<(String, String)>,
+        /// SRC=DEST (DEST relative to the context); repeatable.
+        #[arg(long, value_parser = pair)]
+        stage: Vec<(String, String)>,
+        #[command(flatten)]
+        docker: DockerArgs,
+        #[arg(long, default_value = "bake.json")]
+        record_out: PathBuf,
+    },
+    /// Point the serving unit at a qualified digest; restart, wait for health, run check, roll back on failure.
+    Promote {
+        /// File the serving unit reads its image reference from.
+        #[arg(long)]
+        pin_file: PathBuf,
+        /// Digest-pinned reference: repo@sha256:... or an image ID.
+        #[arg(long)]
+        image: String,
+        /// Container whose running image must match after the restart.
+        #[arg(long)]
+        container: Option<String>,
+        #[arg(long, default_value_t = 600.0)]
+        restart_timeout_s: f64,
+        #[arg(long, default_value_t = 900.0)]
+        health_timeout_s: f64,
+        #[command(flatten)]
+        qualified: Qualified,
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        docker: DockerArgs,
+        #[arg(long, default_value = "promote.json")]
+        record_out: PathBuf,
+        /// Restart command (no shell), after `--`.
+        #[arg(last = true, required = true)]
+        restart: Vec<String>,
+    },
+    /// Tag the qualified image ID with a date and `latest`, push both, record the registry digest.
+    Publish {
+        #[arg(long)]
+        image_id: String,
+        /// Repository without a tag, e.g. registry.example/org/recipe.
+        #[arg(long)]
+        repo: String,
+        /// Dated tag; default today's UTC date.
+        #[arg(long)]
+        date_tag: Option<String>,
+        #[arg(long)]
+        no_latest: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[command(flatten)]
+        qualified: Qualified,
+        #[command(flatten)]
+        docker: DockerArgs,
+        #[arg(long, default_value = "publish.json")]
+        record_out: PathBuf,
+    },
+}
+
+fn pair(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .ok_or_else(|| format!("expected KEY=VALUE, got {s:?}"))
+}
+
+fn is_config(e: &anyhow::Error) -> bool {
+    e.downcast_ref::<ConfigError>().is_some() || matches!(e.downcast_ref::<ApiError>(), Some(ApiError::Config(_)))
+}
+
+/// Load, merge and validate the profile. None = zero-config discovery.
+fn load_profile(args: &ProfileArgs, model: Option<&str>) -> anyhow::Result<Option<TargetProfile>> {
+    let mut p = match &args.profile {
+        Some(path) => Some(TargetProfile::load(path)?),
+        None => None,
+    };
+    if let Some(cfg) = &args.client_config {
+        let provider = args.provider.as_deref().unwrap_or_default();
+        let model = model
+            .or(p.as_ref().and_then(|p| p.model.as_deref()))
+            .ok_or_else(|| sonde_llm::schema::config_err("--client-config needs --model or a profile model"))?;
+        let entry = client_entry(cfg, provider, model)?;
+        p = Some(p.unwrap_or_default().with_client(entry));
+    }
+    if let Some(p) = &p {
+        p.validate()?;
+    }
+    Ok(p)
+}
+
+fn write_report(report: &GateReport, out: &Output) -> anyhow::Result<()> {
+    print!("{}", report.terminal());
+    if let Some(path) = &out.json_out {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, serde_json::to_string_pretty(report)? + "\n")?;
+    }
+    Ok(())
+}
+
+fn discovery_row(id: &str, status: Status, detail: String, metrics: serde_json::Value) -> Finding {
+    let mut f = check::row(
+        "discovery",
+        id,
+        "N10",
+        status,
+        detail,
+        "Check --base-url and --model against the listener's /v1/models.",
+    );
+    f.metrics = Some(metrics);
+    f
+}
+
+/// Resolve the model and build the run context; a discovery failure is a FAIL finding, not a crash.
+async fn context(
+    target: &Target,
+    profile: Option<TargetProfile>,
+    deadline: Deadline,
+) -> anyhow::Result<(Option<Ctx>, Finding)> {
+    let auto = profile.is_none();
+    let profile = profile.unwrap_or_default();
+    let wanted = target.model.clone().or(profile.model.clone());
+    let client = Client::new(
+        &target.base_url,
+        wanted.as_deref().unwrap_or(""),
+        target.api_key_env.as_deref(),
+        profile.read_timeout_s,
+        deadline,
+    )?;
+    match check::discover(&client, wanted.as_deref()).await {
+        Ok(d) => {
+            let row = discovery_row(
+                "models",
+                Status::Pass,
+                format!("model {} listed; max_model_len {:?}", d.model, d.max_model_len),
+                json!({"model": d.model, "max_model_len": d.max_model_len, "models_listed": d.models.len(), "mode": if auto { "auto" } else { "profile" }}),
+            );
+            let mut ctx = Ctx::new(client.with_model(&d.model), profile, auto, d.max_model_len);
+            ctx.judge_exe = std::env::current_exe().ok();
+            Ok((Some(ctx), row))
+        }
+        Err(ApiError::Config(m)) => Err(sonde_llm::schema::config_err(m)),
+        Err(e) => Ok((None, discovery_row("models", Status::Fail, format!("discovery failed: {e}"), json!(null)))),
+    }
+}
+
+async fn run_check(
+    target: Target,
+    replay: bool,
+    recorded: Option<PathBuf>,
+    budget: Option<f64>,
+    out: Output,
+) -> anyhow::Result<i32> {
+    let started = Instant::now();
+    let profile = load_profile(&target.profile, target.model.as_deref())?;
+    let budget = budget.unwrap_or_else(|| {
+        let p = profile.clone().unwrap_or_default();
+        p.live_budget_s + if replay { p.replay_budget_s } else { 0.0 }
+    });
+    let deadline = Deadline::after(budget);
+    let (ctx, discovery) = context(&target, profile, deadline).await?;
+    let mut findings = vec![discovery];
+    let model = ctx.as_ref().map(|c| c.client.model.clone());
+    if let Some(ctx) = ctx {
+        findings.extend(check::run_check(&ctx, replay, recorded.as_deref(), deadline).await);
+    }
+    let report = GateReport::new("check", findings, started.elapsed().as_secs_f64(), out.strict, model);
+    write_report(&report, &out)?;
+    Ok(report.exit_code())
+}
+
+/// Preflight rows for a loaded profile; client-config rows point at the client file's lines.
+fn preflight_rows(
+    args: &ProfileArgs,
+    profile: &TargetProfile,
+    launcher: Option<&Path>,
+    checkpoint: Option<&Path>,
+) -> anyhow::Result<Vec<Finding>> {
+    for path in launcher.iter().chain(&checkpoint) {
+        if !path.exists() {
+            return Err(sonde_llm::schema::config_err(format!("{}: no such file", path.display())));
+        }
+    }
+    let client_model = profile.client.as_ref().and_then(|c| c.id.clone()).unwrap_or_default();
+    let client = args.client_config.as_deref().map(|path| sonde_llm::preflight::ClientSource {
+        path,
+        provider: args.provider.as_deref().unwrap_or_default(),
+        model: &client_model,
+    });
+    Ok(sonde_llm::preflight::run_preflight_with(launcher, profile, checkpoint, client))
+}
+
+fn run_preflight(
+    launcher: Option<PathBuf>,
+    args: ProfileArgs,
+    model: Option<String>,
+    checkpoint: Option<PathBuf>,
+    out: Output,
+) -> anyhow::Result<i32> {
+    let started = Instant::now();
+    let profile = load_profile(&args, model.as_deref())?.unwrap_or_default();
+    let findings = preflight_rows(&args, &profile, launcher.as_deref(), checkpoint.as_deref())?;
+    let report =
+        GateReport::new("preflight", findings, started.elapsed().as_secs_f64(), out.strict, model.or(profile.model));
+    write_report(&report, &out)?;
+    let code = report.exit_code();
+    if code == 0 {
+        println!("PREFLIGHT_OK");
+    }
+    Ok(code)
+}
+
+fn write_json<T: serde::Serialize>(path: &Path, value: &T) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, serde_json::to_string_pretty(value)? + "\n")?;
+    Ok(())
+}
+
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
+    let text =
+        std::fs::read_to_string(path).map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", path.display())))?;
+    serde_json::from_str(&text).map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", path.display())))
+}
+
+fn read_receipt(path: &Path) -> anyhow::Result<Receipt> {
+    let r: Receipt = read_json(path)?;
+    r.validate().map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", path.display())))?;
+    Ok(r)
+}
+
+async fn run_cliff(target: Target, budget: Option<f64>, out: Output) -> anyhow::Result<i32> {
+    let started = Instant::now();
+    let profile = load_profile(&target.profile, target.model.as_deref())?;
+    let budget = budget.unwrap_or_else(|| profile.clone().unwrap_or_default().cliff.budget_s);
+    let (ctx, discovery) = context(&target, profile, Deadline::after(budget)).await?;
+    let mut findings = vec![discovery];
+    let model = ctx.as_ref().map(|c| c.client.model.clone());
+    if let Some(ctx) = ctx {
+        findings.extend(sonde_llm::cliff::run_cliff(&ctx, false).await);
+    }
+    let report = GateReport::new("cliff", findings, started.elapsed().as_secs_f64(), out.strict, model);
+    write_report(&report, &out)?;
+    Ok(report.exit_code())
+}
+
+/// `gate --smoke`'s hard cap: three times its one-minute target, room for a slower prefill.
+const SMOKE_BUDGET_S: f64 = 180.0;
+
+#[allow(clippy::too_many_arguments)]
+async fn run_gate(
+    target: Target,
+    launcher: Option<PathBuf>,
+    checkpoint: Option<PathBuf>,
+    replay: bool,
+    recorded: Option<PathBuf>,
+    no_cliff: bool,
+    smoke: bool,
+    budget: Option<f64>,
+    out: Output,
+) -> anyhow::Result<i32> {
+    let started = Instant::now();
+    let command = if smoke { sonde_llm::schema::SMOKE_COMMAND } else { "gate" };
+    let profile = load_profile(&target.profile, target.model.as_deref())?.ok_or_else(|| {
+        sonde_llm::schema::config_err(
+            "gate enforces a profile: pass --profile or --client-config (check describes a server)",
+        )
+    })?;
+    let mut findings = if smoke && launcher.is_none() && checkpoint.is_none() {
+        Vec::new()
+    } else {
+        preflight_rows(&target.profile, &profile, launcher.as_deref(), checkpoint.as_deref())?
+    };
+    let model = target.model.clone().or(profile.model.clone());
+    // A launcher that cannot serve the contract is fixed before anyone touches the server.
+    if findings.iter().any(|f| f.status == Status::Fail) {
+        let report = GateReport::new(command, findings, started.elapsed().as_secs_f64(), out.strict, model);
+        write_report(&report, &out)?;
+        println!("gate stopped after preflight: fix the FAIL rows before qualifying the server");
+        return Ok(report.exit_code());
+    }
+    let budget = budget.unwrap_or(if smoke {
+        SMOKE_BUDGET_S
+    } else {
+        profile.live_budget_s
+            + if replay { profile.replay_budget_s } else { 0.0 }
+            + if no_cliff { 0.0 } else { profile.cliff.budget_s }
+    });
+    let deadline = Deadline::after(budget);
+    let (ctx, discovery) = context(&target, Some(profile), deadline).await?;
+    findings.push(discovery);
+    let model = ctx.as_ref().map(|c| c.client.model.clone()).or(model);
+    if let Some(ctx) = ctx {
+        if smoke {
+            findings.extend(check::run_smoke_live(&ctx, deadline).await);
+        } else {
+            findings.extend(check::run_check(&ctx, replay, recorded.as_deref(), deadline).await);
+        }
+        // The smoke keeps the whole cliff layer: at the defaults N15 costs about 8 s (a 1 s settle, a 32K-token cold
+        // prefill of ~2.5 s at 13K tok/s, a 4 s recovery wait), under the ~10 s it can spare.
+        if !no_cliff {
+            findings.extend(sonde_llm::cliff::run_cliff(&ctx, smoke).await);
+        }
+    }
+    let report = GateReport::new(command, findings, started.elapsed().as_secs_f64(), out.strict, model);
+    write_report(&report, &out)?;
+    Ok(report.exit_code())
+}
+
+struct BenchArgs {
+    target: Target,
+    mode: sonde_llm::bench::Mode,
+    recipe_name: Option<String>,
+    image: Option<String>,
+    image_digest: Option<String>,
+    gate_report: Vec<PathBuf>,
+    kl_report: Option<PathBuf>,
+    hardware_note: Vec<String>,
+    receipt_out: PathBuf,
+    budget: Option<f64>,
+}
+
+async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
+    let BenchArgs {
+        target,
+        mode,
+        recipe_name,
+        image,
+        image_digest,
+        gate_report,
+        kl_report,
+        hardware_note,
+        receipt_out,
+        budget,
+    } = a;
+    let started = Instant::now();
+    if let Some(d) = image_digest.as_deref().filter(|d| !sonde_llm::release::is_digest(d)) {
+        return Err(sonde_llm::schema::config_err(format!("--image-digest {d} is not sha256:<64 hex>")));
+    }
+    let gates = gate_report
+        .iter()
+        .map(|p| read_json::<GateReport>(p).map(|r| GateSummary::from(&r)))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let kl = match &kl_report {
+        Some(p) => {
+            let c: sonde_llm::kl::Comparison = read_json(p)?;
+            if c.schema != sonde_llm::kl::COMPARE_SCHEMA {
+                return Err(sonde_llm::schema::config_err(format!(
+                    "{}: not a {} report",
+                    p.display(),
+                    sonde_llm::kl::COMPARE_SCHEMA
+                )));
+            }
+            // The report must be about this image: a digest that differs is another build's divergence.
+            if let (Some(scored), Some(served)) = (&c.candidate_image_digest, &image_digest)
+                && scored != served
+            {
+                return Err(sonde_llm::schema::config_err(format!(
+                    "{}: the KL report scored image {scored}, not --image-digest {served}",
+                    p.display()
+                )));
+            }
+            Some(sonde_llm::kl::KlSummary::from(&c))
+        }
+        None => None,
+    };
+    let profile = load_profile(&target.profile, target.model.as_deref())?;
+    let default_budget = match mode {
+        sonde_llm::bench::Mode::Qualify => 7200.0,
+        sonde_llm::bench::Mode::Sweep => 900.0,
+    };
+    let (ctx, discovery) = context(&target, profile, Deadline::after(budget.unwrap_or(default_budget))).await?;
+    let Some(ctx) = ctx else {
+        let report = GateReport::new("bench", vec![discovery], started.elapsed().as_secs_f64(), false, None);
+        print!("{}", report.terminal());
+        return Ok(1);
+    };
+    let recipe = Recipe {
+        name: recipe_name.unwrap_or_else(|| ctx.client.model.clone()),
+        image,
+        image_digest,
+        variant: ctx.profile.variant.clone(),
+        ..Default::default()
+    };
+    let opts = sonde_llm::bench::BenchOptions { mode, recipe, hardware_notes: hardware_note };
+    let run = sonde_llm::bench::run_bench(&ctx, &opts).await?;
+    let mut receipt = run.receipt;
+    receipt.gates = gates;
+    if let Some(k) = &kl {
+        if k.candidate_model != ctx.client.model {
+            receipt
+                .notes
+                .push(format!("the KL report scored model {}, not the served {}", k.candidate_model, ctx.client.model));
+        }
+        if k.candidate_image_digest.is_none() {
+            receipt
+                .notes
+                .push("the KL report names no image digest (kl record --image-digest): not tied to this image".into());
+        }
+    }
+    receipt.kl = kl;
+    receipt.validate().map_err(|e| anyhow::anyhow!("bench produced an invalid receipt: {e}"))?;
+    write_json(&receipt_out, &receipt)?;
+    if let Some(sweep) = &receipt.sweep {
+        print!("{}", sonde_llm::bench::sweep::terminal(sweep));
+        for n in &receipt.notes {
+            println!("note: {n}");
+        }
+        println!("receipt: {}", receipt_out.display());
+        // A curve that bent or ran out of levels is a result; one that broke off (errors, preemptions, queueing,
+        // budget) or measured nothing is incomplete, never a pass.
+        let measured = sweep.levels.iter().any(|l| l.throughput_tok_s.is_some());
+        return Ok(if measured && !sweep.stop_reason.incomplete() { 0 } else { 1 });
+    }
+    // Rates in tok/s: per-stream decode p50, decode aggregate (sum of concurrent streams' rates), end-to-end burst
+    // (tokens over wall time), cold prefill input.
+    println!(
+        "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9}",
+        "cell", "ok", "err", "early", "decode p50", "decode agg", "burst", "prefill", "ttft p50", "ttft p99"
+    );
+    let num = |x: Option<f64>| x.map_or_else(|| "—".to_string(), |v| format!("{v:.1}"));
+    for c in &receipt.cells {
+        println!(
+            "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9}",
+            c.id,
+            c.requests,
+            c.errors,
+            c.early_stops,
+            num(c.decode_tok_s_p50),
+            num(c.decode_aggregate_tok_s),
+            num(c.burst_tok_s),
+            num(c.prefill_tok_s),
+            num(c.ttft_s_p50),
+            num(c.ttft_s_p99)
+        );
+    }
+    for n in &receipt.notes {
+        println!("note: {n}");
+    }
+    let report =
+        GateReport::new("bench", run.findings, started.elapsed().as_secs_f64(), false, Some(ctx.client.model.clone()));
+    print!("{}", report.terminal());
+    let why = receipt.unpublishable();
+    if !why.is_empty() {
+        println!("not publishable: {}", why.join("; "));
+    }
+    println!("receipt: {}", receipt_out.display());
+    let errors = receipt.cells.iter().any(|c| c.errors > 0);
+    Ok(if report.exit_code() != 0 || errors { 1 } else { 0 })
+}
+
+struct MeasureArgs {
+    seed: String,
+    block: u32,
+    arm: String,
+    class: sonde_llm::bench::receipt::ChangeClass,
+    boot_id: Option<String>,
+    recipe_name: Option<String>,
+    image: Option<String>,
+    image_digest: Option<String>,
+    hardware_note: Vec<String>,
+    receipt_out: PathBuf,
+    raw_out: Option<PathBuf>,
+    budget: Option<f64>,
+}
+
+async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
+    let started = Instant::now();
+    if let Some(d) = a.image_digest.as_deref().filter(|d| !sonde_llm::release::is_digest(d)) {
+        return Err(sonde_llm::schema::config_err(format!("--image-digest {d} is not sha256:<64 hex>")));
+    }
+    let profile = load_profile(&target.profile, target.model.as_deref())?
+        .ok_or_else(|| sonde_llm::schema::config_err("measure reads its shapes from a profile: pass --profile"))?;
+    // Said before any load: such a shape cannot pass a one-boot-per-arm comparison whatever the blocks show.
+    for n in profile.bench.verdict.never_flat() {
+        eprintln!("note: {n}");
+    }
+    let (ctx, discovery) = context(&target, Some(profile), Deadline::after(a.budget.unwrap_or(900.0))).await?;
+    let Some(ctx) = ctx else {
+        let report = GateReport::new("measure", vec![discovery], started.elapsed().as_secs_f64(), false, None);
+        print!("{}", report.terminal());
+        return Ok(1);
+    };
+    let opts = sonde_llm::bench::measure::MeasureOptions {
+        seed: a.seed,
+        block: a.block,
+        arm: a.arm,
+        class: a.class,
+        recipe: Recipe {
+            name: a.recipe_name.unwrap_or_else(|| ctx.client.model.clone()),
+            image: a.image,
+            image_digest: a.image_digest,
+            variant: ctx.profile.variant.clone(),
+            ..Default::default()
+        },
+        hardware_notes: a.hardware_note,
+        boot_id: a.boot_id,
+    };
+    let run = sonde_llm::bench::measure::run(&ctx, &opts).await?;
+    run.receipt.validate().map_err(|e| anyhow::anyhow!("measure produced an invalid receipt: {e}"))?;
+    write_json(&a.receipt_out, &run.receipt)?;
+    if let Some(path) = &a.raw_out {
+        let mut text = String::new();
+        for row in &run.raw {
+            text.push_str(&serde_json::to_string(row)?);
+            text.push('\n');
+        }
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, text)?;
+    }
+    let block = run.block();
+    print!("{}", sonde_llm::bench::measure::terminal(block));
+    for n in &run.receipt.notes {
+        println!("note: {n}");
+    }
+    println!("receipt: {}", a.receipt_out.display());
+    // A block with a shape left unmeasured cannot be paired shape by shape: incomplete, never a pass.
+    Ok(if block.shapes.iter().all(|s| s.summary.is_some()) { 0 } else { 1 })
+}
+
+fn run_verdict(
+    paths: Vec<PathBuf>,
+    seed: Option<String>,
+    opts: sonde_llm::bench::verdict::Options,
+    markdown_out: Option<PathBuf>,
+    json_out: Option<PathBuf>,
+) -> anyhow::Result<i32> {
+    use sonde_llm::bench::verdict;
+    if let Some(seed) = seed {
+        let next = verdict::first_pair(&seed, &opts.base, opts.candidate.as_deref().unwrap_or("candidate"));
+        println!(
+            "verdict: no blocks yet, seed {seed}
+next: block 0: measure {}",
+            next.arms.join(", then ")
+        );
+        if let Some(path) = json_out {
+            write_json(&path, &json!({"outcome": "more", "seed": seed, "pairs": 0, "next": next}))?;
+        }
+        return Ok(verdict::Outcome::More.exit_code());
+    }
+    let mut inputs = Vec::new();
+    for path in &paths {
+        let r = read_receipt(path)?;
+        let name = path.display().to_string();
+        let block = r.measure.ok_or_else(|| {
+            sonde_llm::schema::config_err(format!("{name}: a {} receipt, not a measure block", r.mode))
+        })?;
+        inputs.push(verdict::Input { name, block, gpus: r.hardware.gpus });
+    }
+    let v = verdict::verdict(&inputs, &opts).map_err(sonde_llm::schema::config_err)?;
+    print!("{}", verdict::terminal(&v));
+    if let Some(path) = markdown_out {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, verdict::to_markdown(&v))?;
+    }
+    if let Some(path) = json_out {
+        write_json(&path, &v)?;
+    }
+    Ok(v.outcome.exit_code())
+}
+
+async fn run_identity(cmd: IdentityCmd) -> anyhow::Result<i32> {
+    use sonde_llm::identity::{Record, compare};
+    match cmd {
+        IdentityCmd::Record { target, out, max_tokens, label, budget } => {
+            if max_tokens == 0 {
+                return Err(sonde_llm::schema::config_err("--max-tokens must be at least 1"));
+            }
+            let started = Instant::now();
+            let profile = load_profile(&target.profile, target.model.as_deref())?;
+            let (ctx, discovery) = context(&target, profile, Deadline::after(budget.unwrap_or(600.0))).await?;
+            let Some(ctx) = ctx else {
+                let report =
+                    GateReport::new("identity record", vec![discovery], started.elapsed().as_secs_f64(), false, None);
+                print!("{}", report.terminal());
+                return Ok(1);
+            };
+            let r = sonde_llm::identity::record(&ctx, max_tokens, label).await?;
+            write_json(&out, &r)?;
+            for e in &r.entries {
+                println!(
+                    "{:10} {:9} {:>5} {}",
+                    e.name,
+                    e.evidence,
+                    e.completion_tokens.map_or("?".into(), |n| n.to_string()),
+                    e.digest
+                );
+            }
+            println!("record: {}", out.display());
+            Ok(0)
+        }
+        IdentityCmd::Compare { base, cand, json_out, strict } => {
+            let (b, c): (Record, Record) = (read_json(&base)?, read_json(&cand)?);
+            let cmp = compare(&b, &c).map_err(sonde_llm::schema::config_err)?;
+            print!("{}", cmp.terminal());
+            if let Some(path) = json_out {
+                write_json(&path, &cmp)?;
+            }
+            Ok(match cmp.status {
+                Status::Fail => 1,
+                Status::Warn if strict => 1,
+                _ => 0,
+            })
+        }
+    }
+}
+
+/// Records the corpus at `target`; `Err(exit code)` when it could not (discovery failed, or no prompt logprobs).
+async fn kl_record(
+    target: &Target,
+    top_logprobs: u32,
+    label: Option<String>,
+    image_digest: Option<String>,
+    budget: Option<f64>,
+    prefer: Option<&str>,
+) -> anyhow::Result<Result<sonde_llm::kl::Record, i32>> {
+    use sonde_llm::schema::config_err;
+    if top_logprobs < sonde_llm::kl::MIN_TOP_LOGPROBS {
+        return Err(config_err(format!("--top-logprobs must be at least {}", sonde_llm::kl::MIN_TOP_LOGPROBS)));
+    }
+    if let Some(d) = image_digest.as_deref().filter(|d| !sonde_llm::release::is_digest(d)) {
+        return Err(config_err(format!("--image-digest {d} is not sha256:<64 hex>")));
+    }
+    let started = Instant::now();
+    let profile = load_profile(&target.profile, target.model.as_deref())?;
+    let (ctx, discovery) = context(target, profile, Deadline::after(budget.unwrap_or(600.0))).await?;
+    let Some(ctx) = ctx else {
+        let report = GateReport::new("kl record", vec![discovery], started.elapsed().as_secs_f64(), false, None);
+        print!("{}", report.terminal());
+        return Ok(Err(1));
+    };
+    match sonde_llm::kl::record(&ctx, top_logprobs, label, image_digest, prefer).await? {
+        Ok(r) => Ok(Ok(r)),
+        Err(reason) => {
+            eprintln!("FAIL: kl record: {reason}");
+            Ok(Err(1))
+        }
+    }
+}
+
+fn kl_finish(cmp: &sonde_llm::kl::Comparison, json_out: Option<PathBuf>, strict: bool) -> anyhow::Result<i32> {
+    print!("{}", cmp.terminal());
+    if let Some(path) = json_out {
+        write_json(&path, cmp)?;
+    }
+    Ok(match cmp.status {
+        Status::Fail => 1,
+        Status::Warn if strict => 1,
+        _ => 0,
+    })
+}
+
+async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
+    use sonde_llm::kl::{Record, SCHEMA, Thresholds, compare};
+    use sonde_llm::schema::config_err;
+    match cmd {
+        KlCmd::Record { target, out, top_logprobs, label, image_digest, budget } => {
+            let r = match kl_record(&target, top_logprobs, label, image_digest, budget, None).await? {
+                Ok(r) => r,
+                Err(code) => return Ok(code),
+            };
+            write_json(&out, &r)?;
+            for item in &r.items {
+                println!("{:16} {:10} {:>5} tokens", item.id, item.category, item.positions.len());
+            }
+            println!("method {}, top-{}, corpus {}", r.method, r.top_logprobs, r.corpus_sha256);
+            println!("record: {}", out.display());
+            Ok(0)
+        }
+        KlCmd::Compare { reference, candidate, limits, json_out, strict } => {
+            let (r, c): (Record, Record) = (read_json(&reference)?, read_json(&candidate)?);
+            let cmp = compare(&r, &c, limits.into()).map_err(config_err)?;
+            kl_finish(&cmp, json_out, strict)
+        }
+        KlCmd::Score { reference, target, out, label, image_digest, limits, json_out, strict, budget } => {
+            let r: Record = read_json(&reference)?;
+            if r.schema != SCHEMA {
+                return Err(config_err(format!("{}: not a {SCHEMA} record", reference.display())));
+            }
+            // Before recording: a reference of another corpus could never compare.
+            if r.corpus_sha256 != sonde_llm::kl::corpus_sha256() {
+                return Err(config_err(format!(
+                    "{}: corpus {} is not this version's {}",
+                    reference.display(),
+                    r.corpus_sha256,
+                    sonde_llm::kl::corpus_sha256()
+                )));
+            }
+            let t: Thresholds = limits.into();
+            t.validate().map_err(config_err)?;
+            let c = match kl_record(&target, r.top_logprobs, label, image_digest, budget, Some(&r.method)).await? {
+                Ok(c) => c,
+                Err(code) => return Ok(code),
+            };
+            if let Some(path) = out {
+                write_json(&path, &c)?;
+            }
+            let cmp = compare(&r, &c, t).map_err(config_err)?;
+            kl_finish(&cmp, json_out, strict)
+        }
+    }
+}
+
+struct BootAuditArgs {
+    log: PathBuf,
+    baseline: Option<PathBuf>,
+    thresholds: sonde_llm::bootaudit::Thresholds,
+    json_out: Option<PathBuf>,
+    json: bool,
+    strict: bool,
+}
+
+fn read_text(path: &Path) -> anyhow::Result<String> {
+    let bytes = std::fs::read(path).map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", path.display())))?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn run_boot_audit(a: BootAuditArgs) -> anyhow::Result<i32> {
+    use sonde_llm::bootaudit::{Audit, SCHEMA, audit};
+    let mut report = audit(&read_text(&a.log)?);
+    if let Some(path) = &a.baseline {
+        let text = read_text(path)?;
+        // An audit saved with --json-out, else a log.
+        let base = match serde_json::from_str::<Audit>(&text) {
+            Ok(b) if b.schema == SCHEMA => b,
+            _ => audit(&text),
+        };
+        report.against(&base, a.thresholds);
+    }
+    if a.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!("{}", report.terminal());
+    }
+    if let Some(path) = &a.json_out {
+        write_json(path, &report)?;
+    }
+    Ok(if a.strict && report.status != Status::Pass { 1 } else { 0 })
+}
+
+fn run_diff(base: PathBuf, new: PathBuf, threshold_pct: f64, markdown_out: Option<PathBuf>) -> anyhow::Result<i32> {
+    let (base, new) = (read_receipt(&base)?, read_receipt(&new)?);
+    sonde_llm::bench::diff::comparable(&base, &new).map_err(sonde_llm::schema::config_err)?;
+    let d = sonde_llm::bench::diff::diff(&base, &new, threshold_pct);
+    print!("{}", d.terminal());
+    if let Some(path) = markdown_out {
+        std::fs::write(path, sonde_llm::bench::diff::to_markdown(&d))?;
+    }
+    Ok(if d.has_regressions() { 1 } else { 0 })
+}
+
+#[cfg(feature = "render")]
+#[cfg(feature = "render")]
+struct RenderArgs {
+    receipt: PathBuf,
+    history: Vec<PathBuf>,
+    out: Option<PathBuf>,
+    card_recipe: Option<PathBuf>,
+    readme: Option<PathBuf>,
+    history_dir: Option<PathBuf>,
+    card: Option<PathBuf>,
+    force: bool,
+    allow_unpublishable: bool,
+}
+
+#[cfg(feature = "render")]
+fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
+    use sonde_llm::render::{self, card_data, history as hist, readme};
+    use sonde_llm::schema::config_err;
+    let RenderArgs { receipt, history, out, card_recipe, .. } = a;
+    if out.is_none() && a.readme.is_none() {
+        return Err(config_err("render needs --out, --readme or both"));
+    }
+    // The bytes as read, so the card data's provenance hashes the file its numbers came from.
+    let bytes = std::fs::read(&receipt).map_err(|e| config_err(format!("{}: {e}", receipt.display())))?;
+    let r: Receipt = serde_json::from_slice(&bytes).map_err(|e| config_err(format!("{}: {e}", receipt.display())))?;
+    r.validate().map_err(|e| config_err(format!("{}: {e}", receipt.display())))?;
+    if r.measure.is_some() {
+        return Err(sonde_llm::schema::config_err(format!(
+            "{}: a measure block is read by `sonde-llm verdict <block receipts...>` (`--markdown-out` writes its \
+             table), not rendered",
+            receipt.display()
+        )));
+    }
+    // The README plan is computed (and refused) before anything is written anywhere.
+    let readme_plan = match &a.readme {
+        None => None,
+        Some(path) => {
+            let current = std::fs::read_to_string(path).map_err(|e| config_err(format!("{}: {e}", path.display())))?;
+            let scanned = a.history_dir.as_deref().map(hist::scan).transpose().map_err(config_err)?;
+            let card = a.card.as_deref().map(std::fs::read).transpose()?;
+            let opts = readme::Options {
+                receipt: &r,
+                receipt_bytes: &bytes,
+                history: scanned.as_ref(),
+                card,
+                force: a.force,
+                allow_unpublishable: a.allow_unpublishable,
+            };
+            Some((path, readme::plan(path, &current, &opts).map_err(config_err)?))
+        }
+    };
+    let Some(out) = out else {
+        let (path, plan) = readme_plan.expect("checked above");
+        return apply_readme(path, &plan);
+    };
+    let h = history.iter().map(|p| read_receipt(p)).collect::<anyhow::Result<Vec<_>>>()?;
+    let mut artefacts = render::artefacts(&r, &h)?;
+    let recipe = card_recipe.as_deref().map(read_json::<serde_json::Value>).transpose()?;
+    // Every check runs before the first write: a refused recipe leaves the output directory untouched.
+    let (card, note) = card_data::files(&r, &bytes, recipe).map_err(|e| match &card_recipe {
+        Some(path) => config_err(format!("--card-recipe {}: {e}", path.display())),
+        None => config_err(e),
+    })?;
+    if let Some(note) = note {
+        eprintln!("note: {note}");
+    }
+    artefacts.extend(card);
+    for path in render::write_all(&artefacts, &out)? {
+        println!("{}", path.display());
+    }
+    match readme_plan {
+        Some((path, plan)) => apply_readme(path, &plan),
+        None => Ok(0),
+    }
+}
+
+#[cfg(feature = "render")]
+fn apply_readme(path: &std::path::Path, plan: &sonde_llm::render::readme::Plan) -> anyhow::Result<i32> {
+    sonde_llm::render::readme::apply(path, plan).map_err(anyhow::Error::msg)?;
+    for line in &plan.report {
+        println!("{}: {line}", path.display());
+    }
+    for old in &plan.remove {
+        println!("removed {}", old.display());
+    }
+    Ok(0)
+}
+
+fn run_recipe(cmd: RecipeCmd) -> anyhow::Result<i32> {
+    use sonde_llm::recipe::{lint, scaffold};
+    use sonde_llm::schema::config_err;
+    match cmd {
+        RecipeCmd::Init { dir, name, author, engine, image, year, force } => {
+            let engine = engine.parse().map_err(config_err)?;
+            let year = year.unwrap_or_else(|| chrono::Datelike::year(&chrono::Utc::now()));
+            let o = scaffold::Options { name, author, year, engine, image, force };
+            for path in scaffold::write(&dir, &o).map_err(config_err)? {
+                println!("wrote {}", path.display());
+            }
+            println!(
+                "next: replace each `_To write` line, then `sonde-llm recipe lint {d}` before the first commit and \
+                 `sonde-llm render --receipt <receipt.json> --readme {d}/README.md` after the first qualify",
+                d = dir.display()
+            );
+            Ok(0)
+        }
+        RecipeCmd::Lint { dir, file } => {
+            let (findings, files) = lint::lint(&dir, &file).map_err(config_err)?;
+            for f in &findings {
+                println!("{f}");
+            }
+            if findings.is_empty() {
+                println!("RECIPE_LINT_OK ({files} prose file(s))");
+                Ok(0)
+            } else {
+                println!("recipe lint: {} finding(s)", findings.len());
+                Ok(1)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "render")]
+fn run_history(dir: PathBuf, markdown_out: Option<PathBuf>, json_out: Option<PathBuf>) -> anyhow::Result<i32> {
+    use sonde_llm::render::history;
+    let h = history::scan(&dir).map_err(sonde_llm::schema::config_err)?;
+    let text = history::to_markdown(&h);
+    print!("{text}");
+    if let Some(path) = markdown_out {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, &text)?;
+    }
+    if let Some(path) = json_out {
+        write_json(&path, &h)?;
+    }
+    Ok(0)
+}
+
+/// Promote and publish act only on an image that a publishable receipt measured.
+fn check_qualified(q: &Qualified, image_ids: &[&str]) -> anyhow::Result<()> {
+    let why = match &q.receipt {
+        Some(path) => {
+            let r = read_receipt(path)?;
+            let mut why = r.unpublishable();
+            match r.recipe.image_digest.as_deref() {
+                Some(d) if image_ids.contains(&d) => {}
+                Some(d) => why.push(format!("the receipt measured {d}, not this image")),
+                None => {}
+            }
+            why
+        }
+        None => vec!["no receipt given".into()],
+    };
+    if why.is_empty() {
+        return Ok(());
+    }
+    if q.allow_unqualified {
+        eprintln!("WARNING: proceeding unqualified: {}", why.join("; "));
+        return Ok(());
+    }
+    anyhow::bail!("refusing an unqualified image: {}", why.join("; "))
+}
+
+async fn run_release(cmd: Release) -> anyhow::Result<i32> {
+    let process = Process;
+    match cmd {
+        Release::Bake { context, dockerfile, tag, platform, build_arg, stage, docker, record_out } => {
+            let d = Docker { runner: &process, target: docker.target() };
+            let o = BakeOptions {
+                context,
+                dockerfile,
+                tag,
+                platform,
+                build_args: build_arg,
+                stage: stage.into_iter().map(|(a, b)| (a.into(), b.into())).collect(),
+            };
+            let rec = sonde_llm::release::bake::bake(&d, &o).await?;
+            write_json(&record_out, &rec)?;
+            println!("baked {} as {}", rec.tag, rec.image_id);
+            Ok(0)
+        }
+        Release::Promote {
+            pin_file,
+            image,
+            container,
+            restart_timeout_s,
+            health_timeout_s,
+            qualified,
+            target,
+            docker,
+            record_out,
+            restart,
+        } => {
+            let d = Docker { runner: &process, target: docker.target() };
+            let digest = image.rsplit_once('@').map_or(image.as_str(), |(_, d)| d);
+            let resolved = d.image_id(&image).await.ok();
+            let ids: Vec<&str> = std::iter::once(digest).chain(resolved.as_deref()).collect();
+            check_qualified(&qualified, &ids)?;
+            // Loaded before the cutover: a profile that cannot load must not cost the service two restarts.
+            let profile = load_profile(&target.profile, target.model.as_deref())?.ok_or_else(|| {
+                sonde_llm::schema::config_err("promote verifies against a profile: pass --profile or --client-config")
+            })?;
+            let health = Client::new(
+                &target.base_url,
+                "",
+                target.api_key_env.as_deref(),
+                30.0,
+                Deadline::after(health_timeout_s * 2.0 + restart_timeout_s),
+            )?;
+            let o = PromoteOptions {
+                pin_file,
+                image,
+                restart,
+                restart_timeout: Duration::from_secs_f64(restart_timeout_s),
+                health_timeout: Duration::from_secs_f64(health_timeout_s),
+                container,
+            };
+            let verify = async || -> anyhow::Result<GateReport> {
+                let started = Instant::now();
+                let deadline = Deadline::after(profile.live_budget_s);
+                let (ctx, discovery) = context(&target, Some(profile.clone()), deadline).await?;
+                let model = ctx.as_ref().map(|c| c.client.model.clone());
+                let mut fs = vec![discovery];
+                if let Some(ctx) = ctx {
+                    fs.extend(check::run_check(&ctx, false, None, deadline).await);
+                }
+                let r = GateReport::new("check", fs, started.elapsed().as_secs_f64(), true, model);
+                print!("{}", r.terminal());
+                Ok(r)
+            };
+            let rec = sonde_llm::release::promote::promote(&d, &health, &o, verify).await?;
+            write_json(&record_out, &rec)?;
+            println!("{}: {}", rec.outcome, rec.detail);
+            Ok(if rec.outcome == "promoted" { 0 } else { 1 })
+        }
+        Release::Publish { image_id, repo, date_tag, no_latest, dry_run, qualified, docker, record_out } => {
+            check_qualified(&qualified, &[image_id.as_str()])?;
+            let d = Docker { runner: &process, target: docker.target() };
+            let o = PublishOptions {
+                image_id,
+                repo,
+                date_tag: date_tag.unwrap_or_else(sonde_llm::release::publish::today_utc),
+                latest: !no_latest,
+                dry_run,
+            };
+            let rec = sonde_llm::release::publish::publish(&d, &o).await?;
+            write_json(&record_out, &rec)?;
+            println!(
+                "tags {}; registry digest {}",
+                rec.tags.join(", "),
+                rec.repo_digest.as_deref().unwrap_or("(dry run)")
+            );
+            Ok(0)
+        }
+    }
+}
+
+fn run_hygiene(root: PathBuf, deny_file: Option<PathBuf>, git_history: bool) -> anyhow::Result<i32> {
+    let deny = match &deny_file {
+        Some(p) => Some(
+            std::fs::read_to_string(p).map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", p.display())))?,
+        ),
+        None => None,
+    };
+    // An empty deny file would print "private patterns included" while scanning for none.
+    if deny
+        .as_deref()
+        .is_some_and(|d| d.lines().map(str::trim).all(|l| l.is_empty() || l.starts_with('#') || l.starts_with('@')))
+    {
+        return Err(sonde_llm::schema::config_err("the deny file has no patterns"));
+    }
+    let rules =
+        hygiene::rules(deny.as_deref()).map_err(|e| sonde_llm::schema::config_err(format!("deny file: {e}")))?;
+    let acknowledged = hygiene::acknowledged_commits(deny.as_deref())
+        .map_err(|e| sonde_llm::schema::config_err(format!("deny file: {e}")))?;
+    let mut hits = hygiene::scan(&root, &rules)?;
+    if git_history {
+        let history = hygiene::scan_history(&root, &rules, &acknowledged)?;
+        for h in &history.acknowledged {
+            println!(
+                "acknowledged: {}:{}: {} (reword before the history is published)",
+                h.path.display(),
+                h.line,
+                h.label
+            );
+        }
+        hits.extend(history.hits);
+    }
+    for h in &hits {
+        println!("{}:{}: {}", h.path.display(), h.line, h.label);
+    }
+    if hits.is_empty() {
+        println!(
+            "HYGIENE_OK ({} rules{}{})",
+            rules.len(),
+            if deny_file.is_some() { ", private patterns included" } else { ", generic secrets only" },
+            if git_history { ", commit messages included" } else { "" }
+        );
+        Ok(0)
+    } else {
+        Ok(1)
+    }
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if let Command::JudgePython { function, inputs, timeout_s } = &cli.command {
+        return ExitCode::from(sonde_llm::check::pyjudge::worker_main(function, inputs, *timeout_s) as u8);
+    }
+    let rt = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("FAIL: cannot start the runtime: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let result = rt.block_on(async move {
+        match cli.command {
+            Command::Check { target, replay, recorded, budget, out } => {
+                run_check(target, replay, recorded, budget, out).await
+            }
+            Command::Init(args) => run_init(args),
+            Command::Preflight { launcher, profile, model, checkpoint, out } => {
+                run_preflight(launcher, profile, model, checkpoint, out)
+            }
+            Command::Cliff { target, budget, out } => run_cliff(target, budget, out).await,
+            Command::Gate { target, launcher, checkpoint, replay, recorded, no_cliff, smoke, budget, out } => {
+                run_gate(target, launcher, checkpoint, replay, recorded, no_cliff, smoke, budget, out).await
+            }
+            Command::Bench {
+                target,
+                mode,
+                recipe_name,
+                image,
+                image_digest,
+                gate_report,
+                kl_report,
+                hardware_note,
+                receipt_out,
+                budget,
+            } => {
+                run_bench(BenchArgs {
+                    target,
+                    mode,
+                    recipe_name,
+                    image,
+                    image_digest,
+                    gate_report,
+                    kl_report,
+                    hardware_note,
+                    receipt_out,
+                    budget,
+                })
+                .await
+            }
+            Command::Measure {
+                target,
+                seed,
+                block,
+                arm,
+                class,
+                boot_id,
+                recipe_name,
+                image,
+                image_digest,
+                hardware_note,
+                receipt_out,
+                raw_out,
+                budget,
+            } => {
+                let args = MeasureArgs {
+                    seed,
+                    block,
+                    arm,
+                    class,
+                    boot_id,
+                    recipe_name,
+                    image,
+                    image_digest,
+                    hardware_note,
+                    receipt_out,
+                    raw_out,
+                    budget,
+                };
+                run_measure(target, args).await
+            }
+            Command::Verdict {
+                blocks,
+                seed,
+                base,
+                candidate,
+                allow_request_diff,
+                waive_gpu_state,
+                assume_same_boot,
+                assume_different_boots,
+                guard,
+                markdown_out,
+                json_out,
+            } => {
+                use sonde_llm::bench::verdict::{BootAssumption, Options};
+                let assume = match (assume_same_boot, assume_different_boots) {
+                    (true, _) => Some(BootAssumption::SameBoot),
+                    (_, true) => Some(BootAssumption::DifferentBoots),
+                    _ => None,
+                };
+                let opts = Options { base, candidate, allow_request_diff, waive_gpu_state, assume, guard };
+                run_verdict(blocks, seed, opts, markdown_out, json_out)
+            }
+            Command::Diff { base, new, threshold_pct, markdown_out } => {
+                run_diff(base, new, threshold_pct, markdown_out)
+            }
+            #[cfg(feature = "render")]
+            Command::Render {
+                receipt,
+                history,
+                out,
+                card_recipe,
+                readme,
+                history_dir,
+                card,
+                force,
+                allow_unpublishable,
+            } => run_render(RenderArgs {
+                receipt,
+                history,
+                out,
+                card_recipe,
+                readme,
+                history_dir,
+                card,
+                force,
+                allow_unpublishable,
+            }),
+            Command::Recipe(cmd) => run_recipe(cmd),
+            #[cfg(feature = "render")]
+            Command::History { dir, markdown_out, json_out } => run_history(dir, markdown_out, json_out),
+            Command::Release(cmd) => run_release(cmd).await,
+            Command::Identity(cmd) => run_identity(cmd).await,
+            Command::Kl(cmd) => run_kl(cmd).await,
+            Command::BootAudit { log, baseline, growth_pct, min_growth_s, json_out, json, strict } => {
+                run_boot_audit(BootAuditArgs {
+                    log,
+                    baseline,
+                    thresholds: sonde_llm::bootaudit::Thresholds { growth_pct, min_growth_s },
+                    json_out,
+                    json,
+                    strict,
+                })
+            }
+            Command::Hygiene { root, deny_file, git_history } => run_hygiene(root, deny_file, git_history),
+            Command::JudgePython { .. } => unreachable!("handled above"),
+        }
+    });
+    match result {
+        Ok(code) => ExitCode::from(code as u8),
+        Err(e) => {
+            eprintln!("{}: {e:#}", if is_config(&e) { "invalid input" } else { "FAIL" });
+            ExitCode::from(if is_config(&e) { 2 } else { 1 })
+        }
+    }
+}

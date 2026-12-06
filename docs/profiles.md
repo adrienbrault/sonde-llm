@@ -1,0 +1,103 @@
+# Target Profiles
+
+A target profile (JSON or YAML) declares what a serving recipe promises. Without a profile, `sonde-llm check` runs in **discovery mode**: absent capabilities report `SKIP` and surprising behavior reports `WARN`. With a profile, every declared requirement is enforced and any miss is `FAIL`.
+
+Unknown keys are rejected so a typo can never silently disable a check. Host-specific details (paths, ports, launcher branch inputs, degraded-mode patterns) belong in the profile, never in `sonde-llm` itself.
+
+## Minimal example
+
+```yaml
+model: my-model
+server_port: 8000
+context_window: 131072
+context_margin: 8192
+concurrency: 8
+interconnect: pcie
+
+vision: true
+min_images: 12
+
+reasoning_parser: deepseek_r1
+tool_parser: deepseek_v3
+reasoning_history: all_turns
+
+efforts: [low, medium, high]
+template_efforts: [low, medium, high]
+
+cliff:
+  long_tokens: 96000
+  decode_tokens: 256
+  prefill_tokens: 8000
+  deep_warm_ttft_ratio: 0.25
+  prefill_contention_min: 0.50
+
+telemetry:
+  nvidia_smi: true
+  metrics_url: http://127.0.0.1:8000/metrics
+  min_free_mib: 1024
+```
+
+You can also pass `--client-config <path> --provider <name>` to read client-side expectations (context window, image support, streaming usage, thinking budget) directly from a coding client's configuration.
+
+## Core sections
+
+| Field | Purpose |
+|---|---|
+| `model`, `server_port` | Served model ID and listener port. |
+| `context_window`, `context_margin` | Advertised client window and required safety margin below the engine's `max_model_len` (N09). |
+| `concurrency` | Target number of concurrent coding-agent sessions (N11, N14). |
+| `interconnect` | `pcie` or `nvlink` for tensor-parallel launches; used by `day0-allreduce` (N17). |
+| `vision`, `min_images`, `text_only_reason` | Image input contract and minimum screenshots retained across resent history (N01, N02). |
+| `reasoning_parser`, `tool_parser`, `reasoning_history` | Expected parsers and which turns retain prior reasoning in resent history (N07, N08, N13). |
+| `efforts`, `template_efforts`, `effort_aliases` | Reasoning effort levels offered by clients and supported by the chat template (N05). |
+| `anthropic` | Enables N18 (`/v1/messages` thinking blocks, `tool_use`, and `cache_read_input_tokens`). Fields: `path` (default `/v1/messages`), `version`, `thinking`, `cache_tokens`. |
+| `variant` | Configuration variant served by this profile (default `base`, e.g. `lora`). Recorded in receipts so `render --readme` never mixes variants in one README. |
+| `fallback_patterns` | Log or flag patterns indicating a degraded fallback mode (N01). |
+
+## Prefix cache and cache identity (N04, N19)
+
+`check` probes prefix caching with a cold/warm pair configured via `cache_records`, `cache_request`, and `cache_ttft_ratio`:
+
+- The prompt asks the model to copy back one record from a long document and compares the warm (cache-hit) output to the cold output using the strongest evidence returned (token IDs, else logprob tokens, else text).
+- If a proven cache hit is not faster on the first warm call (some engines pay a one-time kernel compile on the first prefix hit after boot), `sonde-llm` times a second warm hit and records both TTFTs in the detail.
+- Set `cache_request` to request token IDs (e.g. `{"return_token_ids": true}`) when the server supports it.
+- Set `cache_identity_gate: true` to enable the **N19** (`prefix-cache-identity`) hard gate: it passes only on a proven hit, two terminal completions, and identical token IDs over every generated token. It fails on any divergence, partial/text-only evidence, or incomplete response.
+
+## Static launcher analysis (`preflight`)
+
+`sonde-llm preflight` parses launcher shell scripts inertly (using `brush-parser` — the script is never executed) and reads branch inputs from `profile.env` rather than the process environment.
+
+For external scripts or wrappers that `preflight` cannot inspect directly, declare them explicitly. Every declaration used during analysis is reported in the `launcher-boundary` finding:
+
+- **`env`**: environment variables passed to the launcher. Numeric keys (`"1"`, `"2"`, …) supply the launcher's positional arguments.
+- **`launcher_commands`**: maps a command path or basename to:
+  - `inert`: starts no server, so commands after it are still analyzed (e.g. a GPU lock or power-cap helper).
+  - `tabbyapi`: a wrapper invoking TabbyAPI's entry point; `preflight` reads the generated config passed via `--config` (or bind-mounted) and treats `--port` as the listener.
+- **`sourced_files`**: maps a sourced file path or basename to a local copy (relative to the profile) read in its place.
+
+## Day-0 settings and explicit acceptances (N17)
+
+`preflight` checks a baseline set of Day-0 serving settings:
+
+| Row ID | What it checks |
+|---|---|
+| `day0-kv-dtype` | KV cache uses 8 bits or fewer. |
+| `day0-async-scheduling` | Async scheduling is enabled. |
+| `day0-chunked-prefill` | Chunked prefill is enabled. |
+| `day0-allreduce` | Custom all-reduce is configured appropriately for `interconnect` under tensor parallelism. |
+| `day0-cuda-graphs` | CUDA graphs are enabled with an explicit capture cap. |
+| `day0-compile-cache` | Engine compile cache is mounted and keyed by image digest. |
+| `day0-triton-cache` | Triton cache lives inside a persistent mount. |
+| `day0-reasoning-history` | `reasoning_history` is explicitly declared. |
+| `day0-tensor-parallel` | TabbyAPI uses tensor parallelism rather than a naive GPU split. |
+
+If a launcher intentionally deviates from a Day-0 row, document it in `day0_accept`:
+
+```yaml
+day0_accept:
+  day0-allreduce: "PCIe host without P2P; custom all-reduce disabled"
+```
+
+- An accepted row reports `PASS` with `accepted by the profile: <reason>`.
+- If the row would have passed without the override, `preflight` notes `accepted, and it passes without the acceptance` so stale overrides surface immediately.
+- Unknown row IDs or empty reasons are rejected (exit 2).

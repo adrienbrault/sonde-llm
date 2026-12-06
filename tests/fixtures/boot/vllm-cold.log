@@ -1,0 +1,30 @@
+(APIServer pid=1) INFO 01-15 10:00:00 [api_server.py:1] vLLM API server version 0.40.0
+(APIServer pid=1) INFO 01-15 10:00:00 [utils.py:1] non-default args: {'model_tag': '/model', 'tensor_parallel_size': 2}
+(APIServer pid=1) WARNING 01-15 10:00:01 [envs.py:1] Unknown vLLM environment variable detected: VLLM_EXAMPLE_FLAG
+(APIServer pid=1) WARNING 01-15 10:00:01 [envs.py:1] Unknown vLLM environment variable detected: VLLM_EXAMPLE_FLAG
+(EngineCore pid=40) INFO 01-15 10:00:05 [core.py:1] Initializing a V1 LLM engine (v0.40.0) with config: model='/model', max_seq_len=131072, tensor_parallel_size=2
+(Worker pid=50) WARNING 01-15 10:00:08 [custom_all_reduce.py:1] Custom allreduce is disabled because it's not supported on more than two PCIe-only GPUs.
+(Worker_TP0 pid=50) INFO 01-15 10:00:09 [model_runner.py:1] Loading model from scratch...
+Loading safetensors checkpoint shards:   0% Completed | 0/2 [00:00<?, ?it/s]
+Loading safetensors checkpoint shards: 100% Completed | 2/2 [00:06<00:00,  3.00s/it]
+(Worker_TP0 pid=50) INFO 01-15 10:00:16 [default_loader.py:1] Loading weights took 6.20 seconds
+(Worker_TP1 pid=51) INFO 01-15 10:00:17 [model_runner.py:1] Model loading took 8.10 GiB memory and 7.900000 seconds
+(Worker_TP0 pid=50) INFO 01-15 10:00:17 [model_runner.py:1] Model loading took 8.10 GiB memory and 8.050000 seconds
+(Worker_TP0 pid=50) INFO 01-15 10:00:20 [backends.py:1] Using cache directory: /cache/vllm/torch_compile_cache/abc123/rank_0_0/backbone for vLLM's torch.compile
+(Worker_TP0 pid=50) INFO 01-15 10:00:41 [backends.py:1] Compiling a graph for compile range (1, 8192) takes 18.40 s
+(Worker_TP0 pid=50) INFO 01-15 10:00:44 [monitor.py:1] torch.compile took 24.30 s in total
+(Worker_TP1 pid=51) INFO 01-15 10:00:44 [monitor.py:1] torch.compile took 23.90 s in total
+(Worker_TP0 pid=50) INFO 01-15 10:00:50 [monitor.py:1] Initial profiling/warmup run took 5.10 s
+(Worker_TP0 pid=50) INFO 01-15 10:00:51 [gpu_worker.py:1] Available KV cache memory: 12.50 GiB
+(EngineCore pid=40) WARNING 01-15 10:00:51 [kv_cache_utils.py:1] Add 2 padding layers, may waste at most 4.17% KV cache memory
+(EngineCore pid=40) INFO 01-15 10:00:51 [kv_cache_utils.py:1] GPU KV cache size: 400,000 tokens, Maximum concurrency for 131,072 tokens per request: 3.05x
+2026-01-15 10:00:52,000 - INFO - autotuner.py:1 - flashinfer.jit: [Autotuner]: Autotuning process starts ...
+2026-01-15 10:01:30,500 - WARNING - autotuner.py:2 - flashinfer.jit: [Autotuner]: OOM detected, falling back to default tactic
+2026-01-15 10:01:32,000 - INFO - autotuner.py:3 - flashinfer.jit: [Autotuner]: Autotuning process ends
+Capturing CUDA graphs (PIECEWISE):   0%|          | 0/35 [00:00<?, ?it/s]Capturing CUDA graphs (PIECEWISE): 100%|##########| 35/35 [00:04<00:00,  8.00it/s]
+(Worker_TP0 pid=50) INFO 01-15 10:01:39 [model_runner.py:1] Graph capturing finished in 7 secs, took 0.62 GiB
+(EngineCore pid=40) INFO 01-15 10:01:40 [core.py:1] init engine (profile, create kv cache, warmup model) took 82.40 s (compilation: 24.30 s)
+(APIServer pid=1) INFO 01-15 10:01:45 [api_server.py:1] Starting vLLM API server 0 on http://0.0.0.0:8000
+INFO:     Started server process [1]
+INFO:     Waiting for application startup.
+INFO:     Application startup complete.

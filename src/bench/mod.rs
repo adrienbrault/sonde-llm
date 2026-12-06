@@ -1,0 +1,269 @@
+//! `bench`: the floor and ceiling of what one server build delivers, written to a [`receipt::Receipt`].
+//!
+//! Floor cells load the server the way agents do (fresh prefixes, reasoning-length answers, every concurrency level,
+//! and one cached high-context stream in the busiest mix). Ceiling cells decode in steady passes on cached code
+//! prompts, one per stream, with nothing else prefilling. The prefill cell times cold prompts. Every request a cell
+//! plans ends up in its `requests` or its `errors`, so a receipt never looks more complete than the run was.
+//! [`measure`] runs one block of a comparison on the same steady pass; [`verdict`] decides a comparison from blocks.
+
+pub mod code_ctx;
+pub mod determinism;
+pub mod diff;
+pub mod measure;
+mod pass;
+pub mod receipt;
+mod runner;
+pub mod specbench;
+pub mod sweep;
+pub mod verdict;
+
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde_json::{Map, Value, json};
+
+use crate::check::Ctx;
+use crate::cliff;
+use crate::http::SendOpts;
+use crate::schema::{Finding, TOOL_NAME, TOOL_VERSION, config_err};
+use crate::workload::nonce;
+use receipt::{Cell, CellKind, GpuInfo, Hardware, RECEIPT_SCHEMA, Receipt, Recipe};
+
+/// Cold prefill repetitions of the prefill cell.
+const PREFILL_REPS: usize = 3;
+
+/// What `bench` runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Mode {
+    /// The profile's full counts: the publishable receipt.
+    #[default]
+    Qualify,
+    /// An adaptive concurrency curve to the knee ([`sweep`]); no cells, never publishable.
+    Sweep,
+}
+
+impl Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Mode::Qualify => "qualify",
+            Mode::Sweep => "sweep",
+        }
+    }
+}
+
+impl FromStr for Mode {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        match s {
+            "qualify" => Ok(Mode::Qualify),
+            "sweep" => Ok(Mode::Sweep),
+            "screen" => Err("bench mode screen was removed: compare builds with `sonde-llm measure` blocks".into()),
+            other => Err(format!("bench mode {other:?} is neither qualify nor sweep")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct BenchOptions {
+    pub mode: Mode,
+    /// Recipe identity for the receipt; an empty model and an unknown window are filled from the listener.
+    pub recipe: Recipe,
+    /// Hardware facts the caller declares (CPU, interconnect, power policy), copied into the receipt.
+    pub hardware_notes: Vec<String>,
+}
+
+/// One bench run: the receipt, the determinism finding (layer `bench`, N12), and notes on anything skipped or
+/// failed (cells without a window, failed requests by cause, an exhausted budget).
+#[derive(Debug, Clone)]
+pub struct BenchRun {
+    pub receipt: Receipt,
+    pub findings: Vec<Finding>,
+    pub notes: Vec<String>,
+}
+
+/// Run-wide inputs every cell shares.
+pub(crate) struct Plan {
+    pub prompts: Vec<specbench::BenchPrompt>,
+    /// Tokens per filler word on this server, so prefixes hit their token targets.
+    pub tokens_per_word: f64,
+    /// Fresh per run, so no cell reuses another run's (or another cell's) prefix cache.
+    pub seed: String,
+    /// The highest concurrency level.
+    pub top: u32,
+}
+
+/// Every cell in presentation order: floor cells by level, floor-long, ceiling, prefill. Determinism runs first, on
+/// an idle server. Requests stop when the client's deadline passes; what was not sent counts as errors. Sweep mode
+/// runs [`sweep::run`] instead.
+pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRun> {
+    if opts.mode == Mode::Sweep {
+        return sweep::run(ctx, opts).await;
+    }
+    let cfg = &ctx.profile.bench;
+    let created_utc = now_utc();
+    let prompts = prompts(ctx)?;
+    let mut levels = cfg.concurrency.clone();
+    levels.sort_unstable();
+    levels.dedup();
+    let top = *levels.last().ok_or_else(|| config_err("bench.concurrency lists no level"))?;
+    let mut notes = Vec::new();
+    let hardware = hardware(ctx, &opts.hardware_notes, &mut notes).await;
+    let seed = nonce();
+    let (tokens_per_word, _) = cliff::tokens_per_word(ctx, &seed).await?;
+    let plan = Plan { prompts, tokens_per_word, seed, top };
+
+    let (determinism, findings) = determinism::run(ctx).await;
+    let mut cells = Vec::new();
+    for &c in &levels {
+        cells.push(specbench::floor_cell(ctx, &plan, c, &mut notes).await);
+    }
+    cells.extend(specbench::floor_long_cell(ctx, &plan, &mut notes).await);
+    cells.extend(code_ctx::ceiling_cells(ctx, &plan, &mut notes).await);
+    cells.push(prefill_cell(ctx, &plan, &mut notes).await);
+
+    let mut receipt = receipt(ctx, opts, created_utc, hardware, notes.clone());
+    receipt.cells = cells;
+    receipt.determinism = determinism;
+    Ok(BenchRun { receipt, findings, notes })
+}
+
+fn now_utc() -> String {
+    chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+/// The profile's dataset, else the built-in prompts.
+fn prompts(ctx: &Ctx) -> anyhow::Result<Vec<specbench::BenchPrompt>> {
+    match &ctx.profile.bench.dataset {
+        Some(path) => specbench::load_dataset(&ctx.profile.resolve(path)),
+        None => Ok(specbench::builtin()),
+    }
+}
+
+/// A receipt with no measurements yet: identity (model and window filled from the listener), hardware and notes.
+fn receipt(ctx: &Ctx, opts: &BenchOptions, created_utc: String, hardware: Hardware, notes: Vec<String>) -> Receipt {
+    receipt_for(ctx, &opts.recipe, opts.mode.as_str(), created_utc, hardware, notes)
+}
+
+fn receipt_for(
+    ctx: &Ctx,
+    recipe: &Recipe,
+    mode: &str,
+    created_utc: String,
+    hardware: Hardware,
+    notes: Vec<String>,
+) -> Receipt {
+    let mut recipe = recipe.clone();
+    if recipe.model.is_empty() {
+        recipe.model = ctx.client.model.clone();
+    }
+    if recipe.max_model_len.is_none() {
+        recipe.max_model_len = cliff::window(ctx);
+    }
+    Receipt {
+        schema: RECEIPT_SCHEMA.into(),
+        tool: format!("{TOOL_NAME} {TOOL_VERSION}"),
+        created_utc,
+        recipe,
+        hardware,
+        mode: mode.into(),
+        gates: Vec::new(),
+        cells: Vec::new(),
+        determinism: None,
+        notes,
+        sweep: None,
+        measure: None,
+        kl: None,
+    }
+}
+
+/// Streamed, greedy request with the cliff extras (e.g. ignore_eos), then the bench extras (e.g. an effort), then
+/// `bench.length_field` set to this request's own `max_tokens`.
+pub(crate) fn bench_request(ctx: &Ctx, max_tokens: u64) -> Map<String, Value> {
+    let mut r = cliff::request(ctx, max_tokens);
+    r.extend(ctx.profile.bench.request.clone());
+    if let Some(field) = &ctx.profile.bench.length_field {
+        r.insert(field.clone(), json!(max_tokens));
+    }
+    r
+}
+
+/// What to do about answers shorter than asked, for bench requests.
+pub(crate) const EARLY_STOP_FIX: &str = "Streams ended early: set cliff.request {\"ignore_eos\": true} (or the \
+                                         engine's equivalent) for fixed-length decode; a server that ignores it may \
+                                         honour bench.length_field (e.g. \"min_tokens\"), set to each request's \
+                                         max_tokens.";
+
+/// Bench requests wait up to the long-request timeout per read: a cold 64K prefill or a queue at the top level
+/// is a measurement, not a hang.
+pub(crate) fn patient(ctx: &Ctx) -> SendOpts {
+    SendOpts { idle: Some(Duration::from_secs_f64(ctx.profile.cliff.long_timeout_s)), ..Default::default() }
+}
+
+/// Cold prompts one at a time; the input rate is prompt tokens over the time to the first output frame.
+async fn prefill_cell(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Cell {
+    let mut tokens = ctx.profile.bench.prefill_tokens;
+    if let Some(win) = cliff::window(ctx) {
+        tokens = tokens.min(win.saturating_sub(1024 + win / 50));
+    }
+    let words = cliff::words_for(tokens, plan.tokens_per_word);
+    let jobs = (0..PREFILL_REPS).map(|i| cliff::prompt(words, &format!("{}-prefill-{i}", plan.seed))).collect();
+    let run = runner::closed_loop(ctx, 1, jobs, 1, None).await;
+    runner::finish("prefill", CellKind::Prefill, 1, &run, notes)
+}
+
+const GPU_QUERY: &str = "--query-gpu=name,memory.total,power.limit";
+
+/// GPUs from nvidia-smi when the profile enables it (through its command prefix); the N16 snapshot carries no
+/// power limit, so the receipt asks for its own three fields.
+async fn hardware(ctx: &Ctx, declared: &[String], notes: &mut Vec<String>) -> Hardware {
+    let mut hw = Hardware { gpus: Vec::new(), notes: declared.to_vec() };
+    if ctx.profile.telemetry.nvidia_smi {
+        let out = cliff::telemetry::command(ctx, &["nvidia-smi", GPU_QUERY, "--format=csv,noheader,nounits"]).await;
+        match out.and_then(|o| parse_gpus(&o)) {
+            Ok(gpus) => hw.gpus = gpus,
+            Err(e) => notes.push(format!("hardware: no GPUs recorded ({e})")),
+        }
+    }
+    hw
+}
+
+fn parse_gpus(csv: &str) -> Result<Vec<GpuInfo>, String> {
+    csv.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let f: Vec<&str> = l.split(',').map(str::trim).collect();
+            let &[name, vram, power] = &f[..] else {
+                return Err(format!("unexpected nvidia-smi row ({} fields)", f.len()));
+            };
+            let vram = vram.parse::<f64>().map_err(|_| format!("unexpected nvidia-smi memory.total {vram:?}"))?;
+            Ok(GpuInfo {
+                name: name.into(),
+                vram_mib: vram as u64,
+                power_limit_w: power.parse().ok(),
+                ..Default::default()
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modes_parse_and_screen_points_at_measure() {
+        assert_eq!("qualify".parse::<Mode>(), Ok(Mode::Qualify));
+        assert_eq!("sweep".parse::<Mode>(), Ok(Mode::Sweep));
+        assert!("screen".parse::<Mode>().unwrap_err().contains("sonde-llm measure"));
+        assert!("fast".parse::<Mode>().is_err());
+    }
+
+    #[test]
+    fn gpu_rows() {
+        let g = parse_gpus("Example GPU 32GB, 32607, 575.00\nExample GPU 32GB, 32607, [N/A]\n").unwrap();
+        assert_eq!(g.len(), 2);
+        assert_eq!((g[0].vram_mib, g[0].power_limit_w), (32607, Some(575.0)));
+        assert_eq!(g[1].power_limit_w, None);
+        assert!(parse_gpus("only, two\n").is_err());
+    }
+}

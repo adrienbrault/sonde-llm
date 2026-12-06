@@ -1,0 +1,702 @@
+//! `boot-audit`: reads an engine's boot log (vLLM or TabbyAPI, raw or from `docker logs --timestamps`) and reports
+//! the boot's phases (weights, compile, warmup, autotune, CUDA graph capture, engine init, ready), its KV pool, and
+//! the notable lines a boot should not have, each flag naming a need. Against a baseline (another boot's log or
+//! audit), phases that grew, a pool that shrank, a compile cache that went cold and warnings new to this boot are
+//! flagged too. The log is only read: nothing in it is executed or fetched.
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+use crate::schema::{Status, ToolInfo};
+
+pub const SCHEMA: &str = "sonde-llm/boot-audit/v1";
+
+/// A phase is a regression when it grows by more than this share of the baseline and by at least `MIN_GROWTH_S`.
+pub const DEFAULT_GROWTH_PCT: f64 = 25.0;
+pub const DEFAULT_MIN_GROWTH_S: f64 = 5.0;
+
+fn re(p: &str) -> Regex {
+    Regex::new(p).expect("valid regex")
+}
+
+macro_rules! pattern {
+    ($name:ident, $re:expr) => {
+        static $name: LazyLock<Regex> = LazyLock::new(|| re($re));
+    };
+}
+
+// Line prefixes. Colour codes (a frontend that colours its level and clock) are stripped first.
+pattern!(ANSI, r"\x1b\[[0-9;]*[A-Za-z]");
+pattern!(DOCKER_TS, r"^\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:Z|[+-]\d{2}:?\d{2}) ?");
+pattern!(PROC, r"^\(([^)]*?)\s+pid=\d+\)\s+");
+pattern!(
+    VLLM,
+    r"^(DEBUG|INFO|WARNING|ERROR|CRITICAL)\s+\d{2}-\d{2}\s+(\d{2}):(\d{2}):(\d{2})(\.\d+)?\s+(?:\[[^\]]*\]\s*|[\w./-]+:\d+\]\s*)?(.*)$"
+);
+pattern!(
+    PYLOG,
+    r"^\d{4}-\d{2}-\d{2}[ T](\d{2}):(\d{2}):(\d{2})([.,]\d+)?\s*(?:-\s*)?(?:(DEBUG|INFO|WARNING|ERROR|CRITICAL)\b:?\s*(?:-\s*)?)?(.*)$"
+);
+pattern!(CLOCK, r"^(\d{2}):(\d{2}):(\d{2})(\.\d+)?\s+(DEBUG|INFO|WARNING|ERROR|CRITICAL):?\s+(.*)$");
+pattern!(LEVEL_ONLY, r"^(DEBUG|INFO|WARNING|ERROR|CRITICAL):\s*(.*)$");
+
+// Phases and pool.
+pattern!(MODEL_LOADING, r"Model loading took ([\d.]+) ?GiB(?: memory)? and ([\d.]+) ?s");
+pattern!(LOADING_WEIGHTS, r"Loading weights took ([\d.]+) ?s");
+pattern!(TABBY_LOADED, r"Model loaded in ([\d.]+) ?s");
+pattern!(TABBY_LOADING, r"^Loading model\b");
+pattern!(TABBY_DONE, r"Model successfully loaded");
+pattern!(TORCH_COMPILE, r"torch\.compile tak(?:es|e|en|ook) ([\d.]+) ?s in total");
+pattern!(INIT_ENGINE, r"init engine \(.*?\) took ([\d.]+) ?s(?:econds)?(?: \(compilation: ([\d.]+) ?s\))?");
+pattern!(WARMUP, r"Initial profiling/warmup run took ([\d.]+) ?s");
+pattern!(GRAPHS, r"Graph capturing finished in ([\d.]+) ?secs?(?:, took ([\d.]+) ?GiB)?");
+pattern!(AUTOTUNE_START, r"(?i)autotun\w*(?: process)? (?:starts|started|begin)");
+pattern!(AUTOTUNE_END, r"(?i)autotun\w*(?: process)? (?:ends|ended|finished|done)");
+pattern!(COMPILED, r"Compiling a graph for .*? takes? ([\d.]+) ?s");
+pattern!(
+    CACHE_LOADED,
+    r"(?i)directly load(?:ed)? the compiled graph|\bload(?:ed|ing)? (?:the )?(?:AOT )?compiled (?:function|graph)s? from"
+);
+pattern!(KV_TOKENS, r"GPU KV cache size: ([\d,]+) tokens");
+pattern!(CONCURRENCY, r"Maximum concurrency for ([\d,]+) tokens per request: ([\d.]+)x");
+pattern!(KV_MEMORY, r"(?:Available KV cache memory: ([\d.]+) ?GiB|reserved ([\d.]+) ?GiB memory for KV [Cc]ache)");
+pattern!(CACHE_SIZE, r"\bcache_size[:=]?\s*([\d,]+)");
+pattern!(MAX_SEQ, r"\bmax_(?:seq|model)_len[:=]?\s*([\d,]+)");
+pattern!(READY_FINAL, r"Application startup complete|server is ready to accept requests");
+pattern!(READY, r"Uvicorn running on|Starting vLLM (?:API )?server(?: \d+)? on|Serving OAI API on");
+pattern!(VLLM_VERSION, r"(?:LLM engine \(v|vLLM API server version )([\w.+-]+)");
+pattern!(EXL_VERSION, r"(?i)(exllamav\d) version:? ([\w.+-]+)");
+pattern!(UNKNOWN_ENV, r"Unknown vLLM environment variable detected: (\S+)");
+pattern!(KV_PADDING, r"may waste at most ([\d.]+)% KV cache memory");
+
+/// The flags a boot log can raise, with the need each names: (id, need, severity, pattern or "" when the flag is
+/// derived rather than matched, what it means).
+pub const RULES: [(&str, &str, &str, &str, &str); 14] = [
+    ("error", "N10", "warn", "", "an ERROR or CRITICAL line, or a traceback"),
+    ("not-ready", "N10", "warn", "", "no line says the server is ready (startup complete, listening)"),
+    ("nothing-recognised", "N10", "warn", "", "no phase or KV pool line was recognised: not a vLLM or TabbyAPI boot"),
+    ("unknown-env", "N10", "info", "", "environment variables the engine does not know (typos, or a patch's own)"),
+    ("phase-regression", "N10", "warn", "", "a boot phase took longer than the baseline's"),
+    (
+        "pinned-memory",
+        "N16",
+        "warn",
+        r"(?i)cudaHostRegister|pin(?:ned)?[ _]memory\W.*\b(?:fail|unavailable|not available|disabled)|pin_memory=False",
+        "host memory could not be pinned: offload and transfers run slower",
+    ),
+    (
+        "oom",
+        "N16",
+        "warn",
+        // Events only: advice such as "if OOM'ed, lower ..." is not one.
+        r"(?i)\bOOM detected|OutOfMemoryError|CUDA (?:error: )?out of memory|\boom[- ]kill",
+        "an out-of-memory event, even one the engine recovered from",
+    ),
+    ("kv-padding", "N16", "info", "", "KV cache memory lost to layer padding"),
+    ("kv-pool-shrank", "N16", "warn", "", "the KV pool is smaller than the baseline's"),
+    ("compile-cold", "N17", "info", "", "graphs were compiled rather than loaded from the compile cache"),
+    (
+        "recompile",
+        "N17",
+        "warn",
+        r"(?i)\brecompil(?:e|es|ed|ing|ation)\b",
+        "a recompilation: a guard failed at runtime",
+    ),
+    (
+        "triton-cache-miss",
+        "N17",
+        "warn",
+        r"(?i)triton.*cache miss|cache miss.*triton",
+        "Triton kernels compiled because the cache missed",
+    ),
+    (
+        "eager",
+        "N17",
+        "warn",
+        r#"(?i)enforce_eager['"]?\s*[=:]\s*True|cuda ?graphs? (?:is |are )?(?:disabled|not supported)"#,
+        "CUDA graphs are off: decode runs eagerly",
+    ),
+    (
+        "allreduce-fallback",
+        "N17",
+        "info",
+        r"(?i)all[- ]?reduce is disabled|custom all-?reduce (?:is )?disabled",
+        "a fast all-reduce path is off",
+    ),
+];
+
+static MATCHED: LazyLock<Vec<(usize, Regex)>> =
+    LazyLock::new(|| RULES.iter().enumerate().filter(|(_, r)| !r.3.is_empty()).map(|(i, r)| (i, re(r.3))).collect());
+
+fn rule(id: &str) -> (&'static str, &'static str, &'static str, &'static str, &'static str) {
+    *RULES.iter().find(|r| r.0 == id).expect("a declared flag")
+}
+
+/// One logical line: wrapped continuation lines joined, `\r` progress updates split.
+#[derive(Debug, Clone, PartialEq)]
+struct Line {
+    /// 1-based physical line it starts on.
+    no: usize,
+    /// The writing process, from vLLM's `(Name pid=N)` prefix; empty without one.
+    proc_: String,
+    level: Option<String>,
+    /// Seconds since midnight of the log's first day.
+    t: Option<f64>,
+    msg: String,
+}
+
+fn clock(h: &str, m: &str, s: &str, frac: Option<&str>) -> f64 {
+    let n = |x: &str| x.parse::<f64>().unwrap_or(0.0);
+    let frac = frac.map_or(0.0, |f| format!("0.{}", f.trim_start_matches(['.', ','])).parse().unwrap_or(0.0));
+    n(h) * 3600.0 + n(m) * 60.0 + n(s) + frac
+}
+
+fn lines(text: &str) -> Vec<Line> {
+    let mut out: Vec<Line> = Vec::new();
+    let (mut last_raw, mut offset) = (None::<f64>, 0.0);
+    for (i, physical) in text.lines().enumerate() {
+        for segment in physical.split('\r') {
+            let segment = ANSI.replace_all(segment, "");
+            let mut rest: &str = &segment;
+            let mut t = None;
+            if let Some(c) = DOCKER_TS.captures(rest) {
+                t = Some(clock(&c[1], &c[2], &c[3], c.get(4).map(|m| m.as_str())));
+                rest = &rest[c.get(0).unwrap().end()..];
+            }
+            if rest.trim().is_empty() {
+                continue;
+            }
+            if rest.starts_with([' ', '\t'])
+                && let Some(prev) = out.last_mut()
+            {
+                prev.msg.push(' ');
+                prev.msg.push_str(rest.trim());
+                continue;
+            }
+            let mut proc_ = String::new();
+            if let Some(c) = PROC.captures(rest) {
+                proc_ = c[1].to_string();
+                rest = &rest[c.get(0).unwrap().end()..];
+            }
+            let (mut level, mut msg, mut inner) = (None, rest.to_string(), None);
+            if let Some(c) = VLLM.captures(rest) {
+                level = Some(c[1].to_string());
+                inner = Some(clock(&c[2], &c[3], &c[4], c.get(5).map(|m| m.as_str())));
+                msg = c[6].to_string();
+            } else if let Some(c) = PYLOG.captures(rest) {
+                level = c.get(5).map(|m| m.as_str().to_string());
+                inner = Some(clock(&c[1], &c[2], &c[3], c.get(4).map(|m| m.as_str())));
+                msg = c[6].to_string();
+            } else if let Some(c) = CLOCK.captures(rest) {
+                level = Some(c[5].to_string());
+                inner = Some(clock(&c[1], &c[2], &c[3], c.get(4).map(|m| m.as_str())));
+                msg = c[6].to_string();
+            } else if let Some(c) = LEVEL_ONLY.captures(rest) {
+                level = Some(c[1].to_string());
+                msg = c[2].to_string();
+            }
+            // The container's own timestamp wins over the engine's: one clock for the whole log.
+            let raw = t.or(inner);
+            let t = raw.map(|r| {
+                if last_raw.is_some_and(|l| r < l - 43_200.0) {
+                    offset += 86_400.0;
+                }
+                last_raw = Some(r);
+                r + offset
+            });
+            out.push(Line { no: i + 1, proc_, level, t, msg: msg.trim().to_string() });
+        }
+    }
+    out
+}
+
+/// Boot phases, in seconds.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Phases {
+    pub weights_s: Option<f64>,
+    pub compile_s: Option<f64>,
+    pub warmup_s: Option<f64>,
+    pub autotune_s: Option<f64>,
+    pub cuda_graphs_s: Option<f64>,
+    pub engine_init_s: Option<f64>,
+    /// From the first timestamped line to the ready line.
+    pub ready_s: Option<f64>,
+}
+
+impl Phases {
+    pub fn rows(&self) -> [(&'static str, Option<f64>); 7] {
+        [
+            ("weights_s", self.weights_s),
+            ("compile_s", self.compile_s),
+            ("warmup_s", self.warmup_s),
+            ("autotune_s", self.autotune_s),
+            ("cuda_graphs_s", self.cuda_graphs_s),
+            ("engine_init_s", self.engine_init_s),
+            ("ready_s", self.ready_s),
+        ]
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Kv {
+    /// The KV pool in tokens, summed over the engine processes that report one (data-parallel ranks).
+    pub tokens: Option<u64>,
+    pub pools: usize,
+    pub memory_gib: Option<f64>,
+    pub max_concurrency: Option<f64>,
+    pub per_request_tokens: Option<u64>,
+    pub max_seq_len: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Compile {
+    /// cold (graphs compiled), warm (loaded from the cache), mixed, or none (no compile lines).
+    pub cache: String,
+    pub graphs_compiled: usize,
+    pub graphs_compile_s: f64,
+    pub graphs_loaded: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Flag {
+    pub id: String,
+    pub need: String,
+    /// warn or info.
+    pub severity: String,
+    pub count: usize,
+    /// 1-based line of the first occurrence, for matched flags.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+    pub detail: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+    /// Absent from the baseline's flags.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Audit {
+    pub schema: String,
+    pub tool: ToolInfo,
+    /// vllm, tabbyapi or unknown.
+    pub engine: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub lines: usize,
+    pub timestamps: bool,
+    pub ready: bool,
+    pub phases: Phases,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights_gib: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cuda_graphs_gib: Option<f64>,
+    pub kv: Kv,
+    pub compile: Compile,
+    pub flags: Vec<Flag>,
+    /// PASS without warn flags; WARN with any (a regression against the baseline is one).
+    pub status: Status,
+}
+
+fn num(s: &str) -> Option<f64> {
+    s.replace(',', "").parse().ok()
+}
+
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+/// Per-process sums and maxima: tensor-parallel workers log the same phase in parallel, so a phase is the slowest
+/// worker's total, never the sum over workers.
+#[derive(Default)]
+struct PerProc(BTreeMap<String, f64>);
+
+impl PerProc {
+    fn add(&mut self, proc_: &str, v: f64) {
+        *self.0.entry(proc_.to_string()).or_default() += v;
+    }
+    fn max(&self) -> Option<f64> {
+        self.0.values().copied().reduce(f64::max).map(round2)
+    }
+}
+
+fn max_opt(a: Option<f64>, b: f64) -> Option<f64> {
+    Some(a.map_or(b, |a| a.max(b)))
+}
+
+pub fn audit(text: &str) -> Audit {
+    let lines = lines(text);
+    let (mut loading_weights, mut torch_compile, mut warmup) =
+        (PerProc::default(), PerProc::default(), PerProc::default());
+    let mut p = Phases::default();
+    let (mut weights_gib, mut graphs_gib, mut model_loading) = (None, None, None);
+    let mut kv = Kv::default();
+    let mut pools: BTreeMap<String, u64> = BTreeMap::new();
+    let mut compile = Compile::default();
+    let (mut first_t, mut known_t) = (None::<f64>, None::<f64>);
+    let (mut autotune_start, mut autotune_end) = (None::<f64>, None::<f64>);
+    let (mut tabby_loading, mut tabby_done) = (None::<f64>, None::<f64>);
+    let (mut ready_final, mut ready_other) = (None::<Option<f64>>, None::<Option<f64>>);
+    let (mut vllm, mut tabby, mut version) = (false, false, None);
+    let mut matched: BTreeMap<&str, (usize, usize, String, Vec<String>)> = BTreeMap::new();
+    let mut hit = |id: &'static str, no: usize, msg: &str, value: Option<String>| {
+        let e = matched.entry(id).or_insert_with(|| (0, no, msg.chars().take(240).collect(), Vec::new()));
+        e.0 += 1;
+        if let Some(v) = value.filter(|v| !e.3.contains(v)) {
+            e.3.push(v);
+        }
+    };
+    for l in &lines {
+        if let Some(t) = l.t {
+            first_t.get_or_insert(t);
+            known_t = Some(t);
+        }
+        let m = l.msg.as_str();
+        vllm |= !l.proc_.is_empty() || m.contains("vLLM") || m.contains("LLM engine");
+        tabby |= m.contains("TabbyAPI") || m.contains("Serving OAI API") || EXL_VERSION.is_match(m);
+        if version.is_none() {
+            if let Some(c) = VLLM_VERSION.captures(m) {
+                version = Some(c[1].to_string());
+            } else if let Some(c) = EXL_VERSION.captures(m) {
+                version = Some(format!("{} {}", c[1].to_lowercase(), &c[2]));
+            }
+        }
+        let f = |c: &regex::Captures, i: usize| c.get(i).and_then(|g| num(g.as_str()));
+        if let Some(c) = MODEL_LOADING.captures(m) {
+            weights_gib = f(&c, 1).map_or(weights_gib, |v| max_opt(weights_gib, v));
+            model_loading = f(&c, 2).map_or(model_loading, |v| max_opt(model_loading, v));
+        }
+        if let Some(v) = LOADING_WEIGHTS.captures(m).and_then(|c| f(&c, 1)) {
+            loading_weights.add(&l.proc_, v);
+        }
+        if let Some(v) = TABBY_LOADED.captures(m).and_then(|c| f(&c, 1)) {
+            p.weights_s = max_opt(p.weights_s, v);
+        }
+        if TABBY_LOADING.is_match(m) && tabby_loading.is_none() {
+            tabby_loading = known_t;
+        }
+        if TABBY_DONE.is_match(m) {
+            tabby_done = known_t;
+        }
+        if let Some(v) = TORCH_COMPILE.captures(m).and_then(|c| f(&c, 1)) {
+            torch_compile.add(&l.proc_, v);
+        }
+        if let Some(c) = INIT_ENGINE.captures(m) {
+            p.engine_init_s = f(&c, 1).map_or(p.engine_init_s, |v| max_opt(p.engine_init_s, v));
+            p.compile_s = f(&c, 2).map_or(p.compile_s, |v| max_opt(p.compile_s, v));
+        }
+        if let Some(v) = WARMUP.captures(m).and_then(|c| f(&c, 1)) {
+            warmup.add(&l.proc_, v);
+        }
+        if let Some(c) = GRAPHS.captures(m) {
+            p.cuda_graphs_s = f(&c, 1).map_or(p.cuda_graphs_s, |v| max_opt(p.cuda_graphs_s, v));
+            graphs_gib = f(&c, 2).map_or(graphs_gib, |v| max_opt(graphs_gib, v));
+        }
+        if AUTOTUNE_START.is_match(m) && autotune_start.is_none() {
+            autotune_start = known_t;
+        }
+        if AUTOTUNE_END.is_match(m) {
+            autotune_end = known_t;
+        }
+        if let Some(v) = COMPILED.captures(m).and_then(|c| f(&c, 1)) {
+            compile.graphs_compiled += 1;
+            compile.graphs_compile_s += v;
+        }
+        if CACHE_LOADED.is_match(m) {
+            compile.graphs_loaded += 1;
+        }
+        if let Some(v) = KV_TOKENS.captures(m).and_then(|c| f(&c, 1)) {
+            pools.insert(l.proc_.clone(), v as u64);
+        }
+        if let Some(c) = CONCURRENCY.captures(m) {
+            kv.per_request_tokens = f(&c, 1).map(|v| v as u64);
+            kv.max_concurrency = f(&c, 2);
+        }
+        if let Some(c) = KV_MEMORY.captures(m) {
+            let v = f(&c, 1).or(f(&c, 2));
+            kv.memory_gib = v.map_or(kv.memory_gib, |v| max_opt(kv.memory_gib, v));
+        }
+        if let Some(v) = CACHE_SIZE.captures(m).and_then(|c| f(&c, 1)) {
+            pools.insert(format!("{}#cache_size", l.proc_), v as u64);
+        }
+        if let Some(v) = MAX_SEQ.captures(m).and_then(|c| f(&c, 1)) {
+            kv.max_seq_len.get_or_insert(v as u64);
+        }
+        if READY_FINAL.is_match(m) && ready_final.is_none() {
+            ready_final = Some(known_t);
+        }
+        if READY.is_match(m) && ready_other.is_none() {
+            ready_other = Some(known_t);
+        }
+        if matches!(l.level.as_deref(), Some("ERROR" | "CRITICAL"))
+            || m.starts_with("Traceback (most recent call last)")
+        {
+            hit("error", l.no, m, None);
+        }
+        if let Some(c) = UNKNOWN_ENV.captures(m) {
+            hit("unknown-env", l.no, m, Some(c[1].to_string()));
+        }
+        if let Some(c) = KV_PADDING.captures(m) {
+            hit("kv-padding", l.no, m, Some(format!("{}%", &c[1])));
+        }
+        for (i, r) in MATCHED.iter() {
+            if r.is_match(m) {
+                hit(RULES[*i].0, l.no, m, None);
+            }
+        }
+    }
+    p.weights_s =
+        model_loading.map(round2).or(loading_weights.max()).or(p.weights_s).or(match (tabby_loading, tabby_done) {
+            (Some(a), Some(b)) if b >= a => Some(round2(b - a)),
+            _ => None,
+        });
+    p.compile_s = p.compile_s.or(torch_compile.max());
+    p.warmup_s = warmup.max();
+    p.autotune_s = match (autotune_start, autotune_end) {
+        (Some(a), Some(b)) if b >= a => Some(round2(b - a)),
+        _ => None,
+    };
+    let ready_at = ready_final.or(ready_other);
+    p.ready_s = match (first_t, ready_at.flatten()) {
+        (Some(a), Some(b)) => Some(round2(b - a)),
+        _ => None,
+    };
+    if !pools.is_empty() {
+        kv.pools = pools.len();
+        kv.tokens = Some(pools.values().sum());
+    }
+    compile.graphs_compile_s = round2(compile.graphs_compile_s);
+    compile.cache = match (compile.graphs_compiled, compile.graphs_loaded) {
+        (0, 0) => "none",
+        (0, _) => "warm",
+        (_, 0) => "cold",
+        _ => "mixed",
+    }
+    .into();
+    let mut flags: Vec<Flag> = Vec::new();
+    let mut push = |id: &str, count: usize, line: Option<usize>, detail: String, values: Vec<String>| {
+        let (id, need, severity, _, _) = rule(id);
+        flags.push(Flag {
+            id: id.into(),
+            need: need.into(),
+            severity: severity.into(),
+            count,
+            line,
+            detail,
+            values,
+            new: false,
+        });
+    };
+    for (id, ..) in RULES {
+        if let Some((count, line, text, values)) = matched.remove(id) {
+            push(id, count, Some(line), text, values);
+        }
+    }
+    if compile.graphs_compiled > 0 {
+        push(
+            "compile-cold",
+            compile.graphs_compiled,
+            None,
+            format!(
+                "{} graph(s) compiled in {:.1} s, {} loaded from the cache",
+                compile.graphs_compiled, compile.graphs_compile_s, compile.graphs_loaded
+            ),
+            Vec::new(),
+        );
+    }
+    let ready = ready_at.is_some();
+    if !ready {
+        push("not-ready", 1, None, "no startup-complete or listening line".into(), Vec::new());
+    }
+    if p.rows().iter().all(|(_, v)| v.is_none()) && kv.tokens.is_none() {
+        push("nothing-recognised", 1, None, "no phase or KV pool line recognised".into(), Vec::new());
+    }
+    let mut a = Audit {
+        schema: SCHEMA.into(),
+        tool: ToolInfo::default(),
+        engine: if vllm {
+            "vllm"
+        } else if tabby {
+            "tabbyapi"
+        } else {
+            "unknown"
+        }
+        .into(),
+        version,
+        lines: text.lines().count(),
+        timestamps: first_t.is_some(),
+        ready,
+        phases: p,
+        weights_gib,
+        cuda_graphs_gib: graphs_gib,
+        kv,
+        compile,
+        flags,
+        status: Status::Pass,
+    };
+    a.status = a.overall();
+    a
+}
+
+/// How much growth counts as a phase regression.
+#[derive(Debug, Clone, Copy)]
+pub struct Thresholds {
+    pub growth_pct: f64,
+    pub min_growth_s: f64,
+}
+
+impl Default for Thresholds {
+    fn default() -> Self {
+        Thresholds { growth_pct: DEFAULT_GROWTH_PCT, min_growth_s: DEFAULT_MIN_GROWTH_S }
+    }
+}
+
+impl Audit {
+    fn overall(&self) -> Status {
+        if self.flags.iter().any(|f| f.severity == "warn") { Status::Warn } else { Status::Pass }
+    }
+
+    /// Flags what got worse than `base`: phases that grew past the thresholds, a smaller KV pool, a compile cache
+    /// the baseline loaded but this boot compiled, and warn flags the baseline did not have.
+    pub fn against(&mut self, base: &Audit, th: Thresholds) {
+        let mut added = Vec::new();
+        for ((name, new), (_, old)) in self.phases.rows().into_iter().zip(base.phases.rows()) {
+            let (Some(new), Some(old)) = (new, old) else { continue };
+            if new > old * (1.0 + th.growth_pct / 100.0) && new - old >= th.min_growth_s {
+                let need = if matches!(name, "compile_s" | "autotune_s" | "cuda_graphs_s" | "warmup_s") {
+                    "N17"
+                } else {
+                    "N10"
+                };
+                added.push(Flag {
+                    id: "phase-regression".into(),
+                    need: need.into(),
+                    severity: "warn".into(),
+                    count: 1,
+                    line: None,
+                    detail: format!("{name} {new:.1} s vs {old:.1} s in the baseline ({:.2}x)", new / old.max(1e-9)),
+                    values: vec![name.into()],
+                    new: true,
+                });
+            }
+        }
+        if let (Some(new), Some(old)) = (self.kv.tokens, base.kv.tokens)
+            && new < old
+        {
+            added.push(Flag {
+                id: "kv-pool-shrank".into(),
+                need: "N16".into(),
+                severity: "warn".into(),
+                count: 1,
+                line: None,
+                detail: format!("KV pool {new} tokens vs {old} in the baseline"),
+                values: Vec::new(),
+                new: true,
+            });
+        }
+        let base_ids: Vec<&str> = base.flags.iter().map(|f| f.id.as_str()).collect();
+        for f in &mut self.flags {
+            f.new = !base_ids.contains(&f.id.as_str());
+            // A cold compile is expected on a first boot, not after a baseline that loaded the same graphs.
+            if f.id == "compile-cold" && matches!(base.compile.cache.as_str(), "warm" | "mixed") {
+                f.severity = "warn".into();
+                f.detail.push_str("; the baseline loaded its graphs from the cache");
+            }
+        }
+        self.flags.extend(added);
+        self.status = self.overall();
+    }
+
+    pub fn terminal(&self) -> String {
+        let mut out = format!(
+            "boot-audit: {}{}, {} lines, {}\n",
+            self.engine,
+            self.version.as_ref().map(|v| format!(" {v}")).unwrap_or_default(),
+            self.lines,
+            if self.timestamps { "timestamped" } else { "no timestamps: ready_s unknown" }
+        );
+        for (name, v) in self.phases.rows() {
+            let Some(v) = v else { continue };
+            let extra = match name {
+                "weights_s" => self.weights_gib.map(|g| format!("  {g} GiB")),
+                "cuda_graphs_s" => self.cuda_graphs_gib.map(|g| format!("  {g} GiB")),
+                "compile_s" if self.compile.cache != "none" => Some(format!("  cache {}", self.compile.cache)),
+                _ => None,
+            };
+            out.push_str(&format!("{name:14} {v:>9.2}{}\n", extra.unwrap_or_default()));
+        }
+        let kv = &self.kv;
+        if let Some(t) = kv.tokens {
+            out.push_str(&format!("kv pool        {t} tokens ({} pool(s))", kv.pools));
+            if let Some(g) = kv.memory_gib {
+                out.push_str(&format!(", {g} GiB"));
+            }
+            if let (Some(c), Some(r)) = (kv.max_concurrency, kv.per_request_tokens) {
+                out.push_str(&format!(", {c}x at {r} tokens per request"));
+            }
+            out.push('\n');
+        }
+        for f in &self.flags {
+            let sev = if f.severity == "warn" { "WARN" } else { "info" };
+            let at = f.line.map(|l| format!(" line {l}")).unwrap_or_default();
+            let new = if f.new { " (new)" } else { "" };
+            // A matched flag shows what it matched (its values, else its first line); a derived one its detail.
+            let shown = if f.values.is_empty() || f.line.is_none() { f.detail.clone() } else { f.values.join(", ") };
+            out.push_str(&format!("{sev} {} [{}] x{}{at}{new}: {shown}\n", f.id, f.need, f.count));
+        }
+        let warn = self.flags.iter().filter(|f| f.severity == "warn").count();
+        out.push_str(&format!("{}: {warn} warn, {} info flag(s)\n", self.status, self.flags.len() - warn));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prefixes_continuations_and_midnight_are_normalised() {
+        let log = "(Worker_TP1 pid=7) INFO 01-02 23:59:58.500 [x.py:1] Loading weights took 2.00 seconds\n\
+                   2026-01-02 23:59:59,250 - WARNING - autotuner.py:9 - Autotuning process starts\n\
+                   00:00:01.000 INFO:     Context: max_seq_len 4,096 tokens,\n\
+                   \u{20}                      cache_size 65,536 tokens\n\
+                   WARNING:lib.mod:plain warning\n\
+                   a\rb\n";
+        let l = lines(log);
+        assert_eq!(l.len(), 6, "{l:?}");
+        assert_eq!((l[0].proc_.as_str(), l[0].level.as_deref(), l[0].t), ("Worker_TP1", Some("INFO"), Some(86_398.5)));
+        assert_eq!(l[0].msg, "Loading weights took 2.00 seconds");
+        assert_eq!(
+            (l[1].level.as_deref(), l[1].t, l[1].msg.as_str()),
+            (Some("WARNING"), Some(86_399.25), "autotuner.py:9 - Autotuning process starts")
+        );
+        // Past midnight: the next day, and the wrapped line joined to its head.
+        assert_eq!(
+            (l[2].t, l[2].msg.as_str()),
+            (Some(86_401.0), "Context: max_seq_len 4,096 tokens, cache_size 65,536 tokens")
+        );
+        assert_eq!((l[3].level.as_deref(), l[3].msg.as_str()), (Some("WARNING"), "lib.mod:plain warning"));
+        assert_eq!((l[4].msg.as_str(), l[5].msg.as_str(), l[5].no), ("a", "b", 6));
+        // docker --timestamps: its clock wins over the engine's.
+        let d = lines("2026-01-02T10:00:00.5Z INFO 01-02 09:00:00 [x.py:1] hi\n");
+        assert_eq!((d[0].t, d[0].msg.as_str()), (Some(36_000.5), "hi"));
+    }
+
+    #[test]
+    fn every_flag_names_a_registered_need() {
+        let r: serde_json::Value = serde_json::from_str(include_str!("../needs.json")).unwrap();
+        for (id, need, severity, pattern, _) in RULES {
+            assert!(matches!(severity, "warn" | "info"), "{id}");
+            if !pattern.is_empty() {
+                re(pattern);
+            }
+            let n = r["needs"].as_array().unwrap().iter().find(|n| n["id"] == need).unwrap();
+            let boot: Vec<&str> =
+                n["checks"]["boot"].as_array().map_or(vec![], |a| a.iter().filter_map(|v| v.as_str()).collect());
+            assert!(boot.contains(&id), "{id} is not a boot check of {need} in needs.json");
+        }
+    }
+}

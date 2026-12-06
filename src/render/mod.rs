@@ -1,0 +1,381 @@
+//! Receipts to publishable artefacts: SVG charts (light and dark), a PNG recipe card, Markdown tables and the data of
+//! a recipe-cards card.
+//!
+//! Every artefact is a pure function of validated receipts. The same receipt gives the same bytes on every run (no
+//! clock, no random ids, no map iteration order), and every number on a page is formatted from a receipt field.
+
+pub mod card;
+pub mod card_data;
+pub mod charts;
+pub mod history;
+pub mod markdown;
+pub mod readme;
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, anyhow};
+use skrifa::instance::{LocationRef, Size};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
+use svg::Node;
+use svg::node::element::Element;
+use svg::node::{Text as TextNode, Value};
+
+use crate::bench::receipt::{Cell, CellKind, Receipt};
+use crate::schema::Status;
+
+/// DejaVu Sans (Bitstream Vera licence, `assets/fonts/LICENSE-DejaVu.txt`). Embedded so the card renders the same
+/// on a machine with no fonts installed, and used for every layout measurement.
+pub const FONT: &[u8] = include_bytes!("../../assets/fonts/DejaVuSans.ttf");
+pub const FONT_FAMILY: &str = "DejaVu Sans";
+pub const MARKDOWN_FILE: &str = "recipe.md";
+
+/// One rendered file: its name inside the output directory and its bytes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Artefact {
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Every artefact for `receipt`, in a fixed order, without touching the disk. `history` adds a progression table to
+/// the Markdown. Refuses any receipt that fails validation.
+pub fn artefacts(receipt: &Receipt, history: &[Receipt]) -> anyhow::Result<Vec<Artefact>> {
+    check(receipt).context("receipt")?;
+    for (i, r) in history.iter().enumerate() {
+        check(r).with_context(|| format!("history receipt {}", i + 1))?;
+    }
+    let mut out: Vec<Artefact> = charts::all(receipt)
+        .into_iter()
+        .map(|(file_name, svg)| Artefact { file_name, bytes: svg.into_bytes() })
+        .collect();
+    // The card advertises a recipe's headline numbers; a sweep has none and is never published.
+    if receipt.sweep.is_none() {
+        let png = card::png(receipt)?;
+        out.push(Artefact { file_name: card::file_name(&png), bytes: png });
+    }
+    out.push(Artefact { file_name: MARKDOWN_FILE.into(), bytes: markdown::render(receipt, history).into_bytes() });
+    Ok(out)
+}
+
+/// Writes every artefact into `out_dir` (created if missing) and returns their paths. Nothing is written when a
+/// receipt is refused.
+pub fn render_all(receipt: &Receipt, history: &[Receipt], out_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    write_all(&artefacts(receipt, history)?, out_dir)
+}
+
+/// Writes `artefacts` into `out_dir` (created if missing) and returns their paths.
+pub fn write_all(artefacts: &[Artefact], out_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
+    artefacts
+        .iter()
+        .map(|a| {
+            let path = out_dir.join(&a.file_name);
+            std::fs::write(&path, &a.bytes).with_context(|| format!("writing {}", path.display()))?;
+            Ok(path)
+        })
+        .collect()
+}
+
+/// `Receipt::validate`, plus the timestamp every page prints as the measurement date.
+fn check(r: &Receipt) -> anyhow::Result<()> {
+    r.validate().map_err(|e| anyhow!(e))?;
+    if r.measure.is_some() {
+        return Err(anyhow!(
+            "a measure block is read by `sonde-llm verdict <block receipts...>` (`--markdown-out` writes its table), \
+             not rendered"
+        ));
+    }
+    chrono::DateTime::parse_from_rfc3339(&r.created_utc)
+        .with_context(|| format!("created_utc {:?} is not RFC 3339", r.created_utc))?;
+    Ok(())
+}
+
+/// The numbers a recipe leads with; each is absent when its cell was not measured.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Headline {
+    /// Per-stream decode p50 of the ceiling cell at one stream.
+    pub ceiling_decode_c1: Option<f64>,
+    /// (streams, decode aggregate tok/s) of the ceiling cell with the most streams.
+    pub ceiling_decode_aggregate: Option<(u32, f64)>,
+    /// (streams, decode aggregate tok/s) of the floor cell with the most streams.
+    pub floor_decode_aggregate: Option<(u32, f64)>,
+    /// Fastest cold prefill cell, input tok/s.
+    pub cold_prefill: Option<f64>,
+    /// Worst status over the gate summaries; absent when no gate ran.
+    pub gate: Option<Status>,
+}
+
+impl Headline {
+    pub fn of(r: &Receipt) -> Self {
+        let cells = sorted_cells(r);
+        let widest = |kind: CellKind| {
+            cells
+                .iter()
+                .filter(|c| c.kind == kind)
+                .filter_map(|c| Some((c.concurrency, c.decode_aggregate_tok_s?)))
+                .max_by_key(|(n, _)| *n)
+        };
+        Headline {
+            ceiling_decode_c1: cells
+                .iter()
+                .filter(|c| c.kind == CellKind::Ceiling && c.concurrency == 1)
+                .find_map(|c| c.decode_tok_s_p50),
+            ceiling_decode_aggregate: widest(CellKind::Ceiling),
+            floor_decode_aggregate: widest(CellKind::Floor),
+            cold_prefill: cells
+                .iter()
+                .filter(|c| c.kind == CellKind::Prefill)
+                .filter_map(|c| c.prefill_tok_s)
+                .max_by(f64::total_cmp),
+            gate: r.gates.iter().map(|g| g.status).max(),
+        }
+    }
+}
+
+/// Cells in reading order: floor, floor + long context, ceiling, prefill; then by streams and id.
+pub(crate) fn sorted_cells(r: &Receipt) -> Vec<&Cell> {
+    let rank = |k: CellKind| match k {
+        CellKind::Floor => 0,
+        CellKind::FloorLong => 1,
+        CellKind::Ceiling => 2,
+        CellKind::Prefill => 3,
+    };
+    let mut cells: Vec<&Cell> = r.cells.iter().collect();
+    cells.sort_by(|a, b| (rank(a.kind), a.concurrency, &a.id).cmp(&(rank(b.kind), b.concurrency, &b.id)));
+    cells
+}
+
+pub(crate) fn kind_label(kind: CellKind) -> &'static str {
+    match kind {
+        CellKind::Floor => "Floor",
+        CellKind::FloorLong => "Floor + long context",
+        CellKind::Ceiling => "Ceiling",
+        CellKind::Prefill => "Cold prefill",
+    }
+}
+
+pub(crate) fn streams(n: u32) -> String {
+    if n == 1 { "1 stream".into() } else { format!("{n} streams") }
+}
+
+/// Human name of a cell; prefill cells are told apart by prompt size rather than streams.
+pub(crate) fn cell_label(c: &Cell) -> String {
+    match (c.kind, c.prompt_tokens_p50) {
+        (CellKind::Prefill, Some(tokens)) => format!("Cold prefill · {} tokens", fmt_num(tokens, 0)),
+        (CellKind::Prefill, None) => "Cold prefill".into(),
+        (kind, _) => format!("{} · {}", kind_label(kind), streams(c.concurrency)),
+    }
+}
+
+/// `<n> failed in <cell>` for every cell with failed requests, in reading order; empty when there are none.
+pub(crate) fn failed_cells(r: &Receipt) -> Vec<String> {
+    sorted_cells(r)
+        .into_iter()
+        .filter(|c| c.errors > 0)
+        .map(|c| format!("{} failed in {}", c.errors, cell_label(c)))
+        .collect()
+}
+
+/// `YYYY-MM-DD` of `created_utc` (validated as RFC 3339 before anything renders).
+pub(crate) fn measured_on(r: &Receipt) -> &str {
+    r.created_utc.get(..10).unwrap_or(&r.created_utc)
+}
+
+/// GPUs (identical neighbours folded into `N ×`) followed by the profile's hardware notes.
+pub(crate) fn hardware_line(r: &Receipt) -> String {
+    let mut parts: Vec<String> = r
+        .hardware
+        .gpus
+        .chunk_by(|a, b| a == b)
+        .map(|group| {
+            let g = &group[0];
+            let mut facts = vec![format!("{} MiB", fmt_num(g.vram_mib as f64, 0))];
+            facts.extend(g.power_limit_w.map(|w| format!("{} W", fmt_num(w, 0))));
+            let count = if group.len() > 1 { format!("{} × ", group.len()) } else { String::new() };
+            format!("{count}{} ({})", g.name, facts.join(", "))
+        })
+        .collect();
+    parts.extend(r.hardware.notes.iter().cloned());
+    parts.join(" · ")
+}
+
+/// Fixed decimals with thousands separators: `fmt_num(9090.2, 1)` is `9,090.2`.
+pub(crate) fn fmt_num(x: f64, decimals: usize) -> String {
+    // Adding 0.0 folds -0.0 (which passes validation) into 0.0.
+    let s = format!("{:.decimals$}", x + 0.0);
+    let (int, frac) = s.split_once('.').map_or((s.as_str(), None), |(i, f)| (i, Some(f)));
+    let mut out = String::with_capacity(s.len() + int.len() / 3);
+    for (i, ch) in int.chars().enumerate() {
+        if i > 0 && (int.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if let Some(f) = frac {
+        out.push('.');
+        out.push_str(f);
+    }
+    out
+}
+
+/// Seconds with three significant figures from 1 s up, so a 38 s outlier reads as plainly as a 0.41 s median.
+pub(crate) fn fmt_secs(x: f64) -> String {
+    fmt_num(
+        x,
+        if x < 10.0 {
+            2
+        } else if x < 100.0 {
+            1
+        } else {
+            0
+        },
+    )
+}
+
+/// Rate in tok/s, one decimal.
+pub(crate) fn fmt_rate(x: f64) -> String {
+    fmt_num(x, 1)
+}
+
+/// Colours for one rendering surface, taken from a validated palette: the three decode series pass the
+/// all-pairs colour-vision checks on their surface, and the TTFT pair is two steps of one ramp.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Theme {
+    /// Appended to chart file stems: empty for light, `-dark` for dark.
+    pub suffix: &'static str,
+    pub surface: &'static str,
+    /// The plane behind cards, also used for tiles set on a card.
+    pub page: &'static str,
+    pub ink: &'static str,
+    pub ink2: &'static str,
+    pub grid: &'static str,
+    pub axis: &'static str,
+    /// Hairline ring around cards, drawn at 10 % opacity.
+    pub border: &'static str,
+    /// Colours of [`charts::DECODE_KINDS`], fixed per kind so a colour always means the same bound.
+    pub series: [&'static str; 3],
+    pub p50: &'static str,
+    pub p99: &'static str,
+}
+
+pub const LIGHT: Theme = Theme {
+    suffix: "",
+    surface: "#ffffff",
+    page: "#f9f9f9",
+    ink: "#191919",
+    ink2: "#666666",
+    grid: "#e7e7e7",
+    axis: "#c2c2c2",
+    border: "#0b0b0b",
+    series: ["#257de0", "#f47230", "#00b894"],
+    p50: "#6aabf1",
+    p99: "#1757ac",
+};
+
+pub const DARK: Theme = Theme {
+    suffix: "-dark",
+    surface: "#191919",
+    page: "#0b0b0b",
+    ink: "#efefef",
+    ink2: "#9c9c9c",
+    grid: "#303030",
+    axis: "#474747",
+    border: "#ffffff",
+    series: ["#338ced", "#e76624", "#00a888"],
+    p50: "#1757ac",
+    p99: "#84b9f3",
+};
+
+/// Advance width of `s` at `size` px in the embedded font (kerning ignored). DejaVu Sans is wider than the usual
+/// system UI faces, so layouts measured with it also fit when a browser substitutes its own sans.
+pub(crate) fn text_width(s: &str, size: f64) -> f64 {
+    let font = FontRef::new(FONT).expect("the embedded font parses");
+    let charmap = font.charmap();
+    let metrics = font.glyph_metrics(Size::new(size as f32), LocationRef::default());
+    s.chars().map(|c| f64::from(metrics.advance_width(charmap.map(c).unwrap_or(GlyphId::NOTDEF)).unwrap_or(0.0))).sum()
+}
+
+/// `s` cut with an ellipsis so it fits `max_w` at `size`.
+pub(crate) fn ellipsize(s: &str, size: f64, max_w: f64) -> String {
+    if text_width(s, size) <= max_w {
+        return s.to_string();
+    }
+    let mut chars: Vec<char> = s.chars().collect();
+    while chars.pop().is_some() {
+        let cut = format!("{}…", chars.iter().collect::<String>().trim_end());
+        if text_width(&cut, size) <= max_w {
+            return cut;
+        }
+    }
+    "…".into()
+}
+
+/// Largest whole font size in `[min, max]` at which `s` fits `max_w` (callers ellipsize below `min`).
+pub(crate) fn fit_size(s: &str, max: f64, min: f64, max_w: f64) -> f64 {
+    let w = text_width(s, max);
+    if w <= max_w { max } else { (max * max_w / w).floor().max(min) }
+}
+
+/// SVG coordinates at 0.1 px, so float noise never reaches the output.
+pub(crate) fn px(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0 + 0.0
+}
+
+/// Builder-style attributes on a plain element, as the svg crate offers on its typed elements.
+pub(crate) trait Set {
+    fn set(self, name: &str, value: impl Into<Value>) -> Self;
+}
+
+impl Set for Element {
+    fn set(mut self, name: &str, value: impl Into<Value>) -> Self {
+        self.assign(name, value);
+        self
+    }
+}
+
+/// A `<text>` element with its content inline (the crate's typed `Text` pads content with newlines, leaving the
+/// result to each renderer's whitespace rules). The svg crate escapes the content.
+pub(crate) fn text(x: f64, y: f64, size: f64, fill: &str, content: impl Into<String>) -> Element {
+    let mut el = Element::new("text");
+    el.append(TextNode::new(content));
+    el.set("x", px(x)).set("y", px(y)).set("font-size", size).set("fill", fill)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn numbers_are_grouped_and_rounded() {
+        assert_eq!(fmt_num(9090.2, 1), "9,090.2");
+        assert_eq!(fmt_num(65611.0, 0), "65,611");
+        assert_eq!(fmt_num(262144.0, 0), "262,144");
+        assert_eq!(fmt_num(561.0, 1), "561.0");
+        assert_eq!(fmt_num(-0.0, 1), "0.0");
+        assert_eq!(fmt_secs(0.7), "0.70");
+        assert_eq!(fmt_secs(38.2), "38.2");
+        assert_eq!(fmt_secs(125.4), "125");
+    }
+
+    #[test]
+    fn text_fits_or_is_ellipsized() {
+        let long = "A recipe name far too long to fit inside a narrow column of a chart";
+        assert!(text_width("WWW", 12.0) > text_width("iii", 12.0));
+        let cut = ellipsize(long, 12.0, 120.0);
+        assert!(cut.ends_with('…') && text_width(&cut, 12.0) <= 120.0);
+        assert_eq!(ellipsize("short", 12.0, 120.0), "short");
+        assert!(fit_size(long, 64.0, 20.0, 400.0) < 64.0);
+        assert_eq!(fit_size("x", 64.0, 20.0, 400.0), 64.0);
+    }
+
+    #[test]
+    fn identical_gpus_fold_and_notes_follow() {
+        let r: Receipt = serde_json::from_str(include_str!("../../tests/fixtures/sample_receipt.json")).unwrap();
+        assert_eq!(hardware_line(&r), "2 × Example GPU 32GB (32,607 MiB, 575 W) · PCIe 5.0 x8/x8");
+        let h = Headline::of(&r);
+        assert_eq!(h.ceiling_decode_c1, Some(171.2));
+        assert_eq!(h.ceiling_decode_aggregate, Some((8, 561.0)));
+        assert_eq!(h.floor_decode_aggregate, Some((8, 331.7)));
+        assert_eq!(h.cold_prefill, Some(9090.2));
+        assert_eq!(h.gate, Some(Status::Pass));
+    }
+}

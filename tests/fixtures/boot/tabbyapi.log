@@ -1,0 +1,10 @@
+10:00:00.100 INFO:     exllamav3 version: 0.0.9
+10:00:01.000 INFO:     Context: max_seq_len 65,536 tokens (configured),
+                       cache_size 131,072 tokens
+10:00:01.200 INFO:     Loading model
+                       /models/example-exl3 (autosplit)
+Loading model modules  ━━━━━━━━━━━━━━━━━━━━ 100% 40/40 0:00:00
+10:00:12.700 INFO:     Model successfully loaded.
+10:00:12.800 WARNING:  Disabling authentication makes your instance vulnerable.
+10:00:12.900 INFO:     Serving OAI API on http://0.0.0.0:5000 (docs at
+                       http://0.0.0.0:5000/redoc)

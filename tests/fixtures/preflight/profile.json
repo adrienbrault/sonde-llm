@@ -1,0 +1,19 @@
+{
+  "model": "example-model",
+  "vision": true,
+  "min_images": 5,
+  "concurrency": 4,
+  "context_margin": 16384,
+  "context_window": 100000,
+  "server_port": 8000,
+  "tool_parser": "example_tools",
+  "reasoning_parser": "example_think",
+  "template_efforts": ["low", "high"],
+  "day0_accept": {
+    "day0-kv-dtype": "analyzer fixture: tests/fixtures/preflight/day0 covers the Day-0 settings",
+    "day0-async-scheduling": "analyzer fixture: tests/fixtures/preflight/day0 covers the Day-0 settings",
+    "day0-compile-cache": "analyzer fixture: tests/fixtures/preflight/day0 covers the Day-0 settings",
+    "day0-triton-cache": "analyzer fixture: tests/fixtures/preflight/day0 covers the Day-0 settings",
+    "day0-reasoning-history": "analyzer fixture: tests/fixtures/preflight/day0 covers the Day-0 settings"
+  }
+}

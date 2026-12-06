@@ -1,0 +1,460 @@
+//! Live/replay layer against the mock server: a healthy server passes, every injected fault is caught by the
+//! check that owns it, and no N13 false-PASS path of the Python r2 review survives.
+
+mod common;
+
+use common::{Mode, healthy_profile, profile, start, status_of};
+use serde_json::json;
+use sonde_llm::check::{Ctx, Probe, cache_usage, reasoning_history, run_live, run_probe};
+use sonde_llm::schema::{Findings, Status};
+
+fn mode(faults: &[&'static str]) -> Mode {
+    Mode { faults: faults.to_vec(), prefill_us_per_token: 10, ..Default::default() }
+}
+
+async fn live(m: Mode, auto: bool, p: serde_json::Value) -> Vec<sonde_llm::schema::Finding> {
+    let server = start(m).await;
+    let ctx = Ctx::new(common::client(&server, 120.0), profile(p), auto, Some(server.state.mode.max_model_len));
+    run_live(&ctx).await
+}
+
+fn show(fs: &[sonde_llm::schema::Finding]) -> String {
+    fs.iter().map(|f| format!("{} {} {}", f.status, f.id, f.detail.replace('\n', " | "))).collect::<Vec<_>>().join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn healthy_server_passes_every_live_check() {
+    let fs = live(mode(&[]), false, healthy_profile()).await;
+    let bad: Vec<_> = fs.iter().filter(|f| f.status != Status::Pass).collect();
+    assert!(bad.is_empty(), "{}", show(&fs));
+    for id in [
+        "raw-paris",
+        "raw-apollo",
+        "raw-fib",
+        "chat-mult",
+        "stop-sequence",
+        "image-read",
+        "image-history",
+        "prefix-cache",
+        "effort-and-reasoning",
+        "tools-json",
+        "tools-stream",
+        "tools-literal-tags",
+        "reasoning-history",
+        "stream-usage",
+        "long-visible-answer",
+    ] {
+        assert!(status_of(&fs, id).is_some(), "missing {id}\n{}", show(&fs));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_fault_fails_its_check() {
+    let cases: &[(&[&'static str], &[&str])] = &[
+        (&["bad_fib"], &["raw-fib"]),
+        (&["degenerate"], &["chat-mult", "long-visible-answer"]),
+        (&["wrong_image"], &["image-read"]),
+        (&["image_cap_4"], &["image-history"]),
+        (&["no_cached_tokens"], &["prefix-cache"]),
+        (&["tools_as_text"], &["tools-json", "tools-stream"]),
+        (&["strip_tag_literal"], &["tools-literal-tags"]),
+        (&["tag_literal_breaks_call"], &["tools-literal-tags"]),
+        (&["reasoning_leak"], &["effort-and-reasoning", "long-visible-answer"]),
+        (&["ignored_effort"], &["effort-and-reasoning"]),
+        (&["no_stream_usage"], &["stream-usage"]),
+        (&["truncated_sse"], &["stream-usage"]),
+        (&["no_reasoning"], &["effort-and-reasoning", "long-visible-answer"]),
+        (&["strip_reasoning"], &["reasoning-history"]),
+    ];
+    for (faults, ids) in cases {
+        let fs = live(mode(faults), false, healthy_profile()).await;
+        for id in *ids {
+            let f = status_of(&fs, id).unwrap_or_else(|| panic!("{faults:?}: no {id} row\n{}", show(&fs)));
+            assert_eq!(f.status, Status::Fail, "{faults:?}: {id}\n{}", show(&fs));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_messages_route_is_checked_only_when_declared_and_each_fault_fails_its_row() {
+    let ids = ["messages-thinking", "messages-tool-use", "messages-cache-read"];
+    let fs = live(mode(&[]), false, healthy_profile()).await;
+    assert!(ids.iter().all(|id| status_of(&fs, id).is_none()), "{}", show(&fs));
+    let mut p = healthy_profile();
+    p["anthropic"] = json!({"cache_tokens": 512});
+    let fs = live(mode(&[]), false, p.clone()).await;
+    for id in ids {
+        assert_eq!(status_of(&fs, id).map(|f| f.status), Some(Status::Pass), "{id}\n{}", show(&fs));
+    }
+    assert!(status_of(&fs, "messages-cache-read").unwrap().detail.contains("cache_read_input_tokens"));
+    for (fault, id) in [
+        ("messages_no_thinking", "messages-thinking"),
+        ("messages_tool_text", "messages-tool-use"),
+        ("messages_no_cache_read", "messages-cache-read"),
+    ] {
+        let fs = live(mode(&[fault]), false, p.clone()).await;
+        assert_eq!(status_of(&fs, id).unwrap().status, Status::Fail, "{fault}\n{}", show(&fs));
+    }
+    // A model without reasoning declares it; no thinking block is then required.
+    p["anthropic"]["thinking"] = json!(false);
+    let fs = live(mode(&["messages_no_thinking"]), false, p).await;
+    assert_eq!(status_of(&fs, "messages-thinking").unwrap().status, Status::Pass, "{}", show(&fs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_mode_reports_capabilities_without_false_fails() {
+    let fs = live(mode(&[]), true, json!({})).await;
+    assert!(fs.iter().all(|f| f.status != Status::Fail), "{}", show(&fs));
+    assert_eq!(status_of(&fs, "effort-and-reasoning").unwrap().status, Status::Skip);
+    assert_eq!(status_of(&fs, "reasoning-history").unwrap().status, Status::Pass, "{}", show(&fs));
+    let rh = status_of(&fs, "reasoning-history").unwrap();
+    assert!(rh.detail.contains("observed history rule: after_last_user"), "{}", rh.detail);
+    // No profile, no declared rule: a template that keeps every turn's reasoning is observed, not flagged.
+    let fs = live(Mode { rule: "all", ..mode(&[]) }, true, json!({})).await;
+    let rh = status_of(&fs, "reasoning-history").unwrap();
+    assert_eq!(rh.status, Status::Pass, "{}", rh.detail);
+    assert!(rh.detail.contains("observed history rule: all"), "{}", rh.detail);
+    // The current tool loop still has to render.
+    let fs = live(Mode { rule: "none", ..mode(&[]) }, true, json!({})).await;
+    assert_eq!(status_of(&fs, "reasoning-history").unwrap().status, Status::Fail, "{}", show(&fs));
+    // A chat-only server without tools: SKIP, not FAIL.
+    let fs = live(mode(&["no_tools", "no_completions"]), true, json!({})).await;
+    assert_eq!(status_of(&fs, "tools-json").unwrap().status, Status::Skip, "{}", show(&fs));
+    assert_eq!(status_of(&fs, "raw-paris").unwrap().status, Status::Skip, "{}", show(&fs));
+    assert_eq!(status_of(&fs, "stop-sequence").unwrap().status, Status::Skip, "{}", show(&fs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_sequence_ends_the_answer_where_it_starts() {
+    let fs = live(mode(&[]), false, healthy_profile()).await;
+    let f = status_of(&fs, "stop-sequence").unwrap();
+    assert_eq!(f.status, Status::Pass, "{}", f.detail);
+    assert!(f.detail.contains("brown fox"), "{}", f.detail);
+    // A drafter's accepted tokens past the match, the start of the stop sequence itself, or a server ignoring `stop`:
+    // anything at or after the stop sequence fails, in either mode.
+    for fault in ["stop_leak", "stop_partial", "stop_ignored"] {
+        for auto in [false, true] {
+            let p = if auto { json!({}) } else { healthy_profile() };
+            let fs = live(mode(&[fault]), auto, p).await;
+            let f = status_of(&fs, "stop-sequence").unwrap();
+            assert_eq!(f.status, Status::Fail, "{fault}: {}", f.detail);
+            assert!(f.detail.contains("at or after the stop sequence"), "{fault}: {}", f.detail);
+        }
+    }
+    // A model that never writes the stop sequence ran on through no fault of the server: soft, never a leak.
+    for auto in [false, true] {
+        let p = if auto { json!({}) } else { healthy_profile() };
+        let f = status_of(&live(mode(&["stop_skipped"]), auto, p).await, "stop-sequence").unwrap().clone();
+        assert_eq!(f.status, if auto { Status::Warn } else { Status::Fail }, "{}", f.detail);
+        assert!(f.detail.contains("without writing it"), "{}", f.detail);
+    }
+    // A profile that declares the raw route: missing, it fails.
+    let fs = live(mode(&["no_completions"]), false, healthy_profile()).await;
+    assert_eq!(status_of(&fs, "stop-sequence").unwrap().status, Status::Fail, "{}", show(&fs));
+}
+
+async fn n13(m: Mode, p: serde_json::Value) -> sonde_llm::schema::Finding {
+    let server = start(m).await;
+    let ctx = Ctx::new(common::client(&server, 60.0), profile(p), false, None);
+    let mut f = Findings::new("live");
+    reasoning_history::run(&ctx, &mut f).await;
+    assert_eq!(f.items.len(), 1, "exactly one N13 row");
+    if std::env::var_os("SONDE_LLM_TEST_VERBOSE").is_some() {
+        eprintln!("--- {:?}: {}\n{}\n", server.state.mode.faults, f.items[0].status, f.items[0].detail);
+    }
+    f.items.remove(0)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn n13_closes_every_r2_false_pass() {
+    let p = healthy_profile();
+    let ok = n13(mode(&[]), p.clone()).await;
+    assert_eq!(ok.status, Status::Pass, "{}", ok.detail);
+    assert!(ok.detail.contains("canary tokens matched"), "{}", ok.detail);
+
+    // P1-1: the listener rejects the client's own request shape (only the IDs flag is accepted).
+    let f = n13(mode(&["reject_without_ids"]), p.clone()).await;
+    assert_eq!(f.status, Status::Fail, "{}", f.detail);
+    // P1-1: retained in JSON, dropped on SSE (the client's mode): the client-shaped evidence decides.
+    let f = n13(mode(&["sse_drops_reasoning"]), p.clone()).await;
+    assert_eq!(f.status, Status::Fail, "{}", f.detail);
+    // P1-2: a gateway strips the field but reports pre-rewrite usage; no IDs: count growth is never PASS.
+    let f = n13(mode(&["gateway_count_only"]), p.clone()).await;
+    assert_eq!(f.status, Status::Warn, "{}", f.detail);
+    // P1-3: HTTP 200, empty message, finish_reason cancelled for every echoed variant.
+    let f = n13(mode(&["cancelled_echo"]), p.clone()).await;
+    assert_eq!(f.status, Status::Fail, "{}", f.detail);
+    // P1-4: malformed tool_calls on an echoed variant: a FAIL row, never a silent pass.
+    let f = n13(mode(&["malformed_echo"]), p.clone()).await;
+    assert_eq!(f.status, Status::Fail, "{}", f.detail);
+    // Plain stripping.
+    let f = n13(mode(&["strip_reasoning"]), p.clone()).await;
+    assert_eq!(f.status, Status::Fail, "{}", f.detail);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn n13_review_p2_cases_do_not_false_fail() {
+    let p = healthy_profile();
+    // P2-1: the raw /tokenize vocabulary differs from chat's: inconclusive canary, not a loss.
+    let f = n13(mode(&["raw_tokenize_vocab_mismatch"]), p.clone()).await;
+    assert_ne!(f.status, Status::Fail, "{}", f.detail);
+    assert!(f.detail.contains("parity"), "{}", f.detail);
+    // P2-2: the alternate spelling is refused with 403 while the client's field works: WARN.
+    let f = n13(mode(&["alt_field_403"]), p.clone()).await;
+    assert_eq!(f.status, Status::Warn, "{}", f.detail);
+    // P2-3: a slow /tokenize is capped and does not starve N13 or what follows.
+    let t = std::time::Instant::now();
+    let f = n13(mode(&["slow_tokenize"]), p.clone()).await;
+    assert!(t.elapsed().as_secs_f64() < 15.0, "took {:?}", t.elapsed());
+    assert_eq!(f.status, Status::Pass, "{}", f.detail);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn n13_retention_rules() {
+    // The template keeps reasoning on every turn, the profile says after_last_user: retention outside the rule.
+    let f = n13(Mode { rule: "all", ..mode(&[]) }, healthy_profile()).await;
+    assert_eq!(f.status, Status::Warn, "{}", f.detail);
+    // The profile requires tool turns, the template drops them after a new user message: FAIL.
+    let mut p = healthy_profile();
+    p["reasoning_history"] = json!("tool_turns");
+    let f = n13(mode(&[]), p).await;
+    assert_eq!(f.status, Status::Fail, "{}", f.detail);
+    // rule none: SKIP with its reason.
+    let mut p = healthy_profile();
+    p["reasoning_history"] = json!("none");
+    p["reasoning_history_reason"] = json!("client never resends reasoning");
+    let f = n13(mode(&[]), p).await;
+    assert_eq!(f.status, Status::Skip);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_panicking_probe_is_a_fail_row() {
+    let server = start(mode(&[])).await;
+    let c = common::client(&server, 10.0);
+    let mut f = Findings::new("live");
+    run_probe(&mut f, &c, "boom", "N12", "fix", Box::pin(async { panic!("probe bug") })).await;
+    run_probe(&mut f, &c, "ok", "N12", "fix", Box::pin(async { Ok(Probe::new(Status::Pass, "fine", json!(null))) }))
+        .await;
+    assert_eq!(f.items.len(), 2);
+    assert_eq!(f.items[0].status, Status::Fail);
+    assert!(f.items[0].detail.contains("panicked"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn replay_survives_a_growing_concurrent_session() {
+    let server = start(mode(&[])).await;
+    let ctx = Ctx::new(common::client(&server, 120.0), profile(healthy_profile()), false, Some(300_000));
+    let fs = sonde_llm::check::context_replay::run(&ctx, None).await;
+    let bad: Vec<_> = fs.iter().filter(|f| f.status != Status::Pass).collect();
+    assert!(bad.is_empty(), "{}", show(&fs));
+    for id in ["agent0.tool5", "deep-context", "agent-overlap", "midstream-cancel", "after-cancel", "session-metrics"] {
+        assert!(status_of(&fs, id).is_some(), "missing {id}\n{}", show(&fs));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_mode_replay_carries_screenshots_once_vision_is_observed() {
+    let server = start(mode(&[])).await;
+    let ctx = Ctx::new(common::client(&server, 180.0), profile(json!({})), true, Some(300_000));
+    let fs = sonde_llm::check::run_check(&ctx, true, None, ctx.client.deadline).await;
+    assert_eq!(status_of(&fs, "image-read").unwrap().status, Status::Pass, "{}", show(&fs));
+    let last = status_of(&fs, "agent0.tool5").unwrap_or_else(|| panic!("no screenshot turns\n{}", show(&fs)));
+    assert!(last.need.contains("N02") && last.detail.contains("5 screenshots"), "{}", last.detail);
+}
+
+/// Every emitted row names registered needs, and each need lists the row's check for its layer.
+fn assert_registered(fs: &[sonde_llm::schema::Finding]) {
+    let r: serde_json::Value = serde_json::from_str(include_str!("../needs.json")).unwrap();
+    for f in fs {
+        for need in f.need.split(',') {
+            let entry = r["needs"].as_array().unwrap().iter().find(|n| n["id"] == need);
+            let entry = entry.unwrap_or_else(|| panic!("{} names unregistered need {need}", f.id));
+            let checks = entry["checks"][&f.layer].as_array().map(Vec::as_slice).unwrap_or_default();
+            let listed = checks.iter().any(|c| glob::Pattern::new(c.as_str().unwrap()).unwrap().matches(&f.id));
+            assert!(listed, "needs.json {need} does not list {} check {}", f.layer, f.id);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_row_maps_to_the_needs_registry() {
+    let server = start(mode(&[])).await;
+    let mut p = healthy_profile();
+    p["thinking_budget"] = json!(512);
+    p["cache_identity_gate"] = json!(true);
+    let ctx = Ctx::new(common::client(&server, 180.0), profile(p), false, Some(300_000));
+    let fs = sonde_llm::check::run_check(&ctx, true, None, ctx.client.deadline).await;
+    assert!(fs.len() > 25, "{}", show(&fs));
+    assert_registered(&fs);
+    let fs = live(mode(&["no_tools", "no_completions"]), true, json!({})).await;
+    assert_registered(&fs);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_never_reuses_the_cache_is_not_passed() {
+    let server = start(mode(&["no_prefix_cache"])).await;
+    let ctx = Ctx::new(common::client(&server, 180.0), profile(healthy_profile()), false, Some(300_000));
+    let fs = sonde_llm::check::context_replay::run(&ctx, None).await;
+    let f = status_of(&fs, "session-metrics").unwrap();
+    assert_eq!(f.status, Status::Fail, "{}", f.detail);
+}
+
+const N19: &str = "prefix-cache-identity";
+
+/// N04's cold/warm pair alone: the `prefix-cache` row, then N19's row when the profile opts in.
+async fn pair(
+    faults: &[&'static str],
+    p: serde_json::Value,
+    auto: bool,
+    budget_s: f64,
+) -> Vec<sonde_llm::schema::Finding> {
+    let server = start(mode(faults)).await;
+    let ctx = Ctx::new(common::client(&server, budget_s), profile(p), auto, None);
+    let mut f = Findings::new("live");
+    cache_usage::run_prefix_cache(&ctx, &mut f).await;
+    if std::env::var_os("SONDE_LLM_TEST_VERBOSE").is_some() {
+        eprintln!("--- {faults:?}\n{}\n", show(&f.items));
+    }
+    let n19 = f.items.iter().filter(|r| r.id == N19).count();
+    assert_eq!(
+        n19,
+        usize::from(ctx.profile.cache_identity_gate),
+        "one N19 row exactly when opted in\n{}",
+        show(&f.items)
+    );
+    assert_eq!(f.items[0].id, "prefix-cache", "{}", show(&f.items));
+    f.items
+}
+
+/// The healthy profile, opted into N19 or not, with the pair's request fields.
+fn gate(opt_in: bool, request: serde_json::Value) -> serde_json::Value {
+    let mut p = healthy_profile();
+    p["cache_identity_gate"] = json!(opt_in);
+    p["cache_request"] = request;
+    p
+}
+
+fn ids() -> serde_json::Value {
+    json!({"return_token_ids": true})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_prefix_cache_row_reports_cold_against_warm_without_changing_n04() {
+    // No opt-in: the comparison is detail and metrics only; N04 passes whatever the warm output was.
+    let fs = pair(&[], healthy_profile(), false, 60.0).await;
+    let row = &fs[0];
+    assert_eq!((row.status, fs.len()), (Status::Pass, 1), "{}", show(&fs));
+    assert!(row.detail.contains("warm output identical to cold on text ("), "{}", row.detail);
+    assert!(row.detail.contains("cache pages)"), "{}", row.detail);
+    let m = row.metrics.as_ref().unwrap();
+    assert_eq!((m["warm_vs_cold"]["result"].as_str(), m["prompt_pages"].as_u64().is_some()), (Some("identical"), true));
+    let fs = pair(&["cache_fork_content"], healthy_profile(), false, 60.0).await;
+    assert_eq!((fs[0].status, fs.len()), (Status::Pass, 1), "{}", show(&fs));
+    assert!(fs[0].detail.contains("warm output differs from cold on text: first divergence"), "{}", fs[0].detail);
+    // Token IDs asked for by the profile: the comparison names the evidence and the first differing token.
+    let fs = pair(&["gen_token_ids", "cache_fork_content"], gate(false, ids()), false, 60.0).await;
+    assert_eq!(fs[0].status, Status::Pass, "{}", show(&fs));
+    assert!(
+        fs[0].detail.contains("warm output differs from cold on token_ids: first divergence at token"),
+        "{}",
+        fs[0].detail
+    );
+    // An absent or short cached count without the opt-in: N04's own FAIL (or auto WARN), and no N19 row.
+    for (faults, auto, status) in [
+        (&["no_cached_tokens"][..], false, Status::Fail),
+        (&["cache_partial"], false, Status::Fail),
+        (&["no_cached_tokens"], true, Status::Warn),
+    ] {
+        let fs = pair(faults, healthy_profile(), auto, 60.0).await;
+        assert_eq!(fs[0].status, status, "{faults:?}\n{}", show(&fs));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_first_prefix_hit_is_timed_again_on_a_second_hit() {
+    // The first hit after boot pays a one-time compile: a second hit decides the timing, the first is reported.
+    let fs = pair(&["cache_jit"], healthy_profile(), false, 60.0).await;
+    let row = &fs[0];
+    assert_eq!(row.status, Status::Pass, "{}", show(&fs));
+    assert!(row.detail.contains("first hit TTFT") && row.detail.contains("second hit's"), "{}", row.detail);
+    let m = row.metrics.as_ref().unwrap();
+    assert!(m["warm"]["ttft_s"].as_f64().unwrap() > m["warm_again"]["ttft_s"].as_f64().unwrap(), "{m}");
+    // Every hit slow: the second hit is no faster, so N04 still fails on timing.
+    let fs = pair(&["cache_hit_slow"], healthy_profile(), false, 60.0).await;
+    assert_eq!(fs[0].status, Status::Fail, "{}", show(&fs));
+    assert!(fs[0].detail.contains("warm TTFT not faster") && fs[0].detail.contains("second hit's"), "{}", fs[0].detail);
+    // A fast first hit sends no second one.
+    let fs = pair(&[], healthy_profile(), false, 60.0).await;
+    assert!(fs[0].metrics.as_ref().unwrap().get("warm_again").is_none(), "{}", show(&fs));
+    // A second hit that errors: N04 fails on the slow first hit, never an incomplete-coverage WARN, and N19 still
+    // judges the completed cold and warm pair.
+    let fs = pair(&["gen_token_ids", "cache_again_fails"], gate(true, ids()), false, 60.0).await;
+    assert_eq!(fs[0].status, Status::Fail, "{}", show(&fs));
+    assert!(fs[0].detail.contains("second hit's: failed"), "{}", fs[0].detail);
+    let n19 = fs.iter().find(|r| r.id == N19).unwrap();
+    assert_eq!(n19.status, Status::Pass, "{}", show(&fs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn n19_passes_only_a_proven_hit_with_identical_token_ids_over_the_whole_output() {
+    let lp = || json!({"logprobs": true});
+    // A server whose logprob entries cover the answer only, never the reasoning.
+    const ANSWER_LP: [&str; 3] = ["reject_token_ids_field", "gen_logprobs", "logprobs_content_only"];
+    let with = |extra: &[&'static str]| [&ANSWER_LP[..], extra].concat();
+    let (pass, fail) = (Status::Pass, Status::Fail);
+    // (faults, cache_request, N04's status, N19's status, N19's detail)
+    let cases: Vec<(Vec<&'static str>, serde_json::Value, Status, Status, &str)> = vec![
+        (vec!["gen_token_ids"], ids(), pass, pass, "warm output identical to cold on token_ids"),
+        // The warm answer differs, by ID.
+        (vec!["gen_token_ids", "cache_fork_content"], ids(), pass, fail, "warm output differs from cold on token_ids"),
+        // A thinking model whose reasoning forks with an identical answer: by ID, at the third reasoning token.
+        (vec!["gen_token_ids", "cache_fork_reasoning"], ids(), pass, fail, "on token_ids: first divergence at token 2"),
+        // Logprobs for the answer only: the answer tokens match, the reasoning is compared as text and forks.
+        (with(&["cache_fork_reasoning"]), lp(), pass, fail, "differs from cold on logprobs+text"),
+        // The same without a fork: identical, but the reasoning is proven on text only.
+        (with(&[]), lp(), pass, fail, "logprobs+text evidence does not cover every generated token by ID"),
+        (vec![], json!({}), pass, fail, "text evidence does not cover every generated token by ID"),
+        // A token moves from the reasoning into the answer: the ID stream is unchanged (the split is the parser's);
+        // text and answer-only logprobs see the move.
+        (vec!["gen_token_ids", "cache_shift"], ids(), pass, pass, "identical to cold on token_ids"),
+        (vec!["cache_shift"], json!({}), pass, fail, "differs from cold on text"),
+        (with(&["cache_shift"]), lp(), pass, fail, "differs from cold on logprobs+text"),
+        // No proven hit, or a completion that did not end.
+        (vec!["gen_token_ids", "no_cached_tokens"], ids(), fail, fail, "cache hit not proven"),
+        (vec!["gen_token_ids", "cache_partial"], ids(), fail, fail, "cache hit not proven"),
+        // The client refuses a non-terminal finish outright: the error path, where N19 still gets its FAIL row.
+        (vec!["gen_token_ids", "finish_abort"], ids(), fail, fail, "non-terminal completion"),
+    ];
+    for (faults, request, n04, status, want) in cases {
+        let fs = pair(&faults, gate(true, request), false, 60.0).await;
+        let n19 = status_of(&fs, N19).unwrap();
+        assert_eq!((fs[0].status, n19.status), (n04, status), "{faults:?}\n{}", show(&fs));
+        assert!(n19.detail.contains(want), "{faults:?}: {want}\n{}", n19.detail);
+        assert_eq!((n19.need.as_str(), n19.layer.as_str()), ("N19", "live"));
+    }
+    // Both requests cut at the cap inside the reasoning: terminal, identical by ID, and N04 still sees output.
+    let mut p = gate(true, ids());
+    p["max_tokens"] = json!(4);
+    let fs = pair(&["gen_token_ids"], p, false, 60.0).await;
+    assert_eq!((fs[0].status, status_of(&fs, N19).unwrap().status), (Status::Pass, Status::Pass), "{}", show(&fs));
+    assert!(status_of(&fs, N19).unwrap().detail.contains("identical to cold on token_ids (4 tokens)"), "{}", show(&fs));
+    // Auto mode without cached_tokens: N04 warns, the opted-in N19 fails.
+    let fs = pair(&["gen_token_ids", "no_cached_tokens"], gate(true, ids()), true, 60.0).await;
+    assert_eq!((fs[0].status, status_of(&fs, N19).unwrap().status), (Status::Warn, Status::Fail), "{}", show(&fs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_opted_in_n19_fails_when_the_pair_never_completes() {
+    // A server that never answers within the budget: N04's coverage WARN, and N19's own FAIL.
+    let fs = pair(&["hold_headers"], gate(true, json!({})), false, 2.0).await;
+    assert_eq!((fs[0].status, fs.len()), (Status::Warn, 2), "{}", show(&fs));
+    let n19 = status_of(&fs, N19).unwrap();
+    assert_eq!(n19.status, Status::Fail, "{}", n19.detail);
+    assert!(n19.detail.contains("did not complete") && n19.detail.contains("incomplete coverage"), "{}", n19.detail);
+    // The server refuses the pair's request: both rows fail.
+    let fs = pair(&["reject_token_ids_field"], gate(true, ids()), false, 60.0).await;
+    assert_eq!((fs[0].status, status_of(&fs, N19).unwrap().status), (Status::Fail, Status::Fail), "{}", show(&fs));
+    // Without the opt-in the same failures leave N04's row alone.
+    let fs = pair(&["hold_headers"], healthy_profile(), false, 2.0).await;
+    assert_eq!((fs[0].status, fs.len()), (Status::Warn, 1), "{}", show(&fs));
+}

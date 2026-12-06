@@ -1,0 +1,87 @@
+{
+  "source": "2026-12-03",
+  "method": "fresh prompts 2,380 in, 1,024 out · cached code 65,611 in, 8,192 out · 1, 4, 8 agents · cold prefill 65,540 in",
+  "one": {
+    "agents": 1,
+    "metric": "decode tok/s per stream, p50",
+    "precision": 1,
+    "kinds": [
+      [
+        "fresh prompts",
+        88.4,
+        "2,380 in, 1,024 out"
+      ],
+      [
+        "cached code",
+        171.2,
+        "65,611 in, 8,192 out"
+      ]
+    ],
+    "rate": 88.4,
+    "ttft": "410 ms"
+  },
+  "many": {
+    "agents": 8,
+    "sum": 331.7,
+    "each": 44.9,
+    "ttft": "1.42 s",
+    "precision": 1
+  },
+  "conc": {
+    "x": [
+      1,
+      4,
+      8
+    ],
+    "sum": [
+      84.9,
+      228.6,
+      331.7
+    ],
+    "each": [
+      88.4,
+      61.7,
+      44.9
+    ]
+  },
+  "depth": {
+    "src": "2026-12-03 · cold prefill, 1 stream",
+    "prefill": [
+      [
+        65540,
+        9090.2
+      ]
+    ],
+    "decode": []
+  },
+  "power": {
+    "g0": 575,
+    "g1": 575,
+    "limits": [
+      575,
+      575
+    ],
+    "approx": false,
+    "mark": "",
+    "label": "Configured GPU limits",
+    "note": "575 W cap per card",
+    "at": {
+      "one": [
+        "≤",
+        1150
+      ],
+      "many": [
+        "≤",
+        1150
+      ]
+    },
+    "hideEnergy": true,
+    "configuredOnly": true
+  },
+  "provenance": {
+    "receiptSha256": "e44e804ee18e4826db4ff5c7ad59d0d0a2e95be8b38f71a094139dfc7690f05d",
+    "imageDigest": "sha256:abababababababababababababababababababababababababababababababab",
+    "tool": "sonde-llm 0.1.0",
+    "createdUtc": "2026-12-03T09:00:00Z"
+  }
+}

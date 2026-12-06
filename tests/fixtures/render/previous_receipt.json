@@ -1,0 +1,39 @@
+{
+  "schema": "sonde-llm/receipt/v1",
+  "tool": "sonde-llm 0.1.0",
+  "created_utc": "2026-11-20T18:30:00Z",
+  "recipe": {
+    "name": "Example 27B on two GPUs",
+    "model": "example/Model-27B",
+    "image": "ghcr.io/example/recipe:2026-11-20",
+    "image_digest": "sha256:1212121212121212121212121212121212121212121212121212121212121212",
+    "engine": "vllm-0.30.4",
+    "max_model_len": 262144
+  },
+  "hardware": {
+    "gpus": [
+      { "name": "Example GPU 32GB", "vram_mib": 32607, "power_limit_w": 575.0 },
+      { "name": "Example GPU 32GB", "vram_mib": 32607, "power_limit_w": 575.0 }
+    ],
+    "notes": ["PCIe 5.0 x8/x8"]
+  },
+  "mode": "qualify",
+  "gates": [
+    {
+      "command": "gate",
+      "status": "WARN",
+      "counts": { "pass": 30, "fail": 0, "warn": 1, "skip": 1 },
+      "rows": [
+        { "layer": "cliff", "id": "long-concurrency", "need": "N14", "status": "WARN" },
+        { "layer": "live", "id": "effort-and-reasoning", "need": "N05,N07", "status": "SKIP" }
+      ]
+    }
+  ],
+  "cells": [
+    { "id": "floor@c1", "kind": "floor", "concurrency": 1, "requests": 36, "errors": 0, "wall_s": 430.1, "decode_tok_s_p50": 84.7, "decode_tok_s_p10": 77.9, "decode_aggregate_tok_s": 81.3, "ttft_s_p50": 0.44, "ttft_s_p99": 1.02 },
+    { "id": "floor@c8", "kind": "floor", "concurrency": 8, "requests": 120, "errors": 0, "wall_s": 421.6, "decode_tok_s_p50": 42.6, "decode_tok_s_p10": 33.1, "decode_aggregate_tok_s": 312.4, "ttft_s_p50": 1.51, "ttft_s_p99": 5.37 },
+    { "id": "ceiling@c1", "kind": "ceiling", "concurrency": 1, "requests": 4, "errors": 0, "wall_s": 101.2, "decode_tok_s_p50": 162.8, "decode_tok_s_p10": 158.1, "decode_aggregate_tok_s": 160.4, "ttft_s_p50": 0.66, "ttft_s_p99": 0.74 },
+    { "id": "ceiling@c8", "kind": "ceiling", "concurrency": 8, "requests": 16, "errors": 0, "wall_s": 214.9, "decode_tok_s_p50": 66.9, "decode_tok_s_p10": 61.5, "decode_aggregate_tok_s": 524.7, "ttft_s_p50": 1.17, "ttft_s_p99": 2.06 },
+    { "id": "prefill", "kind": "prefill", "concurrency": 1, "requests": 3, "errors": 0, "wall_s": 22.9, "prompt_tokens_p50": 65540.0, "ttft_s_p50": 7.58, "ttft_s_p99": 7.71, "prefill_tok_s": 8646.4 }
+  ]
+}
