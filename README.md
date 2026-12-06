@@ -85,6 +85,14 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 
 ## Typical workflow
 
+```mermaid
+flowchart LR
+    A["1. preflight\nStatic check (<1 s)"] --> B["2. gate --smoke\nPost-boot sanity (~1 min)"]
+    B --> C["3. Tune & Compare\nsweep · measure + verdict · kl"]
+    C --> D["4. Qualify\ngate --replay --strict\nbench --mode qualify"]
+    D --> E["5. Ship\nrelease bake/promote/publish\nrender charts & README"]
+```
+
 | Stage | Command | Typical time |
 |---|---|---|
 | Before stopping a live server | `sonde-llm preflight --launcher serve.sh --profile p.yaml --strict` | < 1 s |
@@ -99,6 +107,15 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 ## Commands
 
 ### Qualify & Gate
+
+```mermaid
+flowchart TD
+    P["preflight (offline, inert shell parse)\nDay-0 settings N17 · parsers · context margin"] -->|FAIL| STOP["Stop before touching server"]
+    P -->|PASS| L["check (live listener)\nN01-N13 · N18 /v1/messages · N19 cache identity"]
+    L --> R["--replay (multi-agent session)\ngrowing tools + screenshots · deep context · mid-stream cancel"]
+    R --> C["cliff (load & hardware health)\nN14 long-concurrency · N15 prefill contention · N16 VRAM/ECC/Xid"]
+    C --> G["gate.json (PASS / WARN / FAIL)"]
+```
 
 | Command | Touches server | Description |
 |---|---|---|
