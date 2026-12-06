@@ -200,3 +200,18 @@ fn a_missing_directory_is_invalid_input() {
     assert_eq!(code, Some(2), "{stderr}");
     assert!(stderr.contains("is not a directory"), "{stderr}");
 }
+
+#[test]
+fn kv_pool_column_appears_when_recorded_and_formats_with_commas() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = fixture("sample_receipt.json");
+    r["kv_pool_tokens"] = json!(1_749_215);
+    std::fs::write(dir.path().join("r1.json"), serde_json::to_string_pretty(&r).unwrap()).unwrap();
+    let h = history::scan(dir.path()).unwrap();
+    assert_eq!(h.receipts[0].kv_pool_tokens, Some(1_749_215));
+    let md = history::to_markdown(&h);
+    assert!(md.contains("| KV pool |"), "{md}");
+    assert!(md.contains("| 1,749,215 |"), "{md}");
+    let (rmd, _) = history::readme_table(&h, &h.receipts[0].recipe, "base", false).unwrap();
+    assert!(rmd.contains("| KV pool |") && rmd.contains("| 1,749,215 |"), "{rmd}");
+}

@@ -37,6 +37,9 @@ pub struct Receipt {
     /// `bench --kl-report`: the served model's teacher-forced divergence from a reference, beside its speed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kl: Option<crate::kl::KlSummary>,
+    /// `bench --kv-pool` / `--boot-audit`: served GPU KV pool size in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_pool_tokens: Option<u64>,
 }
 
 /// One `sonde-llm measure` block: every shape of `bench.shapes` measured once, on prompts that (seed, block, shape,

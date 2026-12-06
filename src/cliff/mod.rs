@@ -23,8 +23,14 @@ const CALIBRATION_WORDS: usize = 2000;
 
 /// The cliff layer; `smoke` leaves out the prefill-contention row (a performance figure, not a broken boot).
 pub async fn run_cliff(ctx: &Ctx, smoke: bool) -> Vec<Finding> {
+    run_cliff_opts(ctx, smoke, false).await
+}
+
+/// The cliff layer with optional `--no-telemetry` (for gateway-only checks where `/metrics` or `nvidia-smi` belongs
+/// to another backend or host).
+pub async fn run_cliff_opts(ctx: &Ctx, smoke: bool, no_telemetry: bool) -> Vec<Finding> {
     let mut f = Findings::new("cliff");
-    let before = telemetry::snapshot(ctx).await;
+    let before = if no_telemetry { None } else { Some(telemetry::snapshot(ctx).await) };
     // Sampled from N14's cold long prefill until the deep reuse of its prompt ends.
     let (cold, vram) = (long_concurrency::Handoff::default(), telemetry::Sampler::default());
     long_concurrency::run(ctx, &mut f, &cold, &vram).await;
@@ -35,7 +41,11 @@ pub async fn run_cliff(ctx: &Ctx, smoke: bool) -> Vec<Finding> {
     if !smoke {
         contention::run(ctx, &mut f).await;
     }
-    telemetry::run(ctx, before, &vram, &mut f).await;
+    if let Some(before) = before {
+        telemetry::run(ctx, before, &vram, &mut f).await;
+    } else {
+        f.add("telemetry", "N16", crate::schema::Status::Skip, "skipped (--no-telemetry: gateway-only check)");
+    }
     f.items
 }
 

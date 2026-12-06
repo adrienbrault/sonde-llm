@@ -65,6 +65,9 @@ pub struct Entry {
     pub publishable: bool,
     /// The first reason the receipt is not publishable ([`Receipt::unpublishable`]).
     pub unpublishable: Option<String>,
+    /// Served GPU KV pool size in tokens, when recorded (`bench --kv-pool` or `--boot-audit`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_pool_tokens: Option<u64>,
     #[serde(skip)]
     measured: DateTime<Utc>,
 }
@@ -133,6 +136,7 @@ pub fn scan(dir: &Path) -> Result<History, String> {
                 gate: r.gates.iter().filter(|g| g.complete()).map(|g| g.status).max(),
                 publishable: why.is_empty(),
                 unpublishable: why.into_iter().next(),
+                kv_pool_tokens: r.kv_pool_tokens,
                 measured,
             }
         })
@@ -207,11 +211,15 @@ pub fn to_markdown(h: &History) -> String {
     // TTFT at one stream and at the highest floor concurrency, each only where some receipt has that floor cell.
     let mut ttft: Vec<u32> = concurrency.iter().copied().filter(|&c| c == 1).collect();
     ttft.extend(concurrency.last().copied().filter(|&c| c != 1));
+    let has_kv = h.receipts.iter().any(|e| e.kv_pool_tokens.is_some());
     let mut header: Vec<String> = ["Measured (UTC)", "Mode", "Model", "Image"].map(String::from).into();
     header.extend(concurrency.iter().map(|c| format!("Floor c{c} (tok/s)")));
     header.extend(ttft.iter().map(|c| format!("TTFT p50 c{c} (s)")));
+    if has_kv {
+        header.push("KV pool".into());
+    }
     header.extend(["Gate", "Publishable", "File"].map(String::from));
-    let numeric = 4..4 + concurrency.len() + ttft.len();
+    let numeric = 4..4 + concurrency.len() + ttft.len() + usize::from(has_kv);
     let align: Vec<String> =
         (0..header.len()).map(|i| if numeric.contains(&i) { "---:" } else { "---" }.to_string()).collect();
     let mut out = vec![row(&header), row(&align)];
@@ -222,6 +230,9 @@ pub fn to_markdown(h: &History) -> String {
             let v = e.floor.iter().find(|a| a.concurrency == c).and_then(|a| a.ttft_s_p50);
             v.map_or_else(|| ABSENT.to_string(), fmt_secs)
         }));
+        if has_kv {
+            cells.push(e.kv_pool_tokens.map_or_else(|| ABSENT.to_string(), fmt_int));
+        }
         cells.push(e.gate.map_or_else(|| "none".to_string(), |s| s.to_string()));
         cells.push(e.unpublishable.as_deref().map_or_else(|| "yes".to_string(), md));
         cells.push(md(&e.path));
@@ -265,11 +276,15 @@ pub fn readme_table(h: &History, recipe: &str, variant: &str, allow_unpublishabl
     let concurrency: Vec<u32> = columns.iter().map(|&i| h.floor_concurrency[i]).collect();
     let mut ttft: Vec<usize> = columns.iter().copied().filter(|&i| h.floor_concurrency[i] == 1).collect();
     ttft.extend(columns.last().copied().filter(|&i| h.floor_concurrency[i] != 1));
+    let has_kv = kept.iter().any(|e| e.kv_pool_tokens.is_some());
     let mut header: Vec<String> = ["Measured (UTC)", "Model", "Image"].map(String::from).into();
     header.extend(concurrency.iter().map(|c| format!("Floor c{c} (tok/s)")));
     header.extend(ttft.iter().map(|&i| format!("TTFT p50 c{} (s)", h.floor_concurrency[i])));
+    if has_kv {
+        header.push("KV pool".into());
+    }
     header.push("Receipt".into());
-    let numeric = 3..3 + columns.len() + ttft.len();
+    let numeric = 3..3 + columns.len() + ttft.len() + usize::from(has_kv);
     let align: Vec<String> =
         (0..header.len()).map(|i| if numeric.contains(&i) { "---:" } else { "---" }.to_string()).collect();
     let mut out = vec![row(&header), row(&align)];
@@ -277,6 +292,9 @@ pub fn readme_table(h: &History, recipe: &str, variant: &str, allow_unpublishabl
         let mut cells = vec![e.measured.format("%Y-%m-%d %H:%M").to_string(), md(&e.model), image(e)];
         cells.extend(columns.iter().map(|&i| floor_value(&e.floor[i])));
         cells.extend(ttft.iter().map(|&i| e.floor[i].ttft_s_p50.map_or_else(|| ABSENT.to_string(), fmt_secs)));
+        if has_kv {
+            cells.push(e.kv_pool_tokens.map_or_else(|| ABSENT.to_string(), fmt_int));
+        }
         cells.push(format!("`{}`", &e.sha256[..8]));
         out.push(row(&cells));
     }
@@ -300,6 +318,18 @@ fn image(e: &Entry) -> String {
         }
         None => ABSENT.into(),
     }
+}
+
+fn fmt_int(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// A floor cell's decode aggregate with its per-stream p50 in parentheses, or a sweep level's throughput.

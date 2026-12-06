@@ -36,7 +36,9 @@ Done when `gate.json` has status PASS under `--strict`. Read every non-PASS row'
 
 ## 4. Bench
 
-`sonde-llm bench --base-url <url>/v1 --profile <profile> --mode qualify --image-digest <sha256 of the served image, from docker inspect --format '{{.Image}}' <container>> --gate-report gate.json --receipt-out receipt.json`
+`sonde-llm bench --base-url <url>/v1 --profile <profile> --mode qualify --image-digest <sha256 of the served image, from docker inspect --format '{{.Image}}' <container>> --gate-report gate.json [--kl-report kl.json] [--boot-audit boot.log | --kv-pool <tokens>] --receipt-out receipt.json`
+
+When comparing a candidate build against a reference baseline, record the reference once (`sonde-llm kl record --out ref-kl.json`) and score the candidate (`sonde-llm kl score --ref ref-kl.json --image-digest <sha256> --json-out kl.json`) so teacher-forced KL divergence travels with the speed receipt. When checking through a shared gateway whose `/metrics` belongs to another backend, pass `--no-telemetry` to `gate` / `cliff`.
 
 Done when bench prints no `not publishable:` line (every cell without errors, a sha256 image digest, a PASS full `gate` report, deterministic greedy output, or a profile whose `bench.determinism_advisory` names why this engine's greedy output may differ); its `note:` lines say which cells were skipped and why. The default sizes take about 18 minutes on a two-GPU server; `bench.floor_requests_c1` 12, `floor_requests` 40, `code_gen_tokens` 2048 and `ceiling_rounds` 1 bring it to about 6. Compare against the previous receipt with `sonde-llm diff old.json receipt.json`: a regression beyond the threshold exits nonzero. `--mode sweep` explores a concurrency curve and is never publishable.
 

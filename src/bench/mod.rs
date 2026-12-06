@@ -173,6 +173,7 @@ fn receipt_for(
         sweep: None,
         measure: None,
         kl: None,
+        kv_pool_tokens: None,
     }
 }
 

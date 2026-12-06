@@ -111,6 +111,9 @@ enum Command {
     Cliff {
         #[command(flatten)]
         target: Target,
+        /// Skip N16 Prometheus and GPU telemetry (useful when testing through a shared gateway).
+        #[arg(long)]
+        no_telemetry: bool,
         /// Hard wall-clock seconds; default the profile's cliff.budget_s.
         #[arg(long)]
         budget: Option<f64>,
@@ -138,6 +141,9 @@ enum Command {
         /// Skip the cliff layer (N14–N16).
         #[arg(long)]
         no_cliff: bool,
+        /// Skip N16 Prometheus and GPU telemetry (useful when testing through a shared gateway).
+        #[arg(long, conflicts_with = "no_cliff")]
+        no_telemetry: bool,
         /// Broken-boot check after a boot, about a minute where cold prefill is fast (the deep cold prefill
         /// dominates): preflight only with --launcher or --checkpoint, discovery, the six known answers of N12,
         /// image-read, prefix-cache, effort-and-reasoning, tools-json and reasoning-history, no replay, and the cliff
@@ -177,6 +183,12 @@ enum Command {
         /// divergence from a reference travels with its speed.
         #[arg(long)]
         kl_report: Option<PathBuf>,
+        /// Served GPU KV pool size in tokens (recorded in the receipt and shown in `history`).
+        #[arg(long, conflicts_with = "boot_audit")]
+        kv_pool: Option<u64>,
+        /// A `boot-audit --json-out` file or raw boot log to read the served KV pool size from.
+        #[arg(long, conflicts_with = "kv_pool")]
+        boot_audit: Option<PathBuf>,
         /// Hardware fact for the receipt (CPU, interconnect, power policy); repeatable.
         #[arg(long)]
         hardware_note: Vec<String>,
@@ -941,7 +953,7 @@ fn read_receipt(path: &Path) -> anyhow::Result<Receipt> {
     Ok(r)
 }
 
-async fn run_cliff(target: Target, budget: Option<f64>, out: Output) -> anyhow::Result<i32> {
+async fn run_cliff(target: Target, no_telemetry: bool, budget: Option<f64>, out: Output) -> anyhow::Result<i32> {
     let started = Instant::now();
     let profile = load_profile(&target.profile, target.model.as_deref())?;
     let budget = budget.unwrap_or_else(|| profile.clone().unwrap_or_default().cliff.budget_s);
@@ -949,7 +961,7 @@ async fn run_cliff(target: Target, budget: Option<f64>, out: Output) -> anyhow::
     let mut findings = vec![discovery];
     let model = ctx.as_ref().map(|c| c.client.model.clone());
     if let Some(ctx) = ctx {
-        findings.extend(sonde_llm::cliff::run_cliff(&ctx, false).await);
+        findings.extend(sonde_llm::cliff::run_cliff_opts(&ctx, false, no_telemetry).await);
     }
     let report = GateReport::new("cliff", findings, started.elapsed().as_secs_f64(), out.strict, model);
     write_report(&report, &out)?;
@@ -967,6 +979,7 @@ async fn run_gate(
     replay: bool,
     recorded: Option<PathBuf>,
     no_cliff: bool,
+    no_telemetry: bool,
     smoke: bool,
     budget: Option<f64>,
     out: Output,
@@ -1011,7 +1024,7 @@ async fn run_gate(
         // The smoke keeps the whole cliff layer: at the defaults N15 costs about 8 s (a 1 s settle, a 32K-token cold
         // prefill of ~2.5 s at 13K tok/s, a 4 s recovery wait), under the ~10 s it can spare.
         if !no_cliff {
-            findings.extend(sonde_llm::cliff::run_cliff(&ctx, smoke).await);
+            findings.extend(sonde_llm::cliff::run_cliff_opts(&ctx, smoke, no_telemetry).await);
         }
     }
     let report = GateReport::new(command, findings, started.elapsed().as_secs_f64(), out.strict, model);
@@ -1027,6 +1040,8 @@ struct BenchArgs {
     image_digest: Option<String>,
     gate_report: Vec<PathBuf>,
     kl_report: Option<PathBuf>,
+    kv_pool: Option<u64>,
+    boot_audit: Option<PathBuf>,
     hardware_note: Vec<String>,
     receipt_out: PathBuf,
     budget: Option<f64>,
@@ -1041,6 +1056,8 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         image_digest,
         gate_report,
         kl_report,
+        kv_pool,
+        boot_audit,
         hardware_note,
         receipt_out,
         budget,
@@ -1075,6 +1092,26 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
             Some(sonde_llm::kl::KlSummary::from(&c))
         }
         None => None,
+    };
+    let kv_pool_tokens = match (kv_pool, &boot_audit) {
+        (Some(n), _) => Some(n),
+        (None, Some(p)) => {
+            let text = std::fs::read_to_string(p)
+                .map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", p.display())))?;
+            let audit = serde_json::from_str::<sonde_llm::bootaudit::Audit>(&text)
+                .unwrap_or_else(|_| sonde_llm::bootaudit::audit(&text));
+            audit
+                .kv
+                .tokens
+                .ok_or_else(|| {
+                    sonde_llm::schema::config_err(format!(
+                        "{}: boot audit contains no KV pool token count",
+                        p.display()
+                    ))
+                })?
+                .into()
+        }
+        (None, None) => None,
     };
     let profile = load_profile(&target.profile, target.model.as_deref())?;
     let default_budget = match mode {
@@ -1111,6 +1148,7 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         }
     }
     receipt.kl = kl;
+    receipt.kv_pool_tokens = kv_pool_tokens;
     receipt.validate().map_err(|e| anyhow::anyhow!("bench produced an invalid receipt: {e}"))?;
     write_json(&receipt_out, &receipt)?;
     if let Some(sweep) = &receipt.sweep {
@@ -1792,9 +1830,21 @@ fn main() -> ExitCode {
             Command::Preflight { launcher, profile, model, checkpoint, out } => {
                 run_preflight(launcher, profile, model, checkpoint, out)
             }
-            Command::Cliff { target, budget, out } => run_cliff(target, budget, out).await,
-            Command::Gate { target, launcher, checkpoint, replay, recorded, no_cliff, smoke, budget, out } => {
-                run_gate(target, launcher, checkpoint, replay, recorded, no_cliff, smoke, budget, out).await
+            Command::Cliff { target, no_telemetry, budget, out } => run_cliff(target, no_telemetry, budget, out).await,
+            Command::Gate {
+                target,
+                launcher,
+                checkpoint,
+                replay,
+                recorded,
+                no_cliff,
+                no_telemetry,
+                smoke,
+                budget,
+                out,
+            } => {
+                run_gate(target, launcher, checkpoint, replay, recorded, no_cliff, no_telemetry, smoke, budget, out)
+                    .await
             }
             Command::Bench {
                 target,
@@ -1804,6 +1854,8 @@ fn main() -> ExitCode {
                 image_digest,
                 gate_report,
                 kl_report,
+                kv_pool,
+                boot_audit,
                 hardware_note,
                 receipt_out,
                 budget,
@@ -1816,6 +1868,8 @@ fn main() -> ExitCode {
                     image_digest,
                     gate_report,
                     kl_report,
+                    kv_pool,
+                    boot_audit,
                     hardware_note,
                     receipt_out,
                     budget,

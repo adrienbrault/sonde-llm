@@ -750,3 +750,35 @@ async fn kl_record_falls_back_to_echo_and_refuses_a_server_without_prompt_logpro
     let r = run_async(&["kl", "record", "--base-url", &reference.base, "--top-logprobs", "4", "--out", out]).await;
     assert_eq!(r.code, 2, "{r}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_no_telemetry_skips_n16_for_gateway_checks() {
+    let server = start(checked_mock()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut p = healthy_profile();
+    p["cliff"] = json!({
+        "long_tokens": 160_000, "short_tokens": 200, "decode_tokens": 256, "prefill_tokens": 8000,
+        "stall_s": 1.0, "itl_p99_max_ms": 500.0, "request": {"ignore_eos": true}
+    });
+    // Point metrics_url at a dead port to prove --no-telemetry skips it instead of failing/warning.
+    p["telemetry"] = json!({"metrics_url": "http://127.0.0.1:1/metrics", "cache_hit_floor": 0.5});
+    let profile = write_json(dir.path(), "profile.json", &p);
+    let report = dir.path().join("gate.json");
+    let r = run_async(&[
+        "gate",
+        "--base-url",
+        &server.base,
+        "--profile",
+        &profile,
+        "--smoke",
+        "--no-telemetry",
+        "--json-out",
+        report.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(r.code, 0, "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    let tel = saved["findings"].as_array().unwrap().iter().find(|f| f["id"] == "telemetry").unwrap();
+    assert_eq!(tel["status"], "SKIP", "{tel}");
+    assert!(tel["detail"].as_str().unwrap().contains("--no-telemetry"), "{tel}");
+}

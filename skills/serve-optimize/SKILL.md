@@ -54,8 +54,9 @@ Do this before running any multi-boot experiment series. Saving 4 minutes per bo
 
 1. Run `sonde-llm gate --smoke --base-url <url>/v1 --profile <profile.json> --json-out smoke.json`.
    - Must exit 0 with no FAIL: verifies basic coherence, deep-context recall, prefix reuse, post-262K decode (N14), VRAM headroom sampled *during* deep cold prefill (N16), and `0` uncorrected ECC errors.
-2. Capture a baseline qualification receipt:
-   `sonde-llm bench --mode qualify --base-url <url>/v1 --profile <profile.json> --json-out baseline.json`
+2. Capture a baseline qualification receipt and reference KL record:
+   `sonde-llm kl record --base-url <url>/v1 --profile <profile.json> --image-digest <sha256> --out ref-kl.json`
+   `sonde-llm bench --mode qualify --base-url <url>/v1 --profile <profile.json> --boot-audit boot.log --json-out baseline.json`
    Compare against Phase 0's roofline ceiling.
 
 ## 3. Profile before optimizing (no blind tuning)
@@ -84,7 +85,7 @@ Never tune kernels or tile shapes inside a slow, noisy end-to-end speculative se
 
 1. **Confirm on one serving boot:**
    - For kernel/graph changes: check fixed-draft step time + `sonde-llm gate --smoke` + `sonde-llm verdict --guard` (default 4% regression margin; do not chase `±1%` end-to-end flatness proofs while adaptive speculative decoding is active).
-   - For numerics/quant/attention changes: also run the model's teacher-forced KL / quality gate before promoting.
+   - For numerics/quant/attention/drafter changes: run `sonde-llm kl score --ref ref-kl.json --base-url <url>/v1 --profile <profile.json> --image-digest <sha256> --json-out kl.json` (plus the model's quality gate when applicable) and attach `--kl-report kl.json` and `--boot-audit boot.log` (or `--kv-pool <tokens>`) to `bench --mode qualify` so TPS, KL divergence, and KV pool travel together in the receipt.
 2. **Ship cleanly:** follow `serve-release` (`bake` → `gate --strict` → `bench --mode qualify` → `promote` → `publish`) and update public docs/cards deterministically via `sonde-llm render --readme --card-recipe`.
 3. **Record 1-line verdicts** in the track's ledger (winner, key number, receipt link) and archive superseded logs to keep startup context small.
 
