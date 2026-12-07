@@ -64,7 +64,7 @@ pub struct Numbers {
     pub many_ttft: String,
     /// The ceiling at every floor level, else None.
     pub peak: Option<Vec<Point>>,
-    /// (prompt tokens p50, input tok/s) of every cold prefill cell, by prompt size.
+    /// (prompt tokens p50, input tok/s) of every prefill cell, by prompt size; a ramp step's rate is over its appended tokens.
     pub prefill: Vec<(u64, f64)>,
 }
 

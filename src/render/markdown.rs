@@ -6,7 +6,7 @@ use super::card_data::{FLOOR_LABEL, Numbers};
 use super::{
     Headline, cell_label, failed_cells, fmt_num, fmt_rate, fmt_secs, hardware_line, measured_on, sorted_cells, streams,
 };
-use crate::bench::receipt::{Cell, Determinism, Receipt, Sweep};
+use crate::bench::receipt::{Cell, CellKind, Determinism, Receipt, Sweep};
 use crate::schema::Status;
 
 /// Shown where a value was not measured.
@@ -88,7 +88,7 @@ pub fn render(r: &Receipt, history: &[Receipt]) -> String {
     // The card's numbers, for a README's top; a receipt the card cannot be drawn from has none.
     if let Ok(Some(n)) = Numbers::of(r) {
         out.extend(["".into(), "### Headline".into(), "".into()]);
-        out.extend(headline(&n));
+        out.extend(headline(&n, r));
         out.extend(["".into(), HEADLINE_DEFINITIONS.into()]);
     }
     if let Some(s) = &r.sweep {
@@ -137,7 +137,7 @@ pub(crate) fn readme_numbers(r: &Receipt, receipt_sha8: &str) -> String {
     }
     if let Ok(Some(n)) = Numbers::of(r) {
         out.extend(["".into()]);
-        out.extend(headline(&n));
+        out.extend(headline(&n, r));
         out.extend(["".into(), HEADLINE_DEFINITIONS.into()]);
     }
     out.extend(["".into(), "<details>".into(), "<summary>Every cell</summary>".into(), "".into()]);
@@ -150,8 +150,9 @@ fn table_row(cells: &[String]) -> String {
     format!("| {} |", cells.join(" | "))
 }
 
-/// One agent, many agents, cold prefill and first token, as on the card.
-fn headline(n: &Numbers) -> Vec<String> {
+/// One agent, many agents, prefill and first token, as on the card. A prefill row carries its cell's label: a ramp
+/// step that appends to a cached prefix is an append prefill, not a cold one.
+fn headline(n: &Numbers, r: &Receipt) -> Vec<String> {
     let agents = |k: u32| if k == 1 { "1 agent".to_string() } else { format!("{k} agents") };
     let tok_s = |v: f64| format!("{} tok/s", fmt_rate(v));
     let many = n.many();
@@ -160,7 +161,14 @@ fn headline(n: &Numbers) -> Vec<String> {
     rows.push([format!("{} · {FLOOR_LABEL}, summed", agents(many.agents)), tok_s(many.sum)]);
     rows.push([format!("{} · {FLOOR_LABEL}, each", agents(many.agents)), tok_s(many.each)]);
     rows.push([format!("{} · first token", agents(many.agents)), n.many_ttft.clone()]);
-    rows.extend(n.prefill.iter().map(|(t, v)| [format!("Cold prefill · {} tokens", fmt_num(*t as f64, 0)), tok_s(*v)]));
+    let prefill_cell = |t: u64| {
+        r.cells.iter().find(|c| c.kind == CellKind::Prefill && c.prompt_tokens_p50.map(f64::round) == Some(t as f64))
+    };
+    rows.extend(n.prefill.iter().map(|(t, v)| {
+        let label =
+            prefill_cell(*t).map_or_else(|| format!("Cold prefill · {} tokens", fmt_num(*t as f64, 0)), cell_label);
+        [label, tok_s(*v)]
+    }));
     let mut out =
         vec![table_row(&["Headline", "Value"].map(String::from)), table_row(&["---", "---:"].map(String::from))];
     out.extend(rows.iter().map(|r| table_row(r)));

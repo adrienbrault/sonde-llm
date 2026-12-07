@@ -405,6 +405,22 @@ fn card_data_matches_its_golden_file_and_the_headline_table_prints_its_numbers()
 }
 
 #[test]
+fn the_headline_labels_a_ramp_step_on_a_cached_prefix_as_an_append_prefill() {
+    let mut r = sample();
+    let mut step = r.cells.iter().find(|c| c.kind == CellKind::Prefill).unwrap().clone();
+    (step.id, step.prompt_tokens_p50, step.cached_tokens_p50, step.prefill_tok_s) =
+        ("prefill@128k".into(), Some(131_072.0), Some(65_536.0), Some(5_000.0));
+    r.cells.push(step);
+    let md = markdown::render(&r, &[]);
+    for row in [
+        "| Cold prefill · 65,540 tokens | 9,090.2 tok/s |",
+        "| Append prefill · 131,072 tokens (65,536 cached) | 5,000.0 tok/s |",
+    ] {
+        assert!(md.contains(row), "{row} missing from\n{md}");
+    }
+}
+
+#[test]
 fn the_peak_series_needs_a_ceiling_at_every_floor_level() {
     let mut r = sample();
     let mut c4 = r.cell("ceiling@c8").unwrap().clone();
