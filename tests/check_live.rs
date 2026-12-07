@@ -35,6 +35,7 @@ async fn healthy_server_passes_every_live_check() {
         "stop-sequence",
         "image-read",
         "image-history",
+        "image-ingest",
         "prefix-cache",
         "effort-and-reasoning",
         "tools-json",

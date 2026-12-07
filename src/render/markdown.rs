@@ -331,6 +331,13 @@ fn provenance(r: &Receipt) -> Vec<String> {
     if !hardware.is_empty() {
         out.push(format!("- Hardware: {}", md(&hardware)));
     }
+    if let Some(v) = &r.vision {
+        let cached = v.cached_tokens.map(|c| format!(", {} cached tokens", fmt_num(c as f64, 0))).unwrap_or_default();
+        out.push(format!(
+            "- Vision ingestion ({} × {}×{}): cold {:.2} s TTFT ({:.0} ms/img), warm {:.2} s TTFT ({:.0} ms/img{cached})",
+            v.images, v.width, v.height, v.cold_ttft_s, v.cold_ms_per_image, v.warm_ttft_s, v.warm_ms_per_image
+        ));
+    }
     out
 }
 

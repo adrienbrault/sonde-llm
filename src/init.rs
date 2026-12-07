@@ -19,8 +19,8 @@ const TABBY_TEMPLATE: &str = include_str!("../assets/init/tabbyapi.sh");
 /// Written when no digest is given: no registry serves it, so an unpinned starter cannot boot by accident.
 const PLACEHOLDER_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
-/// Above `preflight`'s `min_images` default (5): agents resend every screenshot in the history.
-const IMAGE_CAP: u32 = 16;
+/// Above `preflight`'s `min_images` default (32): agents resend every screenshot in the history.
+const IMAGE_CAP: u32 = 64;
 
 /// The `measure` shapes and bench levels, each capped at the engine's slots so no level only measures queueing.
 const LEVELS: [u32; 3] = [1, 4, 8];

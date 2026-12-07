@@ -46,6 +46,27 @@ pub struct Receipt {
     /// `bench --kv-pool` / `--boot-audit`: served GPU KV pool size in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_pool_tokens: Option<u64>,
+    /// Multi-screenshot cold + warm ingestion latency measured during `bench` when the profile expects vision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision: Option<VisionBench>,
+}
+
+/// Multi-screenshot cold and warm (repeat) ingestion throughput recorded on vision recipes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VisionBench {
+    pub images: u32,
+    pub width: u32,
+    pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
+    pub cold_ttft_s: f64,
+    pub cold_wall_s: f64,
+    pub warm_ttft_s: f64,
+    pub warm_wall_s: f64,
+    pub cold_ms_per_image: f64,
+    pub warm_ms_per_image: f64,
 }
 
 /// One `sonde-llm measure` block: every shape of `bench.shapes` measured once, on prompts that (seed, block, shape,

@@ -970,7 +970,7 @@ fn yes() -> bool {
     true
 }
 fn d_min_images() -> u32 {
-    5
+    32
 }
 fn d_context_margin() -> u64 {
     16384
@@ -1561,7 +1561,7 @@ mod tests {
     fn profile_defaults_and_validation() {
         let p = TargetProfile::default();
         assert_eq!(p.concurrency, 4);
-        assert_eq!(p.min_images, 5);
+        assert_eq!(p.min_images, 32);
         assert!(p.validate().is_ok());
         let mut q = p.clone();
         q.vision = Some(false);

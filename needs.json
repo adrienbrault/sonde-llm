@@ -55,7 +55,7 @@
       "layers": ["preflight", "live", "replay"],
       "checks": {
         "preflight": ["image-history-cap"],
-        "live": ["image-history"],
+        "live": ["image-history", "image-ingest"],
         "replay": ["agent0.tool*"]
       },
       "profile_fields": ["min_images", "replay_images", "unflagged_image_limit"]

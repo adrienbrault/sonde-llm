@@ -122,9 +122,44 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
     cells.extend(code_ctx::ceiling_cells(ctx, &plan, &mut notes).await);
     cells.extend(prefill::prefill_cells(ctx, &plan, &mut notes).await);
 
+    let vision = if ctx.vision_expected() && ctx.client.deadline.left().is_ok() {
+        let images = crate::check::vision::INGEST_IMAGES.min(ctx.profile.min_images.max(1));
+        let salt_base = 2000 + (plan.seed.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b))) & 0xfff);
+        match crate::check::vision::measure_ingest(
+            ctx,
+            images,
+            crate::check::vision::INGEST_WIDTH,
+            crate::check::vision::INGEST_HEIGHT,
+            salt_base,
+        )
+        .await
+        {
+            Ok(res) => Some(receipt::VisionBench {
+                images: res.images,
+                width: res.width,
+                height: res.height,
+                prompt_tokens: res.prompt_tokens,
+                cached_tokens: res.cached_tokens,
+                cold_ttft_s: (res.cold_ttft_s * 1000.0).round() / 1000.0,
+                cold_wall_s: (res.cold_wall_s * 1000.0).round() / 1000.0,
+                warm_ttft_s: (res.warm_ttft_s * 1000.0).round() / 1000.0,
+                warm_wall_s: (res.warm_wall_s * 1000.0).round() / 1000.0,
+                cold_ms_per_image: (res.cold_ms_per_image * 10.0).round() / 10.0,
+                warm_ms_per_image: (res.warm_ms_per_image * 10.0).round() / 10.0,
+            }),
+            Err(e) => {
+                notes.push(format!("vision ingestion bench failed ({images} x 1280x800): {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut receipt = receipt(ctx, opts, created_utc, hardware, notes.clone());
     receipt.cells = cells;
     receipt.determinism = determinism;
+    receipt.vision = vision;
     Ok(BenchRun { receipt, findings, notes })
 }
 
@@ -176,6 +211,7 @@ fn receipt_for(
         measure: None,
         kl: None,
         kv_pool_tokens: None,
+        vision: None,
     }
 }
 

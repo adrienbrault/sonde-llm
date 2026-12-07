@@ -682,6 +682,7 @@ mod tests {
             measure: None,
             kl: None,
             kv_pool_tokens: None,
+            vision: None,
         }
     }
 
