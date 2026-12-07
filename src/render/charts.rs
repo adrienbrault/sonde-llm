@@ -281,7 +281,7 @@ pub fn decode_svg(r: &Receipt, t: &Theme) -> Option<String> {
         "Aggregate output tokens per second by concurrent streams (Floor vs Ceiling coding and long-context mix)",
     );
     doc = legend(doc, t, 80.0, &keys);
-    doc = panel(doc, t, PAD, W - 2.0 * PAD, "Decode aggregate · tok/s", &aggregate, &xs, None);
+    doc = panel(doc, t, PAD, W - 2.0 * PAD, "Decode aggregate · tok/s", &aggregate, &xs, None, XScale::Discrete);
     Some(doc.to_string())
 }
 
@@ -350,13 +350,19 @@ pub fn sweep_svg(r: &Receipt, t: &Theme) -> Option<String> {
     let panel_w = (W - 2.0 * PAD - 40.0) / 2.0;
     let left: Vec<Trace> = [throughput, aggregate].into_iter().filter(|tr| !tr.points.is_empty()).collect();
     let right: Vec<Trace> = [per_stream].into_iter().filter(|tr| !tr.points.is_empty()).collect();
-    doc = panel(doc, t, PAD, panel_w, "Throughput and decode aggregate · tok/s", &left, &xs, s.knee);
-    doc = panel(doc, t, PAD + panel_w + 40.0, panel_w, "Per-stream decode p50 · tok/s", &right, &xs, s.knee);
+    doc = panel(doc, t, PAD, panel_w, "Throughput and decode aggregate · tok/s", &left, &xs, s.knee, XScale::Log2);
+    doc = panel(doc, t, PAD + panel_w + 40.0, panel_w, "Per-stream decode p50 · tok/s", &right, &xs, s.knee, XScale::Log2);
     Some(doc.to_string())
 }
 
-/// One small-multiple: its own zero-based y-scale, a log2 x-scale over `xs`, values labelled at both line ends, and a
-/// dashed rule at `knee` streams when given.
+#[derive(Clone, Copy)]
+enum XScale {
+    Log2,
+    Discrete,
+}
+
+/// One small-multiple: its own zero-based y-scale, a log2 or evenly spaced discrete x-scale over `xs`, values labelled
+/// at both line ends, and a dashed rule at `knee` streams when given.
 #[allow(clippy::too_many_arguments)]
 fn panel(
     mut doc: Document,
@@ -367,6 +373,7 @@ fn panel(
     traces: &[Trace],
     xs: &[u32],
     knee: Option<u32>,
+    x_scale: XScale,
 ) -> Document {
     doc = doc.add(text(x0, PANEL_TITLE_Y, 12.5, t.ink, title));
     if traces.is_empty() {
@@ -388,8 +395,23 @@ fn panel(
     let xa = plot_left + gutter(&starts);
     let xb = plot_right - gutter(&ends);
     let (lo, hi) = (f64::from(xs[0].max(1)).log2(), f64::from(xs[xs.len() - 1].max(1)).log2());
-    let x =
-        |n: u32| if hi > lo { xa + (f64::from(n.max(1)).log2() - lo) / (hi - lo) * (xb - xa) } else { (xa + xb) / 2.0 };
+    let x = |n: u32| match x_scale {
+        XScale::Log2 => {
+            if hi > lo {
+                xa + (f64::from(n.max(1)).log2() - lo) / (hi - lo) * (xb - xa)
+            } else {
+                (xa + xb) / 2.0
+            }
+        }
+        XScale::Discrete => {
+            if xs.len() > 1 {
+                let idx = xs.iter().position(|&v| v == n).unwrap_or(0);
+                xa + idx as f64 / (xs.len() - 1) as f64 * (xb - xa)
+            } else {
+                (xa + xb) / 2.0
+            }
+        }
+    };
     let y = |v: f64| PLOT_BOTTOM - v / top * (PLOT_BOTTOM - PLOT_TOP);
 
     for v in &ticks {
