@@ -598,7 +598,8 @@ const TILE_H: f64 = 104.0;
 const TILE_GAP: f64 = 16.0;
 const TILES_PER_ROW: usize = 3;
 
-/// Cold prefill input rate as stat tiles: usually one cell, and a one-bar bar chart would only restate its number.
+/// Prefill input rate: a line chart across context depths when multiple rungs were measured, or a single stat tile
+/// when only one prompt length was measured.
 pub fn prefill_svg(r: &Receipt, t: &Theme) -> Option<String> {
     let cells: Vec<(&Cell, f64)> = sorted_cells(r)
         .into_iter()
@@ -607,6 +608,9 @@ pub fn prefill_svg(r: &Receipt, t: &Theme) -> Option<String> {
         .collect();
     if cells.is_empty() {
         return None;
+    }
+    if cells.len() >= 2 && cells.iter().all(|(c, _)| c.prompt_tokens_p50.is_some_and(|n| n > 0.0)) {
+        return Some(prefill_curve_svg(r, t, &cells));
     }
     let tile_rows = cells.len().div_ceil(TILES_PER_ROW);
     let top = 76.0;
@@ -656,6 +660,112 @@ pub fn prefill_svg(r: &Receipt, t: &Theme) -> Option<String> {
         );
     }
     Some(doc.to_string())
+}
+
+fn fmt_depth_tick(tokens: f64) -> String {
+    if tokens >= 1_048_576.0 {
+        format!("{}M", fmt_num(tokens / 1_048_576.0, 1))
+    } else if tokens >= 1024.0 {
+        format!("{}K", (tokens / 1024.0).round() as u64)
+    } else {
+        fmt_num(tokens, 0)
+    }
+}
+
+fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
+    let has_append = cells.iter().any(|(c, _)| c.cached_tokens_p50.is_some_and(|v| v > 0.0));
+    let (title, subtitle) = if has_append {
+        ("Prefill curve", "New input tokens per second across context depths (log2 context scale)")
+    } else {
+        ("Cold prefill curve", "Cold input tokens per second across context depths (log2 context scale)")
+    };
+    let h = 320.0;
+    let left = 72.0;
+    let right = W - PAD - 24.0;
+    let top = 86.0;
+    let bottom = h - 66.0;
+    let plot_w = right - left;
+    let plot_h = bottom - top;
+
+    let max_rate = cells.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
+    let (y_max, y_step) = nice_axis(max_rate * 1.12);
+    let prompts: Vec<f64> = cells.iter().map(|(c, _)| c.prompt_tokens_p50.unwrap()).collect();
+    let min_log = prompts.first().copied().unwrap_or(1.0).log2();
+    let max_log = prompts.last().copied().unwrap_or(2.0).log2();
+    let x_of = |i: usize, p: f64| {
+        let frac = if (max_log - min_log).abs() > 1e-6 {
+            (p.log2() - min_log) / (max_log - min_log)
+        } else {
+            i as f64 / (cells.len().saturating_sub(1).max(1)) as f64
+        };
+        left + frac * plot_w
+    };
+    let y_of = |rate: f64| bottom - (rate / y_max).clamp(0.0, 1.0) * plot_h;
+
+    let mut doc = frame(r, t, h, title, subtitle);
+
+    // Horizontal gridlines and y-axis ticks (tok/s, zero baseline).
+    let mut tick = 0.0;
+    while tick <= y_max + y_step * 1e-6 {
+        let y = y_of(tick);
+        let opacity = if tick == 0.0 { 0.22 } else { 0.08 };
+        doc = doc
+            .add(line(left, y, right, y, t.grid, 1.0).set("stroke-opacity", opacity))
+            .add(text(left - 10.0, y + 4.0, SMALL, t.ink2, tick_label(tick, y_max, y_step)).set("text-anchor", "end"));
+        tick += y_step;
+    }
+
+    let pts: Vec<(f64, f64)> =
+        cells.iter().enumerate().map(|(i, (c, rate))| (x_of(i, c.prompt_tokens_p50.unwrap()), y_of(*rate))).collect();
+
+    // Vertical guide lines and x-axis depth labels.
+    for (i, &(x, _)) in pts.iter().enumerate() {
+        let p = prompts[i];
+        doc = doc
+            .add(line(x, top, x, bottom, t.grid, 1.0).set("stroke-opacity", 0.06))
+            .add(text(x, bottom + 18.0, SMALL, t.ink2, fmt_depth_tick(p)).set("text-anchor", "middle"));
+    }
+
+    // Subtle area fill under the curve + main line.
+    let color = t.series[0];
+    let mut area = path(&pts);
+    if let (Some(&(first_x, _)), Some(&(last_x, _))) = (pts.first(), pts.last()) {
+        area = area
+            .line_to((px(last_x) as f32, px(bottom) as f32))
+            .line_to((px(first_x) as f32, px(bottom) as f32))
+            .close();
+    }
+    doc = doc.add(Path::new().set("d", area).set("fill", color).set("fill-opacity", 0.09)).add(
+        Path::new()
+            .set("d", path(&pts))
+            .set("fill", "none")
+            .set("stroke", color)
+            .set("stroke-width", 2.5)
+            .set("stroke-linejoin", "round")
+            .set("stroke-linecap", "round"),
+    );
+
+    // Data points, value labels, and tooltips.
+    for (i, ((c, rate), &(x, y))) in cells.iter().zip(&pts).enumerate() {
+        let ttft = c.ttft_s_p50.map(|v| format!(" · TTFT p50 {}", secs_label(v))).unwrap_or_default();
+        let anchor = if i == 0 {
+            "start"
+        } else if i + 1 == cells.len() {
+            "end"
+        } else {
+            "middle"
+        };
+        let label = format!("{}K", fmt_num(*rate / 1000.0, 1));
+        doc = doc.add(
+            Group::new()
+                .add(Title::new(format!("{}: {} tok/s input{ttft}", cell_label(c), fmt_rate(*rate))))
+                .add(dot(x, y, 4.5, color, t))
+                .add(value_label(x, (y - 10.0).max(top + 10.0), anchor, label, t))
+                .add(hit(x, y)),
+        );
+    }
+
+    doc.to_string()
 }
 
 #[cfg(test)]

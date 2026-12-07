@@ -126,17 +126,17 @@ pub fn plan(path: &Path, current: &str, o: &Options) -> Result<Plan, String> {
             }
             "progression" => match o.history {
                 None => out.report.push("progression: kept (no --history-dir)".into()),
-                Some(h) => match history::readme_table(h, &r.recipe.name, variant, o.allow_unpublishable) {
+                Some(h) => match history::readme_table(h, &r.recipe.model, variant, o.allow_unpublishable) {
                     Some((table, rows)) => {
                         updates.push(blocks::Update { name: "progression", attrs: attrs.clone(), body: table });
                         out.report.push(format!("progression: {rows} receipt(s) of variant `{variant}`"));
                     }
                     None => {
                         return Err(format!(
-                            "the results directory holds no {}qualify receipt of recipe `{}`, variant `{variant}`, \
+                            "the results directory holds no {}qualify receipt of model `{}`, variant `{variant}`, \
                              for the progression",
                             if o.allow_unpublishable { "" } else { "publishable " },
-                            r.recipe.name
+                            r.recipe.model
                         ));
                     }
                 },

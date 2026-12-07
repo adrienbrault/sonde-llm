@@ -56,6 +56,7 @@ fn repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     put_json(&results.join("c/sweep.json"), &sweep);
     let mut other = sample();
     other["recipe"]["name"] = json!("Another recipe");
+    other["recipe"]["model"] = json!("other-model");
     put_json(&results.join("d/receipt.json"), &other);
     (tmp, dir, results)
 }

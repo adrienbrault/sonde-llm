@@ -261,9 +261,9 @@ const README_LEGEND: &str = "Floor columns hold the floor cell's decode aggregat
 /// A README's progression: the qualify receipts of one recipe and variant (publishable ones only unless
 /// `allow_unpublishable`), newest first, without the results-directory paths a public README cannot resolve. Floor
 /// columns no kept receipt measured are dropped. None when no receipt is kept.
-pub fn readme_table(h: &History, recipe: &str, variant: &str, allow_unpublishable: bool) -> Option<(String, usize)> {
+pub fn readme_table(h: &History, model: &str, variant: &str, allow_unpublishable: bool) -> Option<(String, usize)> {
     let kept: Vec<&Entry> = (h.receipts.iter())
-        .filter(|e| e.mode == "qualify" && e.recipe == recipe && e.variant == variant)
+        .filter(|e| e.mode == "qualify" && e.model == model && e.variant == variant)
         .filter(|e| e.publishable || allow_unpublishable)
         .collect();
     let rows = kept.len();

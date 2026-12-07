@@ -212,6 +212,6 @@ fn kv_pool_column_appears_when_recorded_and_formats_with_commas() {
     let md = history::to_markdown(&h);
     assert!(md.contains("| KV pool |"), "{md}");
     assert!(md.contains("| 1,749,215 |"), "{md}");
-    let (rmd, _) = history::readme_table(&h, &h.receipts[0].recipe, "base", false).unwrap();
+    let (rmd, _) = history::readme_table(&h, &h.receipts[0].model, "base", false).unwrap();
     assert!(rmd.contains("| KV pool |") && rmd.contains("| 1,749,215 |"), "{rmd}");
 }
