@@ -662,11 +662,11 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
     let (title, subtitle) = match (has_append, has_decode) {
         (true, true) => (
             "Prefill & decode by context depth",
-            "Appended prefill tok/s (left axis) and single-stream decode tok/s (right axis) on log2 context scale",
+            "Appended prefill tok/s (top) and single-stream decode tok/s (bottom) on shared log2 context axis",
         ),
         (false, true) => (
             "Cold prefill & decode by context depth",
-            "Cold prefill tok/s (left axis) and single-stream decode tok/s (right axis) on log2 context scale",
+            "Cold prefill tok/s (top) and single-stream decode tok/s (bottom) on shared log2 context axis",
         ),
         (true, false) => ("Prefill curve", "New input tokens per second across context depths (log2 context scale)"),
         (false, false) => {
@@ -675,14 +675,9 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
     };
     let h = DECODE_H;
     let left = 72.0;
-    let right = if has_decode { W - 72.0 } else { W - PAD - 24.0 };
-    let top = PLOT_TOP;
-    let bottom = PLOT_BOTTOM;
+    let right = W - PAD - 24.0;
     let plot_w = right - left;
-    let plot_h = bottom - top;
 
-    let max_prefill = cells.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
-    let (y_max_p, y_step_p) = nice_axis(max_prefill * 1.15);
     let prompts: Vec<f64> = cells.iter().map(|(c, _)| c.prompt_tokens_p50.unwrap()).collect();
     let min_log = prompts.first().copied().unwrap_or(1.0).log2();
     let max_log = prompts.last().copied().unwrap_or(2.0).log2();
@@ -694,138 +689,159 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
         };
         left + frac * plot_w
     };
-    let y_of_p = |rate: f64| bottom - (rate / y_max_p).clamp(0.0, 1.0) * plot_h;
 
     let mut doc = frame(r, t, h, title, subtitle);
     let p_color = t.series[0];
     let d_color = t.series[1];
-    if has_decode {
-        let keys = vec![
-            (Key::Line(p_color), "Prefill · tok/s (left)".into()),
-            (Key::Line(d_color), "Decode · tok/s (right)".into()),
-        ];
-        doc = legend(doc, t, 80.0, &keys);
-        doc = doc.add(text(left, PANEL_TITLE_Y, SMALL, p_color, "Prefill · tok/s").set("font-weight", 600)).add(
-            text(right, PANEL_TITLE_Y, SMALL, d_color, "Decode · tok/s")
-                .set("text-anchor", "end")
-                .set("font-weight", 600),
-        );
-    } else {
-        doc = doc.add(text(left, PANEL_TITLE_Y, SMALL, t.ink2, "Prefill · tok/s").set("font-weight", 600));
-    }
 
-    // Left y-axis (prefill tok/s, zero baseline) and horizontal gridlines.
-    let mut tick = 0.0;
-    while tick <= y_max_p + y_step_p * 1e-6 {
-        let y = y_of_p(tick);
-        let opacity = if tick == 0.0 { 0.22 } else { 0.08 };
-        let tick_color = if has_decode { p_color } else { t.ink2 };
-        doc = doc.add(line(left, y, right, y, t.grid, 1.0).set("stroke-opacity", opacity)).add(
-            text(left - 10.0, y + 4.0, SMALL, tick_color, tick_label(tick, y_max_p, y_step_p))
-                .set("text-anchor", "end"),
-        );
-        tick += y_step_p;
-    }
-
-    let pts: Vec<(f64, f64)> =
-        cells.iter().enumerate().map(|(i, (c, rate))| (x_of(i, c.prompt_tokens_p50.unwrap()), y_of_p(*rate))).collect();
-
-    // Vertical guide lines and x-axis depth labels.
-    for (i, &(x, _)) in pts.iter().enumerate() {
-        let p = prompts[i];
-        doc = doc
-            .add(line(x, top, x, bottom, t.grid, 1.0).set("stroke-opacity", 0.06))
-            .add(text(x, bottom + 18.0, SMALL, t.ink2, fmt_depth_tick(p)).set("text-anchor", "middle"));
-    }
-    doc = doc.add(
-        text((left + right) / 2.0, bottom + 38.0, SMALL, t.ink2, "Context depth (tokens)").set("text-anchor", "middle"),
-    );
-
-    // Subtle area fill under the prefill curve + prefill line.
-    let mut area = path(&pts);
-    if let (Some(&(first_x, _)), Some(&(last_x, _))) = (pts.first(), pts.last()) {
-        area = area
-            .line_to((px(last_x) as f32, px(bottom) as f32))
-            .line_to((px(first_x) as f32, px(bottom) as f32))
-            .close();
-    }
-    doc = doc.add(Path::new().set("d", area).set("fill", p_color).set("fill-opacity", 0.08)).add(
-        Path::new()
-            .set("d", path(&pts))
-            .set("fill", "none")
-            .set("stroke", p_color)
-            .set("stroke-width", 2.5)
-            .set("stroke-linejoin", "round")
-            .set("stroke-linecap", "round"),
-    );
-
-    // Prefill points, value labels, and tooltips.
-    for (i, ((c, rate), &(x, y))) in cells.iter().zip(&pts).enumerate() {
-        let ttft = c.ttft_s_p50.map(|v| format!(" · TTFT p50 {}", secs_label(v))).unwrap_or_default();
-        let anchor = if i == 0 {
-            "start"
-        } else if i + 1 == cells.len() {
-            "end"
-        } else {
-            "middle"
-        };
-        let label = format!("{}K", fmt_num(*rate / 1000.0, 1));
-        doc = doc.add(
-            Group::new()
-                .add(Title::new(format!("{}: {} tok/s input{ttft}", cell_label(c), fmt_rate(*rate))))
-                .add(dot(x, y, 4.5, p_color, t))
-                .add(value_label(x, (y - 10.0).max(top + 10.0), anchor, label, t))
-                .add(hit(x, y)),
-        );
-    }
-
-    // Right y-axis and decode-at-depth series when measured.
-    if has_decode {
-        let max_decode = decode_pts.iter().map(|(_, _, v)| *v).fold(0.0_f64, f64::max);
-        let (y_max_d, y_step_d) = nice_axis(max_decode * 1.25);
-        let y_of_d = |rate: f64| bottom - (rate / y_max_d).clamp(0.0, 1.0) * plot_h;
-        let mut dtick = 0.0;
-        while dtick <= y_max_d + y_step_d * 1e-6 {
-            let y = y_of_d(dtick);
-            doc = doc.add(
-                text(right + 10.0, y + 4.0, SMALL, d_color, tick_label(dtick, y_max_d, y_step_d))
-                    .set("text-anchor", "start"),
+    #[allow(clippy::too_many_arguments)]
+    let draw_subpanel = |mut d: Document,
+                         panel_top: f64,
+                         panel_bottom: f64,
+                         heading: &str,
+                         color: &str,
+                         y_max: f64,
+                         y_step: f64,
+                         coords: &[(f64, f64)],
+                         marks: &[(String, String)],
+                         show_x_labels: bool| {
+        let ph = panel_bottom - panel_top;
+        let y_of = |v: f64| panel_bottom - (v / y_max).clamp(0.0, 1.0) * ph;
+        d = d.add(text(left, panel_top - 10.0, SMALL, color, heading).set("font-weight", 600));
+        let mut tick = 0.0;
+        while tick <= y_max + y_step * 1e-6 {
+            let y = y_of(tick);
+            let opacity = if tick == 0.0 { 0.22 } else { 0.08 };
+            d = d.add(line(left, y, right, y, t.grid, 1.0).set("stroke-opacity", opacity)).add(
+                text(left - 10.0, y + 4.0, SMALL, t.ink2, tick_label(tick, y_max, y_step)).set("text-anchor", "end"),
             );
-            dtick += y_step_d;
+            tick += y_step;
         }
-        let d_coords: Vec<(f64, f64)> =
-            decode_pts.iter().map(|&(i, c, rate)| (x_of(i, c.prompt_tokens_p50.unwrap()), y_of_d(rate))).collect();
-        doc = doc.add(
+        for (i, &p) in prompts.iter().enumerate() {
+            let x = x_of(i, p);
+            d = d.add(line(x, panel_top, x, panel_bottom, t.grid, 1.0).set("stroke-opacity", 0.06));
+            if show_x_labels {
+                d = d.add(text(x, panel_bottom + 18.0, SMALL, t.ink2, fmt_depth_tick(p)).set("text-anchor", "middle"));
+            }
+        }
+        let mut area = path(coords);
+        if let (Some(&(fx, _)), Some(&(lx, _))) = (coords.first(), coords.last()) {
+            area = area
+                .line_to((px(lx) as f32, px(panel_bottom) as f32))
+                .line_to((px(fx) as f32, px(panel_bottom) as f32))
+                .close();
+        }
+        d = d.add(Path::new().set("d", area).set("fill", color).set("fill-opacity", 0.08)).add(
             Path::new()
-                .set("d", path(&d_coords))
+                .set("d", path(coords))
                 .set("fill", "none")
-                .set("stroke", d_color)
+                .set("stroke", color)
                 .set("stroke-width", 2.5)
                 .set("stroke-linejoin", "round")
                 .set("stroke-linecap", "round"),
         );
-        for (k, (&(_, c, rate), &(x, y))) in decode_pts.iter().zip(&d_coords).enumerate() {
-            let anchor = if k == 0 {
+        for (i, (&(x, y), (label, tip))) in coords.iter().zip(marks).enumerate() {
+            let anchor = if i == 0 {
                 "start"
-            } else if k + 1 == decode_pts.len() {
+            } else if i + 1 == coords.len() {
                 "end"
             } else {
                 "middle"
             };
-            let label = fmt_rate(rate);
-            let step = c.step_ms_p50.map(|ms| format!(" · step {} ms", fmt_num(ms, 1))).unwrap_or_default();
-            // Place decode label below the dot so it stays clear of the prefill curve above.
-            let ly = (y + 18.0).min(bottom - 6.0);
-            doc = doc.add(
+            d = d.add(
                 Group::new()
-                    .add(Title::new(format!("{}: {label} tok/s decode{step}", cell_label(c))))
-                    .add(dot(x, y, 4.5, d_color, t))
-                    .add(value_label(x, ly, anchor, label, t))
+                    .add(Title::new(tip.as_str()))
+                    .add(dot(x, y, 4.0, color, t))
+                    .add(value_label(x, (y - 9.0).max(panel_top + 10.0), anchor, label.clone(), t))
                     .add(hit(x, y)),
             );
         }
+        d
+    };
+
+    let max_prefill = cells.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
+    let (y_max_p, y_step_p) = nice_axis(max_prefill * 1.22);
+    let compact_step = |ym: f64, ys: f64| if ym / ys > 3.5 { ys * 2.0 } else { ys };
+
+    let p_marks: Vec<(String, String)> = cells
+        .iter()
+        .map(|(c, rate)| {
+            let ttft = c.ttft_s_p50.map(|v| format!(" · TTFT p50 {}", secs_label(v))).unwrap_or_default();
+            (
+                format!("{}K", fmt_num(*rate / 1000.0, 1)),
+                format!("{}: {} tok/s input{ttft}", cell_label(c), fmt_rate(*rate)),
+            )
+        })
+        .collect();
+
+    if has_decode {
+        let (top1, bot1) = (96.0, 200.0);
+        let (top2, bot2) = (238.0, PLOT_BOTTOM);
+        let ph1 = bot1 - top1;
+        let p_coords: Vec<(f64, f64)> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, (c, rate))| {
+                (x_of(i, c.prompt_tokens_p50.unwrap()), bot1 - (*rate / y_max_p).clamp(0.0, 1.0) * ph1)
+            })
+            .collect();
+        doc = draw_subpanel(
+            doc,
+            top1,
+            bot1,
+            "Prefill · tok/s",
+            p_color,
+            y_max_p,
+            compact_step(y_max_p, y_step_p),
+            &p_coords,
+            &p_marks,
+            false,
+        );
+
+        let max_decode = decode_pts.iter().map(|(_, _, v)| *v).fold(0.0_f64, f64::max);
+        let (y_max_d, y_step_d) = nice_axis(max_decode * 1.22);
+        let ph2 = bot2 - top2;
+        let d_coords: Vec<(f64, f64)> = decode_pts
+            .iter()
+            .map(|&(i, c, rate)| (x_of(i, c.prompt_tokens_p50.unwrap()), bot2 - (rate / y_max_d).clamp(0.0, 1.0) * ph2))
+            .collect();
+        let d_marks: Vec<(String, String)> = decode_pts
+            .iter()
+            .map(|&(_, c, rate)| {
+                let label = fmt_rate(rate);
+                let step = c.step_ms_p50.map(|ms| format!(" · step {} ms", fmt_num(ms, 1))).unwrap_or_default();
+                (label.clone(), format!("{}: {label} tok/s decode{step}", cell_label(c)))
+            })
+            .collect();
+        doc = draw_subpanel(
+            doc,
+            top2,
+            bot2,
+            "Decode · tok/s",
+            d_color,
+            y_max_d,
+            compact_step(y_max_d, y_step_d),
+            &d_coords,
+            &d_marks,
+            true,
+        );
+    } else {
+        let (top1, bot1) = (PLOT_TOP, PLOT_BOTTOM);
+        let ph1 = bot1 - top1;
+        let p_coords: Vec<(f64, f64)> = cells
+            .iter()
+            .enumerate()
+            .map(|(i, (c, rate))| {
+                (x_of(i, c.prompt_tokens_p50.unwrap()), bot1 - (*rate / y_max_p).clamp(0.0, 1.0) * ph1)
+            })
+            .collect();
+        doc = draw_subpanel(doc, top1, bot1, "Prefill · tok/s", p_color, y_max_p, y_step_p, &p_coords, &p_marks, true);
     }
 
+    doc = doc.add(
+        text((left + right) / 2.0, PLOT_BOTTOM + 38.0, SMALL, t.ink2, "Context depth (tokens)")
+            .set("text-anchor", "middle"),
+    );
     doc.to_string()
 }
 
