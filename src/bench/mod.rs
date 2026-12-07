@@ -11,6 +11,7 @@ pub mod determinism;
 pub mod diff;
 pub mod measure;
 mod pass;
+mod prefill;
 pub mod receipt;
 mod runner;
 pub mod specbench;
@@ -27,7 +28,7 @@ use crate::cliff;
 use crate::http::SendOpts;
 use crate::schema::{Finding, TOOL_NAME, TOOL_VERSION, config_err};
 use crate::workload::nonce;
-use receipt::{Cell, CellKind, GpuInfo, Hardware, RECEIPT_SCHEMA, Receipt, Recipe};
+use receipt::{GpuInfo, Hardware, RECEIPT_SCHEMA, Receipt, Recipe};
 
 /// Cold prefill repetitions of the prefill cell.
 const PREFILL_REPS: usize = 3;
@@ -119,7 +120,7 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
     }
     cells.extend(specbench::floor_long_cell(ctx, &plan, &mut notes).await);
     cells.extend(code_ctx::ceiling_cells(ctx, &plan, &mut notes).await);
-    cells.push(prefill_cell(ctx, &plan, &mut notes).await);
+    cells.extend(prefill::prefill_cells(ctx, &plan, &mut notes).await);
 
     let mut receipt = receipt(ctx, opts, created_utc, hardware, notes.clone());
     receipt.cells = cells;
@@ -198,18 +199,6 @@ pub(crate) const EARLY_STOP_FIX: &str = "Streams ended early: set cliff.request 
 /// is a measurement, not a hang.
 pub(crate) fn patient(ctx: &Ctx) -> SendOpts {
     SendOpts { idle: Some(Duration::from_secs_f64(ctx.profile.cliff.long_timeout_s)), ..Default::default() }
-}
-
-/// Cold prompts one at a time; the input rate is prompt tokens over the time to the first output frame.
-async fn prefill_cell(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Cell {
-    let mut tokens = ctx.profile.bench.prefill_tokens;
-    if let Some(win) = cliff::window(ctx) {
-        tokens = tokens.min(win.saturating_sub(1024 + win / 50));
-    }
-    let words = cliff::words_for(tokens, plan.tokens_per_word);
-    let jobs = (0..PREFILL_REPS).map(|i| cliff::prompt(words, &format!("{}-prefill-{i}", plan.seed))).collect();
-    let run = runner::closed_loop(ctx, 1, jobs, 1, None).await;
-    runner::finish("prefill", CellKind::Prefill, 1, &run, notes)
 }
 
 const GPU_QUERY: &str = "--query-gpu=name,memory.total,power.limit";

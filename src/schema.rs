@@ -541,8 +541,12 @@ pub struct BenchConfig {
     pub code_gen_tokens: u64,
     /// Ceiling passes per level: ceiling@c1 sends this many requests, ceiling@c{max} this many per slot.
     pub ceiling_rounds: usize,
-    /// Cold prompt tokens of each prefill repetition (capped by the window).
+    /// Cold prompt tokens of each prefill repetition (capped by the window); used as the ramp cap when the served
+    /// window is unknown, or as the single cold prefill length when `prefill_ramp` is `[]`.
     pub prefill_tokens: u64,
+    /// Target token depths for the chained prefill ramp (`None`: default 2× geometric ramp from 4K up to ~95 % of the
+    /// served window; `Some([])`: legacy single-length cold prefill cell; `Some([...])`: explicit depths).
+    pub prefill_ramp: Option<Vec<u64>>,
     /// The floor-long stream's prompt; default as cliff.long_tokens (past 256K + 4K or cliff.long_fraction of
     /// the window, capped by it).
     pub long_ctx_tokens: Option<u64>,
@@ -938,6 +942,7 @@ impl Default for BenchConfig {
             code_gen_tokens: 8192,
             ceiling_rounds: 2,
             prefill_tokens: 65536,
+            prefill_ramp: None,
             long_ctx_tokens: None,
             request: Map::new(),
             reference_digest: None,

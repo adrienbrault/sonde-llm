@@ -611,18 +611,24 @@ pub fn prefill_svg(r: &Receipt, t: &Theme) -> Option<String> {
     let tile_rows = cells.len().div_ceil(TILES_PER_ROW);
     let top = 76.0;
     let h = top + tile_rows as f64 * (TILE_H + TILE_GAP) - TILE_GAP + 52.0;
-    let mut doc = frame(
-        r,
-        t,
-        h,
-        "Cold prefill",
-        "Input tokens per second of time to first token, on a prompt with no cached prefix",
-    );
+    let has_append = cells.iter().any(|(c, _)| c.cached_tokens_p50.is_some_and(|v| v > 0.0));
+    let (title, subtitle) = if has_append {
+        ("Prefill curve", "New input tokens per second of time to first token across context depths")
+    } else {
+        ("Cold prefill", "Input tokens per second of time to first token, on a prompt with no cached prefix")
+    };
+    let mut doc = frame(r, t, h, title, subtitle);
     for (i, (c, rate)) in cells.into_iter().enumerate() {
         let tx = PAD + (i % TILES_PER_ROW) as f64 * (TILE_W + TILE_GAP);
         let ty = top + (i / TILES_PER_ROW) as f64 * (TILE_H + TILE_GAP);
         let rate = fmt_rate(rate);
-        let prompt = c.prompt_tokens_p50.map_or_else(|| c.id.clone(), |n| format!("{}-token prompt", fmt_num(n, 0)));
+        let prompt = match (c.prompt_tokens_p50, c.cached_tokens_p50.filter(|v| *v > 0.0)) {
+            (Some(n), Some(cached)) => {
+                format!("{} tok (+{} new)", fmt_num(n, 0), fmt_num((n - cached).max(0.0), 0))
+            }
+            (Some(n), None) => format!("{}-token prompt", fmt_num(n, 0)),
+            (None, _) => c.id.clone(),
+        };
         let ttft = c.ttft_s_p50.map(|v| format!(" · TTFT p50 {}", secs_label(v))).unwrap_or_default();
         let size = fit_size(&rate, 30.0, 18.0, TILE_W - 32.0);
         doc = doc.add(

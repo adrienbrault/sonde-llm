@@ -143,7 +143,7 @@ async fn resend(
 
 /// Why a terminal completion is not measured: every number of a cell needs usage and an output frame, so a request
 /// without them is an error of its cell rather than a silent gap in its statistics.
-fn unmeasured(c: &Completion, prefill: bool) -> Option<&'static str> {
+pub(crate) fn unmeasured(c: &Completion, prefill: bool) -> Option<&'static str> {
     if c.gen_tokens().is_none() {
         Some("no usage.completion_tokens (stream usage dropped?)")
     } else if c.step_times.is_empty() && !(prefill && c.finish_time.is_some()) {
@@ -162,7 +162,7 @@ fn first_frame_s(c: &Completion) -> Option<f64> {
 
 /// A one-token prefill request whose token produced no frame (a parser that swallows an opener) is timed to the
 /// frame that carried its finish reason: the prompt was prefilled by then.
-fn prefill_s(c: &Completion) -> Option<f64> {
+pub(crate) fn prefill_s(c: &Completion) -> Option<f64> {
     first_frame_s(c).or(c.finish_time.map(|t| t - c.t_submit))
 }
 
@@ -241,6 +241,7 @@ pub(crate) fn finish(id: &str, kind: CellKind, concurrency: u32, run: &Run, note
         gen_tokens_p50: median(&generated),
         early_stops: early as u32,
         prompt_tokens_p50: median(&prompt),
+        cached_tokens_p50: None,
         decode_tok_s_p50: None,
         decode_tok_s_p10: None,
         decode_aggregate_tok_s: None,

@@ -1,0 +1,363 @@
+//! Prefill curve across context depths.
+//!
+//! By default, `prefill_cells` runs a chained 2× geometric ramp from 4K up to ~95 % of the served window, growing a
+//! single prompt with a fixed leading instruction so each rung is a byte-identical prefix of the next. On a
+//! prefix-caching server, each rung prefills only the newly appended tokens (`prompt_tokens - cached_tokens`), so the
+//! entire multi-point curve costs the same GPU time as one full-context prefill while measuring incremental append
+//! prefill speed at every depth. If the server does not report `usage.prompt_tokens_details.cached_tokens`, the ramp
+//! switches to fresh cold nonces so no rate is guessed.
+//!
+//! Setting `bench.prefill_ramp` to `[]` falls back to the legacy single-length cold prefill cell (`bench.prefill_tokens`).
+
+use std::collections::BTreeSet;
+
+use serde_json::{Value, json};
+
+use super::receipt::{Cell, CellKind};
+use super::runner::{self, prefill_s, unmeasured};
+use super::{PREFILL_REPS, Plan, bench_request, patient};
+use crate::check::Ctx;
+use crate::cliff;
+use crate::http::{Completion, now_s, round3};
+use crate::workload::filler;
+
+/// Smallest rung of the default geometric ramp (tokens).
+const RAMP_START: u64 = 4096;
+
+/// Fixed leading instruction placed *before* the growing filler so rung `i` is a byte-for-byte prefix of rung `i + 1`.
+const RAMP_HEAD: &str = "Reply with OK and nothing else.";
+
+/// Target token counts for the prefill ramp, ascending and capped inside the served window.
+/// An empty result means the profile explicitly disabled the ramp (`prefill_ramp: []`).
+pub(crate) fn ramp_targets(window: Option<u64>, prefill_tokens: u64, configured: Option<&[u64]>) -> Vec<u64> {
+    let cap = match window {
+        Some(win) => win.saturating_sub(1024 + win / 50).max(1),
+        None => prefill_tokens.max(1),
+    };
+    if let Some(list) = configured {
+        if list.is_empty() {
+            return Vec::new();
+        }
+        let mut rungs: Vec<u64> = list.iter().filter(|&&n| n > 0).map(|&n| n.min(cap)).collect();
+        rungs.sort_unstable();
+        rungs.dedup();
+        return rungs;
+    }
+    if cap < RAMP_START {
+        return vec![cap];
+    }
+    let mut rungs = Vec::new();
+    let mut t = RAMP_START;
+    while t <= cap {
+        rungs.push(t);
+        match t.checked_mul(2) {
+            Some(next) => t = next,
+            None => break,
+        }
+    }
+    if let Some(&last) = rungs.last()
+        && cap > last.saturating_add(last / 4)
+    {
+        rungs.push(cap);
+    }
+    rungs
+}
+
+/// Stable cell ID for a prefill rung (`prefill@4k`, `prefill@64k`, ...), avoiding collisions if two rungs round to
+/// the same kilotoken count.
+pub(crate) fn rung_id(target: u64, seen: &mut BTreeSet<String>) -> String {
+    let candidate = if target >= 1024 {
+        let k = if target.is_multiple_of(1024) { target / 1024 } else { (target as f64 / 1024.0).round() as u64 };
+        format!("prefill@{k}k")
+    } else {
+        format!("prefill@{target}")
+    };
+    if seen.insert(candidate.clone()) {
+        candidate
+    } else {
+        let exact = format!("prefill@{target}");
+        seen.insert(exact.clone());
+        exact
+    }
+}
+
+/// Prompt whose growing filler comes *after* the fixed instruction, preserving prefix-cache identity across rungs.
+pub(crate) fn ramp_prompt(words: usize, seed: &str) -> Value {
+    json!([{"role": "user", "content": format!("{RAMP_HEAD}\n\n{}", filler(words, seed))}])
+}
+
+/// Runs the prefill ramp (or the legacy single-length cold cell when `bench.prefill_ramp` is `[]`).
+pub(crate) async fn prefill_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Vec<Cell> {
+    let cfg = &ctx.profile.bench;
+    let rungs = ramp_targets(cliff::window(ctx), cfg.prefill_tokens, cfg.prefill_ramp.as_deref());
+    if rungs.is_empty() {
+        return vec![legacy_cold_prefill(ctx, plan, notes).await];
+    }
+    run_ramp(ctx, plan, &rungs, notes).await
+}
+
+/// Legacy single-length cold prefill cell (`bench.prefill_tokens`, `PREFILL_REPS` fresh prompts).
+async fn legacy_cold_prefill(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Cell {
+    let mut tokens = ctx.profile.bench.prefill_tokens;
+    if let Some(win) = cliff::window(ctx) {
+        tokens = tokens.min(win.saturating_sub(1024 + win / 50));
+    }
+    let words = cliff::words_for(tokens, plan.tokens_per_word);
+    let jobs = (0..PREFILL_REPS).map(|i| cliff::prompt(words, &format!("{}-prefill-{i}", plan.seed))).collect();
+    let run = runner::closed_loop(ctx, 1, jobs, 1, None).await;
+    runner::finish("prefill", CellKind::Prefill, 1, &run, notes)
+}
+
+async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>) -> Vec<Cell> {
+    let ramp_seed = format!("{}-prefill-ramp", plan.seed);
+    let extra = bench_request(ctx, 1);
+    let opts = patient(ctx);
+    let mut cells = Vec::with_capacity(rungs.len());
+    let mut seen_ids = BTreeSet::new();
+    let mut cold_fallback = false;
+    let mut prev_prompt: Option<u64> = None;
+    let mut prev_words: usize = 0;
+
+    for (idx, &target) in rungs.iter().enumerate() {
+        let id = rung_id(target, &mut seen_ids);
+        if ctx.client.deadline.left().is_err() {
+            notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: time budget exhausted (x1)"));
+            cells.push(failed_cell(&id, 0.0));
+            break;
+        }
+        let words = cliff::words_for(target, plan.tokens_per_word).max(prev_words.saturating_add(1));
+        let seed = if cold_fallback { format!("{ramp_seed}-cold-{idx}") } else { ramp_seed.clone() };
+
+        let t0 = now_s();
+        let mut resp = ctx.client.chat_opts(ramp_prompt(words, &seed), extra.clone(), opts.clone()).await;
+        let mut wall_s = now_s() - t0;
+
+        // On rung 1+, if the server returned no `cached_tokens`, we cannot distinguish a prefix-cache hit from a cold
+        // re-prefill. Re-run this rung once with a fresh nonce and measure remaining rungs cold so every rate is exact.
+        if idx > 0
+            && !cold_fallback
+            && let Ok(ref c) = resp
+            && c.terminal_ok()
+            && c.cached_tokens().is_none()
+        {
+            cold_fallback = true;
+            notes.push(
+                "prefill ramp: server did not report usage.prompt_tokens_details.cached_tokens; \
+                 measuring remaining rungs cold with fresh nonces"
+                    .into(),
+            );
+            if ctx.client.deadline.left().is_ok() {
+                let cold_seed = format!("{ramp_seed}-cold-{idx}");
+                let t1 = now_s();
+                resp = ctx.client.chat_opts(ramp_prompt(words, &cold_seed), extra.clone(), opts.clone()).await;
+                wall_s = now_s() - t1;
+            }
+        }
+
+        match resp {
+            Ok(c) => {
+                let (cell, measured_prompt) = finish_rung(&id, &c, wall_s, prev_prompt, cold_fallback, idx, notes);
+                let had_error = cell.errors > 0;
+                cells.push(cell);
+                if let Some(p) = measured_prompt {
+                    prev_prompt = Some(p);
+                    prev_words = words;
+                } else if had_error {
+                    break;
+                }
+            }
+            Err(e) => {
+                notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: {e} (x1)"));
+                cells.push(failed_cell(&id, wall_s));
+                break;
+            }
+        }
+    }
+    cells
+}
+
+fn failed_cell(id: &str, wall_s: f64) -> Cell {
+    Cell {
+        id: id.into(),
+        kind: CellKind::Prefill,
+        concurrency: 1,
+        requests: 0,
+        errors: 1,
+        wall_s: round3(wall_s),
+        max_tokens: Some(1),
+        gen_tokens_p50: None,
+        early_stops: 0,
+        prompt_tokens_p50: None,
+        cached_tokens_p50: None,
+        decode_tok_s_p50: None,
+        decode_tok_s_p10: None,
+        decode_aggregate_tok_s: None,
+        burst_tok_s: None,
+        ttft_s_p50: None,
+        ttft_s_p99: None,
+        step_ms_p50: None,
+        tokens_per_step: None,
+        prefill_tok_s: None,
+    }
+}
+
+/// Converts one ramp completion into a `CellKind::Prefill` cell, returning the measured total prompt tokens on success.
+fn finish_rung(
+    id: &str,
+    c: &Completion,
+    wall_s: f64,
+    prev_prompt: Option<u64>,
+    cold_fallback: bool,
+    idx: usize,
+    notes: &mut Vec<String>,
+) -> (Cell, Option<u64>) {
+    if !c.terminal_ok() {
+        notes.push(format!(
+            "{id}: 1 of 1 request(s) failed or could not be measured: ended without a terminal finish ({:?}) (x1)",
+            c.finish
+        ));
+        return (failed_cell(id, wall_s), None);
+    }
+    if let Some(why) = unmeasured(c, true) {
+        notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: {why} (x1)"));
+        return (failed_cell(id, wall_s), None);
+    }
+    let Some(t_prefill) = prefill_s(c).filter(|t| *t > 0.0) else {
+        notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: non-positive TTFT (x1)"));
+        return (failed_cell(id, wall_s), None);
+    };
+    let prompt_toks = c.prompt_tokens().unwrap();
+    let gen_toks = c.gen_tokens().unwrap();
+    let cached = c.cached_tokens().map(|ct| ct.min(prompt_toks));
+
+    let cached_for_rate = if cold_fallback { 0 } else { cached.unwrap_or(0) };
+    if idx > 0
+        && !cold_fallback
+        && let (Some(ct), Some(pp)) = (cached, prev_prompt)
+        && ct < pp / 2
+    {
+        notes.push(format!("{id}: prefix cache missed ({ct} of {pp} prior tokens cached); measured as cold prefill"));
+    }
+    let new_tokens = prompt_toks.saturating_sub(cached_for_rate);
+    if new_tokens == 0 {
+        notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: zero new prompt tokens (x1)"));
+        return (failed_cell(id, wall_s), None);
+    }
+    let rate = round3(new_tokens as f64 / t_prefill);
+    let ttft = round3(t_prefill);
+    let early = u32::from(gen_toks < 1);
+    let cell = Cell {
+        id: id.into(),
+        kind: CellKind::Prefill,
+        concurrency: 1,
+        requests: 1,
+        errors: 0,
+        wall_s: round3(wall_s),
+        max_tokens: Some(1),
+        gen_tokens_p50: Some(gen_toks as f64),
+        early_stops: early,
+        prompt_tokens_p50: Some(prompt_toks as f64),
+        cached_tokens_p50: cached.filter(|&ct| ct > 0).map(|ct| ct as f64),
+        decode_tok_s_p50: None,
+        decode_tok_s_p10: None,
+        decode_aggregate_tok_s: None,
+        burst_tok_s: None,
+        ttft_s_p50: Some(ttft),
+        ttft_s_p99: Some(ttft),
+        step_ms_p50: None,
+        tokens_per_step: None,
+        prefill_tok_s: Some(rate),
+    };
+    (cell, Some(prompt_toks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::Usage;
+
+    #[test]
+    fn default_ramp_doubles_from_4k_up_to_window() {
+        // 256K window -> cap 255,878: 4K..128K + 255,878
+        let r = ramp_targets(Some(262_144), 65_536, None);
+        assert_eq!(r, vec![4096, 8192, 16384, 32768, 65536, 131072, 255_878]);
+
+        // 507,904 window -> cap 496,722: 4K..256K + 496,722
+        let r = ramp_targets(Some(507_904), 65_536, None);
+        assert_eq!(r, vec![4096, 8192, 16384, 32768, 65536, 131072, 262144, 496_722]);
+
+        // Unknown window falls back to prefill_tokens cap
+        let r = ramp_targets(None, 65_536, None);
+        assert_eq!(r, vec![4096, 8192, 16384, 32768, 65536]);
+
+        // Window smaller than 4K uses a single capped rung
+        let r = ramp_targets(Some(4096), 65_536, None);
+        assert_eq!(r, vec![2991]);
+    }
+
+    #[test]
+    fn explicit_ramp_sorts_clamps_and_allows_empty_opt_out() {
+        assert!(ramp_targets(Some(262_144), 65_536, Some(&[])).is_empty());
+        let r = ramp_targets(Some(32_768), 65_536, Some(&[65_536, 4096, 16_384, 4096]));
+        assert_eq!(r, vec![4096, 16_384, 31_089]);
+    }
+
+    #[test]
+    fn ramp_prompt_is_a_strict_prefix_as_words_grow() {
+        let p1 = ramp_prompt(50, "seed-1")[0]["content"].as_str().unwrap().to_string();
+        let p2 = ramp_prompt(120, "seed-1")[0]["content"].as_str().unwrap().to_string();
+        assert!(p2.starts_with(&p1), "shorter ramp prompt must be a byte-identical prefix of longer prompt");
+        assert!(p2.len() > p1.len());
+    }
+
+    #[test]
+    fn rung_ids_format_cleanly_and_never_collide() {
+        let mut seen = BTreeSet::new();
+        assert_eq!(rung_id(4096, &mut seen), "prefill@4k");
+        assert_eq!(rung_id(65_536, &mut seen), "prefill@64k");
+        assert_eq!(rung_id(255_878, &mut seen), "prefill@250k");
+        // Another target rounding to 250k falls back to exact token count
+        assert_eq!(rung_id(256_000, &mut seen), "prefill@256000");
+        assert_eq!(rung_id(512, &mut seen), "prefill@512");
+    }
+
+    #[test]
+    fn finish_rung_subtracts_cached_tokens_and_notes_cache_miss() {
+        let mk = |prompt: u64, cached: Option<u64>, dt: f64| Completion {
+            finish: Some("length".into()),
+            done: true,
+            usage: Some(Usage {
+                prompt_tokens: Some(prompt),
+                completion_tokens: Some(1),
+                cached_tokens: cached,
+                ..Default::default()
+            }),
+            t_submit: 10.0,
+            step_times: vec![10.0 + dt],
+            frame_times: vec![10.0 + dt],
+            ..Default::default()
+        };
+
+        // Rung 0: cold 4096 tokens in 0.2s -> 20480 tok/s, no cached_tokens_p50
+        let mut notes = Vec::new();
+        let (c0, p0) = finish_rung("prefill@4k", &mk(4096, Some(0), 0.2), 0.21, None, false, 0, &mut notes);
+        assert_eq!(p0, Some(4096));
+        assert_eq!(c0.prefill_tok_s, Some(20480.0));
+        assert_eq!(c0.cached_tokens_p50, None);
+        assert!(notes.is_empty());
+
+        // Rung 1: 8192 total with 4096 cached -> 4096 new in 0.25s -> 16384 tok/s
+        let (c1, p1) = finish_rung("prefill@8k", &mk(8192, Some(4096), 0.25), 0.26, p0, false, 1, &mut notes);
+        assert_eq!(p1, Some(8192));
+        assert_eq!(c1.prefill_tok_s, Some(16384.0));
+        assert_eq!(c1.cached_tokens_p50, Some(4096.0));
+        assert!(notes.is_empty());
+
+        // Rung 2: cache miss (0 cached) -> 16384 new in 1.0s -> 16384 tok/s + note
+        let (c2, _) = finish_rung("prefill@16k", &mk(16384, Some(0), 1.0), 1.01, p1, false, 2, &mut notes);
+        assert_eq!(c2.prefill_tok_s, Some(16384.0));
+        assert_eq!(c2.cached_tokens_p50, None);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("prefix cache missed"));
+    }
+}

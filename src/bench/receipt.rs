@@ -655,6 +655,10 @@ pub struct Cell {
     pub early_stops: u32,
     #[serde(default)]
     pub prompt_tokens_p50: Option<f64>,
+    /// Cached prefix tokens (`usage.prompt_tokens_details.cached_tokens`), median, when a prefill ramp rung reused a
+    /// prior prefix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens_p50: Option<f64>,
     /// Per-stream decode rate, (n − 1) / (t_last − t_first) over a request's first and last output frames (first
     /// token excluded), median and 10th percentile over requests.
     #[serde(default)]
@@ -787,6 +791,7 @@ impl Receipt {
             let nums = [
                 c.gen_tokens_p50,
                 c.prompt_tokens_p50,
+                c.cached_tokens_p50,
                 c.decode_tok_s_p50,
                 c.decode_tok_s_p10,
                 c.decode_aggregate_tok_s,

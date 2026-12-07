@@ -140,7 +140,21 @@ pub(crate) fn sorted_cells(r: &Receipt) -> Vec<&Cell> {
         CellKind::Prefill => 3,
     };
     let mut cells: Vec<&Cell> = r.cells.iter().collect();
-    cells.sort_by(|a, b| (rank(a.kind), a.concurrency, &a.id).cmp(&(rank(b.kind), b.concurrency, &b.id)));
+    cells.sort_by(|a, b| {
+        let ord = (rank(a.kind), a.concurrency).cmp(&(rank(b.kind), b.concurrency));
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+        if a.kind == CellKind::Prefill {
+            let pa = a.prompt_tokens_p50.unwrap_or(f64::INFINITY);
+            let pb = b.prompt_tokens_p50.unwrap_or(f64::INFINITY);
+            let pord = pa.total_cmp(&pb);
+            if pord != std::cmp::Ordering::Equal {
+                return pord;
+            }
+        }
+        a.id.cmp(&b.id)
+    });
     cells
 }
 
@@ -159,10 +173,13 @@ pub(crate) fn streams(n: u32) -> String {
 
 /// Human name of a cell; prefill cells are told apart by prompt size rather than streams.
 pub(crate) fn cell_label(c: &Cell) -> String {
-    match (c.kind, c.prompt_tokens_p50) {
-        (CellKind::Prefill, Some(tokens)) => format!("Cold prefill · {} tokens", fmt_num(tokens, 0)),
-        (CellKind::Prefill, None) => "Cold prefill".into(),
-        (kind, _) => format!("{} · {}", kind_label(kind), streams(c.concurrency)),
+    match (c.kind, c.prompt_tokens_p50, c.cached_tokens_p50.filter(|v| *v > 0.0)) {
+        (CellKind::Prefill, Some(tokens), Some(cached)) => {
+            format!("Append prefill · {} tokens ({} cached)", fmt_num(tokens, 0), fmt_num(cached, 0))
+        }
+        (CellKind::Prefill, Some(tokens), None) => format!("Cold prefill · {} tokens", fmt_num(tokens, 0)),
+        (CellKind::Prefill, None, _) => "Cold prefill".into(),
+        (kind, _, _) => format!("{} · {}", kind_label(kind), streams(c.concurrency)),
     }
 }
 

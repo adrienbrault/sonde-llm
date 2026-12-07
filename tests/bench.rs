@@ -16,7 +16,8 @@ fn bench_profile() -> Value {
         "bench": {
             "dataset": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bench/prompts.jsonl"),
             "floor_requests_c1": 4, "floor_requests": 8, "floor_max_tokens": 24, "floor_prefix_tokens": 200,
-            "code_ctx_tokens": 2000, "code_gen_tokens": 48, "prefill_tokens": 3000, "long_ctx_tokens": 20000,
+            "code_ctx_tokens": 2000, "code_gen_tokens": 48, "prefill_tokens": 3000,
+            "prefill_ramp": [1024, 2048, 4096], "long_ctx_tokens": 20000,
             "concurrency": [4, 1], "request": {"ignore_eos": true}
         }
     })
@@ -54,13 +55,19 @@ async fn a_qualify_run_measures_every_cell() {
     let run = bench(&[], Mode::Qualify, true).await;
     let r = &run.receipt;
     r.validate().unwrap();
-    assert_eq!(ids(r), ["floor@c1", "floor@c4", "floor-long@c4", "ceiling@c1", "ceiling@c4", "prefill"]);
+    assert_eq!(
+        ids(r),
+        ["floor@c1", "floor@c4", "floor-long@c4", "ceiling@c1", "ceiling@c4", "prefill@1k", "prefill@2k", "prefill@4k"]
+    );
     assert!(r.cells.iter().all(|c| c.errors == 0), "{:?}\n{:?}", r.cells, run.notes);
     assert!(run.notes.is_empty(), "{:?}", run.notes);
-    assert_eq!(requests(r, &["floor@c1", "floor@c4", "ceiling@c1", "ceiling@c4", "prefill"]), [4, 8, 2, 8, 3]);
+    assert_eq!(
+        requests(r, &["floor@c1", "floor@c4", "ceiling@c1", "ceiling@c4", "prefill@1k", "prefill@2k", "prefill@4k"]),
+        [4, 8, 2, 8, 1, 1, 1]
+    );
     // The long slot completes requests of its own beside the eight floor requests.
     assert!(r.cell("floor-long@c4").unwrap().requests > 8, "{:?}", r.cell("floor-long@c4"));
-    for c in r.cells.iter().filter(|c| c.id != "prefill") {
+    for c in r.cells.iter().filter(|c| !c.id.starts_with("prefill")) {
         let measured = [
             c.decode_tok_s_p50,
             c.decode_tok_s_p10,
@@ -83,10 +90,17 @@ async fn a_qualify_run_measures_every_cell() {
     assert!(floor.prompt_tokens_p50.unwrap() >= 190.0, "fresh 200-token prefix: {floor:?}");
     let ceiling = r.cell("ceiling@c4").unwrap();
     assert!(ceiling.prompt_tokens_p50.unwrap() >= 1800.0, "cached code prompt: {ceiling:?}");
-    let prefill = r.cell("prefill").unwrap();
-    assert!(prefill.prompt_tokens_p50.unwrap() >= 2900.0 && prefill.prefill_tok_s.unwrap() > 0.0, "{prefill:?}");
-    assert!(prefill.decode_aggregate_tok_s.is_none() && prefill.burst_tok_s.is_none(), "{prefill:?}");
-    assert!(prefill.decode_tok_s_p50.is_none() && prefill.max_tokens == Some(1), "{prefill:?}");
+    let p1 = r.cell("prefill@1k").unwrap();
+    let p2 = r.cell("prefill@2k").unwrap();
+    let p4 = r.cell("prefill@4k").unwrap();
+    assert!(p1.cached_tokens_p50.is_none(), "first rung must be cold: {p1:?}");
+    assert!(p2.cached_tokens_p50.unwrap_or(0.0) >= 900.0, "second rung must reuse prefix cache: {p2:?}");
+    assert!(p4.cached_tokens_p50.unwrap_or(0.0) >= 1800.0, "third rung must reuse prefix cache: {p4:?}");
+    for prefill in [p1, p2, p4] {
+        assert!(prefill.prefill_tok_s.unwrap() > 0.0, "{prefill:?}");
+        assert!(prefill.decode_aggregate_tok_s.is_none() && prefill.burst_tok_s.is_none(), "{prefill:?}");
+        assert!(prefill.decode_tok_s_p50.is_none() && prefill.max_tokens == Some(1), "{prefill:?}");
+    }
     assert_eq!((r.mode.as_str(), r.recipe.model.as_str(), r.recipe.max_model_len), ("qualify", MODEL, Some(300_000)));
     // No output token IDs from the default mock: text evidence only.
     assert_eq!(r.determinism.as_ref().unwrap().evidence, "text");
@@ -101,8 +115,11 @@ async fn floor_long_needs_a_window() {
     let run = bench(&[], Mode::Qualify, false).await;
     let r = &run.receipt;
     r.validate().unwrap();
-    assert_eq!(ids(r), ["floor@c1", "floor@c4", "ceiling@c1", "ceiling@c4", "prefill"]);
-    assert_eq!(requests(r, &["floor@c1", "floor@c4", "ceiling@c1", "ceiling@c4", "prefill"]), [4, 8, 2, 8, 3]);
+    assert_eq!(ids(r), ["floor@c1", "floor@c4", "ceiling@c1", "ceiling@c4", "prefill@1k", "prefill@2k", "prefill@3k"]);
+    assert_eq!(
+        requests(r, &["floor@c1", "floor@c4", "ceiling@c1", "ceiling@c4", "prefill@1k", "prefill@2k", "prefill@3k"]),
+        [4, 8, 2, 8, 1, 1, 1]
+    );
     assert!(r.cells.iter().all(|c| c.errors == 0), "{:?}", r.cells);
     assert!(run.notes.iter().any(|n| n.starts_with("floor-long: skipped, served window unknown")), "{:?}", run.notes);
 }
@@ -112,7 +129,7 @@ async fn failed_requests_stay_in_the_cell_as_errors() {
     let run = bench(&["flaky"], Mode::Qualify, true).await;
     let r = &run.receipt;
     r.validate().unwrap();
-    assert_eq!(ids(r), ["floor@c1", "floor@c4", "floor-long@c4", "ceiling@c1", "ceiling@c4", "prefill"]);
+    assert!(ids(r).starts_with(&["floor@c1", "floor@c4", "floor-long@c4", "ceiling@c1", "ceiling@c4"]));
     assert!(r.cells.iter().map(|c| c.errors).sum::<u32>() > 0, "{:?}", r.cells);
     for (id, planned) in [("floor@c1", 4), ("floor@c4", 8)] {
         let c = r.cell(id).unwrap();
@@ -131,7 +148,7 @@ async fn a_spent_budget_leaves_every_cell_with_errors_not_a_failed_run() {
     assert!(t.elapsed().as_secs_f64() < 10.0, "took {:?}", t.elapsed());
     let r = &run.receipt;
     r.validate().unwrap();
-    assert_eq!(ids(r), ["floor@c1", "floor@c4", "floor-long@c4", "ceiling@c1", "ceiling@c4", "prefill"]);
+    assert_eq!(ids(r), ["floor@c1", "floor@c4", "floor-long@c4", "ceiling@c1", "ceiling@c4", "prefill@1k"]);
     for c in &r.cells {
         assert!(c.errors > 0, "{c:?}");
     }
@@ -285,7 +302,7 @@ async fn answers_shorter_than_asked_are_early_stops() {
 async fn frames_without_text_still_count_as_steps() {
     // One token per frame, every other one with no text: one token per step, not two.
     let run = bench(&["empty_frames"], Mode::Qualify, true).await;
-    for c in run.receipt.cells.iter().filter(|c| c.id != "prefill") {
+    for c in run.receipt.cells.iter().filter(|c| !c.id.starts_with("prefill")) {
         assert_eq!(c.tokens_per_step, Some(1.0), "{c:?}");
     }
 }
@@ -293,18 +310,22 @@ async fn frames_without_text_still_count_as_steps() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_token_without_text_still_times_the_prefill() {
     let run = bench(&["empty_frames"], Mode::Qualify, true).await;
-    let prefill = run.receipt.cell("prefill").unwrap();
-    assert_eq!((prefill.requests, prefill.errors), (3, 0), "{prefill:?}");
-    assert!(prefill.prefill_tok_s.is_some_and(|v| v > 0.0) && prefill.ttft_s_p50.is_some(), "{prefill:?}");
+    for id in ["prefill@1k", "prefill@2k", "prefill@4k"] {
+        let prefill = run.receipt.cell(id).unwrap();
+        assert_eq!((prefill.requests, prefill.errors), (1, 0), "{prefill:?}");
+        assert!(prefill.prefill_tok_s.is_some_and(|v| v > 0.0) && prefill.ttft_s_p50.is_some(), "{prefill:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_token_with_no_frame_is_timed_to_its_finish() {
     // The one-token prefill request streams no output frame at all: the finish frame still times the prefill.
     let run = bench(&["swallow_first"], Mode::Qualify, true).await;
-    let prefill = run.receipt.cell("prefill").unwrap();
-    assert_eq!((prefill.requests, prefill.errors), (3, 0), "{prefill:?}");
-    assert!(prefill.prefill_tok_s.is_some_and(|v| v > 0.0) && prefill.ttft_s_p50.is_some(), "{prefill:?}");
+    for id in ["prefill@1k", "prefill@2k", "prefill@4k"] {
+        let prefill = run.receipt.cell(id).unwrap();
+        assert_eq!((prefill.requests, prefill.errors), (1, 0), "{prefill:?}");
+        assert!(prefill.prefill_tok_s.is_some_and(|v| v > 0.0) && prefill.ttft_s_p50.is_some(), "{prefill:?}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -313,7 +334,7 @@ async fn a_role_in_every_delta_does_not_hide_steps() {
     let run = bench(&["role_every_delta", "empty_frames"], Mode::Qualify, true).await;
     for c in &run.receipt.cells {
         assert_eq!(c.errors, 0, "{c:?}");
-        if c.id != "prefill" {
+        if !c.id.starts_with("prefill") {
             assert_eq!(c.tokens_per_step, Some(1.0), "{c:?}");
         }
     }
@@ -329,6 +350,26 @@ async fn cached_cells_say_when_the_server_reports_no_cached_tokens() {
         let noted = run.notes.iter().any(|n| n.starts_with(id) && n.contains("no cached_tokens reported"));
         assert!(noted, "{id}: {:?}", run.notes);
     }
+    // Prefill ramp switches to fresh cold nonces when cached_tokens is absent.
+    assert!(run.notes.iter().any(|n| n.contains("prefill ramp: server did not report")), "{:?}", run.notes);
+    for id in ["prefill@1k", "prefill@2k", "prefill@4k"] {
+        let p = run.receipt.cell(id).unwrap();
+        assert_eq!((p.requests, p.errors, p.cached_tokens_p50), (1, 0, None), "{p:?}");
+        assert!(p.prefill_tok_s.is_some_and(|v| v > 0.0), "{p:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn empty_prefill_ramp_uses_legacy_cold_prefill_cell() {
+    let mut p = bench_profile();
+    p["bench"]["prefill_ramp"] = json!([]);
+    let run = bench_with(&[], Mode::Qualify, true, p, 120.0).await;
+    let r = &run.receipt;
+    r.validate().unwrap();
+    assert_eq!(ids(r), ["floor@c1", "floor@c4", "floor-long@c4", "ceiling@c1", "ceiling@c4", "prefill"]);
+    let prefill = r.cell("prefill").unwrap();
+    assert_eq!((prefill.requests, prefill.errors, prefill.cached_tokens_p50), (3, 0, None), "{prefill:?}");
+    assert!(prefill.prompt_tokens_p50.unwrap() >= 2900.0 && prefill.prefill_tok_s.unwrap() > 0.0, "{prefill:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -342,7 +383,7 @@ async fn a_length_field_asks_each_request_for_its_own_length() {
     let r = &run.receipt;
     r.validate().unwrap();
     assert!(r.cells.iter().all(|c| c.errors == 0), "{:?}\n{:?}", r.cells, run.notes);
-    for c in r.cells.iter().filter(|c| c.id != "prefill") {
+    for c in r.cells.iter().filter(|c| !c.id.starts_with("prefill")) {
         assert_eq!((c.early_stops, c.gen_tokens_p50), (0, c.max_tokens.map(|n| n as f64)), "{c:?}");
     }
     assert!(!run.notes.iter().any(|n| n.contains("stopped before max_tokens")), "{:?}", run.notes);

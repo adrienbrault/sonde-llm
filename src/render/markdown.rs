@@ -57,6 +57,7 @@ const COLUMNS: &[Column] = &[
     Column { header: "Requests", value: |c| Some(c.requests.to_string()) },
     Column { header: "Errors", value: |c| Some(c.errors.to_string()) },
     Column { header: "Prompt tokens p50", value: |c| c.prompt_tokens_p50.map(|v| fmt_num(v, 0)) },
+    Column { header: "Cached tokens p50", value: |c| c.cached_tokens_p50.map(|v| fmt_num(v, 0)) },
     Column { header: "Max tokens", value: |c| c.max_tokens.map(|v| fmt_num(v as f64, 0)) },
     Column { header: "Generated p50", value: |c| c.gen_tokens_p50.map(|v| fmt_num(v, 0)) },
     Column { header: "Early stops", value: |c| c.max_tokens.map(|_| c.early_stops.to_string()) },

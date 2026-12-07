@@ -9,7 +9,8 @@ Every published table, chart, and recipe card is rendered directly from JSON rec
 Rather than an arbitrary grid, `bench` measures two honest operating bounds plus a greedy determinism digest:
 
 1. **Floor** — fresh prefixes with reasoning decode at the target concurrency (`c1`, `c4`, `c8`, …), plus a mixed-depth cell with one high-context stream alongside the others.
-2. **Ceiling** — steady-state decode on cached code prompts (one distinct prompt per stream) at one stream and at full concurrency, plus cold prefill throughput.
+2. **Ceiling** — steady-state decode on cached code prompts (one distinct prompt per stream) at one stream and at full concurrency.
+3. **Prefill curve** — a chained 2× geometric ramp from 4K up to ~95 % of `max_model_len`, growing one prefix-cached prompt so each rung prefills only the newly appended tokens (`(prompt_tokens - cached_tokens) / TTFT`). The entire curve costs the same GPU time as a single full-context prefill; if the server does not report `cached_tokens`, remaining rungs switch to fresh cold nonces so no rate is guessed. Override depths with `bench.prefill_ramp` (or set `[]` for the legacy single-length cold `bench.prefill_tokens` cell).
 
 ### Honest metrics
 
