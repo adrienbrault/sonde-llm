@@ -30,13 +30,8 @@ type Chart = fn(&Receipt, &Theme) -> Option<String>;
 
 /// `(file name, SVG)` for every chart the receipt has data for, light then dark.
 pub fn all(r: &Receipt) -> Vec<(String, String)> {
-    let charts: [(&str, Chart); 5] = [
-        ("decode", decode_svg),
-        ("ttft", ttft_svg),
-        ("prefill", prefill_svg),
-        ("decode-depth", decode_depth_svg),
-        ("sweep", sweep_svg),
-    ];
+    let charts: [(&str, Chart); 4] =
+        [("decode", decode_svg), ("ttft", ttft_svg), ("prefill", prefill_svg), ("sweep", sweep_svg)];
     let mut out = Vec::new();
     for (stem, chart) in charts {
         for theme in [&LIGHT, &DARK] {
@@ -660,21 +655,34 @@ fn fmt_depth_tick(tokens: f64) -> String {
 
 fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
     let has_append = cells.iter().any(|(c, _)| c.cached_tokens_p50.is_some_and(|v| v > 0.0));
-    let (title, subtitle) = if has_append {
-        ("Prefill curve", "New input tokens per second across context depths (log2 context scale)")
-    } else {
-        ("Cold prefill curve", "Cold input tokens per second across context depths (log2 context scale)")
+    let decode_pts: Vec<(usize, &Cell, f64)> =
+        cells.iter().enumerate().filter_map(|(i, (c, _))| Some((i, *c, c.decode_tok_s_p50?))).collect();
+    let has_decode = decode_pts.len() >= 2;
+
+    let (title, subtitle) = match (has_append, has_decode) {
+        (true, true) => (
+            "Prefill & decode by context depth",
+            "Appended prefill tok/s (left axis) and single-stream decode tok/s (right axis) on log2 context scale",
+        ),
+        (false, true) => (
+            "Cold prefill & decode by context depth",
+            "Cold prefill tok/s (left axis) and single-stream decode tok/s (right axis) on log2 context scale",
+        ),
+        (true, false) => ("Prefill curve", "New input tokens per second across context depths (log2 context scale)"),
+        (false, false) => {
+            ("Cold prefill curve", "Cold input tokens per second across context depths (log2 context scale)")
+        }
     };
-    let h = 320.0;
+    let h = DECODE_H;
     let left = 72.0;
-    let right = W - PAD - 24.0;
-    let top = 86.0;
-    let bottom = h - 66.0;
+    let right = if has_decode { W - 72.0 } else { W - PAD - 24.0 };
+    let top = PLOT_TOP;
+    let bottom = PLOT_BOTTOM;
     let plot_w = right - left;
     let plot_h = bottom - top;
 
-    let max_rate = cells.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
-    let (y_max, y_step) = nice_axis(max_rate * 1.12);
+    let max_prefill = cells.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
+    let (y_max_p, y_step_p) = nice_axis(max_prefill * 1.15);
     let prompts: Vec<f64> = cells.iter().map(|(c, _)| c.prompt_tokens_p50.unwrap()).collect();
     let min_log = prompts.first().copied().unwrap_or(1.0).log2();
     let max_log = prompts.last().copied().unwrap_or(2.0).log2();
@@ -686,23 +694,41 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
         };
         left + frac * plot_w
     };
-    let y_of = |rate: f64| bottom - (rate / y_max).clamp(0.0, 1.0) * plot_h;
+    let y_of_p = |rate: f64| bottom - (rate / y_max_p).clamp(0.0, 1.0) * plot_h;
 
     let mut doc = frame(r, t, h, title, subtitle);
+    let p_color = t.series[0];
+    let d_color = t.series[1];
+    if has_decode {
+        let keys = vec![
+            (Key::Line(p_color), "Prefill · tok/s (left)".into()),
+            (Key::Line(d_color), "Decode · tok/s (right)".into()),
+        ];
+        doc = legend(doc, t, 80.0, &keys);
+        doc = doc.add(text(left, PANEL_TITLE_Y, SMALL, p_color, "Prefill · tok/s").set("font-weight", 600)).add(
+            text(right, PANEL_TITLE_Y, SMALL, d_color, "Decode · tok/s")
+                .set("text-anchor", "end")
+                .set("font-weight", 600),
+        );
+    } else {
+        doc = doc.add(text(left, PANEL_TITLE_Y, SMALL, t.ink2, "Prefill · tok/s").set("font-weight", 600));
+    }
 
-    // Horizontal gridlines and y-axis ticks (tok/s, zero baseline).
+    // Left y-axis (prefill tok/s, zero baseline) and horizontal gridlines.
     let mut tick = 0.0;
-    while tick <= y_max + y_step * 1e-6 {
-        let y = y_of(tick);
+    while tick <= y_max_p + y_step_p * 1e-6 {
+        let y = y_of_p(tick);
         let opacity = if tick == 0.0 { 0.22 } else { 0.08 };
-        doc = doc
-            .add(line(left, y, right, y, t.grid, 1.0).set("stroke-opacity", opacity))
-            .add(text(left - 10.0, y + 4.0, SMALL, t.ink2, tick_label(tick, y_max, y_step)).set("text-anchor", "end"));
-        tick += y_step;
+        let tick_color = if has_decode { p_color } else { t.ink2 };
+        doc = doc.add(line(left, y, right, y, t.grid, 1.0).set("stroke-opacity", opacity)).add(
+            text(left - 10.0, y + 4.0, SMALL, tick_color, tick_label(tick, y_max_p, y_step_p))
+                .set("text-anchor", "end"),
+        );
+        tick += y_step_p;
     }
 
     let pts: Vec<(f64, f64)> =
-        cells.iter().enumerate().map(|(i, (c, rate))| (x_of(i, c.prompt_tokens_p50.unwrap()), y_of(*rate))).collect();
+        cells.iter().enumerate().map(|(i, (c, rate))| (x_of(i, c.prompt_tokens_p50.unwrap()), y_of_p(*rate))).collect();
 
     // Vertical guide lines and x-axis depth labels.
     for (i, &(x, _)) in pts.iter().enumerate() {
@@ -711,9 +737,11 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
             .add(line(x, top, x, bottom, t.grid, 1.0).set("stroke-opacity", 0.06))
             .add(text(x, bottom + 18.0, SMALL, t.ink2, fmt_depth_tick(p)).set("text-anchor", "middle"));
     }
+    doc = doc.add(
+        text((left + right) / 2.0, bottom + 38.0, SMALL, t.ink2, "Context depth (tokens)").set("text-anchor", "middle"),
+    );
 
-    // Subtle area fill under the curve + main line.
-    let color = t.series[0];
+    // Subtle area fill under the prefill curve + prefill line.
     let mut area = path(&pts);
     if let (Some(&(first_x, _)), Some(&(last_x, _))) = (pts.first(), pts.last()) {
         area = area
@@ -721,17 +749,17 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
             .line_to((px(first_x) as f32, px(bottom) as f32))
             .close();
     }
-    doc = doc.add(Path::new().set("d", area).set("fill", color).set("fill-opacity", 0.09)).add(
+    doc = doc.add(Path::new().set("d", area).set("fill", p_color).set("fill-opacity", 0.08)).add(
         Path::new()
             .set("d", path(&pts))
             .set("fill", "none")
-            .set("stroke", color)
+            .set("stroke", p_color)
             .set("stroke-width", 2.5)
             .set("stroke-linejoin", "round")
             .set("stroke-linecap", "round"),
     );
 
-    // Data points, value labels, and tooltips.
+    // Prefill points, value labels, and tooltips.
     for (i, ((c, rate), &(x, y))) in cells.iter().zip(&pts).enumerate() {
         let ttft = c.ttft_s_p50.map(|v| format!(" · TTFT p50 {}", secs_label(v))).unwrap_or_default();
         let anchor = if i == 0 {
@@ -745,116 +773,60 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
         doc = doc.add(
             Group::new()
                 .add(Title::new(format!("{}: {} tok/s input{ttft}", cell_label(c), fmt_rate(*rate))))
-                .add(dot(x, y, 4.5, color, t))
+                .add(dot(x, y, 4.5, p_color, t))
                 .add(value_label(x, (y - 10.0).max(top + 10.0), anchor, label, t))
                 .add(hit(x, y)),
         );
+    }
+
+    // Right y-axis and decode-at-depth series when measured.
+    if has_decode {
+        let max_decode = decode_pts.iter().map(|(_, _, v)| *v).fold(0.0_f64, f64::max);
+        let (y_max_d, y_step_d) = nice_axis(max_decode * 1.25);
+        let y_of_d = |rate: f64| bottom - (rate / y_max_d).clamp(0.0, 1.0) * plot_h;
+        let mut dtick = 0.0;
+        while dtick <= y_max_d + y_step_d * 1e-6 {
+            let y = y_of_d(dtick);
+            doc = doc.add(
+                text(right + 10.0, y + 4.0, SMALL, d_color, tick_label(dtick, y_max_d, y_step_d))
+                    .set("text-anchor", "start"),
+            );
+            dtick += y_step_d;
+        }
+        let d_coords: Vec<(f64, f64)> =
+            decode_pts.iter().map(|&(i, c, rate)| (x_of(i, c.prompt_tokens_p50.unwrap()), y_of_d(rate))).collect();
+        doc = doc.add(
+            Path::new()
+                .set("d", path(&d_coords))
+                .set("fill", "none")
+                .set("stroke", d_color)
+                .set("stroke-width", 2.5)
+                .set("stroke-linejoin", "round")
+                .set("stroke-linecap", "round"),
+        );
+        for (k, (&(_, c, rate), &(x, y))) in decode_pts.iter().zip(&d_coords).enumerate() {
+            let anchor = if k == 0 {
+                "start"
+            } else if k + 1 == decode_pts.len() {
+                "end"
+            } else {
+                "middle"
+            };
+            let label = fmt_rate(rate);
+            let step = c.step_ms_p50.map(|ms| format!(" · step {} ms", fmt_num(ms, 1))).unwrap_or_default();
+            // Place decode label below the dot so it stays clear of the prefill curve above.
+            let ly = (y + 18.0).min(bottom - 6.0);
+            doc = doc.add(
+                Group::new()
+                    .add(Title::new(format!("{}: {label} tok/s decode{step}", cell_label(c))))
+                    .add(dot(x, y, 4.5, d_color, t))
+                    .add(value_label(x, ly, anchor, label, t))
+                    .add(hit(x, y)),
+            );
+        }
     }
 
     doc.to_string()
-}
-
-/// Single-stream decode speed across context depths, when the prefill ramp also decoded at each rung.
-pub fn decode_depth_svg(r: &Receipt, t: &Theme) -> Option<String> {
-    let cells: Vec<(&Cell, f64)> = sorted_cells(r)
-        .into_iter()
-        .filter(|c| c.kind == CellKind::Prefill)
-        .filter_map(|c| {
-            let _ = c.prompt_tokens_p50.filter(|n| *n > 0.0)?;
-            Some((c, c.decode_tok_s_p50?))
-        })
-        .collect();
-    if cells.len() < 2 {
-        return None;
-    }
-    let h = 320.0;
-    let left = 72.0;
-    let right = W - PAD - 24.0;
-    let top = 86.0;
-    let bottom = h - 66.0;
-    let plot_w = right - left;
-    let plot_h = bottom - top;
-
-    let max_rate = cells.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
-    let (y_max, y_step) = nice_axis(max_rate * 1.15);
-    let prompts: Vec<f64> = cells.iter().map(|(c, _)| c.prompt_tokens_p50.unwrap()).collect();
-    let min_log = prompts.first().copied().unwrap_or(1.0).log2();
-    let max_log = prompts.last().copied().unwrap_or(2.0).log2();
-    let x_of = |i: usize, p: f64| {
-        let frac = if (max_log - min_log).abs() > 1e-6 {
-            (p.log2() - min_log) / (max_log - min_log)
-        } else {
-            i as f64 / (cells.len().saturating_sub(1).max(1)) as f64
-        };
-        left + frac * plot_w
-    };
-    let y_of = |rate: f64| bottom - (rate / y_max).clamp(0.0, 1.0) * plot_h;
-
-    let mut doc = frame(
-        r,
-        t,
-        h,
-        "Decode at context depth",
-        "Single-stream prose/reasoning decode tokens per second across context depths (log2 context scale)",
-    );
-
-    let mut tick = 0.0;
-    while tick <= y_max + y_step * 1e-6 {
-        let y = y_of(tick);
-        let opacity = if tick == 0.0 { 0.22 } else { 0.08 };
-        doc = doc
-            .add(line(left, y, right, y, t.grid, 1.0).set("stroke-opacity", opacity))
-            .add(text(left - 10.0, y + 4.0, SMALL, t.ink2, tick_label(tick, y_max, y_step)).set("text-anchor", "end"));
-        tick += y_step;
-    }
-
-    let pts: Vec<(f64, f64)> =
-        cells.iter().enumerate().map(|(i, (c, rate))| (x_of(i, c.prompt_tokens_p50.unwrap()), y_of(*rate))).collect();
-
-    for (i, &(x, _)) in pts.iter().enumerate() {
-        doc = doc
-            .add(line(x, top, x, bottom, t.grid, 1.0).set("stroke-opacity", 0.06))
-            .add(text(x, bottom + 18.0, SMALL, t.ink2, fmt_depth_tick(prompts[i])).set("text-anchor", "middle"));
-    }
-
-    let color = t.series[1];
-    let mut area = path(&pts);
-    if let (Some(&(first_x, _)), Some(&(last_x, _))) = (pts.first(), pts.last()) {
-        area = area
-            .line_to((px(last_x) as f32, px(bottom) as f32))
-            .line_to((px(first_x) as f32, px(bottom) as f32))
-            .close();
-    }
-    doc = doc.add(Path::new().set("d", area).set("fill", color).set("fill-opacity", 0.09)).add(
-        Path::new()
-            .set("d", path(&pts))
-            .set("fill", "none")
-            .set("stroke", color)
-            .set("stroke-width", 2.5)
-            .set("stroke-linejoin", "round")
-            .set("stroke-linecap", "round"),
-    );
-
-    for (i, ((c, rate), &(x, y))) in cells.iter().zip(&pts).enumerate() {
-        let anchor = if i == 0 {
-            "start"
-        } else if i + 1 == cells.len() {
-            "end"
-        } else {
-            "middle"
-        };
-        let label = fmt_rate(*rate);
-        let step = c.step_ms_p50.map(|ms| format!(" · step {} ms", fmt_num(ms, 1))).unwrap_or_default();
-        doc = doc.add(
-            Group::new()
-                .add(Title::new(format!("{}: {label} tok/s decode{step}", cell_label(c))))
-                .add(dot(x, y, 4.5, color, t))
-                .add(value_label(x, (y - 10.0).max(top + 10.0), anchor, label, t))
-                .add(hit(x, y)),
-        );
-    }
-
-    Some(doc.to_string())
 }
 
 #[cfg(test)]
