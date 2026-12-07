@@ -22,6 +22,7 @@ use crate::schema::{Status, ToolInfo};
 pub use corpus::{CORPUS, corpus_sha256};
 
 pub const SCHEMA: &str = "sonde-llm/kl/v1";
+const LEGACY_SCHEMA: &str = "serve-kit/kl/v1";
 pub const COMPARE_SCHEMA: &str = "sonde-llm/kl-compare/v1";
 pub const NEED: &str = "N12";
 pub const DEFAULT_TOP_LOGPROBS: u32 = 20;
@@ -447,7 +448,7 @@ fn same_token(a: &Position, b: &Position) -> Option<bool> {
 /// count, or another token at any position where both name it), are not comparable: an error.
 pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, String> {
     for (x, which) in [(r, "reference"), (c, "candidate")] {
-        if x.schema != SCHEMA {
+        if x.schema != SCHEMA && x.schema != LEGACY_SCHEMA {
             return Err(format!("the {which} is not a {SCHEMA} record (schema {:?})", x.schema));
         }
     }

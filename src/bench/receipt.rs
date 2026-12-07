@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 use crate::schema::{Counts, GateReport, Status};
 
 pub const RECEIPT_SCHEMA: &str = "sonde-llm/receipt/v1";
+/// Pre-rename schema accepted when reading historical receipts (`diff`, `history`, `render`).
+pub const LEGACY_RECEIPT_SCHEMA: &str = "serve-kit/receipt/v1";
+
+pub fn is_receipt_schema(s: &str) -> bool {
+    s == RECEIPT_SCHEMA || s == LEGACY_RECEIPT_SCHEMA
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Receipt {
@@ -757,7 +763,7 @@ impl Receipt {
 
     /// Fails on a wrong schema tag or impossible numbers, so a renderer never draws a broken receipt.
     pub fn validate(&self) -> Result<(), String> {
-        if self.schema != RECEIPT_SCHEMA {
+        if !is_receipt_schema(&self.schema) {
             return Err(format!("receipt schema {:?}, expected {RECEIPT_SCHEMA:?}", self.schema));
         }
         if !matches!(self.mode.as_str(), "screen" | "qualify" | "sweep" | "measure") {
@@ -1117,5 +1123,15 @@ mod tests {
             assert_eq!(why.len(), 1, "{command} {drop_layer:?}: {why:?}");
             assert!(why[0].contains("live and cliff rows"), "{why:?}");
         }
+    }
+
+    #[test]
+    fn legacy_serve_kit_receipt_schema_is_accepted_on_read() {
+        let mut r = sample();
+        r.schema = LEGACY_RECEIPT_SCHEMA.into();
+        r.validate().unwrap();
+        assert!(is_receipt_schema(LEGACY_RECEIPT_SCHEMA));
+        assert!(is_receipt_schema(RECEIPT_SCHEMA));
+        assert!(!is_receipt_schema("other/receipt/v1"));
     }
 }

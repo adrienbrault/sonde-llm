@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::markdown::{ABSENT, md, split_tag};
 use super::{fmt_rate, fmt_secs};
-use crate::bench::receipt::{CellKind, RECEIPT_SCHEMA, Receipt};
+use crate::bench::receipt::{CellKind, Receipt, is_receipt_schema};
 use crate::schema::Status;
 
 /// What the table's columns hold (no digits, so every number on the page is a receipt value).
@@ -166,7 +166,7 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>, failed: &mut Vec<(PathBuf, String)
 /// that is not JSON at all cannot say what it is, so it is an error too rather than silently skipped.
 fn classify(bytes: &[u8]) -> Result<Found, String> {
     let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
-    if v.get("schema").and_then(serde_json::Value::as_str) != Some(RECEIPT_SCHEMA) {
+    if !v.get("schema").and_then(serde_json::Value::as_str).is_some_and(is_receipt_schema) {
         return Ok(Found::Other);
     }
     let r: Receipt = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;

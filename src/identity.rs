@@ -14,6 +14,7 @@ use crate::http::{ApiError, Completion};
 use crate::schema::{Status, ToolInfo};
 
 pub const SCHEMA: &str = "sonde-llm/identity/v1";
+const LEGACY_SCHEMA: &str = "serve-kit/identity/v1";
 pub const COMPARE_SCHEMA: &str = "sonde-llm/identity-compare/v1";
 pub const NEED: &str = "N12";
 pub const DEFAULT_MAX_TOKENS: u64 = 128;
@@ -297,7 +298,7 @@ pub(crate) fn compare_entry(b: &Entry, c: &Entry) -> PromptResult {
 /// Diffs `cand` against `base`. Records of another prompt set or token budget are not comparable: an error.
 pub fn compare(base: &Record, cand: &Record) -> Result<Comparison, String> {
     for (r, which) in [(base, "baseline"), (cand, "candidate")] {
-        if r.schema != SCHEMA {
+        if r.schema != SCHEMA && r.schema != LEGACY_SCHEMA {
             return Err(format!("the {which} is not a {SCHEMA} record (schema {:?})", r.schema));
         }
     }
