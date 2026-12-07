@@ -80,6 +80,31 @@ pub fn builtin() -> Vec<BenchPrompt> {
         ("writing", "Draft a polite email asking a landlord to repair a leaking kitchen tap, saying when it started."),
         ("writing", "Write an eight-line poem about a lighthouse keeper's last night before the lamp was automated."),
         (
+            "writing",
+            "Write a candid post-mortem memo explaining why a small neighborhood bakery stopped offering next-day \
+             delivery and what it will do instead.",
+        ),
+        (
+            "writing",
+            "Describe a quiet train station at dawn from the point of view of a night-shift mechanic heading home, \
+             focusing on sound and light.",
+        ),
+        (
+            "writing",
+            "Draft a thoughtful letter to a city council arguing for shaded benches and drinking fountains along a \
+             busy commuter bike path.",
+        ),
+        (
+            "writing",
+            "Write a short essay on why learning to repair everyday objects changes how people value the things they \
+             own.",
+        ),
+        (
+            "writing",
+            "Write a travel journal entry about getting caught in an unexpected mountain rainstorm and waiting it out \
+             in a wooden shelter.",
+        ),
+        (
             "reasoning",
             "Three friends each own one pet: a cat, a parrot or a tortoise. Ana does not own the cat. Ben owns the \
              tortoise. Who owns which pet? Explain each step.",
@@ -93,6 +118,34 @@ pub fn builtin() -> Vec<BenchPrompt> {
             "reasoning",
             "Every blue box is heavy and some heavy boxes are fragile. Can we conclude that some blue boxes are \
              fragile? Explain why or why not.",
+        ),
+        (
+            "reasoning",
+            "A small ferry carries at most two vehicles per crossing. Five cars and one ambulance wait on the shore; \
+             the ambulance must cross first and one car has a flat tire that takes ten minutes to change. Outline an \
+             orderly boarding plan and explain the bottleneck.",
+        ),
+        (
+            "reasoning",
+            "Two colleagues disagree about whether to rewrite a reliable legacy billing service or wrap it behind a \
+             new API. Lay out the strongest argument for each side and the concrete evidence that would settle it.",
+        ),
+        (
+            "reasoning",
+            "A town builds a wider bypass road to reduce downtown traffic, yet five years later congestion is just as \
+             high. Walk through the causal mechanisms that could explain this outcome.",
+        ),
+        (
+            "reasoning",
+            "Four runners finish a race with no ties. Clara finishes ahead of Diego, Elena finishes behind Farouk, \
+             and Diego finishes ahead of Farouk. What is the complete finishing order, and which comparison is \
+             redundant if you also know Clara beat Elena?",
+        ),
+        (
+            "reasoning",
+            "A hospital notices that patients who take a new vitamin supplement recover faster, but the supplement \
+             was offered only to patients who requested it. Explain the confounding factors and how to design a fair \
+             comparison.",
         ),
         ("math", "Solve for x: 3(x - 4) + 7 = 2x + 9. Show each step."),
         ("math", "What is the sum of all integers from 1 to 250 that are divisible by 7? Show the method."),
@@ -152,6 +205,36 @@ pub fn builtin() -> Vec<BenchPrompt> {
         ("qa", "How does a vaccine train the immune system?"),
     ];
     SET.iter().map(|(c, t)| BenchPrompt::new(c, t)).collect()
+}
+
+/// Default floor categories: open-ended prose and reasoning (lowest draft acceptance, honest worst-case floor).
+pub const DEFAULT_FLOOR_CATEGORIES: &[&str] = &["writing", "reasoning"];
+
+/// Filters a prompt set by `bench.floor_categories`.
+/// - `None`: keeps [`DEFAULT_FLOOR_CATEGORIES`] when the dataset has any of them, else keeps all prompts.
+/// - `Some([])`: keeps all prompts (disables category filtering).
+/// - `Some(cats)`: keeps only prompts whose category matches (case-insensitive); errors if none match.
+pub fn filter_floor(prompts: Vec<BenchPrompt>, configured: Option<&[String]>) -> Result<Vec<BenchPrompt>, String> {
+    match configured {
+        Some([]) => Ok(prompts),
+        Some(cats) => {
+            let kept: Vec<BenchPrompt> =
+                prompts.into_iter().filter(|p| cats.iter().any(|c| c.eq_ignore_ascii_case(&p.category))).collect();
+            if kept.is_empty() {
+                Err(format!("bench.floor_categories {cats:?} matched no prompt in the dataset"))
+            } else {
+                Ok(kept)
+            }
+        }
+        None => {
+            let kept: Vec<BenchPrompt> = prompts
+                .iter()
+                .filter(|p| DEFAULT_FLOOR_CATEGORIES.iter().any(|c| c.eq_ignore_ascii_case(&p.category)))
+                .cloned()
+                .collect();
+            if kept.is_empty() { Ok(prompts) } else { Ok(kept) }
+        }
+    }
 }
 
 /// `n` prompts taking the categories in turn (sorted by name) and cycling within each, so every category gets an

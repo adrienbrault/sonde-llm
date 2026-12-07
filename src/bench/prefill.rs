@@ -14,18 +14,21 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 
 use super::receipt::{Cell, CellKind};
-use super::runner::{self, prefill_s, unmeasured};
+use super::runner::{self, prefill_s, stream, unmeasured};
 use super::{PREFILL_REPS, Plan, bench_request, patient};
 use crate::check::Ctx;
 use crate::cliff;
 use crate::http::{Completion, now_s, round3};
+use crate::stats::median;
 use crate::workload::filler;
 
 /// Smallest rung of the default geometric ramp (tokens).
 const RAMP_START: u64 = 4096;
 
 /// Fixed leading instruction placed *before* the growing filler so rung `i` is a byte-for-byte prefix of rung `i + 1`.
-const RAMP_HEAD: &str = "Reply with OK and nothing else.";
+/// Asks for open-ended prose/reasoning analysis so decode-at-depth reflects the realistic writing/reasoning floor.
+const RAMP_HEAD: &str = "Read the notes below and write a thoughtful, original analysis of the themes and tradeoffs they \
+                         raise. Write in plain prose and do not stop early.";
 
 /// Target token counts for the prefill ramp, ascending and capped inside the served window.
 /// An empty result means the profile explicitly disabled the ramp (`prefill_ramp: []`).
@@ -110,7 +113,8 @@ async fn legacy_cold_prefill(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) ->
 
 async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>) -> Vec<Cell> {
     let ramp_seed = format!("{}-prefill-ramp", plan.seed);
-    let extra = bench_request(ctx, 1);
+    let max_tokens = ctx.profile.bench.prefill_decode_tokens.max(1);
+    let extra = bench_request(ctx, max_tokens);
     let opts = patient(ctx);
     let mut cells = Vec::with_capacity(rungs.len());
     let mut seen_ids = BTreeSet::new();
@@ -122,7 +126,7 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
         let id = rung_id(target, &mut seen_ids);
         if ctx.client.deadline.left().is_err() {
             notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: time budget exhausted (x1)"));
-            cells.push(failed_cell(&id, 0.0));
+            cells.push(failed_cell(&id, max_tokens, 0.0));
             break;
         }
         let words = cliff::words_for(target, plan.tokens_per_word).max(prev_words.saturating_add(1));
@@ -156,7 +160,8 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
 
         match resp {
             Ok(c) => {
-                let (cell, measured_prompt) = finish_rung(&id, &c, wall_s, prev_prompt, cold_fallback, idx, notes);
+                let (cell, measured_prompt) =
+                    finish_rung(&id, &c, max_tokens, wall_s, prev_prompt, cold_fallback, idx, notes);
                 let had_error = cell.errors > 0;
                 cells.push(cell);
                 if let Some(p) = measured_prompt {
@@ -168,7 +173,7 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
             }
             Err(e) => {
                 notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: {e} (x1)"));
-                cells.push(failed_cell(&id, wall_s));
+                cells.push(failed_cell(&id, max_tokens, wall_s));
                 break;
             }
         }
@@ -176,7 +181,7 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
     cells
 }
 
-fn failed_cell(id: &str, wall_s: f64) -> Cell {
+fn failed_cell(id: &str, max_tokens: u64, wall_s: f64) -> Cell {
     Cell {
         id: id.into(),
         kind: CellKind::Prefill,
@@ -184,7 +189,7 @@ fn failed_cell(id: &str, wall_s: f64) -> Cell {
         requests: 0,
         errors: 1,
         wall_s: round3(wall_s),
-        max_tokens: Some(1),
+        max_tokens: Some(max_tokens),
         gen_tokens_p50: None,
         early_stops: 0,
         prompt_tokens_p50: None,
@@ -202,9 +207,13 @@ fn failed_cell(id: &str, wall_s: f64) -> Cell {
 }
 
 /// Converts one ramp completion into a `CellKind::Prefill` cell, returning the measured total prompt tokens on success.
+/// When `max_tokens > 1`, also records single-stream decode speed (`decode_tok_s_p50`, `step_ms_p50`,
+/// `tokens_per_step`) at this context depth.
+#[allow(clippy::too_many_arguments)]
 fn finish_rung(
     id: &str,
     c: &Completion,
+    max_tokens: u64,
     wall_s: f64,
     prev_prompt: Option<u64>,
     cold_fallback: bool,
@@ -216,15 +225,15 @@ fn finish_rung(
             "{id}: 1 of 1 request(s) failed or could not be measured: ended without a terminal finish ({:?}) (x1)",
             c.finish
         ));
-        return (failed_cell(id, wall_s), None);
+        return (failed_cell(id, max_tokens, wall_s), None);
     }
     if let Some(why) = unmeasured(c, true) {
         notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: {why} (x1)"));
-        return (failed_cell(id, wall_s), None);
+        return (failed_cell(id, max_tokens, wall_s), None);
     }
     let Some(t_prefill) = prefill_s(c).filter(|t| *t > 0.0) else {
         notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: non-positive TTFT (x1)"));
-        return (failed_cell(id, wall_s), None);
+        return (failed_cell(id, max_tokens, wall_s), None);
     };
     let prompt_toks = c.prompt_tokens().unwrap();
     let gen_toks = c.gen_tokens().unwrap();
@@ -241,11 +250,20 @@ fn finish_rung(
     let new_tokens = prompt_toks.saturating_sub(cached_for_rate);
     if new_tokens == 0 {
         notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: zero new prompt tokens (x1)"));
-        return (failed_cell(id, wall_s), None);
+        return (failed_cell(id, max_tokens, wall_s), None);
     }
     let rate = round3(new_tokens as f64 / t_prefill);
     let ttft = round3(t_prefill);
-    let early = u32::from(gen_toks < 1);
+    let early = u32::from(gen_toks < max_tokens);
+    let (decode_rate, step_ms, tok_per_step) = if max_tokens > 1 {
+        let dec = stream(c).map(|s| round3(s.rate));
+        let gaps: Vec<f64> = c.step_times.windows(2).map(|w| (w[1] - w[0]) * 1000.0).collect();
+        let step = median(&gaps).map(round3);
+        let tps = (!c.step_times.is_empty()).then(|| round3(gen_toks as f64 / c.step_times.len() as f64));
+        (dec, step, tps)
+    } else {
+        (None, None, None)
+    };
     let cell = Cell {
         id: id.into(),
         kind: CellKind::Prefill,
@@ -253,19 +271,19 @@ fn finish_rung(
         requests: 1,
         errors: 0,
         wall_s: round3(wall_s),
-        max_tokens: Some(1),
+        max_tokens: Some(max_tokens),
         gen_tokens_p50: Some(gen_toks as f64),
         early_stops: early,
         prompt_tokens_p50: Some(prompt_toks as f64),
         cached_tokens_p50: cached.filter(|&ct| ct > 0).map(|ct| ct as f64),
-        decode_tok_s_p50: None,
+        decode_tok_s_p50: decode_rate,
         decode_tok_s_p10: None,
         decode_aggregate_tok_s: None,
         burst_tok_s: None,
         ttft_s_p50: Some(ttft),
         ttft_s_p99: Some(ttft),
-        step_ms_p50: None,
-        tokens_per_step: None,
+        step_ms_p50: step_ms,
+        tokens_per_step: tok_per_step,
         prefill_tok_s: Some(rate),
     };
     (cell, Some(prompt_toks))
@@ -340,24 +358,48 @@ mod tests {
 
         // Rung 0: cold 4096 tokens in 0.2s -> 20480 tok/s, no cached_tokens_p50
         let mut notes = Vec::new();
-        let (c0, p0) = finish_rung("prefill@4k", &mk(4096, Some(0), 0.2), 0.21, None, false, 0, &mut notes);
+        let (c0, p0) = finish_rung("prefill@4k", &mk(4096, Some(0), 0.2), 1, 0.21, None, false, 0, &mut notes);
         assert_eq!(p0, Some(4096));
         assert_eq!(c0.prefill_tok_s, Some(20480.0));
         assert_eq!(c0.cached_tokens_p50, None);
+        assert_eq!(c0.decode_tok_s_p50, None);
         assert!(notes.is_empty());
 
         // Rung 1: 8192 total with 4096 cached -> 4096 new in 0.25s -> 16384 tok/s
-        let (c1, p1) = finish_rung("prefill@8k", &mk(8192, Some(4096), 0.25), 0.26, p0, false, 1, &mut notes);
+        let (c1, p1) = finish_rung("prefill@8k", &mk(8192, Some(4096), 0.25), 1, 0.26, p0, false, 1, &mut notes);
         assert_eq!(p1, Some(8192));
         assert_eq!(c1.prefill_tok_s, Some(16384.0));
         assert_eq!(c1.cached_tokens_p50, Some(4096.0));
         assert!(notes.is_empty());
 
         // Rung 2: cache miss (0 cached) -> 16384 new in 1.0s -> 16384 tok/s + note
-        let (c2, _) = finish_rung("prefill@16k", &mk(16384, Some(0), 1.0), 1.01, p1, false, 2, &mut notes);
+        let (c2, _) = finish_rung("prefill@16k", &mk(16384, Some(0), 1.0), 1, 1.01, p1, false, 2, &mut notes);
         assert_eq!(c2.prefill_tok_s, Some(16384.0));
         assert_eq!(c2.cached_tokens_p50, None);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].contains("prefix cache missed"));
+
+        // Decode-at-depth rung (max_tokens = 4, 4 frames spaced 0.01s -> 300 tok/s decode)
+        let dec_comp = Completion {
+            finish: Some("length".into()),
+            done: true,
+            usage: Some(Usage {
+                prompt_tokens: Some(32768),
+                completion_tokens: Some(4),
+                cached_tokens: Some(16384),
+                ..Default::default()
+            }),
+            t_submit: 10.0,
+            step_times: vec![10.50, 10.51, 10.52, 10.53],
+            frame_times: vec![10.50, 10.51, 10.52, 10.53],
+            ..Default::default()
+        };
+        let mut notes2 = Vec::new();
+        let (cd, _) = finish_rung("prefill@32k", &dec_comp, 4, 0.54, Some(16384), false, 3, &mut notes2);
+        assert_eq!(cd.prefill_tok_s, Some(32768.0));
+        assert_eq!(cd.decode_tok_s_p50, Some(100.0));
+        assert_eq!(cd.step_ms_p50, Some(10.0));
+        assert_eq!(cd.tokens_per_step, Some(1.0));
+        assert!(notes2.is_empty());
     }
 }

@@ -132,12 +132,13 @@ fn now_utc() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
 }
 
-/// The profile's dataset, else the built-in prompts.
+/// The profile's dataset, else the built-in prompts, filtered by `bench.floor_categories`.
 fn prompts(ctx: &Ctx) -> anyhow::Result<Vec<specbench::BenchPrompt>> {
-    match &ctx.profile.bench.dataset {
-        Some(path) => specbench::load_dataset(&ctx.profile.resolve(path)),
-        None => Ok(specbench::builtin()),
-    }
+    let all = match &ctx.profile.bench.dataset {
+        Some(path) => specbench::load_dataset(&ctx.profile.resolve(path))?,
+        None => specbench::builtin(),
+    };
+    specbench::filter_floor(all, ctx.profile.bench.floor_categories.as_deref()).map_err(|e| config_err(&e))
 }
 
 /// A receipt with no measurements yet: identity (model and window filled from the listener), hardware and notes.

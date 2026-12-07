@@ -30,8 +30,13 @@ type Chart = fn(&Receipt, &Theme) -> Option<String>;
 
 /// `(file name, SVG)` for every chart the receipt has data for, light then dark.
 pub fn all(r: &Receipt) -> Vec<(String, String)> {
-    let charts: [(&str, Chart); 4] =
-        [("decode", decode_svg), ("ttft", ttft_svg), ("prefill", prefill_svg), ("sweep", sweep_svg)];
+    let charts: [(&str, Chart); 5] = [
+        ("decode", decode_svg),
+        ("ttft", ttft_svg),
+        ("prefill", prefill_svg),
+        ("decode-depth", decode_depth_svg),
+        ("sweep", sweep_svg),
+    ];
     let mut out = Vec::new();
     for (stem, chart) in charts {
         for theme in [&LIGHT, &DARK] {
@@ -243,51 +248,34 @@ const PLOT_TOP: f64 = 124.0;
 const PLOT_BOTTOM: f64 = 344.0;
 const DECODE_H: f64 = 412.0;
 
-/// Per-stream decode p50 (band to p10) and decode aggregate (the sum of the concurrent streams' rates) by
-/// concurrency, one panel each, one line per bound.
+/// Decode aggregate (sum of concurrent streams' rates) by concurrency: one full-width panel comparing Floor, Ceiling
+/// (coding), and Floor + long context.
 pub fn decode_svg(r: &Receipt, t: &Theme) -> Option<String> {
     let cells = sorted_cells(r);
-    let mut per_stream = Vec::new();
     let mut aggregate = Vec::new();
     let mut keys = Vec::new();
     for (kind, colour) in DECODE_KINDS.iter().zip(t.series) {
         let of_kind: Vec<&&Cell> = cells.iter().filter(|c| c.kind == *kind).collect();
-        let decode: Vec<Point> = of_kind
-            .iter()
-            .filter_map(|c| {
-                let p50 = c.decode_tok_s_p50?;
-                let p10 = c.decode_tok_s_p10.map(|v| format!(" (p10 {})", fmt_rate(v))).unwrap_or_default();
-                let tip = format!("{}: {} tok/s per stream{p10}", cell_label(c), fmt_rate(p50));
-                Some(Point { n: c.concurrency, value: p50, low: c.decode_tok_s_p10, tip, flagged: false })
-            })
-            .collect();
         let agg: Vec<Point> = of_kind
             .iter()
             .filter_map(|c| {
-                let v = c.decode_aggregate_tok_s?;
-                let tip =
-                    format!("{}: {} tok/s decode aggregate (sum of the streams' rates)", cell_label(c), fmt_rate(v));
+                let v = c.decode_aggregate_tok_s.or_else(|| (c.concurrency == 1).then_some(c.decode_tok_s_p50?))?;
+                let each =
+                    c.decode_tok_s_p50.map(|p| format!(" ({} tok/s per stream)", fmt_rate(p))).unwrap_or_default();
+                let tip = format!("{}: {} tok/s decode aggregate{each}", cell_label(c), fmt_rate(v));
                 Some(Point { n: c.concurrency, value: v, low: None, tip, flagged: false })
             })
             .collect();
-        if decode.is_empty() && agg.is_empty() {
+        if agg.is_empty() {
             continue;
         }
         keys.push((Key::Line(colour), kind_label(*kind).to_string()));
-        if !decode.is_empty() {
-            per_stream.push(Trace { colour, points: decode });
-        }
-        if !agg.is_empty() {
-            aggregate.push(Trace { colour, points: agg });
-        }
+        aggregate.push(Trace { colour, points: agg });
     }
     if keys.is_empty() {
         return None;
     }
-    if per_stream.iter().any(|tr| tr.points.iter().any(|p| p.low.is_some())) {
-        keys.push((Key::Band, "p10 to p50 range".into()));
-    }
-    let xs: BTreeSet<u32> = per_stream.iter().chain(&aggregate).flat_map(|tr| tr.points.iter().map(|p| p.n)).collect();
+    let xs: BTreeSet<u32> = aggregate.iter().flat_map(|tr| tr.points.iter().map(|p| p.n)).collect();
     let xs: Vec<u32> = xs.into_iter().collect();
 
     let mut doc = frame(
@@ -295,12 +283,10 @@ pub fn decode_svg(r: &Receipt, t: &Theme) -> Option<String> {
         t,
         DECODE_H,
         "Decode throughput",
-        "Output tokens per second by concurrent streams: per stream (median, shaded down to p10) and decode aggregate",
+        "Aggregate output tokens per second by concurrent streams (Floor vs Ceiling coding and long-context mix)",
     );
     doc = legend(doc, t, 80.0, &keys);
-    let panel_w = (W - 2.0 * PAD - 40.0) / 2.0;
-    doc = panel(doc, t, PAD, panel_w, "Per stream · tok/s", &per_stream, &xs, None);
-    doc = panel(doc, t, PAD + panel_w + 40.0, panel_w, "Decode aggregate · tok/s", &aggregate, &xs, None);
+    doc = panel(doc, t, PAD, W - 2.0 * PAD, "Decode aggregate · tok/s", &aggregate, &xs, None);
     Some(doc.to_string())
 }
 
@@ -766,6 +752,109 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
     }
 
     doc.to_string()
+}
+
+/// Single-stream decode speed across context depths, when the prefill ramp also decoded at each rung.
+pub fn decode_depth_svg(r: &Receipt, t: &Theme) -> Option<String> {
+    let cells: Vec<(&Cell, f64)> = sorted_cells(r)
+        .into_iter()
+        .filter(|c| c.kind == CellKind::Prefill)
+        .filter_map(|c| {
+            let _ = c.prompt_tokens_p50.filter(|n| *n > 0.0)?;
+            Some((c, c.decode_tok_s_p50?))
+        })
+        .collect();
+    if cells.len() < 2 {
+        return None;
+    }
+    let h = 320.0;
+    let left = 72.0;
+    let right = W - PAD - 24.0;
+    let top = 86.0;
+    let bottom = h - 66.0;
+    let plot_w = right - left;
+    let plot_h = bottom - top;
+
+    let max_rate = cells.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
+    let (y_max, y_step) = nice_axis(max_rate * 1.15);
+    let prompts: Vec<f64> = cells.iter().map(|(c, _)| c.prompt_tokens_p50.unwrap()).collect();
+    let min_log = prompts.first().copied().unwrap_or(1.0).log2();
+    let max_log = prompts.last().copied().unwrap_or(2.0).log2();
+    let x_of = |i: usize, p: f64| {
+        let frac = if (max_log - min_log).abs() > 1e-6 {
+            (p.log2() - min_log) / (max_log - min_log)
+        } else {
+            i as f64 / (cells.len().saturating_sub(1).max(1)) as f64
+        };
+        left + frac * plot_w
+    };
+    let y_of = |rate: f64| bottom - (rate / y_max).clamp(0.0, 1.0) * plot_h;
+
+    let mut doc = frame(
+        r,
+        t,
+        h,
+        "Decode at context depth",
+        "Single-stream prose/reasoning decode tokens per second across context depths (log2 context scale)",
+    );
+
+    let mut tick = 0.0;
+    while tick <= y_max + y_step * 1e-6 {
+        let y = y_of(tick);
+        let opacity = if tick == 0.0 { 0.22 } else { 0.08 };
+        doc = doc
+            .add(line(left, y, right, y, t.grid, 1.0).set("stroke-opacity", opacity))
+            .add(text(left - 10.0, y + 4.0, SMALL, t.ink2, tick_label(tick, y_max, y_step)).set("text-anchor", "end"));
+        tick += y_step;
+    }
+
+    let pts: Vec<(f64, f64)> =
+        cells.iter().enumerate().map(|(i, (c, rate))| (x_of(i, c.prompt_tokens_p50.unwrap()), y_of(*rate))).collect();
+
+    for (i, &(x, _)) in pts.iter().enumerate() {
+        doc = doc
+            .add(line(x, top, x, bottom, t.grid, 1.0).set("stroke-opacity", 0.06))
+            .add(text(x, bottom + 18.0, SMALL, t.ink2, fmt_depth_tick(prompts[i])).set("text-anchor", "middle"));
+    }
+
+    let color = t.series[1];
+    let mut area = path(&pts);
+    if let (Some(&(first_x, _)), Some(&(last_x, _))) = (pts.first(), pts.last()) {
+        area = area
+            .line_to((px(last_x) as f32, px(bottom) as f32))
+            .line_to((px(first_x) as f32, px(bottom) as f32))
+            .close();
+    }
+    doc = doc.add(Path::new().set("d", area).set("fill", color).set("fill-opacity", 0.09)).add(
+        Path::new()
+            .set("d", path(&pts))
+            .set("fill", "none")
+            .set("stroke", color)
+            .set("stroke-width", 2.5)
+            .set("stroke-linejoin", "round")
+            .set("stroke-linecap", "round"),
+    );
+
+    for (i, ((c, rate), &(x, y))) in cells.iter().zip(&pts).enumerate() {
+        let anchor = if i == 0 {
+            "start"
+        } else if i + 1 == cells.len() {
+            "end"
+        } else {
+            "middle"
+        };
+        let label = fmt_rate(*rate);
+        let step = c.step_ms_p50.map(|ms| format!(" · step {} ms", fmt_num(ms, 1))).unwrap_or_default();
+        doc = doc.add(
+            Group::new()
+                .add(Title::new(format!("{}: {label} tok/s decode{step}", cell_label(c))))
+                .add(dot(x, y, 4.5, color, t))
+                .add(value_label(x, (y - 10.0).max(top + 10.0), anchor, label, t))
+                .add(hit(x, y)),
+        );
+    }
+
+    Some(doc.to_string())
 }
 
 #[cfg(test)]

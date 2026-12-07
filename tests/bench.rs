@@ -17,7 +17,7 @@ fn bench_profile() -> Value {
             "dataset": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bench/prompts.jsonl"),
             "floor_requests_c1": 4, "floor_requests": 8, "floor_max_tokens": 24, "floor_prefix_tokens": 200,
             "code_ctx_tokens": 2000, "code_gen_tokens": 48, "prefill_tokens": 3000,
-            "prefill_ramp": [1024, 2048, 4096], "long_ctx_tokens": 20000,
+            "prefill_ramp": [1024, 2048, 4096], "prefill_decode_tokens": 16, "long_ctx_tokens": 20000,
             "concurrency": [4, 1], "request": {"ignore_eos": true}
         }
     })
@@ -99,7 +99,7 @@ async fn a_qualify_run_measures_every_cell() {
     for prefill in [p1, p2, p4] {
         assert!(prefill.prefill_tok_s.unwrap() > 0.0, "{prefill:?}");
         assert!(prefill.decode_aggregate_tok_s.is_none() && prefill.burst_tok_s.is_none(), "{prefill:?}");
-        assert!(prefill.decode_tok_s_p50.is_none() && prefill.max_tokens == Some(1), "{prefill:?}");
+        assert!(prefill.decode_tok_s_p50.unwrap() > 0.0 && prefill.max_tokens == Some(16), "{prefill:?}");
     }
     assert_eq!((r.mode.as_str(), r.recipe.model.as_str(), r.recipe.max_model_len), ("qualify", MODEL, Some(300_000)));
     // No output token IDs from the default mock: text evidence only.
@@ -320,7 +320,9 @@ async fn a_first_token_without_text_still_times_the_prefill() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_first_token_with_no_frame_is_timed_to_its_finish() {
     // The one-token prefill request streams no output frame at all: the finish frame still times the prefill.
-    let run = bench(&["swallow_first"], Mode::Qualify, true).await;
+    let mut p = bench_profile();
+    p["bench"]["prefill_decode_tokens"] = json!(1);
+    let run = bench_with(&["swallow_first"], Mode::Qualify, true, p, 120.0).await;
     for id in ["prefill@1k", "prefill@2k", "prefill@4k"] {
         let prefill = run.receipt.cell(id).unwrap();
         assert_eq!((prefill.requests, prefill.errors), (1, 0), "{prefill:?}");
