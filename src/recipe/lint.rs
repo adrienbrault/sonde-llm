@@ -17,6 +17,13 @@ pub const PLACEHOLDER: &str = "_To write";
 /// A line carrying this keeps a flagged word (a quoted error string, a proper name).
 const PROSE_OK: &str = "prose-ok:";
 const CARD_DIR: &str = "docs/img";
+/// Editorial budgets for a public recipe `README.md`, calibrated against the DeepSeek reference bar so incremental
+/// releases rewrite in place instead of turning the landing page into an append-only lab diary.
+const README_BODY_MAX_BYTES: usize = 32_000;
+const README_LINE_MAX_WORDS: usize = 95;
+const HOW_IT_FITS_MAX_BULLETS: usize = 7;
+const METHOD_CAVEATS_MAX_BULLETS: usize = 6;
+const TABLE_CELL_MAX_PCTS: usize = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -53,6 +60,9 @@ struct Rules {
     code_question: Regex,
     link_definition: Regex,
     card_ref: Regex,
+    md_link_inline: Regex,
+    md_link_ref: Regex,
+    lab_jargon: Regex,
 }
 
 impl Rules {
@@ -67,6 +77,9 @@ impl Rules {
             code_question: re(r"`[^`]*\?[^`]*`"),
             link_definition: re(r"^\[[A-Za-z0-9_-]+\]: "),
             card_ref: re(r"docs/img/recipe-card-([0-9A-Za-z]*)\.png"),
+            md_link_inline: re(r"\[([^\]]+)\]\([^)]+\)"),
+            md_link_ref: re(r"\[([^\]]+)\]\[[^\]]+\]"),
+            lab_jargon: re(r"(?i)(^|[^A-Za-z0-9_])(FLAN_[A-Z0-9_]+|OPERA_[A-Z0-9_]+|serve-kit|the owner)([^A-Za-z0-9_-]|$)"),
         }
     }
 }
@@ -196,6 +209,135 @@ pub fn cards_and_blocks(root: &Path, readme: &str) -> Vec<Finding> {
     out
 }
 
+/// Editorial guardrails for a public recipe `README.md`: total body size (excluding reference-link definitions),
+/// per-paragraph/bullet word budget, section bullet caps (`How the configuration fits…`, `Method, caveats…`),
+/// dense multi-metric table cells, and internal lab shorthand leaked into public prose.
+pub fn readme_editorial(readme: &str) -> Vec<Finding> {
+    let rules = &*RULES;
+    let mut out = Vec::new();
+    let mut fence = false;
+    let mut body_bytes = 0usize;
+    let mut section = String::new();
+    let mut how_bullets = (0usize, 0usize); // (count, section_line)
+    let mut method_bullets = (0usize, 0usize);
+
+    for (i, line) in readme.lines().enumerate() {
+        let lineno = i + 1;
+        if line.starts_with("```") {
+            fence = !fence;
+            body_bytes += line.len() + 1;
+            continue;
+        }
+        if rules.link_definition.is_match(line) {
+            continue;
+        }
+        body_bytes += line.len() + 1;
+        if fence || line.contains(PROSE_OK) || blocks::is_marker(line) || spdx::is_header_line(line) {
+            continue;
+        }
+        if let Some(heading) = line.strip_prefix("## ") {
+            section = heading.trim().to_ascii_lowercase();
+            if section.starts_with("how the configuration fits") {
+                how_bullets.1 = lineno;
+            } else if section.starts_with("method, caveats") || section.starts_with("method and caveats") {
+                method_bullets.1 = lineno;
+            }
+            continue;
+        }
+        if line.starts_with("- ") {
+            if section.starts_with("how the configuration fits") {
+                how_bullets.0 += 1;
+            } else if section.starts_with("method, caveats") || section.starts_with("method and caveats") {
+                method_bullets.0 += 1;
+            }
+        }
+        // Strip markdown link destinations so long URLs don't inflate word counts or trigger jargon hits.
+        let stripped = rules.md_link_inline.replace_all(line, "$1");
+        let plain = rules.md_link_ref.replace_all(&stripped, "$1");
+
+        if let Some(c) = rules.lab_jargon.captures(&plain) {
+            out.push(Finding {
+                file: "README.md".into(),
+                line: lineno,
+                rule: "internal jargon",
+                detail: format!("'{}' belongs in docs/CONFIGURATION.md or internal notes, not README.md", &c[2]),
+                text: line.into(),
+            });
+        }
+        if line.starts_with('|') {
+            for cell in plain.trim_matches('|').split('|') {
+                let c = cell.trim();
+                if c.contains("<ul") || c.contains("<li>") {
+                    continue;
+                }
+                let pcts = c.matches('%').count();
+                if pcts > TABLE_CELL_MAX_PCTS {
+                    out.push(Finding {
+                        file: "README.md".into(),
+                        line: lineno,
+                        rule: "dense table cell",
+                        detail: format!(
+                            "{pcts} percentages in one cell (max {TABLE_CELL_MAX_PCTS}): summarize in 1-2 numbers and link the receipt"
+                        ),
+                        text: line.into(),
+                    });
+                    break;
+                }
+            }
+            continue;
+        }
+        let words = plain.split_whitespace().count();
+        if words > README_LINE_MAX_WORDS {
+            out.push(Finding {
+                file: "README.md".into(),
+                line: lineno,
+                rule: "wall of text",
+                detail: format!(
+                    "{words} words in one paragraph/bullet (max {README_LINE_MAX_WORDS}): split or move detail to docs/ or bench/README.md"
+                ),
+                text: line.into(),
+            });
+        }
+    }
+
+    if body_bytes > README_BODY_MAX_BYTES {
+        out.push(Finding {
+            file: "README.md".into(),
+            line: 0,
+            rule: "readme size",
+            detail: format!(
+                "body is {body_bytes} bytes (max {README_BODY_MAX_BYTES}): rewrite for the current release and move history to docs/ or bench/README.md"
+            ),
+            text: String::new(),
+        });
+    }
+    if how_bullets.0 > HOW_IT_FITS_MAX_BULLETS {
+        out.push(Finding {
+            file: "README.md".into(),
+            line: how_bullets.1,
+            rule: "section bloat",
+            detail: format!(
+                "{} top-level bullets in 'How the configuration fits…' (max {HOW_IT_FITS_MAX_BULLETS}): group by mechanism, not per release",
+                how_bullets.0
+            ),
+            text: String::new(),
+        });
+    }
+    if method_bullets.0 > METHOD_CAVEATS_MAX_BULLETS {
+        out.push(Finding {
+            file: "README.md".into(),
+            line: method_bullets.1,
+            rule: "section bloat",
+            detail: format!(
+                "{} top-level bullets in 'Method, caveats…' (max {METHOD_CAVEATS_MAX_BULLETS}): move per-release exactness logs to bench/README.md",
+                method_bullets.0
+            ),
+            text: String::new(),
+        });
+    }
+    out
+}
+
 /// Every finding for the repository at `root`, or for `files` (prose and placeholders only) when given.
 pub fn lint(root: &Path, files: &[PathBuf]) -> Result<(Vec<Finding>, usize), String> {
     if !root.is_dir() {
@@ -214,7 +356,10 @@ pub fn lint(root: &Path, files: &[PathBuf]) -> Result<(Vec<Finding>, usize), Str
             out.extend(prose("CLAUDE.md", &text).into_iter().filter(|f| f.rule == "placeholder"));
         }
         match std::fs::read_to_string(root.join("README.md")) {
-            Ok(readme) => out.extend(cards_and_blocks(root, &readme)),
+            Ok(readme) => {
+                out.extend(cards_and_blocks(root, &readme));
+                out.extend(readme_editorial(&readme));
+            }
             Err(e) => out.push(Finding {
                 file: "README.md".into(),
                 line: 0,
@@ -260,5 +405,29 @@ mod tests {
         assert!(rules_hit("  # SPDX-License-Identifier: MIT").is_empty());
         // A sentence that mentions the tag is prose.
         assert_eq!(rules_hit("Each file has an SPDX-License-Identifier: line!"), ["exclamation mark"]);
+    }
+
+    #[test]
+    fn readme_editorial_catches_drift() {
+        let wall = format!("# Model\n\n{}\n", vec!["word"; README_LINE_MAX_WORDS + 5].join(" "));
+        assert!(readme_editorial(&wall).iter().any(|f| f.rule == "wall of text"));
+
+        let jargon = "# Model\n\nSet `FLAN_GDN_SLOTS=1` and run serve-kit for the owner.\n";
+        assert_eq!(readme_editorial(jargon).iter().filter(|f| f.rule == "internal jargon").count(), 1);
+
+        let link_only = "# Model\n\nSee [bench](bench/serve-kit/flan_run.txt) for details.\n";
+        assert!(readme_editorial(link_only).is_empty());
+
+        let dense = "| r15 | `-3.6%` c1 · `-3.0%` p · `-4.4%` c4 · `-4.6%` c8 |\n";
+        assert!(readme_editorial(dense).iter().any(|f| f.rule == "dense table cell"));
+
+        let grouped = "| GPU | <ul><li>`+1%` a</li><li>`+2%` b</li><li>`+3%` c</li><li>`+4%` d</li></ul> |\n";
+        assert!(readme_editorial(grouped).is_empty());
+
+        let bloat = format!(
+            "## How the configuration fits and scales\n{}\n",
+            (0..HOW_IT_FITS_MAX_BULLETS + 1).map(|i| format!("- **Item {i}**")).collect::<Vec<_>>().join("\n")
+        );
+        assert!(readme_editorial(&bloat).iter().any(|f| f.rule == "section bloat"));
     }
 }
