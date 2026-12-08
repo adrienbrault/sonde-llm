@@ -277,6 +277,8 @@ async fn bench_sweep_prints_its_curve_and_diff_and_render_read_it() {
     let profile = write_json(dir.path(), "profile.json", &profile);
     let receipt = dir.path().join("sweep.json");
     let path = receipt.to_str().unwrap();
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let boot = fixture("boot/vllm-cold.log");
     let r = run_async(&[
         "bench",
         "--base-url",
@@ -285,12 +287,29 @@ async fn bench_sweep_prints_its_curve_and_diff_and_render_read_it() {
         &profile,
         "--mode",
         "sweep",
+        "--image-digest",
+        &digest,
+        "--checkpoint-revision",
+        "rev-1",
+        "--boot-audit",
+        boot.to_str().unwrap(),
         "--receipt-out",
         path,
     ])
     .await;
     // The last level ran out without a bend: a complete curve, exit 0, with the knee above it.
     assert_eq!(r.code, 0, "{r}");
+    // The checkpoint made bench record a release manifest, its flags from the boot log's engine-args line.
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+    let m = &saved["recipe"]["manifest"];
+    assert_eq!(
+        (m["image_digest"].as_str(), m["checkpoint"]["revision"].as_str()),
+        (Some(digest.as_str()), Some("rev-1"))
+    );
+    assert_eq!(
+        m["flags"],
+        json!({"source": "boot-audit", "args": {"model_tag": "/model", "tensor_parallel_size": "2"}})
+    );
     assert!(r.out.starts_with(" conc window s throughput decode agg stream p50"), "{r}");
     assert!(r.out.contains("tok/s: throughput = every token in the window"), "{r}");
     assert!(r.out.contains("knee not reached at c4 · peak c4") && r.out.contains("stop: levels_exhausted"), "{r}");
@@ -452,6 +471,131 @@ fn publish_and_promote_refuse_an_unqualified_image() {
     assert_eq!(r.code, 1, "{r}");
     assert!(r.err.contains("mode screen"), "{r}");
     assert!(!dir.path().join("pin").exists(), "the pin was written:\n{r}");
+}
+
+fn manifest(revision: &str) -> sonde_llm::release::manifest::Manifest {
+    use sonde_llm::release::manifest::{Checkpoint, FROM_LAUNCHER, Flags, Manifest};
+    let flags = Flags::new(FROM_LAUNCHER, [("--max-model-len".to_string(), "4096".to_string())]);
+    Manifest::new(&screen_digest(), Checkpoint::new(Some(revision.into()), None).unwrap(), flags).unwrap()
+}
+
+/// `release publish --dry-run` of the sample receipt's image against an engine that is not there: qualification is
+/// decided before docker is ever reached.
+fn publish_with(dir: &Path, receipt: &str, extra: &[&str]) -> Run {
+    let record = dir.join("publish.json");
+    let mut args: Vec<String> =
+        ["release", "publish", "--image-id", &screen_digest(), "--repo", "example.invalid/x"].map(String::from).into();
+    args.extend(["--receipt", receipt, "--dry-run", "--docker-host", "tcp://127.0.0.1:9"].map(String::from));
+    args.extend(["--record-out".into(), record.to_str().unwrap().into()]);
+    args.extend(extra.iter().map(|s| s.to_string()));
+    run(args)
+}
+
+#[test]
+fn a_receipt_qualifies_only_the_manifest_it_measured() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut with = sample_receipt();
+    with["recipe"]["manifest"] = serde_json::to_value(manifest("checkpoint-x")).unwrap();
+    let with = write_json(dir.path(), "with.json", &with);
+    let x = write_json(dir.path(), "x.json", &serde_json::to_value(manifest("checkpoint-x")).unwrap());
+    let y = write_json(dir.path(), "y.json", &serde_json::to_value(manifest("checkpoint-y")).unwrap());
+
+    // Same image, another checkpoint: refused, naming the checkpoint, before docker.
+    let r = publish_with(dir.path(), &with, &["--manifest", &y]);
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.err.contains("refusing an unqualified image: checkpoint revision"), "{r}");
+    assert!(r.err.contains("checkpoint-x") && r.err.contains("checkpoint-y"), "{r}");
+    assert!(!dir.path().join("publish.json").exists());
+    // The manifest it measured qualifies: past qualification, the absent engine is what fails.
+    let r = publish_with(dir.path(), &with, &["--manifest", &x]);
+    assert!(!r.err.contains("refusing") && !r.err.contains("WARNING"), "{r}");
+    // The receipt binds its manifest: naming none is refused, not judged on the image alone, unless allowed.
+    let r = publish_with(dir.path(), &with, &[]);
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.err.contains("refusing an unqualified image: the receipt binds a manifest: pass --manifest"), "{r}");
+    let r = publish_with(dir.path(), &with, &["--allow-unqualified"]);
+    assert!(r.err.contains("WARNING: proceeding unqualified: the receipt binds a manifest"), "{r}");
+
+    // A receipt from before manifests cannot show its checkpoint: refused unless allowed, and the warning names it.
+    let legacy = fixture("sample_receipt.json");
+    let legacy = legacy.to_str().unwrap();
+    let r = publish_with(dir.path(), legacy, &["--manifest", &x]);
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.err.contains("records no release manifest"), "{r}");
+    let r = publish_with(dir.path(), legacy, &["--manifest", &x, "--allow-unqualified"]);
+    assert!(r.err.contains("WARNING: proceeding unqualified: the receipt records no release manifest"), "{r}");
+
+    // A manifest of another image, or an edited one, is an input error that nothing overrides.
+    let mut other = manifest("checkpoint-x");
+    other.image_digest = format!("sha256:{}", "ef".repeat(32));
+    other.sha256 = other.body_sha256();
+    let other = write_json(dir.path(), "other.json", &serde_json::to_value(other).unwrap());
+    let r = publish_with(dir.path(), &with, &["--manifest", &other, "--allow-unqualified"]);
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("the manifest is for image"), "{r}");
+    let mut edited = serde_json::to_value(manifest("checkpoint-x")).unwrap();
+    edited["checkpoint"]["revision"] = json!("checkpoint-y");
+    let edited = write_json(dir.path(), "edited.json", &edited);
+    let r = publish_with(dir.path(), &with, &["--manifest", &edited]);
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("edited"), "{r}");
+}
+
+#[test]
+fn release_manifest_takes_flags_from_evidence_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let ckpt = dir.path().join("ckpt");
+    std::fs::create_dir(&ckpt).unwrap();
+    std::fs::write(ckpt.join("config.json"), "{}").unwrap();
+    let argv = write_json(dir.path(), "argv.json", &json!(["vllm", "serve", "/model", "--port", "8000", "-tp", "2"]));
+    let out = dir.path().join("manifest.json");
+    let digest = screen_digest();
+    let base = |extra: &[&str]| {
+        let mut a: Vec<String> = ["release", "manifest", "--image-digest", &digest].map(String::from).into();
+        a.extend(["--checkpoint-dir", ckpt.to_str().unwrap(), "--out", out.to_str().unwrap()].map(String::from));
+        a.extend(extra.iter().map(|s| s.to_string()));
+        run(a)
+    };
+    let boot = fixture("boot/vllm-cold.log");
+    let r = base(&["--boot-audit", boot.to_str().unwrap(), "--launcher", &argv]);
+    assert_eq!(r.code, 0, "{r}");
+    let m = sonde_llm::release::manifest::Manifest::read(&out).unwrap();
+    assert_eq!(m.flags.source, "boot-audit");
+    assert_eq!(m.checkpoint.files[0].path, "config.json");
+    assert_eq!(m.checkpoint.revision, None);
+    // A boot log without the engine's args line: the launcher's flags, the listener's port left out.
+    let r = base(&["--boot-audit", fixture("boot/tabbyapi.log").to_str().unwrap(), "--launcher", &argv]);
+    assert_eq!(r.code, 0, "{r}");
+    let m = sonde_llm::release::manifest::Manifest::read(&out).unwrap();
+    assert_eq!(m.flags.source, "launcher");
+    assert_eq!(m.flags.args.keys().collect::<Vec<_>>(), ["tensor_parallel_size"]);
+    // No flags at all, or no checkpoint: nothing written, exit 2.
+    std::fs::remove_file(&out).unwrap();
+    let r = base(&[]);
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("needs the serving flags") && !out.exists(), "{r}");
+    let r = run(["release", "manifest", "--image-digest", &digest, "--launcher", &argv].map(String::from).into());
+    assert_eq!(r.code, 2, "{r}");
+    // A log spanning two boots with different flags: which ran is unknown, and the launcher does not stand in.
+    let two = dir.path().join("two-boots.log");
+    let line = |len: u32| format!("INFO 01-15 10:00:00 [utils.py:1] non-default args: {{'max_model_len': {len}}}\n");
+    std::fs::write(&two, line(1) + &line(2)).unwrap();
+    let r = base(&["--boot-audit", two.to_str().unwrap(), "--launcher", &argv]);
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("lines 1 and 2 record different engine args (max_model_len: 1 vs 2)"), "{r}");
+    assert!(!out.exists(), "{r}");
+    // A possible credential in the boot log: its name is bound, its value never written.
+    let keyed = dir.path().join("keyed.log");
+    let line = "INFO 01-15 10:00:00 [utils.py:1] non-default args: {'max_model_len': 1, 'api_key': 'sekrit-1', \
+                'admin_token': 'sekrit-2'}\n";
+    std::fs::write(&keyed, line).unwrap();
+    let r = base(&["--boot-audit", keyed.to_str().unwrap()]);
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("withheld as possible credentials, by name only: admin_token"), "{r}");
+    let text = std::fs::read_to_string(&out).unwrap();
+    assert!(!text.contains("sekrit"), "{text}");
+    let m = sonde_llm::release::manifest::Manifest::read(&out).unwrap();
+    assert_eq!(m.flags.withheld, ["admin_token"], "the server's own api_key is placement, not recorded");
 }
 
 fn screen_digest() -> String {

@@ -53,6 +53,41 @@ pub fn run_preflight_with(
     f.items
 }
 
+/// The engine flags of the one configuration `launcher` (a shell script or a JSON argv) starts with the profile's
+/// inputs, as written (`true` for a bare flag): what a release manifest records when no boot log names them. Err when
+/// it does not parse, can start more than one configuration, delegates, or leaves any word unresolved.
+pub fn served_flags(
+    path: &Path,
+    profile: &TargetProfile,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let name = path.display();
+    let text = std::fs::read_to_string(path).map_err(|e| format!("launcher {name}: {e}"))?;
+    let a = if text.trim_start().starts_with('[') {
+        launcher::json_argv(&text).map(|c| Analysis { configs: vec![c], ..Analysis::default() })?
+    } else {
+        let inputs = launcher_inputs(profile)?;
+        launcher::analyze(&text, &inputs).map_err(|e| format!("launcher {name}:{}: {}", e.line, e.message))?
+    };
+    let [cfg] = a.configs.as_slice() else {
+        return Err(format!(
+            "launcher {name} can start {} configurations with this profile; a manifest names one",
+            a.configs.len()
+        ));
+    };
+    if cfg.backend == Backend::Delegated {
+        return Err(format!(
+            "launcher {name} hands its settings to another launcher: build the manifest from that one"
+        ));
+    }
+    if let Some((word, line)) = &cfg.unresolved {
+        return Err(format!("launcher {name}:{line}: {word} is not known statically, so the flags are not either"));
+    }
+    if let Some((flag, (v, line))) = cfg.flags.iter().find(|(_, (v, _))| is_unresolved(v.text())) {
+        return Err(format!("launcher {name}:{line}: {flag} {} is not known statically", v.text()));
+    }
+    Ok(cfg.flags.iter().map(|(k, (v, _))| (k.clone(), v.text().to_string())).collect())
+}
+
 fn checkpoint_config(path: &Path) -> Result<Value, String> {
     let file = if path.is_dir() { path.join("config.json") } else { path.to_path_buf() };
     let text = std::fs::read_to_string(&file).map_err(|e| format!("{}: {e}", file.display()))?;

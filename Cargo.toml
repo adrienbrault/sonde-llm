@@ -38,6 +38,10 @@ futures-util = "0.3.34"
 # Sandboxed Python for judging model-written code (raw-fib), run in a worker subprocess.
 monty = "=1.7.0"
 monty-types = "=1.7.0"
+# Python literal parser (monty's own) for the engine args a vLLM boot log prints: parsed, never evaluated.
+ruff_python_ast = "=0.0.21"
+ruff_python_parser = "=0.0.21"
+ruff_text_size = "=0.0.21"
 hex = "0.4.3"
 num-bigint = "0.4"
 num-integer = "0.1.47"

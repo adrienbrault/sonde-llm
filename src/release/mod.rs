@@ -1,10 +1,13 @@
 //! Zero-drift release: the image that was qualified is, byte for byte, the image that is promoted and published.
-//! Every step names an image by digest, never by a mutable tag. Docker runs as the CLI (credential helpers,
+//! Every step names an image by digest, never by a mutable tag; a release manifest binds the checkpoint and serving
+//! flags to it. Docker runs as the CLI (credential helpers,
 //! contexts and `-H ssh://` stay the operator's), through [`Runner`] so tests can script it.
 
 pub mod bake;
+pub mod manifest;
 pub mod promote;
 pub mod publish;
+pub mod qualify;
 
 use std::future::Future;
 use std::pin::Pin;

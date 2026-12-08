@@ -4,6 +4,7 @@
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
+use super::manifest::Manifest;
 use super::{Docker, LONG, QUICK, is_digest};
 
 pub const PUBLISH_SCHEMA: &str = "sonde-llm/publish/v1";
@@ -19,6 +20,8 @@ pub struct PublishOptions {
     pub latest: bool,
     /// Tag and verify, but do not push.
     pub dry_run: bool,
+    /// The release manifest published (already compared with the qualifying receipt's), listed in the record.
+    pub manifest: Option<Manifest>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -29,6 +32,8 @@ pub struct PublishRecord {
     /// `repo@sha256:...` after the push; None on a dry run.
     pub repo_digest: Option<String>,
     pub pushed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<Manifest>,
 }
 
 pub fn today_utc() -> String {
@@ -64,6 +69,7 @@ pub async fn publish(docker: &Docker<'_>, o: &PublishOptions) -> anyhow::Result<
             tags,
             repo_digest: None,
             pushed: false,
+            manifest: o.manifest.clone(),
         });
     }
     for t in &tags {
@@ -76,7 +82,14 @@ pub async fn publish(docker: &Docker<'_>, o: &PublishOptions) -> anyhow::Result<
     if repo_digest.is_none() {
         bail!("pushed, but no {prefix}sha256 digest is recorded locally");
     }
-    Ok(PublishRecord { schema: PUBLISH_SCHEMA.into(), image_id: o.image_id.clone(), tags, repo_digest, pushed: true })
+    Ok(PublishRecord {
+        schema: PUBLISH_SCHEMA.into(),
+        image_id: o.image_id.clone(),
+        tags,
+        repo_digest,
+        pushed: true,
+        manifest: o.manifest.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -91,6 +104,7 @@ mod tests {
             date_tag: "2026-12-03".into(),
             latest: true,
             dry_run: false,
+            manifest: None,
         }
     }
 

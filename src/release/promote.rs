@@ -1,6 +1,8 @@
-//! Promote: point the serving unit at a qualified digest by swapping its pin file atomically, restart it, wait
-//! for health, check the container runs that image, verify, and put the previous pin back (or remove the pin when
-//! there was none) and restart again if anything fails.
+//! Promote: point the serving unit at a qualified digest by swapping its pin file atomically (and, with a release
+//! manifest, the manifest pin the unit reads its checkpoint and flags from), restart it, wait for health, check the
+//! container runs that image, verify, and put the previous pins back (or remove a pin when there was none) and
+//! restart again if anything fails. The two pins move together: a manifest pin that cannot be written puts the
+//! image pin back before anything restarts, and a rollback restores both.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,6 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
+use super::manifest::Manifest;
 use super::{Docker, QUICK, is_digest, is_pinned};
 use crate::http::{Client, Deadline};
 use crate::schema::{GateReport, Status};
@@ -28,6 +31,10 @@ pub struct PromoteOptions {
     pub health_timeout: Duration,
     /// Container the unit runs; after the restart it must run the promoted image. None leaves that unverified.
     pub container: Option<String>,
+    /// The release manifest promoted (already compared with the qualifying receipt's), listed in the record.
+    pub manifest: Option<Manifest>,
+    /// File the serving unit (or its host wrapper) reads the manifest from; needs `manifest`.
+    pub manifest_pin: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -40,11 +47,26 @@ pub struct PromoteRecord {
     pub outcome: String,
     pub verify_status: Option<Status>,
     pub detail: String,
+    /// The release manifest promoted, when one was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<Manifest>,
+    /// The file the manifest was pinned to; None when the manifest was only compared (no manifest pin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest_pin: Option<PathBuf>,
+    /// The manifest pin before the cutover (its JSON, or its text when it is not JSON); None when there was no such
+    /// file, or no manifest pin (`manifest_pin` tells which).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_manifest: Option<serde_json::Value>,
 }
 
 /// Write-then-rename in the same directory, so a reader sees the old pin or the new one, never half of either.
 /// The pin keeps its mode (a new one is 0644 on unix): the unit may read it as another user.
 pub fn write_pin(path: &Path, value: &str) -> anyhow::Result<()> {
+    write_pin_bytes(path, format!("{value}\n").as_bytes())
+}
+
+/// [`write_pin`] of exact bytes: a restored pin is the previous file byte for byte.
+pub fn write_pin_bytes(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let mut tmp = tempfile::NamedTempFile::new_in(dir).with_context(|| format!("cannot write in {}", dir.display()))?;
     match std::fs::metadata(path) {
@@ -70,7 +92,7 @@ pub fn write_pin(path: &Path, value: &str) -> anyhow::Result<()> {
         }
         Err(e) => return Err(e).with_context(|| format!("cannot read the mode of {}", path.display())),
     }
-    writeln!(tmp, "{value}")?;
+    tmp.write_all(bytes)?;
     tmp.as_file().sync_all()?;
     tmp.persist(path).with_context(|| format!("cannot replace {}", path.display()))?;
     Ok(())
@@ -130,11 +152,17 @@ where
     if o.restart.is_empty() {
         bail!("no restart command given");
     }
-    // Only a missing file means "no previous pin"; a pin that cannot be read could not be restored either.
-    let previous = match std::fs::read_to_string(&o.pin_file) {
-        Ok(s) => Some(s.trim().to_string()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(e).with_context(|| format!("cannot read {}; nothing changed", o.pin_file.display())),
+    let manifest = match (&o.manifest_pin, &o.manifest) {
+        (Some(_), None) => bail!("a manifest pin needs the manifest it pins"),
+        (Some(path), Some(m)) => Some((path, serde_json::to_string_pretty(m)? + "\n")),
+        (None, _) => None,
+    };
+    // Restored from these bytes, as read; the record shows them trimmed.
+    let previous_pin = read_pin(&o.pin_file)?;
+    let previous = previous_pin.as_deref().map(|b| String::from_utf8_lossy(b).trim().to_string());
+    let previous_manifest = match &manifest {
+        Some((path, _)) => read_pin(path)?,
+        None => None,
     };
     let record = |outcome: &str, verify_status, detail: String| PromoteRecord {
         schema: PROMOTE_SCHEMA.into(),
@@ -143,9 +171,27 @@ where
         outcome: outcome.into(),
         verify_status,
         detail,
+        manifest: o.manifest.clone(),
+        manifest_pin: manifest.as_ref().map(|(path, _)| path.to_path_buf()),
+        previous_manifest: previous_manifest.as_deref().map(|b| {
+            serde_json::from_slice(b).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(b).into()))
+        }),
+    };
+    let restore_image = || match &previous_pin {
+        Some(prev) => write_pin_bytes(&o.pin_file, prev),
+        None => remove_pin(&o.pin_file),
     };
 
     write_pin(&o.pin_file, &o.image)?;
+    if let Some((path, text)) = &manifest
+        && let Err(e) = write_pin_bytes(path, text.as_bytes())
+    {
+        // Nothing restarted yet: put the image pin back so the unit never reads one pin without the other.
+        return Err(match restore_image() {
+            Ok(()) => e.context("the image pin was restored; nothing changed"),
+            Err(r) => e.context(format!("restoring the image pin failed too: {r:#}")),
+        });
+    }
     let cutover = async {
         restart(docker, client, o).await?;
         let running = running_image(docker, o).await?;
@@ -162,21 +208,60 @@ where
         Err(e) => (None, format!("cutover failed: {e:#}")),
     };
 
-    let (restoring, restored) = match &previous {
-        Some(prev) => (format!("restoring {prev}"), format!("restored {prev}")),
-        None => ("removing the pin (there was none before)".into(), "removed the pin (there was none before)".into()),
-    };
     let rollback = async {
-        match &previous {
-            Some(prev) => write_pin(&o.pin_file, prev)?,
-            None => remove_pin(&o.pin_file)?,
+        // Both pins are put back before the restart, each tried even when the other fails; a restart onto half the
+        // previous state would be worse than none. The detail says which pin failed, or that both were restored and
+        // only the restart failed: the two need different responses.
+        let mut restored = Vec::new();
+        let mut failed = Vec::new();
+        let (ing, ed) = match &previous {
+            Some(prev) => (format!("restoring {prev}"), format!("restored {prev}")),
+            None => {
+                ("removing the pin (there was none before)".into(), "removed the pin (there was none before)".into())
+            }
+        };
+        match restore_image() {
+            Ok(()) => restored.push(ed),
+            Err(e) => failed.push(format!("{ing} failed: {e:#}")),
         }
-        restart(docker, client, o).await
+        if let Some((path, _)) = &manifest {
+            let (ing, ed, result) = match &previous_manifest {
+                Some(prev) => (
+                    "restoring the previous manifest pin",
+                    "restored the previous manifest pin",
+                    write_pin_bytes(path, prev),
+                ),
+                None => ("removing the manifest pin", "removed the manifest pin", remove_pin(path)),
+            };
+            match result {
+                Ok(()) => restored.push(ed.into()),
+                Err(e) => failed.push(format!("{ing} failed: {e:#}")),
+            }
+        }
+        let restored = restored.join(" and ");
+        if !failed.is_empty() {
+            let kept = if restored.is_empty() { String::new() } else { format!("; {restored}") };
+            return Err(format!("{}{kept}; not restarted", failed.join("; ")));
+        }
+        match restart(docker, client, o).await {
+            Ok(()) => Ok(restored),
+            Err(e) => Err(format!("{restored}, but the restart that followed failed: {e:#}")),
+        }
     };
     Ok(match rollback.await {
-        Ok(()) => record("rolled-back", failure.0, format!("{}; {restored}", failure.1)),
-        Err(e) => record("rollback-failed", failure.0, format!("{}; {restoring} failed: {e:#}", failure.1)),
+        Ok(restored) => record("rolled-back", failure.0, format!("{}; {restored}", failure.1)),
+        Err(why) => record("rollback-failed", failure.0, format!("{}; {why}", failure.1)),
     })
+}
+
+/// A pin's bytes; None only when the file does not exist. A pin that cannot be read could not be restored either, so
+/// that aborts before anything changes.
+fn read_pin(path: &Path) -> anyhow::Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}; nothing changed", path.display())),
+    }
 }
 
 fn remove_pin(path: &Path) -> anyhow::Result<()> {
@@ -234,9 +319,40 @@ mod tests {
             restart_timeout: QUICK,
             health_timeout: Duration::from_secs(1),
             container: None,
+            manifest: None,
+            manifest_pin: None,
         };
         let verify = async || -> anyhow::Result<GateReport> { unreachable!() };
         assert!(promote(&docker, &client, &o, verify).await.is_err());
         assert!(pin.is_dir() && fake.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_manifest_pin_that_cannot_be_written_puts_the_image_pin_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let pin = dir.path().join("image.pin");
+        std::fs::write(&pin, "old").unwrap();
+        let fake = crate::release::fake::Fake::default();
+        let docker = Docker { runner: &fake, target: vec![] };
+        let client = Client::new("http://127.0.0.1:9/v1", "m", None, 1.0, Deadline::after(1.0)).unwrap();
+        let image = format!("sha256:{}", "a".repeat(64));
+        let flags = crate::release::manifest::Flags::new("launcher", [("--a".to_string(), "1".to_string())]);
+        let checkpoint = crate::release::manifest::Checkpoint::new(Some("r".into()), None).unwrap();
+        let o = PromoteOptions {
+            pin_file: pin.clone(),
+            image: image.clone(),
+            restart: vec!["true".into()],
+            restart_timeout: QUICK,
+            health_timeout: Duration::from_secs(1),
+            container: None,
+            manifest: Some(Manifest::new(&image, checkpoint, flags).unwrap()),
+            // Its directory does not exist: the write fails after the image pin was swapped.
+            manifest_pin: Some(dir.path().join("missing/manifest.pin")),
+        };
+        let verify = async || -> anyhow::Result<GateReport> { unreachable!() };
+        let err = promote(&docker, &client, &o, verify).await.unwrap_err();
+        assert!(format!("{err:#}").contains("image pin was restored"), "{err:#}");
+        assert_eq!(std::fs::read_to_string(&pin).unwrap(), "old", "byte for byte");
+        assert!(fake.calls().is_empty(), "nothing restarted");
     }
 }

@@ -619,6 +619,10 @@ pub struct Recipe {
     /// The profile's `variant` (absent: `base`); written only when set, so older receipts read unchanged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
+    /// The release manifest measured (image, checkpoint, serving flags), when bench was given the checkpoint; what
+    /// `release promote --manifest` and `release publish --manifest` compare against.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manifest: Option<crate::release::manifest::Manifest>,
 }
 
 impl Recipe {

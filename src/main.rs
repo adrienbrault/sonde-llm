@@ -196,9 +196,12 @@ enum Command {
         /// Served GPU KV pool size in tokens (recorded in the receipt and shown in `history`).
         #[arg(long, conflicts_with = "boot_audit")]
         kv_pool: Option<u64>,
-        /// A `boot-audit --json-out` file or raw boot log to read the served KV pool size from.
+        /// A `boot-audit --json-out` file or raw boot log to read the served KV pool size from, and, with a
+        /// checkpoint, the serving flags its engine-args line records (lines that differ, two boots, exit 2).
         #[arg(long, conflicts_with = "kv_pool")]
         boot_audit: Option<PathBuf>,
+        #[command(flatten)]
+        manifest: ManifestArgs,
         /// Hardware fact for the receipt (CPU, interconnect, power policy); repeatable.
         #[arg(long)]
         hardware_note: Vec<String>,
@@ -554,9 +557,31 @@ struct Qualified {
     /// receipt.json of the qualification run of this exact image.
     #[arg(long, required_unless_present = "allow_unqualified")]
     receipt: Option<PathBuf>,
-    /// Proceed without a publishable receipt (the reasons are printed).
+    /// The release manifest being released (`release manifest`, or a receipt's `recipe.manifest`): the receipt's
+    /// manifest must match it in image, checkpoint and flags, and its image must be the one released. Required when
+    /// the receipt records a manifest.
+    #[arg(long)]
+    manifest: Option<PathBuf>,
+    /// Proceed without a publishable receipt, or one that does not qualify this manifest (the reasons are printed).
     #[arg(long)]
     allow_unqualified: bool,
+}
+
+/// The parts of a release manifest besides the image digest and the boot audit.
+#[derive(Args, Clone, Default)]
+struct ManifestArgs {
+    /// The checkpoint served, as the operator names it (a hub commit, a producer's digest): the only part that
+    /// identifies the weights' bytes. Given (or --checkpoint-dir), bench records a release manifest in the receipt.
+    #[arg(long)]
+    checkpoint_revision: Option<String>,
+    /// The checkpoint directory: files up to 64 MiB (configs, tokenizer, index) are hashed, larger ones (weights)
+    /// listed by path and size, never read.
+    #[arg(long)]
+    checkpoint_dir: Option<PathBuf>,
+    /// Launcher script or JSON argv whose resolved engine flags the manifest records when no boot audit holds the
+    /// engine's args line (with the profile's env).
+    #[arg(long)]
+    launcher: Option<PathBuf>,
 }
 
 #[derive(Subcommand)]
@@ -774,6 +799,24 @@ enum RecipeCmd {
 
 #[derive(Subcommand)]
 enum Release {
+    /// Write a release manifest: the image digest, the checkpoint's identity and the resolved serving flags (from the
+    /// boot audit's engine-args line, else the launcher) under one canonical sha256, for `promote --manifest` and
+    /// `publish --manifest`. Exits 2 when a part is missing or the flags are not known statically.
+    Manifest {
+        /// The image (`sha256:...`).
+        #[arg(long)]
+        image_digest: String,
+        #[command(flatten)]
+        parts: ManifestArgs,
+        /// A `boot-audit --json-out` file or raw boot log whose engine-args line gives the flags (lines that differ,
+        /// two boots in one log, exit 2).
+        #[arg(long)]
+        boot_audit: Option<PathBuf>,
+        #[command(flatten)]
+        profile: ProfileArgs,
+        #[arg(long, default_value = "manifest.json")]
+        out: PathBuf,
+    },
     /// Stage files into the recipe's build context and build it once; records the image ID.
     Bake {
         #[arg(long)]
@@ -795,7 +838,8 @@ enum Release {
         #[arg(long, default_value = "bake.json")]
         record_out: PathBuf,
     },
-    /// Point the serving unit at a qualified digest; restart, wait for health, run check, roll back on failure.
+    /// Point the serving unit at a qualified digest (and, with --manifest-pin, its checkpoint and flags); restart, wait
+    /// for health, run check, roll back both pins on failure.
     Promote {
         /// File the serving unit reads its image reference from.
         #[arg(long)]
@@ -806,6 +850,10 @@ enum Release {
         /// Container whose running image must match after the restart.
         #[arg(long)]
         container: Option<String>,
+        /// File the serving unit (or its host wrapper) reads the checkpoint and flags from: the --manifest is written
+        /// there with the image pin, atomically, and the previous one restored with it on any failure.
+        #[arg(long, requires = "manifest")]
+        manifest_pin: Option<PathBuf>,
         #[arg(long, default_value_t = 600.0)]
         restart_timeout_s: f64,
         #[arg(long, default_value_t = 900.0)]
@@ -1107,10 +1155,66 @@ struct BenchArgs {
     kl_report: Option<PathBuf>,
     kv_pool: Option<u64>,
     boot_audit: Option<PathBuf>,
+    manifest: ManifestArgs,
     hardware_note: Vec<String>,
     receipt_out: PathBuf,
     no_telemetry: bool,
     budget: Option<f64>,
+}
+
+/// A boot audit's JSON (`boot-audit --json-out`), or the raw boot log audited here.
+fn read_boot_audit(p: &Path) -> anyhow::Result<sonde_llm::bootaudit::Audit> {
+    let text =
+        std::fs::read_to_string(p).map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", p.display())))?;
+    Ok(serde_json::from_str(&text).unwrap_or_else(|_| sonde_llm::bootaudit::audit(&text)))
+}
+
+/// The release manifest the parts give; None when no checkpoint part is given. The flags come from the boot audit's
+/// engine-args line when it has one (evidence of what ran), else from the launcher analyzer.
+fn build_manifest(
+    image_digest: Option<&str>,
+    parts: &ManifestArgs,
+    boot_audit: Option<&Path>,
+    profile: Option<&TargetProfile>,
+) -> anyhow::Result<Option<sonde_llm::release::manifest::Manifest>> {
+    use sonde_llm::release::manifest::{Checkpoint, FROM_BOOT_AUDIT, FROM_LAUNCHER, Flags, Manifest};
+    use sonde_llm::schema::config_err;
+    if parts.checkpoint_revision.is_none() && parts.checkpoint_dir.is_none() {
+        if parts.launcher.is_some() {
+            return Err(config_err(
+                "--launcher gives a release manifest its flags: also pass --checkpoint-revision or --checkpoint-dir",
+            ));
+        }
+        return Ok(None);
+    }
+    let digest = image_digest.ok_or_else(|| config_err("a release manifest needs --image-digest"))?;
+    let checkpoint =
+        Checkpoint::new(parts.checkpoint_revision.clone(), parts.checkpoint_dir.as_deref()).map_err(config_err)?;
+    let audit = boot_audit.map(read_boot_audit).transpose()?;
+    if let (Some(path), Some(conflict)) = (boot_audit, audit.as_ref().and_then(|a| a.engine_args_conflict.as_ref())) {
+        // Which boot's flags were qualified is unknown: no fallback to the launcher hides that.
+        return Err(config_err(format!("{}: {conflict}; pass the log of one boot", path.display())));
+    }
+    let audited = audit.and_then(|a| a.engine_args.map(|args| (args, a.engine_args_withheld)));
+    let flags = match (audited, &parts.launcher) {
+        (Some((args, withheld)), _) => Flags::new(FROM_BOOT_AUDIT, args).withholding(withheld),
+        (None, Some(launcher)) => {
+            let profile = profile.cloned().unwrap_or_default();
+            Flags::new(FROM_LAUNCHER, sonde_llm::preflight::served_flags(launcher, &profile).map_err(config_err)?)
+        }
+        (None, None) => {
+            return Err(config_err(match boot_audit {
+                Some(p) => format!(
+                    "{}: no engine-args line (vLLM's `non-default args`) to take the serving flags from; pass --launcher",
+                    p.display()
+                ),
+                None => "a release manifest needs the serving flags: --boot-audit (a boot log with the engine's args \
+                         line) or --launcher"
+                    .into(),
+            }));
+        }
+    };
+    Manifest::new(digest, checkpoint, flags).map(Some).map_err(config_err)
 }
 
 async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
@@ -1124,6 +1228,7 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         kl_report,
         kv_pool,
         boot_audit,
+        manifest,
         hardware_note,
         receipt_out,
         no_telemetry,
@@ -1156,10 +1261,7 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     let kv_pool_tokens = match (kv_pool, &boot_audit) {
         (Some(n), _) => Some(n),
         (None, Some(p)) => {
-            let text = std::fs::read_to_string(p)
-                .map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", p.display())))?;
-            let audit = serde_json::from_str::<sonde_llm::bootaudit::Audit>(&text)
-                .unwrap_or_else(|_| sonde_llm::bootaudit::audit(&text));
+            let audit = read_boot_audit(p)?;
             audit
                 .kv
                 .tokens
@@ -1174,6 +1276,8 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         (None, None) => None,
     };
     let profile = load_profile(&target.profile, target.model.as_deref())?;
+    // Built before the server is touched: a manifest that cannot be built must not cost a two-hour run.
+    let manifest = build_manifest(image_digest.as_deref(), &manifest, boot_audit.as_deref(), profile.as_ref())?;
     let default_budget = match mode {
         sonde_llm::bench::Mode::Qualify => 7200.0,
         sonde_llm::bench::Mode::Sweep => 900.0,
@@ -1189,6 +1293,7 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         image,
         image_digest,
         variant: ctx.profile.variant.clone(),
+        manifest,
         ..Default::default()
     };
     let opts = sonde_llm::bench::BenchOptions { mode, recipe, hardware_notes: hardware_note, no_telemetry };
@@ -1756,27 +1861,33 @@ fn run_history(dir: PathBuf, markdown_out: Option<PathBuf>, json_out: Option<Pat
     Ok(0)
 }
 
-/// Promote and publish act only on an image that a publishable receipt measured.
-fn check_qualified(q: &Qualified, image_ids: &[&str]) -> anyhow::Result<()> {
+/// Promote and publish act only on an image (and the checkpoint and flags, which --manifest names and a receipt that
+/// records a manifest requires) that a publishable receipt measured. Returns the manifest being released. A manifest
+/// that is not this image's, or not intact, is an input error that --allow-unqualified does not override.
+fn check_qualified(
+    q: &Qualified,
+    image_ids: &[&str],
+) -> anyhow::Result<Option<sonde_llm::release::manifest::Manifest>> {
+    use sonde_llm::schema::config_err;
+    let manifest = q.manifest.as_deref().map(sonde_llm::release::manifest::Manifest::read).transpose();
+    let manifest = manifest.map_err(config_err)?;
+    if let Some(m) = manifest.as_ref().filter(|m| !image_ids.contains(&m.image_digest.as_str())) {
+        return Err(config_err(format!(
+            "the manifest is for image {}, not the image released ({})",
+            m.image_digest,
+            image_ids.join(" = ")
+        )));
+    }
     let why = match &q.receipt {
-        Some(path) => {
-            let r = read_receipt(path)?;
-            let mut why = r.unpublishable();
-            match r.recipe.image_digest.as_deref() {
-                Some(d) if image_ids.contains(&d) => {}
-                Some(d) => why.push(format!("the receipt measured {d}, not this image")),
-                None => {}
-            }
-            why
-        }
+        Some(path) => sonde_llm::release::qualify::reasons(&read_receipt(path)?, image_ids, manifest.as_ref()),
         None => vec!["no receipt given".into()],
     };
     if why.is_empty() {
-        return Ok(());
+        return Ok(manifest);
     }
     if q.allow_unqualified {
         eprintln!("WARNING: proceeding unqualified: {}", why.join("; "));
-        return Ok(());
+        return Ok(manifest);
     }
     anyhow::bail!("refusing an unqualified image: {}", why.join("; "))
 }
@@ -1784,6 +1895,25 @@ fn check_qualified(q: &Qualified, image_ids: &[&str]) -> anyhow::Result<()> {
 async fn run_release(cmd: Release) -> anyhow::Result<i32> {
     let process = Process;
     match cmd {
+        Release::Manifest { image_digest, parts, boot_audit, profile, out } => {
+            let profile = load_profile(&profile, None)?;
+            let m = build_manifest(Some(&image_digest), &parts, boot_audit.as_deref(), profile.as_ref())?.ok_or_else(
+                || sonde_llm::schema::config_err("a release manifest needs --checkpoint-revision or --checkpoint-dir"),
+            )?;
+            write_json(&out, &m)?;
+            let withheld = match m.flags.withheld.as_slice() {
+                [] => String::new(),
+                w => format!("; withheld as possible credentials, by name only: {}", w.join(", ")),
+            };
+            println!(
+                "manifest {} ({} flags from the {}{withheld}): {}",
+                m.sha256,
+                m.flags.args.len(),
+                m.flags.source,
+                out.display()
+            );
+            Ok(0)
+        }
         Release::Bake { context, dockerfile, tag, platform, build_arg, stage, docker, record_out } => {
             let d = Docker { runner: &process, target: docker.target() };
             let o = BakeOptions {
@@ -1803,6 +1933,7 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             pin_file,
             image,
             container,
+            manifest_pin,
             restart_timeout_s,
             health_timeout_s,
             qualified,
@@ -1815,7 +1946,7 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             let digest = image.rsplit_once('@').map_or(image.as_str(), |(_, d)| d);
             let resolved = d.image_id(&image).await.ok();
             let ids: Vec<&str> = std::iter::once(digest).chain(resolved.as_deref()).collect();
-            check_qualified(&qualified, &ids)?;
+            let manifest = check_qualified(&qualified, &ids)?;
             // Loaded before the cutover: a profile that cannot load must not cost the service two restarts.
             let profile = load_profile(&target.profile, target.model.as_deref())?.ok_or_else(|| {
                 sonde_llm::schema::config_err("promote verifies against a profile: pass --profile or --client-config")
@@ -1834,6 +1965,8 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 restart_timeout: Duration::from_secs_f64(restart_timeout_s),
                 health_timeout: Duration::from_secs_f64(health_timeout_s),
                 container,
+                manifest,
+                manifest_pin,
             };
             let verify = async || -> anyhow::Result<GateReport> {
                 let started = Instant::now();
@@ -1854,7 +1987,7 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             Ok(if rec.outcome == "promoted" { 0 } else { 1 })
         }
         Release::Publish { image_id, repo, date_tag, no_latest, dry_run, qualified, docker, record_out } => {
-            check_qualified(&qualified, &[image_id.as_str()])?;
+            let manifest = check_qualified(&qualified, &[image_id.as_str()])?;
             let d = Docker { runner: &process, target: docker.target() };
             let o = PublishOptions {
                 image_id,
@@ -1862,6 +1995,7 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 date_tag: date_tag.unwrap_or_else(sonde_llm::release::publish::today_utc),
                 latest: !no_latest,
                 dry_run,
+                manifest,
             };
             let rec = sonde_llm::release::publish::publish(&d, &o).await?;
             write_json(&record_out, &rec)?;
@@ -1969,6 +2103,7 @@ fn main() -> ExitCode {
                 kl_report,
                 kv_pool,
                 boot_audit,
+                manifest,
                 hardware_note,
                 receipt_out,
                 no_telemetry,
@@ -1984,6 +2119,7 @@ fn main() -> ExitCode {
                     kl_report,
                     kv_pool,
                     boot_audit,
+                    manifest,
                     hardware_note,
                     receipt_out,
                     no_telemetry,

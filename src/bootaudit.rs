@@ -71,6 +71,96 @@ pattern!(VLLM_VERSION, r"(?:LLM engine \(v|vLLM API server version )([\w.+-]+)")
 pattern!(EXL_VERSION, r"(?i)(exllamav\d) version:? ([\w.+-]+)");
 pattern!(UNKNOWN_ENV, r"Unknown vLLM environment variable detected: (\S+)");
 pattern!(KV_PADDING, r"may waste at most ([\d.]+)% KV cache memory");
+pattern!(NON_DEFAULT_ARGS, r"\bnon-default args: (\{.*\})\s*$");
+
+/// Words that mark an argument as able to hold a credential, matched anywhere in its name (case-insensitive): such an
+/// argument is never copied out of a log or into a release manifest, whatever its value. A pattern, so a name not seen
+/// before (`admin_api_key`, `otlp_headers`) stays out too.
+pub const CREDENTIAL_WORDS: [&str; 9] =
+    ["key", "token", "secret", "password", "passwd", "auth", "credential", "header", "cookie"];
+/// Arguments without such a word whose value can carry credentials (a loader's storage configuration).
+pub const CREDENTIAL_ARGS: [&str; 1] = ["model_loader_extra_config"];
+/// Serving flags whose names hold one of those words but that count tokens or name the tokenizer: exact names, so
+/// that every other name with such a word stays out. They bind the qualified configuration as much as any flag.
+pub const NOT_CREDENTIALS: [&str; 10] = [
+    "max_num_batched_tokens",
+    "long_prefill_token_threshold",
+    "num_speculative_tokens",
+    "tokenizer",
+    "tokenizer_mode",
+    "tokenizer_revision",
+    "skip_tokenizer_init",
+    "return_tokens_as_token_ids",
+    "enable_prompt_tokens_details",
+    "enable_request_id_headers",
+];
+
+/// Whether an engine argument (`--admin-api-key`, `admin_api_key`, any case) may hold a credential; the one list the
+/// boot audit and the release manifest both leave out.
+pub fn is_credential(name: &str) -> bool {
+    let n = name.trim_start_matches('-').replace('-', "_").to_ascii_lowercase();
+    !NOT_CREDENTIALS.contains(&n.as_str())
+        && (CREDENTIAL_ARGS.contains(&n.as_str()) || CREDENTIAL_WORDS.iter().any(|w| n.contains(w)))
+}
+
+/// An engine-args line: the arguments kept, and the names (never the values) of those withheld by [`is_credential`].
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EngineArgs {
+    pub args: BTreeMap<String, String>,
+    /// Sorted.
+    pub withheld: Vec<String>,
+}
+
+/// vLLM prints its non-default arguments as a Python dict literal. It is parsed as Python (never evaluated): each key
+/// a string literal, each value kept as printed except that a string literal is unquoted. None when it does not parse.
+pub fn engine_args(dict: &str) -> Option<EngineArgs> {
+    use ruff_python_ast::Expr;
+    use ruff_text_size::Ranged;
+    let parsed = ruff_python_parser::parse_expression(dict).ok()?;
+    let Expr::Dict(d) = parsed.expr() else {
+        return None;
+    };
+    let mut out = EngineArgs::default();
+    for item in &d.items {
+        let Some(Expr::StringLiteral(key)) = &item.key else {
+            return None;
+        };
+        let key = key.value.to_str().to_string();
+        if is_credential(&key) {
+            out.withheld.push(key);
+            continue;
+        }
+        let value = match &item.value {
+            Expr::StringLiteral(v) => v.value.to_str().to_string(),
+            v => dict.get(v.range().to_std_range())?.to_string(),
+        };
+        out.args.insert(key, value);
+    }
+    out.withheld.sort();
+    out.withheld.dedup();
+    Some(out)
+}
+
+/// The names whose values two engine-args lines disagree on (`unset` where one lacks the name, `withheld` for a
+/// possible credential, whose value is never shown).
+fn args_differ(a: Option<&EngineArgs>, b: Option<&EngineArgs>) -> String {
+    let (Some(a), Some(b)) = (a, b) else {
+        return "one of them does not parse".into();
+    };
+    let value = |e: &EngineArgs, k: &str| match e.args.get(k) {
+        Some(v) => v.clone(),
+        None if e.withheld.iter().any(|w| w == k) => "withheld".into(),
+        None => "unset".into(),
+    };
+    let keys: std::collections::BTreeSet<&String> =
+        a.args.keys().chain(b.args.keys()).chain(&a.withheld).chain(&b.withheld).collect();
+    keys.into_iter()
+        .map(|k| (k, value(a, k), value(b, k)))
+        .filter(|(_, x, y)| x != y)
+        .map(|(k, x, y)| format!("{k}: {x} vs {y}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
 
 /// The flags a boot log can raise, with the need each names: (id, need, severity, pattern or "" when the flag is
 /// derived rather than matched, what it means).
@@ -297,6 +387,19 @@ pub struct Audit {
     pub kv: Kv,
     pub compile: Compile,
     pub flags: Vec<Flag>,
+    /// The engine's own record of its non-default arguments (vLLM's `non-default args: {...}` line), name to value:
+    /// string literals unquoted, other values as printed. Credentials are left out ([`is_credential`]). Absent when
+    /// the log has no such line, it does not parse, or several such lines differ; and in audits written before it was
+    /// read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_args: Option<BTreeMap<String, String>>,
+    /// With `engine_args`: the names (never the values) of the arguments left out as possible credentials, sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub engine_args_withheld: Vec<String>,
+    /// Why `engine_args` is absent although the log has such lines: they differ (a log spanning two boots), so which
+    /// flags ran is unknown. Repeats of one line (data-parallel ranks) agree and leave this absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_args_conflict: Option<String>,
     /// PASS without warn flags; WARN with any (a regression against the baseline is one).
     pub status: Status,
 }
@@ -342,6 +445,9 @@ pub fn audit(text: &str) -> Audit {
     let (mut ready_final, mut ready_other) = (None::<Option<f64>>, None::<Option<f64>>);
     let (mut vllm, mut tabby, mut version) = (false, false, None);
     let mut matched: BTreeMap<&str, (usize, usize, String, Vec<String>)> = BTreeMap::new();
+    // The first engine-args line (its number and parse), and how a later one disagrees with it.
+    let mut args: Option<(usize, Option<EngineArgs>)> = None;
+    let mut args_conflict = None;
     let mut hit = |id: &'static str, no: usize, msg: &str, value: Option<String>| {
         let e = matched.entry(id).or_insert_with(|| (0, no, msg.chars().take(240).collect(), Vec::new()));
         e.0 += 1;
@@ -442,6 +548,18 @@ pub fn audit(text: &str) -> Audit {
         if let Some(c) = KV_PADDING.captures(m) {
             hit("kv-padding", l.no, m, Some(format!("{}%", &c[1])));
         }
+        // Data-parallel ranks repeat the API server's line; a line that differs is another boot, and fails closed.
+        if let Some(c) = NON_DEFAULT_ARGS.captures(m) {
+            let these = engine_args(&c[1]);
+            match &args {
+                None => args = Some((l.no, these)),
+                Some((first, kept)) if args_conflict.is_none() && *kept != these => {
+                    let why = args_differ(kept.as_ref(), these.as_ref());
+                    args_conflict = Some(format!("lines {first} and {} record different engine args ({why})", l.no));
+                }
+                Some(_) => {}
+            }
+        }
         for (i, r) in MATCHED.iter() {
             if r.is_match(m) {
                 hit(RULES[*i].0, l.no, m, None);
@@ -514,6 +632,7 @@ pub fn audit(text: &str) -> Audit {
     if p.rows().iter().all(|(_, v)| v.is_none()) && kv.tokens.is_none() {
         push("nothing-recognised", 1, None, "no phase or KV pool line recognised".into(), Vec::new());
     }
+    let kept = if args_conflict.is_some() { None } else { args.and_then(|(_, a)| a) };
     let mut a = Audit {
         schema: SCHEMA.into(),
         tool: ToolInfo::default(),
@@ -535,6 +654,9 @@ pub fn audit(text: &str) -> Audit {
         kv,
         compile,
         flags,
+        engine_args: kept.as_ref().map(|e| e.args.clone()),
+        engine_args_withheld: kept.map(|e| e.withheld).unwrap_or_default(),
+        engine_args_conflict: args_conflict,
         status: Status::Pass,
     };
     a.status = a.overall();
@@ -683,6 +805,65 @@ mod tests {
         // docker --timestamps: its clock wins over the engine's.
         let d = lines("2026-01-02T10:00:00.5Z INFO 01-02 09:00:00 [x.py:1] hi\n");
         assert_eq!((d[0].t, d[0].msg.as_str()), (Some(36_000.5), "hi"));
+    }
+
+    #[test]
+    fn engine_args_are_parsed_never_evaluated_and_keep_no_credentials() {
+        let line = "(APIServer pid=1) INFO 01-15 10:00:00 [utils.py:1] non-default args: {'model_tag': '/model', \
+                    'tensor_parallel_size': 2, 'enable_prefix_caching': True, 'api_key': ['k'], 'max_num_seqs': -1, \
+                    'speculative_config': {'method': 'mtp', 'num_speculative_tokens': 3}, 'served_model_name': ['m']}\n";
+        let a = audit(line);
+        let args = a.engine_args.expect("parsed");
+        let want = [
+            ("enable_prefix_caching", "True"),
+            ("max_num_seqs", "-1"),
+            ("model_tag", "/model"),
+            ("served_model_name", "['m']"),
+            ("speculative_config", "{'method': 'mtp', 'num_speculative_tokens': 3}"),
+            ("tensor_parallel_size", "2"),
+        ];
+        assert_eq!(args.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect::<Vec<_>>(), want);
+        // A call is printed, not run; a value that is not a literal is kept as text, a dict that is not one is refused.
+        assert_eq!(a.engine_args_withheld, ["api_key"], "its name only");
+        let called = engine_args("{'a': __import__('os').system('x')}").unwrap();
+        assert_eq!(called.args["a"], "__import__('os').system('x')");
+        assert_eq!(engine_args("{'a': <Mode.X: 3>}"), None);
+        assert_eq!(engine_args("{1: 2}"), None);
+        assert_eq!(audit("INFO 01-15 10:00:00 [x.py:1] hi\n").engine_args, None);
+        // Credentials by pattern, not by name: unseen names and a loader config that can carry storage secrets.
+        let args = engine_args(
+            "{'admin_api_key': 'k', 'otlp_headers': 'authorization=Bearer z', 'model_loader_extra_config': \
+             {'s3_secret_access_key': 'z'}, 'HF_TOKEN': 'z', 'max_num_batched_tokens': 8192, 'tokenizer': '/tok'}",
+        )
+        .unwrap();
+        assert_eq!(args.args.keys().collect::<Vec<_>>(), ["max_num_batched_tokens", "tokenizer"]);
+        assert_eq!(args.withheld, ["HF_TOKEN", "admin_api_key", "model_loader_extra_config", "otlp_headers"]);
+    }
+
+    #[test]
+    fn engine_args_lines_that_differ_fail_closed() {
+        let line = |pid: u32, len: u32| {
+            format!(
+                "(APIServer pid={pid}) INFO 01-15 10:00:00 [utils.py:1] non-default args: {{'max_model_len': {len}}}\n"
+            )
+        };
+        // Data-parallel ranks repeat one line: kept.
+        let a = audit(&(line(1, 1) + &line(2, 1)));
+        assert_eq!((a.engine_args.unwrap()["max_model_len"].as_str(), a.engine_args_conflict), ("1", None));
+        // A log spanning two boots: neither is taken as what ran.
+        let a = audit(&(line(1, 1) + "INFO 01-15 10:00:01 [x.py:1] hi\n" + &line(1, 2)));
+        assert_eq!(a.engine_args, None);
+        assert_eq!(
+            a.engine_args_conflict.as_deref(),
+            Some("lines 1 and 3 record different engine args (max_model_len: 1 vs 2)")
+        );
+        // Whether a withheld argument is set differs too, named without its value.
+        let keyed = "INFO 01-15 10:00:00 [utils.py:1] non-default args: {'max_model_len': 1, 'admin_key': 'sekrit'}\n";
+        let a = audit(&(line(1, 1) + keyed));
+        assert_eq!(
+            a.engine_args_conflict.as_deref(),
+            Some("lines 1 and 2 record different engine args (admin_key: unset vs withheld)")
+        );
     }
 
     #[test]

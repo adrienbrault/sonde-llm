@@ -35,6 +35,10 @@ Answers that stop early before `max_tokens` cover less work than requested and a
 - Set `cliff.request: {"ignore_eos": true}` (or your engine's equivalent).
 - If the engine ignores `ignore_eos` and honors a minimum-length parameter instead, set `bench.length_field` (for example `"min_tokens"`). Every bench cell and sweep request will set that field to its own `max_tokens` (avoiding HTTP 500 errors from engines like TabbyAPI when a static `min_tokens` exceeds a cell's `max_tokens`). The gate's cliff decode streams (every stream of `cliff/long-concurrency`, the N15 decode streams of `cliff/mixed-prefill` and `cliff/prefill-contention`) set it too: they must still be decoding when their window ends, and a model that stops on its own (a fast drafter counts a hundred numbers in under a second) leaves the window uncovered and the row at WARN. When `cliff/long-concurrency`'s short streams decode together for less than half their time (a fast engine finishing a short answer before the last stream's prefill ends), its baseline runs once more with answers eight times longer.
 
+### Release manifest
+
+With `--checkpoint-revision` or `--checkpoint-dir` (and `--image-digest`, plus `--boot-audit` or `--launcher` for the flags), `bench` records a release manifest in the receipt's `recipe.manifest`: the image, the checkpoint's identity and the resolved serving flags under one sha256. `release promote` and `release publish` then require that manifest (`--manifest`) and compare it. See [Recipe images and release](../RECIPES.md#release-manifest-image-checkpoint-and-flags-as-one-unit).
+
 ## Concurrency sweeps (`bench --mode sweep`)
 
 `bench --mode sweep` finds a server's saturation knee in a few minutes using one closed-loop climb across concurrency levels without draining between them. Sweep receipts have `mode: "sweep"` and are never publishable.

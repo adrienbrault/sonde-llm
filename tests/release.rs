@@ -1,6 +1,6 @@
 //! Promote against the mock: a healthy cutover stands; a failing verify, a failing or hung restart, a dead
 //! listener or a container on the wrong image puts the previous pin back (or removes a pin that did not exist)
-//! and restarts again.
+//! and restarts again. With a release manifest, its pin moves with the image pin, both ways.
 #![cfg(unix)]
 
 mod common;
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use common::{MODEL, Mock, Mode, healthy_profile, profile, start};
 use sonde_llm::check::{Ctx, run_check};
 use sonde_llm::http::{Client, Deadline};
+use sonde_llm::release::manifest::{Checkpoint, FROM_LAUNCHER, Flags, Manifest};
 use sonde_llm::release::promote::{PromoteOptions, PromoteRecord, promote};
 use sonde_llm::release::{Docker, Process, RunFuture, Runner};
 use sonde_llm::schema::GateReport;
@@ -62,8 +63,10 @@ fn image_id(c: char) -> String {
 
 struct Run {
     rec: PromoteRecord,
-    /// The pin afterwards; None when the file is absent.
+    /// The pin afterwards, trimmed; None when the file is absent.
     pin: Option<String>,
+    /// Its exact bytes.
+    pin_bytes: Option<Vec<u8>>,
     mode: Option<u32>,
     verified: usize,
 }
@@ -89,6 +92,8 @@ async fn promote_with(
         restart_timeout: Duration::from_secs(5),
         health_timeout: Duration::from_secs(5),
         container: None,
+        manifest: None,
+        manifest_pin: None,
     };
     edit(&mut o);
     let verified = AtomicUsize::new(0);
@@ -103,6 +108,7 @@ async fn promote_with(
     Run {
         rec,
         pin: std::fs::read_to_string(&pin).ok().map(|s| s.trim().to_string()),
+        pin_bytes: std::fs::read(&pin).ok(),
         mode: std::fs::metadata(&pin).ok().map(|m| m.permissions().mode() & 0o777),
         verified: verified.load(Ordering::SeqCst),
     }
@@ -120,6 +126,7 @@ async fn a_passing_cutover_stands() {
     let r = promote_with(&server, &host, &common::client(&server, 60.0), Some(&digest('0')), |_| {}).await;
     assert_eq!(r.rec.outcome, "promoted", "{}", r.rec.detail);
     assert!(r.rec.detail.contains("running image not verified"), "{}", r.rec.detail);
+    assert_eq!((r.rec.manifest_pin, r.rec.previous_manifest), (None, None), "no manifest pin was asked for");
     assert_eq!(r.pin, Some(digest('a')));
     assert_eq!(r.mode, Some(0o640), "the pin keeps its mode");
     assert_eq!(host.restarts(), 1);
@@ -190,9 +197,10 @@ async fn a_listener_that_never_becomes_healthy_is_reported() {
     let started = Instant::now();
     let r =
         promote_with(&server, &host, &client, Some(&digest('0')), |o| o.health_timeout = Duration::from_secs(1)).await;
-    // The rollback restarts onto the same dead port, so it cannot report success.
+    // The rollback restarts onto the same dead port, so it cannot report success; the pins were restored.
     assert_eq!(r.rec.outcome, "rollback-failed", "{}", r.rec.detail);
-    assert!(r.rec.detail.contains("not healthy within"), "{}", r.rec.detail);
+    let after = format!("restored {}, but the restart that followed failed: listener not healthy within", digest('0'));
+    assert!(r.rec.detail.contains(&after), "{}", r.rec.detail);
     assert_eq!(r.pin, Some(digest('0')), "the previous pin is back even so");
     assert_eq!(host.restarts(), 2);
     assert_eq!(r.verified, 0);
@@ -252,6 +260,8 @@ async fn a_tag_is_refused_before_anything_changes() {
         restart_timeout: Duration::from_secs(1),
         health_timeout: Duration::from_secs(1),
         container: None,
+        manifest: None,
+        manifest_pin: None,
     };
     let host = Host::default();
     let docker = Docker { runner: &host, target: vec![] };
@@ -276,6 +286,8 @@ async fn a_verify_that_only_warns_rolls_back() {
         restart_timeout: Duration::from_secs(5),
         health_timeout: Duration::from_secs(5),
         container: None,
+        manifest: None,
+        manifest_pin: None,
     };
     let verify = async || -> anyhow::Result<GateReport> {
         let timed_out =
@@ -286,4 +298,106 @@ async fn a_verify_that_only_warns_rolls_back() {
     let rec = promote(&docker, &common::client(&server, 60.0), &o, verify).await.unwrap();
     assert_eq!(rec.outcome, "rolled-back", "{}", rec.detail);
     assert_eq!(std::fs::read_to_string(&pin).unwrap().trim(), digest('0'));
+}
+
+fn manifest(revision: &str) -> Manifest {
+    let flags = Flags::new(FROM_LAUNCHER, [("--max-model-len".to_string(), "4096".to_string())]);
+    let image = format!("sha256:{}", "a".repeat(64));
+    Manifest::new(&image, Checkpoint::new(Some(revision.into()), None).unwrap(), flags).unwrap()
+}
+
+/// Promote with a manifest pin beside the image pin; `before` is the manifest pin's bytes before (None: no file).
+async fn promote_manifest(faults: &[&'static str], before: Option<&str>) -> (Run, Option<String>, Manifest) {
+    let server = mock(faults).await;
+    let host = Host::default();
+    let dir = tempfile::tempdir().unwrap();
+    let pin = dir.path().join("manifest.pin");
+    if let Some(b) = before {
+        std::fs::write(&pin, b).unwrap();
+    }
+    let m = manifest("checkpoint-y");
+    let r = promote_with(&server, &host, &common::client(&server, 60.0), Some(&digest('0')), |o| {
+        o.manifest = Some(m.clone());
+        o.manifest_pin = Some(pin.clone());
+    })
+    .await;
+    (r, std::fs::read_to_string(&pin).ok(), m)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_promoted_manifest_is_pinned_with_the_image() {
+    let before = serde_json::to_string_pretty(&manifest("checkpoint-x")).unwrap() + "\n";
+    let (r, pin, m) = promote_manifest(&[], Some(&before)).await;
+    assert_eq!(r.rec.outcome, "promoted", "{}", r.rec.detail);
+    assert_eq!(r.pin, Some(digest('a')));
+    let pinned: Manifest = serde_json::from_str(&pin.unwrap()).unwrap();
+    assert_eq!(pinned, m, "the unit reads the promoted checkpoint and flags");
+    assert_eq!(r.rec.manifest.as_ref(), Some(&m));
+    assert_eq!(r.rec.previous_manifest.as_ref().unwrap()["checkpoint"]["revision"], "checkpoint-x");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_check_restores_both_pins_byte_for_byte() {
+    // Not a manifest at all: restored as it was, and listed as text.
+    let before = "hand-written { pin\n";
+    let (r, pin, _) = promote_manifest(&["wrong_image"], Some(before)).await;
+    assert_eq!(r.rec.outcome, "rolled-back", "{}", r.rec.detail);
+    assert!(r.rec.detail.contains("and restored the previous manifest pin"), "{}", r.rec.detail);
+    assert_eq!(r.pin, Some(digest('0')));
+    assert_eq!(pin.as_deref(), Some(before));
+    assert_eq!(r.rec.previous_manifest, Some(serde_json::Value::String(before.into())));
+    assert!(r.rec.manifest_pin.is_some(), "the record says the manifest was pinned");
+
+    // The image pin too, whatever its whitespace.
+    for raw in ["old", "old\r\n", "  old\n\n"] {
+        let server = mock(&["wrong_image"]).await;
+        let r = promote_with(&server, &Host::default(), &common::client(&server, 60.0), Some("x"), |o| {
+            std::fs::write(&o.pin_file, raw).unwrap();
+        })
+        .await;
+        assert_eq!(r.rec.outcome, "rolled-back", "{}", r.rec.detail);
+        assert_eq!(r.pin_bytes.as_deref(), Some(raw.as_bytes()), "{raw:?}");
+        assert_eq!(r.rec.previous.as_deref(), Some("old"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pin_that_cannot_be_restored_is_named_and_nothing_restarts() {
+    let server = mock(&[]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let gone = dir.path().join("gone");
+    std::fs::create_dir(&gone).unwrap();
+    let manifest_pin = gone.join("manifest.pin");
+    std::fs::write(&manifest_pin, "before\n").unwrap();
+    // The restart fails after taking the manifest pin's directory with it, so that pin cannot be put back.
+    let r = promote_with(&server, &Process, &common::client(&server, 60.0), Some(&digest('0')), |o| {
+        o.manifest = Some(manifest("checkpoint-y"));
+        o.manifest_pin = Some(manifest_pin.clone());
+        let gone = gone.to_string_lossy().into_owned();
+        o.restart = ["sh", "-c", r#"rm -rf "$1"; exit 1"#, "sh", &gone].map(String::from).to_vec();
+    })
+    .await;
+    assert_eq!(r.rec.outcome, "rollback-failed", "{}", r.rec.detail);
+    let d = &r.rec.detail;
+    assert!(d.contains("restoring the previous manifest pin failed: "), "{d}");
+    assert!(d.contains(&format!("restored {}; not restarted", digest('0'))), "{d}");
+    assert!(!d.contains("but the restart"), "{d}");
+    assert_eq!(r.pin, Some(digest('0')));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_previous_pins_a_failure_removes_both() {
+    let server = mock(&["wrong_image"]).await;
+    let host = Host::default();
+    let dir = tempfile::tempdir().unwrap();
+    let pin = dir.path().join("manifest.pin");
+    let r = promote_with(&server, &host, &common::client(&server, 60.0), None, |o| {
+        o.manifest = Some(manifest("checkpoint-y"));
+        o.manifest_pin = Some(pin.clone());
+    })
+    .await;
+    assert_eq!(r.rec.outcome, "rolled-back", "{}", r.rec.detail);
+    assert!(r.rec.detail.contains("removed the pin") && r.rec.detail.contains("removed the manifest pin"));
+    assert_eq!((r.pin, pin.exists()), (None, false), "the state before was no pin file at all");
+    assert_eq!(host.restarts(), 2);
 }
