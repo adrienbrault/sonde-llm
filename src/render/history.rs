@@ -10,8 +10,9 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use super::markdown::{ABSENT, md, split_tag};
-use super::{fmt_rate, fmt_secs};
+use super::{fmt_compact, fmt_rate, fmt_secs};
 use crate::bench::receipt::{CellKind, Receipt, Workload, is_receipt_schema};
+use crate::release::note;
 use crate::release::waiver::{self, Waiver};
 use crate::schema::Status;
 
@@ -29,6 +30,11 @@ const WORKLOAD_LEGEND: &str = "Build is the sonde-llm build that wrote the recei
                                unknown when it records none; changed names the components that differ from the \
                                previous receipt of the same mode, model and variant, whose numbers it does not compare \
                                with.";
+
+/// The Release and Description columns (no digits, as above).
+const RELEASE_LEGEND: &str = "Release and Description are the receipt's release label and one-line description \
+                              (bench --release and --description), or those of the release note beside it, which \
+                              win.";
 
 /// Components named in a table cell before the rest are counted.
 const SHOWN_CHANGES: usize = 3;
@@ -71,8 +77,20 @@ pub struct Entry {
     /// The image reference as recorded.
     pub image: Option<String>,
     pub image_digest: Option<String>,
+    /// The release label: the release note's beside the receipt (`<stem>.release.json`), else the receipt's own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    /// What the release changed, one line of Markdown, from the same places as `release`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     /// One per [`History::floor_concurrency`], in its order.
     pub floor: Vec<AtConcurrency>,
+    /// Mean appended-prefill rate (tok/s) over the prefill cells that appended to a cached prefix; without one, the
+    /// mean cold prefill rate, with `prefill_cold`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub prefill_cold: bool,
     /// The attached full gate report's status (the worst, if several); None without one.
     pub gate: Option<Status>,
     pub publishable: bool,
@@ -163,6 +181,16 @@ pub fn scan(dir: &Path) -> Result<History, String> {
                 Vec::new()
             });
             let left = r.unpublishable_waiving(&waiver::checks(&waivers));
+            // Likewise a release note: the row keeps the receipt's own label and the note is listed.
+            let note = note::read(&file).unwrap_or_else(|error| {
+                unreadable.push(Unreadable { path: relative(dir, &note::sidecar_path(&file)), error });
+                None
+            });
+            let (release, description) = match note {
+                Some(n) => (n.release.or(r.recipe.release.clone()), n.description.or(r.recipe.description.clone())),
+                None => (r.recipe.release.clone(), r.recipe.description.clone()),
+            };
+            let (prefill_tok_s, prefill_cold) = prefill(&r);
             Entry {
                 path,
                 sha256,
@@ -173,7 +201,11 @@ pub fn scan(dir: &Path) -> Result<History, String> {
                 variant: r.recipe.variant().to_string(),
                 image: r.recipe.image.clone(),
                 image_digest: r.recipe.image_digest.clone(),
+                release,
+                description,
                 floor: floor_concurrency.iter().map(|&c| at(&r, c)).collect(),
+                prefill_tok_s,
+                prefill_cold,
                 gate: r.gates.iter().filter(|g| g.complete()).map(|g| g.status).max(),
                 publishable: why.is_empty(),
                 unpublishable: why.into_iter().next(),
@@ -251,6 +283,21 @@ fn relative(dir: &Path, path: &Path) -> String {
     if parts.is_empty() { ".".into() } else { parts.join("/") }
 }
 
+/// The mean appended-prefill rate over the cells that appended to a cached prefix, else the mean cold prefill rate
+/// (true), else none.
+fn prefill(r: &Receipt) -> (Option<f64>, bool) {
+    let rates = |append: bool| -> Vec<f64> {
+        (r.cells.iter())
+            .filter(|c| c.kind == CellKind::Prefill && c.cached_tokens_p50.is_some_and(|v| v > 0.0) == append)
+            .filter_map(|c| c.prefill_tok_s)
+            .collect()
+    };
+    match crate::stats::mean(&rates(true)) {
+        Some(m) => (Some(m), false),
+        None => crate::stats::mean(&rates(false)).map_or((None, false), |m| (Some(m), true)),
+    }
+}
+
 fn at(r: &Receipt, concurrency: u32) -> AtConcurrency {
     let mut a = AtConcurrency {
         concurrency,
@@ -279,7 +326,13 @@ pub fn to_markdown(h: &History) -> String {
     let has_kv = h.receipts.iter().any(|e| e.kv_pool_tokens.is_some());
     let has_build = h.receipts.iter().any(|e| e.tool_build.is_some());
     let has_workload = h.receipts.iter().any(|e| e.workload_sha256.is_some());
+    let has_release = h.receipts.iter().any(|e| e.release.is_some());
+    let has_description = h.receipts.iter().any(|e| e.description.is_some());
     let mut header: Vec<String> = ["Measured (UTC)", "Mode", "Model", "Image"].map(String::from).into();
+    if has_release {
+        header.push("Release".into());
+    }
+    let first_number = header.len();
     header.extend(concurrency.iter().map(|c| format!("Floor c{c} (tok/s)")));
     header.extend(ttft.iter().map(|c| format!("TTFT p50 c{c} (s)")));
     if has_kv {
@@ -291,13 +344,20 @@ pub fn to_markdown(h: &History) -> String {
     if has_workload {
         header.push("Workload".into());
     }
-    header.extend(["Gate", "Publishable", "File"].map(String::from));
-    let numeric = 4..4 + concurrency.len() + ttft.len() + usize::from(has_kv);
+    header.extend(["Gate", "Publishable"].map(String::from));
+    if has_description {
+        header.push("Description".into());
+    }
+    header.push("File".into());
+    let numeric = first_number..first_number + concurrency.len() + ttft.len() + usize::from(has_kv);
     let align: Vec<String> =
         (0..header.len()).map(|i| if numeric.contains(&i) { "---:" } else { "---" }.to_string()).collect();
     let mut out = vec![row(&header), row(&align)];
     for e in &h.receipts {
         let mut cells = vec![e.measured.format("%Y-%m-%d %H:%M").to_string(), md(&e.mode), md(&e.model), image(e)];
+        if has_release {
+            cells.push(e.release.as_deref().map_or_else(|| ABSENT.to_string(), md));
+        }
         cells.extend(e.floor.iter().map(floor_value));
         cells.extend(ttft.iter().map(|&c| {
             let v = e.floor.iter().find(|a| a.concurrency == c).and_then(|a| a.ttft_s_p50);
@@ -324,12 +384,18 @@ pub fn to_markdown(h: &History) -> String {
             (false, Some(false)) => e.left.as_deref().map_or_else(String::new, md),
             (false, None) => e.unpublishable.as_deref().map_or_else(String::new, md),
         });
+        if has_description {
+            cells.push(description(e));
+        }
         cells.push(md(&e.path));
         out.push(row(&cells));
     }
     out.extend(["".into(), LEGEND.into(), "".into()]);
     if has_build || has_workload {
         out.extend([WORKLOAD_LEGEND.into(), "".into()]);
+    }
+    if has_release || has_description {
+        out.extend([RELEASE_LEGEND.into(), "".into()]);
     }
     out.push(format!(
         "{} receipt(s) listed; skipped {} other JSON file(s) and {} measure block(s), which `sonde-llm verdict` reads.",
@@ -346,17 +412,25 @@ pub fn to_markdown(h: &History) -> String {
 }
 
 /// What the README progression's columns hold (no digits, as above).
-const README_LEGEND: &str = "Floor columns hold the floor cell's decode aggregate with its per-stream decode p50 in \
-                             parentheses (tok/s); TTFT is the p50 at that concurrency. Receipt is the first eight hex \
-                             digits of the receipt file's sha256.";
+const README_LEGEND: &str = "Release is the release label, else the image tag, above the date measured (UTC). Floor \
+                             columns hold the floor cell's decode aggregate with its per-stream decode p50 in \
+                             parentheses (tok/s); TTFT is the p50 at each concurrency its header lists, in seconds. \
+                             Prefill is the mean appended prefill rate over the ramp steps on a cached prefix (tok/s), \
+                             or the mean cold prefill rate, marked cold, without them. KV pool is the served pool in \
+                             tokens. Receipt is the first eight hex digits of the receipt file's hash.";
 
 /// Under a README progression with a workload boundary (no digits, as above).
-const README_BOUNDARY_LEGEND: &str = "A workload-changed row separates receipts that measured different workloads (the \
-                                      named components differ): numbers above it do not compare with numbers below.";
+const README_BOUNDARY_LEGEND: &str = "A workload-changed row, or the summary of the earlier releases when it names \
+                                      one, separates receipts that measured different workloads (the named components \
+                                      differ): numbers above it do not compare with numbers below.";
+
+/// Rows of the README progression shown before the rest fold into a collapsible table.
+const README_VISIBLE: usize = 5;
 
 /// A README's progression: the qualify receipts of one recipe and variant (publishable ones only unless
-/// `allow_unpublishable`), newest first, without the results-directory paths a public README cannot resolve. Floor
-/// columns no kept receipt measured are dropped. None when no receipt is kept.
+/// `allow_unpublishable`), newest first, without the results-directory paths a public README cannot resolve. Floor,
+/// Prefill and KV pool columns no kept receipt measured are dropped. The newest rows show; older ones follow in a
+/// collapsible table with the same header. None when no receipt is kept.
 pub fn readme_table(h: &History, model: &str, variant: &str, allow_unpublishable: bool) -> Option<(String, usize)> {
     let kept: Vec<&Entry> = (h.receipts.iter())
         .filter(|e| e.mode == "qualify" && e.model == model && e.variant == variant)
@@ -369,50 +443,104 @@ pub fn readme_table(h: &History, model: &str, variant: &str, allow_unpublishable
     let measured =
         |i: usize| kept.iter().any(|e| e.floor[i].decode_aggregate_tok_s.or(e.floor[i].decode_tok_s_p50).is_some());
     let columns: Vec<usize> = (0..h.floor_concurrency.len()).filter(|&i| measured(i)).collect();
-    let concurrency: Vec<u32> = columns.iter().map(|&i| h.floor_concurrency[i]).collect();
+    // TTFT at one stream and at the highest kept floor concurrency, each only where kept.
     let mut ttft: Vec<usize> = columns.iter().copied().filter(|&i| h.floor_concurrency[i] == 1).collect();
     ttft.extend(columns.last().copied().filter(|&i| h.floor_concurrency[i] != 1));
+    let has_prefill = kept.iter().any(|e| e.prefill_tok_s.is_some());
     let has_kv = kept.iter().any(|e| e.kv_pool_tokens.is_some());
-    let mut header: Vec<String> = ["Measured (UTC)", "Model", "Image"].map(String::from).into();
-    header.extend(concurrency.iter().map(|c| format!("Floor c{c} (tok/s)")));
-    header.extend(ttft.iter().map(|&i| format!("TTFT p50 c{} (s)", h.floor_concurrency[i])));
+    let mut header: Vec<String> = vec!["Release".into()];
+    header.extend(columns.iter().map(|&i| format!("Floor c{} (tok/s)", h.floor_concurrency[i])));
+    if !ttft.is_empty() {
+        let at: Vec<String> = ttft.iter().map(|&i| format!("c{}", h.floor_concurrency[i])).collect();
+        header.push(format!("TTFT (s)<br>{}", at.join("<br>")));
+    }
+    if has_prefill {
+        header.push("Prefill".into());
+    }
     if has_kv {
         header.push("KV pool".into());
     }
-    header.push("Receipt".into());
-    let numeric = 3..3 + columns.len() + ttft.len() + usize::from(has_kv);
+    header.extend(["Receipt", "Description"].map(String::from));
+    let numeric = 1..header.len() - 2;
     let align: Vec<String> =
         (0..header.len()).map(|i| if numeric.contains(&i) { "---:" } else { "---" }.to_string()).collect();
-    let mut out = vec![row(&header), row(&align)];
-    let mut boundaries = false;
-    for (i, e) in kept.iter().enumerate() {
-        // Newest first: the boundary sits between this row and the older one before it, when both record a workload.
-        if let (Some(newer), Some(now)) = (i.checked_sub(1).and_then(|n| kept[n].workload.as_ref()), &e.workload)
-            && newer.sha256 != now.sha256
-        {
-            let changed = now.differences(newer);
-            let mut marker = vec![format!(
-                "*Workload changed between the rows above and below ({}): not comparable*",
-                md(&changed.join(", "))
-            )];
-            marker.resize(header.len(), String::new());
-            out.push(row(&marker));
-            boundaries = true;
+    // Newest first: a boundary sits between row `i` and the newer row before it, when both record a workload.
+    let boundary = |i: usize| -> Option<Vec<String>> {
+        let newer = kept[i.checked_sub(1)?].workload.as_ref()?;
+        let now = kept[i].workload.as_ref()?;
+        (newer.sha256 != now.sha256).then(|| now.differences(newer))
+    };
+    let table = |range: std::ops::Range<usize>| -> Vec<String> {
+        let mut out = vec![row(&header), row(&align)];
+        for i in range.clone() {
+            // A boundary just above a table's first row is no row of it: the collapsible table's summary names it.
+            if let Some(changed) = boundary(i).filter(|_| i != range.start) {
+                let mut marker = vec![format!(
+                    "*Workload changed between the rows above and below ({}): not comparable*",
+                    md(&changed.join(", "))
+                )];
+                marker.resize(header.len(), String::new());
+                out.push(row(&marker));
+            }
+            let e = kept[i];
+            let mut cells = vec![release_cell(e)];
+            cells.extend(columns.iter().map(|&c| floor_value(&e.floor[c])));
+            if !ttft.is_empty() {
+                let at: Vec<String> =
+                    ttft.iter().map(|&c| e.floor[c].ttft_s_p50.map_or_else(|| ABSENT.to_string(), fmt_secs)).collect();
+                cells.push(at.join("<br>"));
+            }
+            if has_prefill {
+                cells.push(e.prefill_tok_s.map_or_else(
+                    || ABSENT.to_string(),
+                    |v| format!("{}{}", fmt_compact(v), if e.prefill_cold { " cold" } else { "" }),
+                ));
+            }
+            if has_kv {
+                cells.push(e.kv_pool_tokens.map_or_else(|| ABSENT.to_string(), |n| fmt_compact(n as f64)));
+            }
+            cells.push(format!("`{}`", &e.sha256[..8]));
+            cells.push(description(e));
+            out.push(row(&cells));
         }
-        let mut cells = vec![e.measured.format("%Y-%m-%d %H:%M").to_string(), md(&e.model), image(e)];
-        cells.extend(columns.iter().map(|&i| floor_value(&e.floor[i])));
-        cells.extend(ttft.iter().map(|&i| e.floor[i].ttft_s_p50.map_or_else(|| ABSENT.to_string(), fmt_secs)));
-        if has_kv {
-            cells.push(e.kv_pool_tokens.map_or_else(|| ABSENT.to_string(), fmt_int));
-        }
-        cells.push(format!("`{}`", &e.sha256[..8]));
-        out.push(row(&cells));
+        out
+    };
+    let mut out = table(0..rows.min(README_VISIBLE));
+    if rows > README_VISIBLE {
+        // The summary is a raw HTML line, where a Markdown escape would show: HTML-escaped only.
+        let split = boundary(README_VISIBLE)
+            .map_or_else(String::new, |changed| format!("; workload changed: {}", html(&changed.join(", "))));
+        out.extend([
+            "".into(),
+            "<details>".into(),
+            format!("<summary>Earlier releases ({}{split})</summary>", rows - README_VISIBLE),
+            "".into(),
+        ]);
+        out.extend(table(README_VISIBLE..rows));
+        out.extend(["".into(), "</details>".into()]);
     }
     out.extend(["".into(), README_LEGEND.into()]);
-    if boundaries {
+    if (1..rows).any(|i| boundary(i).is_some()) {
         out.push(README_BOUNDARY_LEGEND.into());
     }
     Some((out.join("\n"), rows))
+}
+
+/// The release label in bold (else the image's tag or digest), above the date measured as `YY-MM-DD` in code so it
+/// never wraps.
+fn release_cell(e: &Entry) -> String {
+    let label =
+        e.release.as_deref().map(md).or_else(|| image_label(e)).map_or_else(|| ABSENT.into(), |l| format!("**{l}**"));
+    format!("{label}<br>`{}`", e.measured.format("%y-%m-%d"))
+}
+
+/// The description as written: Markdown by design, and one line without `|`, so it stays inside its cell.
+fn description(e: &Entry) -> String {
+    e.description.clone().unwrap_or_else(|| ABSENT.into())
+}
+
+fn html(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
 }
 
 /// The workload's short hash, `unknown` without one, and at a boundary the components that changed.
@@ -434,16 +562,16 @@ fn row(cells: &[String]) -> String {
 
 /// The tag when the reference has one, else the digest's first 12 hex digits.
 fn image(e: &Entry) -> String {
+    image_label(e).unwrap_or_else(|| ABSENT.into())
+}
+
+fn image_label(e: &Entry) -> Option<String> {
     if let Some(tag) = e.image.as_deref().and_then(|i| split_tag(i).1) {
-        return md(tag);
+        return Some(md(tag));
     }
-    match e.image_digest.as_deref() {
-        Some(d) => {
-            let hex = d.strip_prefix("sha256:").unwrap_or(d);
-            md(hex.get(..12).unwrap_or(hex))
-        }
-        None => ABSENT.into(),
-    }
+    let d = e.image_digest.as_deref()?;
+    let hex = d.strip_prefix("sha256:").unwrap_or(d);
+    Some(md(hex.get(..12).unwrap_or(hex)))
 }
 
 fn fmt_int(n: u64) -> String {

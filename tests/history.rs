@@ -202,7 +202,7 @@ fn a_missing_directory_is_invalid_input() {
 }
 
 #[test]
-fn kv_pool_column_appears_when_recorded_and_formats_with_commas() {
+fn kv_pool_column_appears_when_recorded_in_full_in_history_and_compact_in_the_readme() {
     let dir = tempfile::tempdir().unwrap();
     let mut r = fixture("sample_receipt.json");
     r["kv_pool_tokens"] = json!(1_749_215);
@@ -213,7 +213,232 @@ fn kv_pool_column_appears_when_recorded_and_formats_with_commas() {
     assert!(md.contains("| KV pool |"), "{md}");
     assert!(md.contains("| 1,749,215 |"), "{md}");
     let (rmd, _) = history::readme_table(&h, &h.receipts[0].model, "base", false).unwrap();
-    assert!(rmd.contains("| KV pool |") && rmd.contains("| 1,749,215 |"), "{rmd}");
+    assert!(rmd.contains("| KV pool |") && rmd.contains("| 1.75M |"), "{rmd}");
+}
+
+fn sha8(path: &Path) -> String {
+    hex::encode(Sha256::digest(std::fs::read(path).unwrap()))[..8].to_string()
+}
+
+/// A workload whose one component differs by `count`.
+fn workload(count: u32) -> Value {
+    let components = json!({"floor_long": {"count": count}}).as_object().unwrap().clone();
+    serde_json::to_value(sonde_llm::bench::receipt::Workload::new(components)).unwrap()
+}
+
+/// Seven releases of one recipe, one a day from 2026-12-01: `rN/receipt.json` with a c1 decode aggregate of 80 + N.
+/// Releases three to seven are labelled in the receipt; the first two predate labels.
+fn seven(root: &Path, edit: impl Fn(u32, &mut Value)) -> Vec<String> {
+    (1..=7)
+        .map(|n| {
+            let mut r = fixture("sample_receipt.json");
+            r["created_utc"] = json!(format!("2026-12-{n:02}T10:00:00Z"));
+            r["cells"][0]["decode_aggregate_tok_s"] = json!(80.0 + f64::from(n));
+            if n >= 3 {
+                r["recipe"]["release"] = json!(format!("r{n}"));
+            }
+            edit(n, &mut r);
+            put_json(root, &format!("r{n}/receipt.json"), &r);
+            sha8(&root.join(format!("r{n}/receipt.json")))
+        })
+        .collect()
+}
+
+#[test]
+fn the_readme_progression_shows_the_five_newest_releases_and_folds_the_rest_with_the_same_header() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let sha = seven(root, |n, r| {
+        if n == 6 {
+            r["recipe"]["description"] = json!("New attention kernel (`+4.1 %` c1) ([Verdict][v6])");
+        }
+    });
+    // A release note relabels r5 and describes it; one that sets only a description keeps r4's own label.
+    let note = |v: Value| {
+        let mut v = v;
+        v["schema"] = json!("sonde-llm/release-note/v1");
+        v
+    };
+    put_json(root, "r5/receipt.release.json", &note(json!({"release": "r5b", "description": "Relabelled later"})));
+    put_json(root, "r4/receipt.release.json", &note(json!({"description": "Described later"})));
+    let h = history::scan(dir.path()).unwrap();
+    assert!(h.unreadable.is_empty(), "{:?}", h.unreadable);
+    assert_eq!(h.skipped, 2, "release notes are no receipts");
+    let (table, rows) = history::readme_table(&h, "example/Model-27B", "base", false).unwrap();
+    assert_eq!(rows, 7);
+    let header = "| Release | Floor c1 (tok/s) | Floor c4 (tok/s) | Floor c8 (tok/s) | TTFT (s)<br>c1<br>c8 | Prefill | \
+                  Receipt | Description |";
+    let align = "| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |";
+    let row = |n: u32, label: &str, description: &str| {
+        format!(
+            "| {label}<br>`26-12-{n:02}` | {}.0 (88.4) | 228.6 (61.7) | 331.7 (44.9) | 0.41<br>1.42 | 9.09k cold | `{}` | \
+             {description} |",
+            80 + n,
+            sha[n as usize - 1]
+        )
+    };
+    let lines: Vec<String> = table.lines().map(String::from).collect();
+    let expected = [
+        header.to_string(),
+        align.into(),
+        row(7, "**r7**", "—"),
+        row(6, "**r6**", "New attention kernel (`+4.1 %` c1) ([Verdict][v6])"),
+        row(5, "**r5b**", "Relabelled later"),
+        row(4, "**r4**", "Described later"),
+        row(3, "**r3**", "—"),
+        "".into(),
+        "<details>".into(),
+        "<summary>Earlier releases (2)</summary>".into(),
+        "".into(),
+        header.into(),
+        align.into(),
+        // Older receipts, without a label: the image tag.
+        row(2, "**2026-12-03**", "—"),
+        row(1, "**2026-12-03**", "—"),
+        "".into(),
+        "</details>".into(),
+        "".into(),
+    ];
+    assert_eq!(lines[..expected.len()], expected, "{table}");
+    assert_eq!(lines.len(), expected.len() + 1, "only the legend follows, no boundary: {table}");
+    let legend = &lines[expected.len()];
+    // No number of its own: every number on the page is a receipt's.
+    let numbers = legend.replace("p50", "");
+    assert!(legend.starts_with("Release is the release label") && !numbers.contains(char::is_numeric), "{legend}");
+
+    // Five receipts or fewer: no collapsible table.
+    std::fs::remove_dir_all(root.join("r1")).unwrap();
+    std::fs::remove_dir_all(root.join("r2")).unwrap();
+    let h5 = history::scan(dir.path()).unwrap();
+    let (table5, _) = history::readme_table(&h5, "example/Model-27B", "base", false).unwrap();
+    assert!(!table5.contains("<details>") && !table5.contains("<summary>"), "{table5}");
+
+    // The history table and its index carry the label and description; old receipts carry neither.
+    let md = history::to_markdown(&h);
+    let first = md.lines().next().unwrap();
+    assert!(first.starts_with("| Measured (UTC) | Mode | Model | Image | Release | Floor c1"), "{first}");
+    assert!(first.ends_with("| Gate | Publishable | Description | File |"), "{first}");
+    assert!(md.contains("| 2026-12-03 | r5b | 85.0 (88.4) |"), "{md}");
+    assert!(md.contains("| yes | Relabelled later | r5/receipt.json |"), "{md}");
+    assert!(md.contains("| 2026-12-03 | — | 81.0 (88.4) |") && md.contains("| yes | — | r1/receipt.json |"), "{md}");
+    let index = serde_json::to_value(&h).unwrap();
+    let by = |path: &str| index["receipts"].as_array().unwrap().iter().find(|e| e["path"] == path).unwrap().clone();
+    assert_eq!(
+        (by("r5/receipt.json")["release"].clone(), by("r4/receipt.json")["release"].clone()),
+        (json!("r5b"), json!("r4"))
+    );
+    assert_eq!(by("r4/receipt.json")["description"], json!("Described later"));
+    let old = by("r1/receipt.json");
+    assert!(old.get("release").is_none() && old.get("description").is_none(), "{old}");
+    assert_eq!((old["prefill_tok_s"].clone(), old["prefill_cold"].clone()), (json!(9090.2), json!(true)));
+}
+
+#[test]
+fn a_workload_boundary_at_the_fold_is_named_by_the_summary_and_others_keep_their_marker_row() {
+    // r1 and r2 measured another workload than r3 to r7: the boundary falls between the last row shown and the first
+    // folded one.
+    let dir = tempfile::tempdir().unwrap();
+    seven(dir.path(), |n, r| r["workload"] = workload(if n <= 2 { 8 } else { 16 }));
+    let h = history::scan(dir.path()).unwrap();
+    let (table, _) = history::readme_table(&h, "example/Model-27B", "base", false).unwrap();
+    // Raw HTML: the summary does not carry the Markdown escape the marker rows do.
+    assert!(
+        table.contains("\n<summary>Earlier releases (2; workload changed: floor_long.count)</summary>\n"),
+        "{table}"
+    );
+    assert!(!table.contains("*Workload changed"), "no marker row at either side of the fold: {table}");
+    assert!(table.ends_with("numbers above it do not compare with numbers below."), "{table}");
+
+    // Between two rows shown: a marker row there, and a plain summary.
+    let dir = tempfile::tempdir().unwrap();
+    seven(dir.path(), |n, r| r["workload"] = workload(if n <= 3 { 8 } else { 16 }));
+    let h = history::scan(dir.path()).unwrap();
+    let (table, _) = history::readme_table(&h, "example/Model-27B", "base", false).unwrap();
+    let lines: Vec<&str> = table.lines().collect();
+    assert!(lines[5].starts_with("| **r4**") && lines[7].starts_with("| **r3**"), "{table}");
+    assert!(
+        lines[6].starts_with("| *Workload changed between the rows above and below (floor\\_long.count)"),
+        "{table}"
+    );
+    assert!(table.contains("<summary>Earlier releases (2)</summary>"), "{table}");
+}
+
+#[test]
+fn the_ttft_column_lists_only_the_kept_concurrencies() {
+    for (keep, header, cell) in
+        [(&["floor@c1"][..], "TTFT (s)<br>c1", "| 0.41 |"), (&["floor@c8"][..], "TTFT (s)<br>c8", "| 1.42 |")]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = fixture("sample_receipt.json");
+        r["cells"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|c| c["kind"] != "floor" || keep.contains(&c["id"].as_str().unwrap()));
+        put_json(dir.path(), "receipt.json", &r);
+        let h = history::scan(dir.path()).unwrap();
+        let (table, _) = history::readme_table(&h, "example/Model-27B", "base", false).unwrap();
+        assert!(table.lines().next().unwrap().contains(&format!("| {header} |")), "{table}");
+        assert!(table.lines().nth(2).unwrap().contains(cell), "{table}");
+    }
+}
+
+#[test]
+fn prefill_is_the_appended_mean_else_the_cold_mean_marked_cold_else_absent() {
+    let dir = tempfile::tempdir().unwrap();
+    let cell = |id: &str, cached: f64, rate: f64| {
+        json!({"id": id, "kind": "prefill", "concurrency": 1, "requests": 1, "errors": 0, "wall_s": 1.0,
+               "max_tokens": 1, "early_stops": 0, "prompt_tokens_p50": 2.0 * cached, "cached_tokens_p50": cached,
+               "prefill_tok_s": rate})
+    };
+    // Appended steps beside the cold cell: their mean alone.
+    let mut append = fixture("sample_receipt.json");
+    append["created_utc"] = json!("2026-12-05T10:00:00Z");
+    let cells = append["cells"].as_array_mut().unwrap();
+    cells.extend([cell("prefill@8192", 4096.0, 30_000.0), cell("prefill@16384", 8192.0, 32_600.0)]);
+    put_json(dir.path(), "append.json", &append);
+    put_json(dir.path(), "cold.json", &fixture("sample_receipt.json"));
+    // No prefill cell, and no label, tag or digest to name it.
+    let mut none = fixture("sample_receipt.json");
+    none["created_utc"] = json!("2026-12-01T10:00:00Z");
+    none["cells"].as_array_mut().unwrap().retain(|c| c["kind"] != "prefill");
+    (none["recipe"]["image"], none["recipe"]["image_digest"]) = (Value::Null, Value::Null);
+    put_json(dir.path(), "none.json", &none);
+    let h = history::scan(dir.path()).unwrap();
+    let (table, _) = history::readme_table(&h, "example/Model-27B", "base", true).unwrap();
+    let rows: Vec<&str> = table.lines().skip(2).take(3).collect();
+    assert!(rows[0].contains("| 31.3k |") && rows[0].starts_with("| **2026-12-03**<br>`26-12-05`"), "{table}");
+    assert!(rows[1].contains("| 9.09k cold |"), "{table}");
+    assert!(rows[2].contains("| 0.41<br>1.42 | — |") && rows[2].starts_with("| —<br>`26-12-01` |"), "{table}");
+    let e = &h.receipts[0];
+    assert_eq!((e.prefill_tok_s, e.prefill_cold), (Some(31_300.0), false));
+}
+
+#[test]
+fn an_unreadable_release_note_is_listed_and_its_receipt_keeps_its_own_label() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = fixture("sample_receipt.json");
+    r["recipe"]["release"] = json!("r1");
+    put_json(dir.path(), "a/receipt.json", &r);
+    put_json(
+        dir.path(),
+        "a/receipt.release.json",
+        &json!({"schema": "sonde-llm/release-note/v1", "description": "a | b"}),
+    );
+    // A receipt whose own description could split a row is refused like any invalid receipt.
+    r["recipe"]["description"] = json!("two\nlines");
+    put_json(dir.path(), "b/receipt.json", &r);
+    let h = history::scan(dir.path()).unwrap();
+    let unreadable: Vec<(&str, &str)> = h.unreadable.iter().map(|u| (u.path.as_str(), u.error.as_str())).collect();
+    assert_eq!(unreadable.len(), 2, "{unreadable:?}");
+    assert_eq!(unreadable[0].0, "a/receipt.release.json");
+    assert!(unreadable[0].1.contains("without `|`"), "{unreadable:?}");
+    assert!(unreadable[1].0 == "b/receipt.json" && unreadable[1].1.contains("recipe description"), "{unreadable:?}");
+    assert_eq!(
+        (h.receipts.len(), h.receipts[0].release.as_deref(), h.receipts[0].description.as_deref()),
+        (1, Some("r1"), None)
+    );
+    let (table, _) = history::readme_table(&h, "example/Model-27B", "base", false).unwrap();
+    assert!(table.contains("| **r1**<br>`26-12-03` |"), "{table}");
 }
 
 #[test]

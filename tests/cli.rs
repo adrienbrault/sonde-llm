@@ -212,6 +212,10 @@ async fn bench_writes_a_receipt_that_diff_and_render_read() {
         &digest,
         "--gate-report",
         gate,
+        "--release",
+        "r7",
+        "--description",
+        "New attention kernel ([Verdict][v7])",
         "--receipt-out",
         receipt.to_str().unwrap(),
     ])
@@ -221,6 +225,24 @@ async fn bench_writes_a_receipt_that_diff_and_render_read() {
     assert!(r.out.contains("not publishable: no `sonde-llm gate` report"), "{r}");
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
     assert_eq!((saved["mode"].as_str(), saved["recipe"]["image_digest"].as_str()), (Some("qualify"), Some(&*digest)));
+    assert_eq!(
+        (&saved["recipe"]["release"], &saved["recipe"]["description"]),
+        (&json!("r7"), &json!("New attention kernel ([Verdict][v7])"))
+    );
+    // A label or description a README row cannot hold is refused before the server is asked anything.
+    let unwritten = dir.path().join("unwritten.json");
+    for (flag, value, why) in [
+        ("--release", "r 7", "--release \"r 7\" must be letters"),
+        ("--description", "a | b", "--description \"a | b\" must be one non-blank line"),
+        ("--description", "two\nlines", "without `|`"),
+    ] {
+        let args = ["bench", "--base-url", "http://127.0.0.1:9/v1", flag, value, "--receipt-out"];
+        let mut args: Vec<String> = args.map(String::from).into();
+        args.push(unwritten.to_str().unwrap().into());
+        let refused = run(args);
+        assert_eq!(refused.code, 2, "{refused}");
+        assert!(refused.err.contains(why) && !unwritten.exists(), "{refused}");
+    }
     assert_eq!(saved["gates"][0]["status"], "PASS", "{saved}");
     // The receipt names the build `--version` prints and the workload it ran.
     assert_eq!(saved["tool_build"], json!(sonde_llm::schema::TOOL_BUILD), "{saved}");

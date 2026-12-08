@@ -263,6 +263,29 @@ pub(crate) fn fmt_rate(x: f64) -> String {
     fmt_num(x, 1)
 }
 
+/// Three significant digits with a k, M or G suffix: `950`, `31.3k`, `123k`, `2.46M`. The value is rounded before the
+/// suffix is chosen, so 999,500 reads `1.00M` rather than `1000k`.
+pub(crate) fn fmt_compact(x: f64) -> String {
+    let x = x + 0.0;
+    if x == 0.0 || !x.is_finite() {
+        return format!("{x}");
+    }
+    // Rounded at a decimal scale: 9995 / 10 is exact, where 9.995 as a float would round down to 9.99.
+    let shift = x.abs().log10().floor() as i32 - 2;
+    let rounded = if shift >= 0 {
+        (x / 10f64.powi(shift)).round() * 10f64.powi(shift)
+    } else {
+        (x * 10f64.powi(-shift)).round() / 10f64.powi(-shift)
+    };
+    let (scaled, suffix) = [(1e9, "G"), (1e6, "M"), (1e3, "k")]
+        .into_iter()
+        .find(|(unit, _)| rounded.abs() >= *unit)
+        .map_or((rounded, ""), |(unit, suffix)| (rounded / unit, suffix));
+    let digits = scaled.abs().log10().floor() as i32 + 1;
+    let decimals = (3 - digits).max(0) as usize;
+    format!("{scaled:.decimals$}{suffix}")
+}
+
 /// Colours for one rendering surface, taken from a validated palette: the three decode series pass the
 /// all-pairs colour-vision checks on their surface, and the TTFT pair is two steps of one ramp.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -381,6 +404,27 @@ mod tests {
         assert_eq!(fmt_secs(0.7), "0.70");
         assert_eq!(fmt_secs(38.2), "38.2");
         assert_eq!(fmt_secs(125.4), "125");
+    }
+
+    #[test]
+    fn compact_numbers_keep_three_significant_digits_across_the_suffix_boundaries() {
+        for (x, want) in [
+            (950.0, "950"),
+            (999.0, "999"),
+            (1000.0, "1.00k"),
+            (9995.0, "10.0k"),
+            (31_250.0, "31.3k"),
+            (123_456.0, "123k"),
+            (999_500.0, "1.00M"),
+            (1_000_000.0, "1.00M"),
+            (2_456_789.0, "2.46M"),
+            (1.5e9, "1.50G"),
+            (31.27, "31.3"),
+            (0.5, "0.500"),
+            (0.0, "0"),
+        ] {
+            assert_eq!(fmt_compact(x), want, "{x}");
+        }
     }
 
     #[test]

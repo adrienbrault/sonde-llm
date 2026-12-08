@@ -628,6 +628,13 @@ pub struct Recipe {
     /// `release promote --manifest` and `release publish --manifest` compare against.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest: Option<crate::release::manifest::Manifest>,
+    /// The release this receipt measured, as a README progression labels it (`bench --release`); a release note beside
+    /// the receipt overrides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    /// What the release changed: one line of Markdown (`bench --description`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
 }
 
 impl Recipe {
@@ -643,6 +650,18 @@ pub const BASE_VARIANT: &str = "base";
 /// A variant label fits a README marker attribute: letters, digits, `.`, `_`, `+` and `-`.
 pub fn valid_variant(v: &str) -> bool {
     !v.is_empty() && v.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
+}
+
+/// A release label and description a README progression can show: the label in a variant's characters, the
+/// description one non-blank line without `|`, so it never splits its table row. Err names the field.
+pub fn check_release_note(release: Option<&str>, description: Option<&str>) -> Result<(), String> {
+    if let Some(r) = release.filter(|r| !valid_variant(r)) {
+        return Err(format!("release {r:?} must be letters, digits, `.`, `_`, `+` or `-`"));
+    }
+    if let Some(d) = description.filter(|d| d.trim().is_empty() || d.contains(['\n', '\r', '|'])) {
+        return Err(format!("description {d:?} must be one non-blank line of Markdown without `|` (a table cell)"));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -926,6 +945,8 @@ impl Receipt {
         if let Some(v) = self.recipe.variant.as_deref().filter(|v| !valid_variant(v)) {
             return Err(format!("recipe variant {v:?} must be letters, digits, `.`, `_`, `+` or `-`"));
         }
+        check_release_note(self.recipe.release.as_deref(), self.recipe.description.as_deref())
+            .map_err(|e| format!("recipe {e}"))?;
         // An edited component would otherwise keep the hash `history` and `diff` compare.
         if let Some(w) = self.workload.as_ref().filter(|w| Workload::new(w.components.clone()).sha256 != w.sha256) {
             return Err(format!("workload sha256 {} does not match its components", w.sha256));

@@ -221,6 +221,15 @@ enum Command {
         /// Recipe name shown on charts and cards.
         #[arg(long)]
         recipe_name: Option<String>,
+        /// The release this run measures (e.g. r3), the label a README progression shows for it (`render --readme
+        /// --history-dir`) instead of the image tag, which can serve several releases: letters, digits, `.`, `_`, `+`
+        /// and `-`. A `<stem>.release.json` beside the receipt overrides it later.
+        #[arg(long)]
+        release: Option<String>,
+        /// What the release changed, one line of Markdown (links and code allowed; no line break and no `|`), shown in
+        /// the README progression's Description column.
+        #[arg(long)]
+        description: Option<String>,
         /// Image reference as served (e.g. registry/repo:tag).
         #[arg(long)]
         image: Option<String>,
@@ -424,7 +433,11 @@ enum Command {
         #[arg(long)]
         readme: Option<PathBuf>,
         /// With --readme: the results directory whose qualify receipts of the same variant fill the progression
-        /// block (newest first, a marker row where the workload changed); without it that block is kept.
+        /// block, newest first: Release (the label of `bench --release` or a `<stem>.release.json` beside the
+        /// receipt, else the image tag, over the date measured), the floor columns, TTFT p50 at one stream and at the
+        /// highest floor concurrency, Prefill (mean appended prefill, else mean cold marked `cold`), KV pool, Receipt
+        /// (sha256 prefix) and Description; the five newest rows show and the rest fold into a collapsible table, with
+        /// a marker row where the workload changed. Without it that block is kept.
         #[arg(long, requires = "readme")]
         history_dir: Option<PathBuf>,
         /// With --readme: a card PNG rendered elsewhere (e.g. a themed recipe card) instead of sonde-llm's own.
@@ -443,18 +456,23 @@ enum Command {
     /// files and measure blocks (read by `verdict`) are counted and skipped, and a receipt that fails to parse or
     /// validate is listed as unreadable with its path. Columns: when it was measured (`created_utc`, UTC, to the
     /// minute); its mode (`qualify`, `sweep` or the legacy `screen`); the model; the image (its tag, else the first 12
-    /// hex digits of its digest); one column per floor concurrency any listed receipt measured, with the floor cell's
+    /// hex digits of its digest); when any receipt has one, its release label (`bench --release`, overridden by the
+    /// `release` of a `<stem>.release.json` beside it, schema `sonde-llm/release-note/v1`); one column per floor
+    /// concurrency any listed receipt measured, with the floor cell's
     /// decode aggregate and its per-stream decode p50 in parentheses (tok/s), or on a sweep row the level's
     /// throughput; TTFT p50 at one stream and at the highest floor concurrency (a sweep's at its levels); the status
     /// of the attached full `gate` report (live and cliff rows), or none, followed by `; <row> FAIL, waived: <reason>`
     /// for each row a `<stem>.waivers.json` beside the receipt waives while it still matches the file's sha256 (the
     /// row's FAIL stays, whichever attached report holds it); publishable (yes, `with waiver` when the waived rows were
-    /// all that withheld it, or the first reason it is not); and the file's path relative to DIR. When any receipt
+    /// all that withheld it, or the first reason it is not); when any receipt has one, its description (`bench
+    /// --description` or the release note's, as written); and the file's path relative to DIR. When any receipt
     /// records them: the sonde-llm build that wrote it (Build), and its workload (the first 8 hex digits of its sha256,
     /// `unknown` without one, and at a boundary the components that changed since the previous receipt of the same
     /// mode, model and variant; a receipt without a workload claims no boundary, and a new build alone is none). —
-    /// marks a value the receipt does not hold. The JSON index holds the same fields per receipt, unrounded, with the
-    /// image reference and digest in full, the sha256 of the file, `workload_sha256` and `workload_changed`.
+    /// marks a value the receipt does not hold. A release note that cannot be read is listed as unreadable and its
+    /// receipt keeps its own label. The JSON index holds the same fields per receipt, unrounded, with the image
+    /// reference and digest in full, the sha256 of the file, `workload_sha256`, `workload_changed`, `release`,
+    /// `description`, and `prefill_tok_s` (the mean appended-prefill rate, else the mean cold one with `prefill_cold`).
     #[cfg(feature = "render")]
     History {
         /// The results directory, scanned recursively.
@@ -1380,6 +1398,8 @@ struct BenchArgs {
     target: Target,
     mode: sonde_llm::bench::Mode,
     recipe_name: Option<String>,
+    release: Option<String>,
+    description: Option<String>,
     image: Option<String>,
     image_digest: Option<String>,
     gate_report: Vec<PathBuf>,
@@ -1471,6 +1491,8 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         target,
         mode,
         recipe_name,
+        release,
+        description,
         image,
         image_digest,
         gate_report,
@@ -1487,6 +1509,8 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     if let Some(d) = image_digest.as_deref().filter(|d| !sonde_llm::release::is_digest(d)) {
         return Err(sonde_llm::schema::config_err(format!("--image-digest {d} is not sha256:<64 hex>")));
     }
+    sonde_llm::bench::receipt::check_release_note(release.as_deref(), description.as_deref())
+        .map_err(|e| sonde_llm::schema::config_err(format!("--{e}")))?;
     let gates = gate_report
         .iter()
         .map(|p| read_gate_report(p).map(|r| GateSummary::from(&r)))
@@ -1549,6 +1573,8 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         image_digest,
         variant: ctx.profile.variant.clone(),
         manifest,
+        release,
+        description,
         ..Default::default()
     };
     let opts = sonde_llm::bench::BenchOptions { mode, recipe, hardware_notes: hardware_note, no_telemetry };
@@ -2466,6 +2492,8 @@ fn main() -> ExitCode {
                 target,
                 mode,
                 recipe_name,
+                release,
+                description,
                 image,
                 image_digest,
                 gate_report,
@@ -2482,6 +2510,8 @@ fn main() -> ExitCode {
                     target,
                     mode,
                     recipe_name,
+                    release,
+                    description,
                     image,
                     image_digest,
                     gate_report,

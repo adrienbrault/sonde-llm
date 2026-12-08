@@ -89,7 +89,8 @@ With a profile, every declared requirement is enforced (`FAIL` on any miss).
 
 ```sh
 sonde-llm bench --base-url http://127.0.0.1:8000/v1 \
-  --profile profile.yaml --mode qualify --gate-report gate.json --receipt-out receipt.json
+  --profile profile.yaml --mode qualify --gate-report gate.json --receipt-out receipt.json \
+  --release r2 --description "Faster decode kernel"
 
 sonde-llm render --receipt receipt.json --out docs/ --readme README.md --history-dir results/
 ```
@@ -137,7 +138,7 @@ Creates a public recipe repo (README with managed blocks, staged Dockerfile, `LI
 
 | Command | Server | What it does |
 |---|---|---|
-| `bench` | Load | Fixed-work floor/ceiling qualification (`--mode qualify`, with peak KV use and preemptions) or concurrency sweep (`--mode sweep`); `--kl-report [NAME=]PATH` (repeatable) attaches named KL comparisons |
+| `bench` | Load | Fixed-work floor/ceiling qualification (`--mode qualify`, with peak KV use and preemptions) or concurrency sweep (`--mode sweep`); `--kl-report [NAME=]PATH` (repeatable) attaches named KL comparisons; `--release`/`--description` label the README progression row |
 | `measure` | Load | Collects one synchronized steady-state block for paired A/B testing (`--seed`, `--block`, `--arm`, `--class identical\|numerics`) |
 | `verdict` | No | Offline paired sequential test over `measure` blocks: `PASS`, `FAIL`, `VOID`, or `MORE` (`--guard` for 4% regression guard) |
 | `diff` | No | Cell-by-cell receipt diff (or sweep knee/peak diff) failing past `--threshold-pct`; flags workload-fingerprint changes |
@@ -147,8 +148,8 @@ Creates a public recipe repo (README with managed blocks, staged Dockerfile, `LI
 | Command | Server | What it does |
 |---|---|---|
 | `init` | No | Generates a Day-0 `serve.sh` and `profile.json` starter for vLLM or TabbyAPI with digest-pinned images and caches |
-| `render` | No | Deterministically renders SVG charts (decode concurrency, prefill + decode-at-depth), 1600×900 PNG cards, Markdown tables, and README blocks |
-| `history` | No | Turns a results directory into a newest-first Markdown progression table (plus JSON index) with build and workload boundary tracking |
+| `render` | No | Deterministically renders SVG charts (decode concurrency, prefill + decode-at-depth), 1600×900 PNG cards, Markdown tables, and README blocks (progression: five newest releases, older ones folded) |
+| `history` | No | Turns a results directory into a newest-first Markdown progression table (plus JSON index) with release labels, descriptions, and build and workload boundary tracking |
 | `recipe` | No | `init` scaffolds a public recipe repo; `lint` enforces editorial budgets, prose hygiene, `--deny-file` patterns, SHA-named cards, managed blocks, SPDX headers, and declared evidence (`receipt=`/`kl=` on the numbers block, in-repo links, quoted hashes) |
 | `release` | Unit | Digest-pinned Docker workflow: `bake` image, `manifest` bind (image + checkpoint + flags), `promote` with rollback, `publish`, and scoped `--waive` |
 | `hygiene` | No | Scans a working tree (and optional git history) for credentials and private deny-list patterns |

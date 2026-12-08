@@ -171,6 +171,10 @@ pub fn plan(path: &Path, current: &str, o: &Options) -> Result<Plan, String> {
                     Some((table, rows)) => {
                         updates.push(blocks::Update { name: "progression", attrs: attrs.clone(), body: table });
                         out.report.push(format!("progression: {rows} receipt(s) of variant `{variant}`"));
+                        // A receipt or release note left out of the table is said, never silently missing.
+                        for u in &h.unreadable {
+                            out.report.push(format!("progression: unreadable {}: {}", u.path, u.error));
+                        }
                     }
                     None => {
                         return Err(format!(

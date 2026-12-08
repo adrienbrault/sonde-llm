@@ -314,10 +314,15 @@ fn readme_blocks_are_rewritten_in_place_and_nothing_else_changes() {
     let readme = dir.join("README.md");
     let receipt = results.join("b/receipt.json");
     let before = std::fs::read_to_string(&readme).unwrap();
+    // A release note names the newer release; the older one's cannot be read, so it keeps its image tag and is said.
+    let note = json!({"schema": "sonde-llm/release-note/v1", "release": "r2", "description": "Faster decode"});
+    put_json(&results.join("b/receipt.release.json"), &note);
+    std::fs::write(results.join("a/receipt.release.json"), "{").unwrap();
     let args = ["render", "--receipt", s(&receipt), "--readme", s(&readme), "--history-dir", s(&results)];
     let (code, out, err) = sonde_llm(&args);
     assert_eq!(code, Some(0), "{out}{err}");
     assert!(out.contains("progression: 2 receipt(s) of variant `base`"), "{out}");
+    assert!(out.contains("progression: unreadable a/receipt.release.json: "), "{out}");
     let after = std::fs::read_to_string(&readme).unwrap();
     // Every line outside the blocks is kept, in order.
     let outside = |t: &str| {
@@ -343,9 +348,11 @@ fn readme_blocks_are_rewritten_in_place_and_nothing_else_changes() {
     let receipt_sha = hex::encode(Sha256::digest(std::fs::read(&receipt).unwrap()));
     assert!(after.contains(&format!("receipt sha256 `{}`", &receipt_sha[..8])));
     assert!(after.contains("<!-- sonde-llm:numbers:start variant=base -->"));
-    let newer = after.find("| 2026-12-03 09:00 |").unwrap();
-    let older = after.find("| 2026-11-30 08:00 |").unwrap();
+    // Labelled by the release note, else the image tag, and dated by the measurement.
+    let newer = after.find("| **r2**<br>`26-12-03` |").unwrap();
+    let older = after.find("| **2026-12-03**<br>`26-11-30` |").unwrap();
     assert!(newer < older);
+    assert!(after.contains("| Receipt | Description |") && after.contains(" | Faster decode |\n"), "{after}");
     assert!(!after.contains("Another recipe") && !after.contains("a/receipt.json"));
     // Idempotent, and the generated text passes the lint (only the scaffold's own placeholders remain).
     sonde_llm(&args);

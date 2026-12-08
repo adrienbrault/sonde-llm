@@ -5,6 +5,7 @@
 
 pub mod bake;
 pub mod manifest;
+pub mod note;
 pub mod promote;
 pub mod publish;
 pub mod qualify;

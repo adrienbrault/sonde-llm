@@ -457,7 +457,7 @@ async fn one_profile_runs_one_workload_and_a_floor_change_is_named_by_history_an
         assert_eq!(rows, 3);
         let lines: Vec<&str> = readme.lines().collect();
         // Newest first: the marker sits between the floor change and the receipt before it.
-        assert!(lines[2].contains("2026-12-03") && lines[4].contains("2026-12-02"), "{readme}");
+        assert!(lines[2].contains("`26-12-03`") && lines[4].contains("`26-12-02`"), "{readme}");
         assert!(
             lines[3].starts_with("| *Workload changed between the rows above and below (prompts.categories"),
             "{readme}"
