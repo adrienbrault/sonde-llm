@@ -9,6 +9,7 @@
 pub mod code_ctx;
 pub mod determinism;
 pub mod diff;
+pub mod fingerprint;
 pub mod measure;
 mod pass;
 mod prefill;
@@ -26,7 +27,7 @@ use serde_json::{Map, Value, json};
 use crate::check::Ctx;
 use crate::cliff;
 use crate::http::SendOpts;
-use crate::schema::{Finding, TOOL_NAME, TOOL_VERSION, config_err};
+use crate::schema::{Finding, TOOL_BUILD, TOOL_NAME, TOOL_VERSION, config_err};
 use crate::workload::nonce;
 use receipt::{GpuInfo, Hardware, RECEIPT_SCHEMA, Receipt, Recipe};
 
@@ -112,6 +113,7 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
     let seed = nonce();
     let (tokens_per_word, _) = cliff::tokens_per_word(ctx, &seed).await?;
     let plan = Plan { prompts, tokens_per_word, seed, top };
+    let workload = fingerprint::qualify(ctx, &plan.prompts, &levels);
 
     let (determinism, findings) = determinism::run(ctx).await;
     let mut cells = Vec::new();
@@ -158,6 +160,7 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
     };
 
     let mut receipt = receipt(ctx, opts, created_utc, hardware, notes.clone());
+    receipt.workload = Some(workload);
     receipt.cells = cells;
     receipt.determinism = determinism;
     receipt.vision = vision;
@@ -200,6 +203,7 @@ fn receipt_for(
     Receipt {
         schema: RECEIPT_SCHEMA.into(),
         tool: format!("{TOOL_NAME} {TOOL_VERSION}"),
+        tool_build: Some(TOOL_BUILD.into()),
         created_utc,
         recipe,
         hardware,
@@ -213,6 +217,7 @@ fn receipt_for(
         kl: None,
         kv_pool_tokens: None,
         vision: None,
+        workload: None,
     }
 }
 

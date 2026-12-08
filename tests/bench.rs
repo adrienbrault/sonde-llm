@@ -390,3 +390,90 @@ async fn a_length_field_asks_each_request_for_its_own_length() {
     }
     assert!(!run.notes.iter().any(|n| n.contains("stopped before max_tokens")), "{:?}", run.notes);
 }
+
+/// A receipt as `history` reads it: written under `rel` in `dir`, measured at `at`.
+#[cfg(feature = "render")]
+fn put(dir: &std::path::Path, rel: &str, r: &Receipt, at: &str) {
+    let mut r = r.clone();
+    r.created_utc = at.into();
+    std::fs::write(dir.join(rel), serde_json::to_vec_pretty(&r).unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_profile_runs_one_workload_and_a_floor_change_is_named_by_history_and_diff() {
+    use sonde_llm::bench::diff::{WorkloadChange, diff};
+    // Two runs of one profile: fresh nonces and calibrations, one workload.
+    let a = bench(&[], Mode::Qualify, true).await.receipt;
+    let b = bench(&[], Mode::Qualify, true).await.receipt;
+    let (wa, wb) = (a.workload.clone().unwrap(), b.workload.clone().unwrap());
+    assert_eq!(wa, wb);
+    assert_eq!(a.tool_build.as_deref(), Some(sonde_llm::schema::TOOL_BUILD));
+    // The same profile with every dataset category on the floor, as before the writing/reasoning default.
+    let mut every = bench_profile();
+    every["bench"]["floor_categories"] = json!([]);
+    let c = bench_with(&[], Mode::Qualify, true, every, 120.0).await.receipt;
+    let changed = ["prompts.categories", "prompts.count", "prompts.sha256"];
+    assert_eq!(wa.differences(c.workload.as_ref().unwrap()), changed);
+
+    // diff: no note for one workload, the changed components when they differ, and a legacy receipt says so.
+    let terminal = |base: &Receipt, new: &Receipt| diff(base, new, 3.0).terminal();
+    assert_eq!(diff(&a, &b, 3.0).workload, WorkloadChange::Same);
+    assert!(!terminal(&a, &b).contains("WORKLOAD"), "{}", terminal(&a, &b));
+    let text = terminal(&a, &c);
+    assert!(text.lines().nth(1).is_some_and(|l| l.contains("WORKLOAD CHANGED")), "{text}");
+    assert!(changed.iter().all(|p| text.contains(p)) && text.contains(r#"["writing"]"#), "{text}");
+    let md = sonde_llm::bench::diff::to_markdown(&diff(&a, &c, 3.0));
+    assert!(md.contains("> **Workload changed:**") && md.contains("`prompts.categories`"), "{md}");
+    let mut legacy = c.clone();
+    (legacy.workload, legacy.tool_build) = (None, None);
+    let text = terminal(&legacy, &c);
+    assert!(text.contains("WORKLOAD UNKNOWN: the base receipt records none"), "{text}");
+    assert!(text.contains("builds: unrecorded ->"), "{text}");
+
+    #[cfg(feature = "render")]
+    {
+        use sonde_llm::render::history;
+        // A newer build of one workload is no boundary; the floor change is, against the receipt just before it.
+        let dir = tempfile::tempdir().unwrap();
+        let mut rebuilt = b.clone();
+        rebuilt.tool_build = Some("0000000".into());
+        put(dir.path(), "a.json", &a, "2026-12-01T10:00:00Z");
+        put(dir.path(), "b.json", &rebuilt, "2026-12-02T10:00:00Z");
+        put(dir.path(), "c.json", &c, "2026-12-03T10:00:00Z");
+        let h = history::scan(dir.path()).unwrap();
+        let by = |path: &str| h.receipts.iter().find(|e| e.path == path).unwrap();
+        assert_eq!((by("a.json").workload_changed.len(), by("b.json").workload_changed.len()), (0, 0));
+        assert_eq!(by("c.json").workload_changed, changed);
+        let md = history::to_markdown(&h);
+        assert!(md.contains("| Build | Workload |") && md.contains("| 0000000 |"), "{md}");
+        assert!(
+            md.contains(&format!(
+                "{} changed: prompts.categories, prompts.count, prompts.sha256",
+                c.workload.as_ref().unwrap().short()
+            )),
+            "{md}"
+        );
+        let (readme, rows) = history::readme_table(&h, &c.recipe.model, "base", true).unwrap();
+        assert_eq!(rows, 3);
+        let lines: Vec<&str> = readme.lines().collect();
+        // Newest first: the marker sits between the floor change and the receipt before it.
+        assert!(lines[2].contains("2026-12-03") && lines[4].contains("2026-12-02"), "{readme}");
+        assert!(
+            lines[3].starts_with("| *Workload changed between the rows above and below (prompts.categories"),
+            "{readme}"
+        );
+        assert_eq!(readme.matches("Workload changed").count(), 1, "{readme}");
+        assert!(readme.ends_with("numbers above it do not compare with numbers below."), "{readme}");
+
+        // A receipt that records no workload claims no boundary on either side of it.
+        let dir = tempfile::tempdir().unwrap();
+        put(dir.path(), "a.json", &a, "2026-12-01T10:00:00Z");
+        put(dir.path(), "legacy.json", &legacy, "2026-12-02T10:00:00Z");
+        put(dir.path(), "c.json", &c, "2026-12-03T10:00:00Z");
+        let h = history::scan(dir.path()).unwrap();
+        assert!(h.receipts.iter().all(|e| e.workload_changed.is_empty()), "{:?}", h.receipts);
+        assert!(history::to_markdown(&h).contains("| — | unknown |"), "{}", history::to_markdown(&h));
+        let (readme, _) = history::readme_table(&h, &c.recipe.model, "base", true).unwrap();
+        assert!(!readme.contains("Workload changed"), "{readme}");
+    }
+}

@@ -222,11 +222,20 @@ async fn bench_writes_a_receipt_that_diff_and_render_read() {
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
     assert_eq!((saved["mode"].as_str(), saved["recipe"]["image_digest"].as_str()), (Some("qualify"), Some(&*digest)));
     assert_eq!(saved["gates"][0]["status"], "PASS", "{saved}");
+    // The receipt names the build `--version` prints and the workload it ran.
+    assert_eq!(saved["tool_build"], json!(sonde_llm::schema::TOOL_BUILD), "{saved}");
+    assert!(saved["workload"]["sha256"].as_str().is_some_and(|h| h.starts_with("sha256:")), "{saved}");
+    let version = run(vec!["--version".into()]);
+    assert_eq!(
+        version.out.trim(),
+        format!("sonde-llm {} ({})", env!("CARGO_PKG_VERSION"), sonde_llm::schema::TOOL_BUILD)
+    );
 
-    // The same receipt against itself: no regression.
+    // The same receipt against itself: no regression, and one workload, so no workload note.
     let path = receipt.to_str().unwrap();
     let same = run(vec!["diff".into(), path.into(), path.into()]);
     assert_eq!(same.code, 0, "{same}");
+    assert!(!same.out.contains("WORKLOAD"), "{same}");
     // Every rate halved: a regression in every cell that has one.
     let mut worse = saved.clone();
     for c in worse["cells"].as_array_mut().unwrap() {
@@ -355,6 +364,29 @@ fn diff_rejects_a_broken_receipt_as_invalid_input() {
     let good = fixture("sample_receipt.json");
     let r = run(vec!["diff".into(), good.to_str().unwrap().into(), bad]);
     assert_eq!(r.code, 2, "{r}");
+}
+
+#[test]
+fn diff_names_a_workload_change_and_still_exits_by_the_numbers() {
+    use sonde_llm::bench::receipt::Workload;
+    let dir = tempfile::tempdir().unwrap();
+    let with = |floor: u64| {
+        let mut r = sample_receipt();
+        let components = json!({"mode": "qualify", "floor": {"max_tokens": floor}});
+        r["workload"] = serde_json::to_value(Workload::new(serde_json::from_value(components).unwrap())).unwrap();
+        r
+    };
+    let base = write_json(dir.path(), "base.json", &with(256));
+    let new = write_json(dir.path(), "new.json", &with(512));
+    // Equal numbers, another workload: a note, exit 0.
+    let changed = run(vec!["diff".into(), base.clone(), new.clone()]);
+    assert_eq!(changed.code, 0, "{changed}");
+    assert!(changed.out.contains("WORKLOAD CHANGED") && changed.out.contains("floor.max_tokens"), "{changed}");
+    // A base that records no workload: a note, exit 0.
+    let legacy = write_json(dir.path(), "legacy.json", &sample_receipt());
+    let unknown = run(vec!["diff".into(), legacy, new]);
+    assert_eq!(unknown.code, 0, "{unknown}");
+    assert!(unknown.out.contains("WORKLOAD UNKNOWN"), "{unknown}");
 }
 
 #[test]

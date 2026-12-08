@@ -148,6 +148,7 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
     let hardware =
         Hardware { gpus: gpus_before.iter().map(|(g, _)| g.clone()).collect(), notes: opts.hardware_notes.clone() };
     let mut receipt = receipt_for(ctx, &opts.recipe, "measure", created_utc, hardware, notes);
+    receipt.workload = Some(super::fingerprint::measure(ctx, &dataset, opts.class));
     receipt.measure = Some(Block {
         seed: opts.seed.clone(),
         block: opts.block,
@@ -207,7 +208,7 @@ fn tag(seed: &str, block: u32, shape: &str, set: usize, stream: usize) -> String
     hex::encode(&d[..8])
 }
 
-fn prompt(kind: ContentKind, units: usize, tag: &str, question: &BenchPrompt) -> Value {
+pub(crate) fn prompt(kind: ContentKind, units: usize, tag: &str, question: &BenchPrompt) -> Value {
     let content = match kind {
         ContentKind::Prose => format!("[{tag}] {PREFIX_LEAD}\n{}\n\n{}", filler(units, tag), question.text),
         ContentKind::Code => format!("[{tag}]\n```rust\n{}```\n\n{}", code_text(units, tag), code_ctx::TASK),

@@ -99,13 +99,15 @@ pub(crate) async fn prefill_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String
     run_ramp(ctx, plan, &rungs, notes).await
 }
 
+/// The legacy cold prefill's prompt tokens: `bench.prefill_tokens`, capped inside the served window.
+pub(crate) fn cold_tokens(ctx: &Ctx) -> u64 {
+    let tokens = ctx.profile.bench.prefill_tokens;
+    cliff::window(ctx).map_or(tokens, |win| tokens.min(win.saturating_sub(1024 + win / 50)))
+}
+
 /// Legacy single-length cold prefill cell (`bench.prefill_tokens`, `PREFILL_REPS` fresh prompts).
 async fn legacy_cold_prefill(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Cell {
-    let mut tokens = ctx.profile.bench.prefill_tokens;
-    if let Some(win) = cliff::window(ctx) {
-        tokens = tokens.min(win.saturating_sub(1024 + win / 50));
-    }
-    let words = cliff::words_for(tokens, plan.tokens_per_word);
+    let words = cliff::words_for(cold_tokens(ctx), plan.tokens_per_word);
     let jobs = (0..PREFILL_REPS).map(|i| cliff::prompt(words, &format!("{}-prefill-{i}", plan.seed))).collect();
     let run = runner::closed_loop(ctx, 1, jobs, 1, None).await;
     runner::finish("prefill", CellKind::Prefill, 1, &run, notes)

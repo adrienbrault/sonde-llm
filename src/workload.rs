@@ -28,7 +28,7 @@ impl Rng {
     }
 }
 
-const PROSE: &str = "The maintainers agreed that the loader should verify every shard before the model is placed \
+pub(crate) const PROSE: &str = "The maintainers agreed that the loader should verify every shard before the model is placed \
 because a silent mismatch costs more than a refused boot. The change touches the manifest reader the placement \
 planner and the two tests that cover them.";
 
@@ -46,10 +46,13 @@ pub fn filler(words: usize, seed: &str) -> String {
     out
 }
 
-const IDENTS: &[&str] = &[
+pub(crate) const IDENTS: &[&str] = &[
     "shard", "manifest", "planner", "buffer", "offset", "layer", "tensor", "block", "slot", "queue", "cache", "page",
     "index", "length", "count", "budget", "window", "stride", "rank", "group",
 ];
+
+/// The binary operators [`code_text`] draws.
+pub(crate) const BIN_OPS: &[&str] = &["+", "-", "*", "^", "|", "&"];
 
 /// Roughly `lines` lines of synthetic, syntactically plausible code (Rust-like), deterministic per seed.
 pub fn code_text(lines: usize, seed: &str) -> String {
@@ -67,7 +70,7 @@ pub fn code_text(lines: usize, seed: &str) -> String {
         let body = 3 + rng.below(6);
         for k in 0..body {
             let x = rng.pick(IDENTS);
-            let op = rng.pick(&["+", "-", "*", "^", "|", "&"]);
+            let op = rng.pick(BIN_OPS);
             out.push_str(&format!(
                 "    let {x}_{k} = {c}.get({b} % {c}.len().max(1)).copied().unwrap_or({k}) {op} {};\n",
                 rng.below(4096)

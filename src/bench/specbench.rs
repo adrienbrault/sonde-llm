@@ -291,31 +291,39 @@ pub(crate) async fn floor_cell(ctx: &Ctx, plan: &Plan, c: u32, notes: &mut Vec<S
     runner::finish(&id, CellKind::Floor, c, &run, notes)
 }
 
+/// The floor-long stream's prompt tokens at top level `c`, or why the cell is skipped.
+pub(crate) fn long_context(ctx: &Ctx, c: u32) -> Result<u64, String> {
+    let cfg = &ctx.profile.bench;
+    if c < 2 {
+        return Err("floor-long: skipped, the top concurrency level leaves no slot beside the long stream".into());
+    }
+    let Some(win) = cliff::window(ctx) else {
+        return Err("floor-long: skipped, served window unknown (no max_model_len from /v1/models); set \
+                    context_window or bench.long_ctx_tokens"
+            .into());
+    };
+    let long = long_tokens(cfg.long_ctx_tokens, ctx.profile.cliff.long_fraction, win, cfg.floor_max_tokens);
+    if long <= cfg.floor_prefix_tokens * 4 {
+        return Err(format!(
+            "floor-long: skipped, window {win} leaves no high-context request distinct from the {}-token floor prefix",
+            cfg.floor_prefix_tokens
+        ));
+    }
+    Ok(long)
+}
+
 /// The top level with one slot always decoding a cached high-context request. Needs the served window to size it.
 /// A cell whose long stream finished no request holds no high-context request: that request is one of its errors.
 pub(crate) async fn floor_long_cell(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Option<Cell> {
     let cfg = &ctx.profile.bench;
     let c = plan.top;
-    if c < 2 {
-        notes.push("floor-long: skipped, the top concurrency level leaves no slot beside the long stream".into());
-        return None;
-    }
-    let Some(win) = cliff::window(ctx) else {
-        notes.push(
-            "floor-long: skipped, served window unknown (no max_model_len from /v1/models); set context_window or \
-             bench.long_ctx_tokens"
-                .into(),
-        );
-        return None;
+    let long = match long_context(ctx, c) {
+        Ok(long) => long,
+        Err(skipped) => {
+            notes.push(skipped);
+            return None;
+        }
     };
-    let long = long_tokens(cfg.long_ctx_tokens, ctx.profile.cliff.long_fraction, win, cfg.floor_max_tokens);
-    if long <= cfg.floor_prefix_tokens * 4 {
-        notes.push(format!(
-            "floor-long: skipped, window {win} leaves no high-context request distinct from the {}-token floor prefix",
-            cfg.floor_prefix_tokens
-        ));
-        return None;
-    }
     let id = format!("floor-long@c{c}");
     let long_prompt = cliff::prompt(cliff::words_for(long, plan.tokens_per_word), &format!("{}-{id}-long", plan.seed));
     // Cold prefill once, outside the timed window, so the long stream decodes from cache like a resumed session.

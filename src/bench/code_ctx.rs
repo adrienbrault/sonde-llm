@@ -19,7 +19,7 @@ const CALIBRATION_LINES: usize = 400;
 
 pub(crate) const TASK: &str = "Continue this file with the next functions in the same style. Reply with code only.";
 
-fn code_prompt(lines: usize, seed: &str) -> Value {
+pub(crate) fn code_prompt(lines: usize, seed: &str) -> Value {
     json!([{"role": "user", "content": format!("```rust\n{}```\n\n{TASK}", code_text(lines, seed))}])
 }
 
@@ -43,6 +43,15 @@ pub(crate) async fn tokens_per_line(ctx: &Ctx, seed: &str) -> Result<f64, ApiErr
     Ok(n as f64 / lines)
 }
 
+/// The cached code prompt's tokens: `bench.code_ctx_tokens`, capped so prompt and answer fit the served window.
+pub(crate) fn context_tokens(ctx: &Ctx) -> u64 {
+    let cfg = &ctx.profile.bench;
+    match cliff::window(ctx) {
+        Some(win) => cfg.code_ctx_tokens.min(win.saturating_sub(cfg.code_gen_tokens + 512 + win / 50)),
+        None => cfg.code_ctx_tokens,
+    }
+}
+
 /// What a ceiling request that missed the prefix cache says: the usual cause is a KV cache too small for every
 /// stream's prompt and answer at once.
 const CACHE_MISS: &str = "the prefix cache did not serve its prompt (cached tokens under 90 % of it): lower \
@@ -54,10 +63,7 @@ const CACHE_MISS: &str = "the prefix cache did not serve its prompt (cached toke
 pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Vec<Cell> {
     let cfg = &ctx.profile.bench;
     let gen_tokens = cfg.code_gen_tokens;
-    let mut target = cfg.code_ctx_tokens;
-    if let Some(win) = cliff::window(ctx) {
-        target = target.min(win.saturating_sub(gen_tokens + 512 + win / 50));
-    }
+    let target = context_tokens(ctx);
     let prompts: Result<Vec<Value>, ApiError> = tokens_per_line(ctx, &plan.seed).await.map(|per_line| {
         let lines = ((target as f64 / per_line.max(0.1)).floor() as usize).max(1);
         (0..plan.top).map(|i| code_prompt(lines, &format!("{}-ceiling-{i}", plan.seed))).collect()

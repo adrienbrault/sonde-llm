@@ -2,6 +2,7 @@
 //! cards and tables are pure functions of receipts, so no number is ever typed by hand.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::schema::{Counts, GateReport, Status};
 
@@ -18,6 +19,10 @@ pub struct Receipt {
     pub schema: String,
     /// `sonde-llm <version>`.
     pub tool: String,
+    /// The exact build that wrote it ([`crate::schema::TOOL_BUILD`]): `tool` alone names two builds of one version
+    /// alike. Absent in receipts written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_build: Option<String>,
     /// RFC 3339, UTC.
     pub created_utc: String,
     pub recipe: Recipe,
@@ -49,6 +54,58 @@ pub struct Receipt {
     /// Multi-screenshot cold + warm ingestion latency measured during `bench` when the profile expects vision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vision: Option<VisionBench>,
+    /// What the run asked the server to do; absent in receipts written before it was recorded (workload unknown).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workload: Option<Workload>,
+}
+
+/// A run's workload ([`super::fingerprint`]): named components, and the sha256 of their canonical JSON. Two receipts
+/// with one hash asked the server for the same work; [`Workload::differences`] names what moved between two.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Workload {
+    /// `sha256:<hex>` of `components` with every object's keys sorted.
+    pub sha256: String,
+    pub components: Map<String, Value>,
+}
+
+impl Workload {
+    pub fn new(components: Map<String, Value>) -> Self {
+        Workload { sha256: super::measure::sha256_json(&components), components }
+    }
+
+    /// The hash's first eight hex digits.
+    pub fn short(&self) -> &str {
+        let hex = self.sha256.strip_prefix("sha256:").unwrap_or(&self.sha256);
+        hex.get(..8).unwrap_or(hex)
+    }
+
+    /// Dotted paths of the components that differ, sorted: objects are compared key by key, anything else whole.
+    pub fn differences(&self, other: &Workload) -> Vec<String> {
+        fn walk(path: &str, a: Option<&Value>, b: Option<&Value>, out: &mut Vec<String>) {
+            match (a, b) {
+                (Some(Value::Object(x)), Some(Value::Object(y))) => walk_maps(path, x, y, out),
+                (x, y) if x != y => out.push(path.to_string()),
+                _ => {}
+            }
+        }
+        fn walk_maps(path: &str, x: &Map<String, Value>, y: &Map<String, Value>, out: &mut Vec<String>) {
+            let keys: std::collections::BTreeSet<&String> = x.keys().chain(y.keys()).collect();
+            for k in keys {
+                let p = if path.is_empty() { k.clone() } else { format!("{path}.{k}") };
+                walk(&p, x.get(k), y.get(k), out);
+            }
+        }
+        let mut out = Vec::new();
+        walk_maps("", &self.components, &other.components, &mut out);
+        out
+    }
+
+    /// The component at a dotted path from [`Workload::differences`].
+    pub fn get(&self, path: &str) -> Option<&Value> {
+        let mut parts = path.split('.');
+        let first = self.components.get(parts.next()?)?;
+        parts.try_fold(first, |v, k| v.get(k))
+    }
 }
 
 /// Multi-screenshot cold and warm (repeat) ingestion throughput recorded on vision recipes.
@@ -793,6 +850,10 @@ impl Receipt {
         if let Some(v) = self.recipe.variant.as_deref().filter(|v| !valid_variant(v)) {
             return Err(format!("recipe variant {v:?} must be letters, digits, `.`, `_`, `+` or `-`"));
         }
+        // An edited component would otherwise keep the hash `history` and `diff` compare.
+        if let Some(w) = self.workload.as_ref().filter(|w| Workload::new(w.components.clone()).sha256 != w.sha256) {
+            return Err(format!("workload sha256 {} does not match its components", w.sha256));
+        }
         match (&self.sweep, self.mode == "sweep") {
             (Some(s), true) if self.cells.is_empty() => s.validate()?,
             (Some(_), true) => return Err("a sweep receipt carries no cells".into()),
@@ -1144,6 +1205,30 @@ mod tests {
             assert_eq!(why.len(), 1, "{command} {drop_layer:?}: {why:?}");
             assert!(why[0].contains("live and cliff rows"), "{why:?}");
         }
+    }
+
+    #[test]
+    fn a_workload_whose_components_were_edited_is_refused() {
+        let mut r = sample();
+        let components: Map<String, Value> = serde_json::from_value(serde_json::json!({"mode": "qualify"})).unwrap();
+        r.workload = Some(Workload::new(components));
+        r.validate().unwrap();
+        r.workload.as_mut().unwrap().components.insert("mode".into(), "sweep".into());
+        assert!(r.validate().unwrap_err().contains("does not match its components"));
+    }
+
+    #[test]
+    fn a_workload_with_seventeen_digit_floats_validates_after_a_write_and_read() {
+        // Without serde_json's float_roundtrip, these profile values parse back one ulp off after a pretty write, and
+        // the receipt bench wrote would be refused.
+        let profile = r#"{"request": {"top_p": 0.14561174866199742, "min_p": 0.10288368568276058}}"#;
+        let components: Map<String, Value> = serde_json::from_str(profile).unwrap();
+        let mut r = sample();
+        r.workload = Some(Workload::new(components));
+        let read: Receipt = serde_json::from_str(&serde_json::to_string_pretty(&r).unwrap()).unwrap();
+        read.validate().unwrap();
+        assert_eq!(read.workload.as_ref().unwrap().sha256, r.workload.as_ref().unwrap().sha256);
+        assert_eq!(read.workload.unwrap().components["request"]["top_p"], 0.14561174866199742);
     }
 
     #[test]

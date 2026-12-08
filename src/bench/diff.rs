@@ -4,13 +4,13 @@
 //! all; a knee regresses when it moves to fewer streams and its old level lost throughput too (or went unmeasured);
 //! a sweep regresses when it broke off where the base did not; a vanished cell, gate row, determinism block or
 //! sweep regresses because missing coverage never passes. Two sweeps measured under different settings are not
-//! compared at all ([`comparable`]).
+//! compared at all ([`comparable`]). Receipts of different workloads are compared, under a note naming what differs.
 
 use std::fmt::Write as _;
 
 use serde::Serialize;
 
-use super::receipt::{Cell, Determinism, Receipt, StopReason, Sweep, SweepLevel};
+use super::receipt::{Cell, Determinism, Receipt, StopReason, Sweep, SweepLevel, Workload};
 use crate::schema::Status;
 
 /// A drop of more than this many percent in per-stream decode, decode aggregate or prefill rate, or a rise in TTFT
@@ -113,6 +113,48 @@ pub struct Diff {
     pub determinism: Option<DeterminismChange>,
     /// Present when either receipt holds a sweep.
     pub sweep: Option<SweepDiff>,
+    /// Whether both receipts asked the server for the same work.
+    pub workload: WorkloadChange,
+    /// The builds that wrote the receipts, when recorded.
+    pub base_build: Option<String>,
+    pub new_build: Option<String>,
+}
+
+/// The two receipts' workloads ([`Receipt::workload`]).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum WorkloadChange {
+    Same,
+    /// Each component that differs, with its value on either side (None where a side lacks it).
+    Changed {
+        components: Vec<ComponentChange>,
+    },
+    /// A receipt written before workloads were recorded: whether each side records one.
+    Unknown {
+        base: bool,
+        new: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ComponentChange {
+    pub path: String,
+    pub base: Option<serde_json::Value>,
+    pub new: Option<serde_json::Value>,
+}
+
+fn workload_change(base: Option<&Workload>, new: Option<&Workload>) -> WorkloadChange {
+    match (base, new) {
+        (Some(b), Some(n)) if b.sha256 == n.sha256 => WorkloadChange::Same,
+        (Some(b), Some(n)) => WorkloadChange::Changed {
+            components: b
+                .differences(n)
+                .into_iter()
+                .map(|path| ComponentChange { base: b.get(&path).cloned(), new: n.get(&path).cloned(), path })
+                .collect(),
+        },
+        (b, n) => WorkloadChange::Unknown { base: b.is_some(), new: n.is_some() },
+    }
 }
 
 /// Two sweeps compared where they matter: the knee, the peak throughput, the base's knee level, errors at the levels
@@ -215,6 +257,9 @@ pub fn diff(base: &Receipt, new: &Receipt, threshold_pct: f64) -> Diff {
         gates: gate_changes(base, new),
         determinism: determinism_change(base.determinism.as_ref(), new.determinism.as_ref()),
         sweep: sweep_diff(base.sweep.as_ref(), new.sweep.as_ref(), threshold_pct),
+        workload: workload_change(base.workload.as_ref(), new.workload.as_ref()),
+        base_build: base.tool_build.clone(),
+        new_build: new.tool_build.clone(),
     }
 }
 
@@ -344,6 +389,19 @@ fn determinism_change(base: Option<&Determinism>, new: Option<&Determinism>) -> 
         (None, None) => false,
     };
     Some(DeterminismChange { base: base.cloned(), new: new.cloned(), digest_changed, regression })
+}
+
+/// A component value on one line, cut at 60 characters; `absent` where a side lacks it.
+fn value(v: &Option<serde_json::Value>) -> String {
+    let text = v.as_ref().map_or_else(|| "absent".to_string(), serde_json::Value::to_string);
+    if text.chars().count() > 60 { format!("{}…", text.chars().take(59).collect::<String>()) } else { text }
+}
+
+/// Inline code that survives backticks in the value.
+fn md_code(s: &str) -> String {
+    let fence = if s.contains('`') { "``" } else { "`" };
+    let pad = if s.starts_with('`') || s.ends_with('`') { " " } else { "" };
+    format!("{fence}{pad}{s}{pad}{fence}")
 }
 
 fn num(x: Option<f64>) -> String {
@@ -516,6 +574,48 @@ impl Diff {
         h
     }
 
+    /// What sits right under the header, as (label, text): the workload note (none when both ran one workload),
+    /// then the builds when they differ. `code` formats a component path or value for the output.
+    fn workload_notes(&self, code: fn(&str) -> String) -> Vec<(&'static str, String)> {
+        let mut out = Vec::new();
+        match &self.workload {
+            WorkloadChange::Same => {}
+            WorkloadChange::Changed { components } => {
+                let named: Vec<String> = components
+                    .iter()
+                    .map(|c| format!("{} ({} -> {})", code(&c.path), code(&value(&c.base)), code(&value(&c.new))))
+                    .collect();
+                out.push((
+                    "Workload changed",
+                    format!(
+                        "the receipts measured different workloads, so their numbers do not compare; differing \
+                         components: {}",
+                        named.join(", ")
+                    ),
+                ));
+            }
+            WorkloadChange::Unknown { base, new } => {
+                let which = match (base, new) {
+                    (false, false) => "neither receipt records one",
+                    (false, true) => "the base receipt records none",
+                    _ => "the new receipt records none",
+                };
+                out.push((
+                    "Workload unknown",
+                    format!(
+                        "{which} (written before workloads were recorded), so whether both measured the same \
+                         workload cannot be told"
+                    ),
+                ));
+            }
+        }
+        if self.base_build != self.new_build {
+            let build = |b: &Option<String>| code(b.as_deref().unwrap_or("unrecorded"));
+            out.push(("Builds", format!("{} -> {}", build(&self.base_build), build(&self.new_build))));
+        }
+        out
+    }
+
     /// Plain-text report for a terminal: changed metrics per cell, then coverage, gates, determinism and a verdict.
     pub fn terminal(&self) -> String {
         let mut out = format!(
@@ -523,6 +623,11 @@ impl Diff {
             self.header(),
             self.threshold_pct
         );
+        for (label, text) in self.workload_notes(|s| s.to_string()) {
+            // Upper case for the workload note, so it stands out above the metric lines.
+            let label = if label.starts_with("Workload") { label.to_uppercase() } else { label.to_lowercase() };
+            let _ = writeln!(out, "  {label}: {text}");
+        }
         for c in &self.cells {
             for m in c.metrics.iter().filter(|m| m.base != m.new) {
                 let flag = if m.regression { "  REGRESSION" } else { "" };
@@ -572,7 +677,12 @@ impl Diff {
 
 /// Markdown report: one table row per cell metric present on either side, then coverage, gates and determinism.
 pub fn to_markdown(d: &Diff) -> String {
-    let mut out = format!("## Benchmark diff\n\n{}\n\nRegression threshold: −{} %.\n\n", d.header(), d.threshold_pct);
+    let mut out = format!("## Benchmark diff\n\n{}\n\n", d.header());
+    for (label, text) in d.workload_notes(md_code) {
+        let quote = if label.starts_with("Workload") { "> " } else { "" };
+        let _ = write!(out, "{quote}**{label}:** {text}\n\n");
+    }
+    let _ = write!(out, "Regression threshold: −{} %.\n\n", d.threshold_pct);
     out.push_str("| Cell | Metric | Base | New | Δ | Δ % | |\n|---|---|---:|---:|---:|---:|---|\n");
     for c in &d.cells {
         for m in c.metrics.iter().filter(|m| m.base.is_some() || m.new.is_some()) {
@@ -670,6 +780,7 @@ mod tests {
         Receipt {
             schema: RECEIPT_SCHEMA.into(),
             tool: "sonde-llm test".into(),
+            tool_build: None,
             created_utc: "2026-01-01T00:00:00Z".into(),
             recipe: Recipe { name: "r".into(), model: "m".into(), ..Default::default() },
             hardware: Hardware::default(),
@@ -683,6 +794,7 @@ mod tests {
             kl: None,
             kv_pool_tokens: None,
             vision: None,
+            workload: None,
         }
     }
 

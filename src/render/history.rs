@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::markdown::{ABSENT, md, split_tag};
 use super::{fmt_rate, fmt_secs};
-use crate::bench::receipt::{CellKind, Receipt, is_receipt_schema};
+use crate::bench::receipt::{CellKind, Receipt, Workload, is_receipt_schema};
 use crate::schema::Status;
 
 /// What the table's columns hold (no digits, so every number on the page is a receipt value).
@@ -19,6 +19,16 @@ const LEGEND: &str = "Floor columns hold the floor cell's decode aggregate with 
                       parentheses (tok/s); on a sweep row, the level's throughput. TTFT is the p50 at that \
                       concurrency (a sweep's at its level). Gate is the attached full gate report's status; \
                       Publishable is yes or the first reason the receipt is not.";
+
+/// The Build and Workload columns (no digits, as above).
+const WORKLOAD_LEGEND: &str = "Build is the sonde-llm build that wrote the receipt; a new build alone is no workload \
+                               change. Workload is the first eight hex digits of the receipt's workload sha256, or \
+                               unknown when it records none; changed names the components that differ from the \
+                               previous receipt of the same mode, model and variant, whose numbers it does not compare \
+                               with.";
+
+/// Components named in a table cell before the rest are counted.
+const SHOWN_CHANGES: usize = 3;
 
 /// Every receipt under a directory, and what was left out.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -68,6 +78,18 @@ pub struct Entry {
     /// Served GPU KV pool size in tokens, when recorded (`bench --kv-pool` or `--boot-audit`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_pool_tokens: Option<u64>,
+    /// The sonde-llm build that wrote the receipt, when recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_build: Option<String>,
+    /// The receipt's workload hash; absent: workload unknown.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workload_sha256: Option<String>,
+    /// The workload components that differ from the previous receipt of its progression (same mode, model and
+    /// variant), when both record a workload: the boundary between numbers that do not compare.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workload_changed: Vec<String>,
+    #[serde(skip)]
+    workload: Option<Workload>,
     #[serde(skip)]
     measured: DateTime<Utc>,
 }
@@ -137,13 +159,34 @@ pub fn scan(dir: &Path) -> Result<History, String> {
                 publishable: why.is_empty(),
                 unpublishable: why.into_iter().next(),
                 kv_pool_tokens: r.kv_pool_tokens,
+                tool_build: r.tool_build.clone(),
+                workload_sha256: r.workload.as_ref().map(|w| w.sha256.clone()),
+                workload_changed: Vec::new(),
+                workload: r.workload.clone(),
                 measured,
             }
         })
         .collect();
     receipts.sort_by(|a, b| b.measured.cmp(&a.measured).then_with(|| a.path.cmp(&b.path)));
+    mark_workload_changes(&mut receipts);
     unreadable.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(History { floor_concurrency, receipts, skipped, measure_blocks, unreadable })
+}
+
+/// Each receipt's workload against the one before it in its progression (oldest first): a receipt without a workload
+/// on either side claims no boundary.
+fn mark_workload_changes(newest_first: &mut [Entry]) {
+    let mut previous: std::collections::BTreeMap<(String, String, String), Option<Workload>> = Default::default();
+    for e in newest_first.iter_mut().rev() {
+        let key = (e.mode.clone(), e.model.clone(), e.variant.clone());
+        if let Some(Some(before)) = previous.get(&key)
+            && let Some(now) = &e.workload
+            && before.sha256 != now.sha256
+        {
+            e.workload_changed = before.differences(now);
+        }
+        previous.insert(key, e.workload.clone());
+    }
 }
 
 fn walk(dir: &Path, files: &mut Vec<PathBuf>, failed: &mut Vec<(PathBuf, String)>) {
@@ -212,11 +255,19 @@ pub fn to_markdown(h: &History) -> String {
     let mut ttft: Vec<u32> = concurrency.iter().copied().filter(|&c| c == 1).collect();
     ttft.extend(concurrency.last().copied().filter(|&c| c != 1));
     let has_kv = h.receipts.iter().any(|e| e.kv_pool_tokens.is_some());
+    let has_build = h.receipts.iter().any(|e| e.tool_build.is_some());
+    let has_workload = h.receipts.iter().any(|e| e.workload_sha256.is_some());
     let mut header: Vec<String> = ["Measured (UTC)", "Mode", "Model", "Image"].map(String::from).into();
     header.extend(concurrency.iter().map(|c| format!("Floor c{c} (tok/s)")));
     header.extend(ttft.iter().map(|c| format!("TTFT p50 c{c} (s)")));
     if has_kv {
         header.push("KV pool".into());
+    }
+    if has_build {
+        header.push("Build".into());
+    }
+    if has_workload {
+        header.push("Workload".into());
     }
     header.extend(["Gate", "Publishable", "File"].map(String::from));
     let numeric = 4..4 + concurrency.len() + ttft.len() + usize::from(has_kv);
@@ -233,12 +284,21 @@ pub fn to_markdown(h: &History) -> String {
         if has_kv {
             cells.push(e.kv_pool_tokens.map_or_else(|| ABSENT.to_string(), fmt_int));
         }
+        if has_build {
+            cells.push(e.tool_build.as_deref().map_or_else(|| ABSENT.to_string(), md));
+        }
+        if has_workload {
+            cells.push(workload_cell(e));
+        }
         cells.push(e.gate.map_or_else(|| "none".to_string(), |s| s.to_string()));
         cells.push(e.unpublishable.as_deref().map_or_else(|| "yes".to_string(), md));
         cells.push(md(&e.path));
         out.push(row(&cells));
     }
     out.extend(["".into(), LEGEND.into(), "".into()]);
+    if has_build || has_workload {
+        out.extend([WORKLOAD_LEGEND.into(), "".into()]);
+    }
     out.push(format!(
         "{} receipt(s) listed; skipped {} other JSON file(s) and {} measure block(s), which `sonde-llm verdict` reads.",
         h.receipts.len(),
@@ -257,6 +317,10 @@ pub fn to_markdown(h: &History) -> String {
 const README_LEGEND: &str = "Floor columns hold the floor cell's decode aggregate with its per-stream decode p50 in \
                              parentheses (tok/s); TTFT is the p50 at that concurrency. Receipt is the first eight hex \
                              digits of the receipt file's sha256.";
+
+/// Under a README progression with a workload boundary (no digits, as above).
+const README_BOUNDARY_LEGEND: &str = "A workload-changed row separates receipts that measured different workloads (the \
+                                      named components differ): numbers above it do not compare with numbers below.";
 
 /// A README's progression: the qualify receipts of one recipe and variant (publishable ones only unless
 /// `allow_unpublishable`), newest first, without the results-directory paths a public README cannot resolve. Floor
@@ -288,7 +352,21 @@ pub fn readme_table(h: &History, model: &str, variant: &str, allow_unpublishable
     let align: Vec<String> =
         (0..header.len()).map(|i| if numeric.contains(&i) { "---:" } else { "---" }.to_string()).collect();
     let mut out = vec![row(&header), row(&align)];
-    for e in kept {
+    let mut boundaries = false;
+    for (i, e) in kept.iter().enumerate() {
+        // Newest first: the boundary sits between this row and the older one before it, when both record a workload.
+        if let (Some(newer), Some(now)) = (i.checked_sub(1).and_then(|n| kept[n].workload.as_ref()), &e.workload)
+            && newer.sha256 != now.sha256
+        {
+            let changed = now.differences(newer);
+            let mut marker = vec![format!(
+                "*Workload changed between the rows above and below ({}): not comparable*",
+                md(&changed.join(", "))
+            )];
+            marker.resize(header.len(), String::new());
+            out.push(row(&marker));
+            boundaries = true;
+        }
         let mut cells = vec![e.measured.format("%Y-%m-%d %H:%M").to_string(), md(&e.model), image(e)];
         cells.extend(columns.iter().map(|&i| floor_value(&e.floor[i])));
         cells.extend(ttft.iter().map(|&i| e.floor[i].ttft_s_p50.map_or_else(|| ABSENT.to_string(), fmt_secs)));
@@ -299,7 +377,23 @@ pub fn readme_table(h: &History, model: &str, variant: &str, allow_unpublishable
         out.push(row(&cells));
     }
     out.extend(["".into(), README_LEGEND.into()]);
+    if boundaries {
+        out.push(README_BOUNDARY_LEGEND.into());
+    }
     Some((out.join("\n"), rows))
+}
+
+/// The workload's short hash, `unknown` without one, and at a boundary the components that changed.
+fn workload_cell(e: &Entry) -> String {
+    let Some(w) = &e.workload else { return "unknown".into() };
+    if e.workload_changed.is_empty() {
+        return md(w.short());
+    }
+    let mut named: Vec<String> = e.workload_changed.iter().take(SHOWN_CHANGES).map(|c| md(c)).collect();
+    if e.workload_changed.len() > SHOWN_CHANGES {
+        named.push(format!("+{} more", e.workload_changed.len() - SHOWN_CHANGES));
+    }
+    format!("{} changed: {}", md(w.short()), named.join(", "))
 }
 
 fn row(cells: &[String]) -> String {

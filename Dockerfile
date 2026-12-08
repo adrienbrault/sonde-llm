@@ -3,6 +3,9 @@
 FROM rust:1-alpine AS build
 RUN apk add --no-cache musl-dev
 WORKDIR /src
+# The image has no .git: pass the build (`--build-arg SONDE_LLM_BUILD=$(git describe --always --dirty --abbrev=7
+# --exclude='*')`, the label build.rs gives a checkout) so receipts and --version name it; without it they say `unknown`.
+ARG SONDE_LLM_BUILD
 COPY . .
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/src/target \

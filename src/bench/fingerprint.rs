@@ -1,0 +1,245 @@
+//! The workload a receipt records ([`Workload`]): what a run asked the server to do, as named components with the
+//! values in effect (after the served window capped them), and their sha256. Two runs of one profile against one
+//! server get one hash: the per-run nonce that keeps prefixes uncached, every salt derived from it, and the filler
+//! words per token calibrated on salted text are left out, as are a measure block's seed, index and arm (its
+//! `prompts_sha256` and comparability key carry those). `history` and `diff` name the components that differ.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::{Map, Value, json};
+
+use super::receipt::{ChangeClass, Workload};
+use super::specbench::{self, BenchPrompt};
+use super::{PREFILL_REPS, bench_request, code_ctx, measure, prefill};
+use crate::check::Ctx;
+use crate::cliff;
+use crate::schema::ContentKind;
+
+/// Fixed inputs of the prompt builders whose output [`generator`] hashes: long enough that the samples draw every
+/// filler word, code identifier and operator (a test holds them to it), so an edit to any of them moves the hash.
+const SAMPLE: &str = "sonde-llm-workload";
+const SAMPLE_WORDS: usize = 2048;
+const SAMPLE_LINES: usize = 400;
+
+/// sha256 of the prompt builders' output on fixed inputs: a change to the synthetic text, a template or a task line
+/// moves it, so the hash follows the code that writes the prompts instead of a version someone must remember to bump.
+fn generator(samples: Value) -> String {
+    measure::sha256_json(&samples)
+}
+
+/// The settings every request of the run shares: the bench request with its per-request length left out (the keys
+/// that differ between two lengths: `max_tokens` and `bench.length_field`), so an extra that pins a length stays.
+fn request(ctx: &Ctx) -> Value {
+    let (a, b) = (bench_request(ctx, 1), bench_request(ctx, 2));
+    Value::Object(a.into_iter().filter(|(k, v)| b.get(k) == Some(v)).collect())
+}
+
+/// The prompts kept for the floor (after `bench.floor_categories`): their categories, how many, and a hash of them
+/// as every mode consumes them (`specbench::Strata`: by category, in dataset order within one), so a reorder across
+/// categories that sends the same requests keeps the hash.
+fn prompts(prompts: &[BenchPrompt]) -> Value {
+    let mut by_category: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for p in prompts {
+        by_category.entry(&p.category).or_default().push(&p.text);
+    }
+    let categories: BTreeSet<&str> = by_category.keys().copied().collect();
+    json!({"categories": categories, "count": prompts.len(), "sha256": measure::sha256_json(&by_category)})
+}
+
+fn common(ctx: &Ctx, mode: &str, generator: String, kept: &[BenchPrompt]) -> Map<String, Value> {
+    let mut c = Map::new();
+    c.insert("mode".into(), json!(mode));
+    c.insert("generator".into(), json!(generator));
+    c.insert("api".into(), json!("chat"));
+    c.insert("request".into(), request(ctx));
+    c.insert("length_field".into(), json!(ctx.profile.bench.length_field));
+    c.insert("prompts".into(), prompts(kept));
+    c
+}
+
+/// A qualify run: its floor levels (ascending, deduplicated) on the kept prompts.
+pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Workload {
+    let cfg = &ctx.profile.bench;
+    let top = levels.last().copied().unwrap_or(1);
+    let samples = json!({
+        "floor": specbench::floor_message(SAMPLE_WORDS, SAMPLE, "task"),
+        "long": cliff::prompt(SAMPLE_WORDS, SAMPLE),
+        "code": code_ctx::code_prompt(SAMPLE_LINES, SAMPLE),
+        "ramp": prefill::ramp_prompt(SAMPLE_WORDS, SAMPLE),
+    });
+    let mut c = common(ctx, "qualify", generator(samples), kept);
+    c.insert(
+        "floor".into(),
+        json!({
+            "concurrency": levels, "requests_c1": cfg.floor_requests_c1, "requests": cfg.floor_requests,
+            "max_tokens": cfg.floor_max_tokens, "prefix_tokens": cfg.floor_prefix_tokens,
+        }),
+    );
+    let long = specbench::long_context(ctx, top).ok().map(|tokens| {
+        json!({"concurrency": top, "context_tokens": tokens, "requests": cfg.floor_requests.max(top as usize)})
+    });
+    c.insert("floor_long".into(), long.unwrap_or(Value::Null));
+    let ceiling: BTreeSet<u32> = [1, top].into();
+    c.insert(
+        "ceiling".into(),
+        json!({
+            "concurrency": ceiling, "context_tokens": code_ctx::context_tokens(ctx),
+            "max_tokens": cfg.code_gen_tokens, "rounds": cfg.ceiling_rounds,
+        }),
+    );
+    let rungs = prefill::ramp_targets(cliff::window(ctx), cfg.prefill_tokens, cfg.prefill_ramp.as_deref());
+    let prefill = if rungs.is_empty() {
+        json!({"cold_tokens": prefill::cold_tokens(ctx), "repetitions": PREFILL_REPS, "max_tokens": 1})
+    } else {
+        json!({"depths": rungs, "max_tokens": cfg.prefill_decode_tokens.max(1)})
+    };
+    c.insert("prefill".into(), prefill);
+    let vision = ctx.vision_expected().then(|| {
+        use crate::check::vision::{INGEST_HEIGHT, INGEST_IMAGES, INGEST_WIDTH};
+        let images = INGEST_IMAGES.min(ctx.profile.min_images.max(1));
+        json!({"images": images, "width": INGEST_WIDTH, "height": INGEST_HEIGHT})
+    });
+    c.insert("vision".into(), vision.unwrap_or(Value::Null));
+    Workload::new(c)
+}
+
+/// A sweep: its whole `bench.sweep` section and the fresh prefix every request carries.
+pub(crate) fn sweep(ctx: &Ctx, kept: &[BenchPrompt]) -> Workload {
+    let bench = &ctx.profile.bench;
+    let samples = json!({"floor": specbench::floor_message(SAMPLE_WORDS, SAMPLE, "task")});
+    let mut c = common(ctx, "sweep", generator(samples), kept);
+    c.insert("prefix_tokens".into(), json!(bench.floor_prefix_tokens));
+    c.insert("sweep".into(), json!(bench.sweep));
+    Workload::new(c)
+}
+
+/// A measure block: its shapes, steady-window settings and change class (which decides whether passes share
+/// prompts).
+pub(crate) fn measure(ctx: &Ctx, kept: &[BenchPrompt], class: ChangeClass) -> Workload {
+    let bench = &ctx.profile.bench;
+    let question = BenchPrompt { category: "sample".into(), text: "task".into() };
+    let samples = json!({
+        "prose": measure::prompt(ContentKind::Prose, SAMPLE_WORDS, SAMPLE, &question),
+        "code": measure::prompt(ContentKind::Code, SAMPLE_LINES, SAMPLE, &question),
+    });
+    let mut c = common(ctx, "measure", generator(samples), kept);
+    c.insert("shapes".into(), json!(bench.shapes));
+    c.insert("skip_steps".into(), json!(bench.skip_steps));
+    c.insert("continuous_usage".into(), json!(bench.continuous_usage));
+    c.insert("class".into(), json!(class.as_str()));
+    Workload::new(c)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http::{Client, Deadline};
+    use crate::schema::TargetProfile;
+
+    fn ctx(profile: Value, window: Option<u64>) -> Ctx {
+        let profile: TargetProfile = serde_json::from_value(profile).unwrap();
+        let client = Client::new("http://127.0.0.1:9/v1", "m", None, 1.0, Deadline::after(1.0)).unwrap();
+        Ctx::new(client, profile, false, window)
+    }
+
+    fn kept(ctx: &Ctx) -> Vec<BenchPrompt> {
+        super::super::prompts(ctx).unwrap()
+    }
+
+    fn workload(profile: Value) -> Workload {
+        let c = ctx(profile, Some(131_072));
+        qualify(&c, &kept(&c), &[1, 4])
+    }
+
+    #[test]
+    fn one_profile_gives_one_hash_and_each_setting_names_itself() {
+        let base = json!({"model": "m", "bench": {"request": {"ignore_eos": true}}});
+        let a = workload(base.clone());
+        assert_eq!(a, workload(base.clone()));
+        assert!(a.sha256.starts_with("sha256:") && a.short().len() == 8);
+        // The default floor keeps writing and reasoning; an empty list keeps every category.
+        let mut every = base.clone();
+        every["bench"]["floor_categories"] = json!([]);
+        let b = workload(every);
+        assert_ne!(a.sha256, b.sha256);
+        assert_eq!(a.differences(&b), ["prompts.categories", "prompts.count", "prompts.sha256"]);
+        assert_eq!(a.get("prompts.categories"), Some(&json!(["reasoning", "writing"])));
+        for (key, value, path) in [
+            ("floor_requests_c1", json!(5), "floor.requests_c1"),
+            ("prefill_ramp", json!([4096]), "prefill.depths"),
+            ("request", json!({"ignore_eos": true, "top_p": 0.9}), "request.top_p"),
+            ("length_field", json!("min_tokens"), "length_field"),
+        ] {
+            let mut p = base.clone();
+            p["bench"][key] = value;
+            assert_eq!(a.differences(&workload(p)), [path], "{key}");
+        }
+        // The served window caps the effective sizes, so it is part of the workload.
+        let c = ctx(base, Some(65_536));
+        let small = qualify(&c, &kept(&c), &[1, 4]);
+        assert!(a.differences(&small).contains(&"ceiling.context_tokens".to_string()), "{:?}", a.differences(&small));
+    }
+
+    #[test]
+    fn the_length_field_leaves_the_shared_request_and_a_pinned_length_stays() {
+        let c = ctx(json!({"model": "m", "bench": {"length_field": "min_tokens", "request": {"seed": 1}}}), None);
+        assert_eq!(request(&c), json!({"stream": true, "temperature": 0, "seed": 1}));
+        let pinned = ctx(json!({"model": "m", "cliff": {"request": {"max_tokens": 64}}}), None);
+        assert_eq!(request(&pinned)["max_tokens"], json!(64));
+    }
+
+    #[test]
+    fn the_generator_samples_draw_every_word_identifier_and_operator() {
+        use crate::workload::{BIN_OPS, IDENTS, PROSE};
+        let text = |v: Value| v[0]["content"].as_str().unwrap().to_string();
+        let words = |t: &str| -> BTreeSet<String> {
+            t.split(|ch: char| !ch.is_ascii_alphabetic()).filter(|w| !w.is_empty()).map(String::from).collect()
+        };
+        let q = BenchPrompt { category: "c".into(), text: "q".into() };
+        // Every sample [`generator`] hashes draws every vocabulary entry, so an edit to any of them moves the hash.
+        let prose = [
+            text(specbench::floor_message(SAMPLE_WORDS, SAMPLE, "task")),
+            text(cliff::prompt(SAMPLE_WORDS, SAMPLE)),
+            text(prefill::ramp_prompt(SAMPLE_WORDS, SAMPLE)),
+            text(measure::prompt(ContentKind::Prose, SAMPLE_WORDS, SAMPLE, &q)),
+        ];
+        for t in &prose {
+            let drawn: BTreeSet<&str> = t.split_whitespace().collect();
+            let missing: Vec<&str> = PROSE.split_whitespace().filter(|w| !drawn.contains(w)).collect();
+            assert!(missing.is_empty(), "filler words never drawn: {missing:?}");
+        }
+        let code = [
+            text(code_ctx::code_prompt(SAMPLE_LINES, SAMPLE)),
+            text(measure::prompt(ContentKind::Code, SAMPLE_LINES, SAMPLE, &q)),
+        ];
+        for t in &code {
+            let drawn = words(t);
+            let missing: Vec<&&str> = IDENTS.iter().filter(|i| !drawn.contains(**i)).collect();
+            assert!(missing.is_empty(), "identifiers never drawn: {missing:?}");
+            let missing: Vec<&&str> = BIN_OPS.iter().filter(|o| !t.contains(&format!(") {o} "))).collect();
+            assert!(missing.is_empty(), "operators never drawn: {missing:?}");
+        }
+    }
+
+    #[test]
+    fn prompts_hash_as_they_are_consumed() {
+        let p = |c: &str, t: &str| BenchPrompt { category: c.into(), text: t.into() };
+        let hash = |v: &[BenchPrompt]| prompts(v)["sha256"].clone();
+        let base = [p("w", "w1"), p("r", "r1"), p("w", "w2"), p("r", "r2")];
+        // The same requests in another file order: one hash.
+        assert_eq!(hash(&base), hash(&[p("w", "w1"), p("w", "w2"), p("r", "r1"), p("r", "r2")]));
+        // Another order within a category sends other prompts first: another hash.
+        assert_ne!(hash(&base), hash(&[p("w", "w2"), p("r", "r1"), p("w", "w1"), p("r", "r2")]));
+        assert_eq!(prompts(&base)["categories"], json!(["r", "w"]));
+    }
+
+    #[test]
+    fn modes_differ_and_a_measure_seed_is_not_workload() {
+        let c = ctx(json!({"model": "m"}), None);
+        let (q, s) = (qualify(&c, &kept(&c), &[1]), sweep(&c, &kept(&c)));
+        assert!(q.differences(&s).starts_with(&["ceiling".to_string()]), "{:?}", q.differences(&s));
+        let m = |class| measure(&c, &kept(&c), class);
+        assert_eq!(m(ChangeClass::Identical), m(ChangeClass::Identical));
+        assert_eq!(m(ChangeClass::Identical).differences(&m(ChangeClass::Numerics)), ["class"]);
+    }
+}

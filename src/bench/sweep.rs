@@ -871,6 +871,7 @@ pub(crate) async fn run(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchR
     }
     let (knee, knee_not_reached_above, peak) = knee_and_peak(&levels, cfg, stop.0.bent() && stop_confirmed);
     let mut r = receipt(ctx, opts, created_utc, hardware, notes.clone());
+    r.workload = Some(super::fingerprint::sweep(ctx, &sw.job.prompts));
     r.sweep = Some(Sweep {
         levels,
         knee,

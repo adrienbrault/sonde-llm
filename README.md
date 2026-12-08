@@ -19,8 +19,10 @@ Requires Rust 1.98+ (or Docker):
 
 ```sh
 cargo install --path .          # install from source
-docker build -t sonde-llm .     # or build a non-root distroless image
+docker build -t sonde-llm --build-arg SONDE_LLM_BUILD=$(git describe --always --dirty --abbrev=7 --exclude='*') .   # or a non-root distroless image
 ```
+
+`sonde-llm --version` prints the crate version and the exact build: the short commit of this repository (`-dirty` when the sources had uncommitted changes), `SONDE_LLM_BUILD` when set at build time (the image has no `.git`), else `unknown`. Every receipt records the same string.
 
 Default features enable `render` (SVG charts, 1600×900 PNG cards, Markdown tables) and `tokenizer` (local `tokenizer.json` sizing). Build the lean binary without them via `cargo build --no-default-features`.
 
@@ -103,7 +105,7 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 | `bench` | Yes (loads) | Fixed-work floor/ceiling qualification (`--mode qualify`) or closed-loop concurrency sweep (`--mode sweep`); `--kl-report` attaches a `kl` comparison to the receipt. |
 | `measure` | Yes (loads) | Collects one synchronized steady-state block for paired A/B testing (`--seed`, `--block`, `--arm`, `--class identical\|numerics`). |
 | `verdict` | No | Offline paired sequential test over `measure` blocks: outputs `PASS`, `FAIL`, `VOID`, or `MORE` (`--guard` for 4% regression-guard mode). |
-| `diff` | No | Compares two receipts cell by cell (or two sweeps by knee and peak) and fails past `--threshold-pct`. |
+| `diff` | No | Compares two receipts cell by cell (or two sweeps by knee and peak) and fails past `--threshold-pct`; notes when their workloads differ (naming the components) or one is unknown. |
 
 ### Publish and maintain
 
@@ -111,7 +113,7 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 |---|---|---|
 | `init` | No | Generates a Day-0 `serve.sh` and `profile.json` starter for vLLM or TabbyAPI with digest-pinned images and caches. |
 | `render` | No | Deterministically renders SVG charts (discrete decode concurrency, stacked prefill + decode-at-depth), a 1600×900 PNG card, Markdown tables, and README managed blocks. |
-| `history` | No | Scans a results directory into a deterministic, newest-first Markdown progression table (plus optional JSON index). |
+| `history` | No | Scans a results directory into a deterministic, newest-first Markdown progression table (plus optional JSON index), with each receipt's build and workload and the components that changed at a workload boundary. |
 | `recipe` | No | `init` scaffolds a public recipe repo; `lint` enforces prose rules, README editorial budgets (size, paragraph length, bullet caps, dense cells, leaked lab jargon, plus the owner's private patterns with `--deny-file`), SHA-named cards, managed blocks, and SPDX headers. |
 | `release` | Serving unit | Digest-pinned Docker workflow: `bake` one image ID, `promote` with automatic rollback, `publish` the exact promoted digest. |
 | `hygiene` | No | Scans a working tree (and optionally git history) for credentials and private deny-list patterns. |

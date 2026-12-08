@@ -13,6 +13,11 @@ use serde_json::{Map, Value};
 
 pub const TOOL_NAME: &str = "sonde-llm";
 pub const TOOL_VERSION: &str = env!("CARGO_PKG_VERSION");
+/// The exact build (`build.rs`): the short commit, `-dirty` with uncommitted changes to the binary's inputs, a
+/// builder's `SONDE_LLM_BUILD`, or `unknown`.
+pub const TOOL_BUILD: &str = env!("SONDE_LLM_BUILD");
+/// `--version`: the crate version and the build.
+pub const LONG_VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), " (", env!("SONDE_LLM_BUILD"), ")");
 
 /// Generation ceiling when neither the profile nor a client config declares one: room for a thinking model's
 /// reasoning plus a visible answer (probes cap themselves further, e.g. long_max_tokens).

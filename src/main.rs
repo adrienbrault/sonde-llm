@@ -18,7 +18,11 @@ use sonde_llm::release::{Docker, Process};
 use sonde_llm::schema::{ConfigError, Finding, GateReport, Status, TargetProfile, client_entry};
 
 #[derive(Parser)]
-#[command(name = "sonde-llm", version, about = "Qualify, gate, benchmark and release OpenAI-compatible LLM servers")]
+#[command(
+    name = "sonde-llm",
+    version = sonde_llm::schema::LONG_VERSION,
+    about = "Qualify, gate, benchmark and release OpenAI-compatible LLM servers"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -285,6 +289,10 @@ enum Command {
         json_out: Option<PathBuf>,
     },
     /// Compare two receipts cell by cell; exits 1 on a regression beyond the threshold.
+    ///
+    /// Under the header, a note when the receipts measured different workloads (naming each differing component with
+    /// both values) or when either records none (written before workloads were recorded), and the two builds when
+    /// they differ. Neither changes the exit code.
     Diff {
         /// The receipt to compare against.
         base: PathBuf,
@@ -355,7 +363,7 @@ enum Command {
         #[arg(long)]
         readme: Option<PathBuf>,
         /// With --readme: the results directory whose qualify receipts of the same variant fill the progression
-        /// block (newest first); without it that block is kept.
+        /// block (newest first, a marker row where the workload changed); without it that block is kept.
         #[arg(long, requires = "readme")]
         history_dir: Option<PathBuf>,
         /// With --readme: a card PNG rendered elsewhere (e.g. a themed recipe card) instead of sonde-llm's own.
@@ -378,8 +386,12 @@ enum Command {
     /// decode aggregate and its per-stream decode p50 in parentheses (tok/s), or on a sweep row the level's
     /// throughput; TTFT p50 at one stream and at the highest floor concurrency (a sweep's at its levels); the status
     /// of the attached full `gate` report (live and cliff rows), or none; publishable (yes, or the first reason it is
-    /// not); and the file's path relative to DIR. — marks a value the receipt does not hold. The JSON index holds the
-    /// same fields per receipt, unrounded, with the image reference and digest in full and the sha256 of the file.
+    /// not); and the file's path relative to DIR. When any receipt records them: the sonde-llm build that wrote it
+    /// (Build), and its workload (the first 8 hex digits of its sha256, `unknown` without one, and at a boundary the
+    /// components that changed since the previous receipt of the same mode, model and variant; a receipt without a
+    /// workload claims no boundary, and a new build alone is none). — marks a value the receipt does not hold. The
+    /// JSON index holds the same fields per receipt, unrounded, with the image reference and digest in full, the
+    /// sha256 of the file, `workload_sha256` and `workload_changed`.
     #[cfg(feature = "render")]
     History {
         /// The results directory, scanned recursively.
