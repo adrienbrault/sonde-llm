@@ -1,6 +1,6 @@
 # Recipe images
 
-A recipe is three files that travel together: a serving image, the launcher that runs it, and the profile that states what it promises. They live in the recipe's own repository from Day 1 (`sonde-llm recipe init`, then `sonde-llm init --out <recipe>/scripts`), while host glue stays in a private repository that calls the recipe's launcher. This page covers the image: how to lay out its Dockerfile so that the image you measured is the image that serves and the image you publish, and how to use it from the first experiment to the published tag.
+A recipe is three files that travel together: a serving image, the launcher that runs it, and the profile that states what it promises. They live in the recipe's own repository from Day 1 (`sonde-llm recipe init`, then `sonde-llm init --out <recipe>/scripts`), while host glue stays in a private repository that calls the recipe's launcher. This page covers the image: how to lay out its Dockerfile so that the image you measured is the image that serves and the image you publish, and how to use it from the first experiment to the published tag. The last section gives the README layout `recipe init` scaffolds.
 
 ## Layout
 
@@ -38,3 +38,15 @@ An image digest does not say which checkpoint it served or with which flags, so 
 When a person accepts one failing gate row of a qualification (a known near-miss, say), `release promote` and `release publish` take `--waive <receipt sha256>:<check> --reason '<why>'` (repeatable, one reason each, in order). The sha256 is the receipt file's (`sha256sum receipt.json`, or `history --json-out`); the check is the row's id, or `layer/id` when the id fails in two layers. Only that row of that receipt leaves the refusal, judged by the report's rows: another FAIL row (whatever the counts say), a WARN, or a failure counted without a row still refuses. A sha256 that is not the given receipt's, a row the receipt does not record as FAIL, the same row twice, and a waiver without a reason exit 2.
 
 The receipt is never changed: its FAIL stays. Just before the first pin or tag changes, the command appends the waiver (receipt sha256, `layer/id`, reason, UTC time, command) to `<receipt stem>.waivers.json` beside the receipt (schema `sonde-llm/waivers/v1`) and lists it in its record. A file alone never qualifies anything: every promotion passes `--waive` again. `history` and `render` read that file and apply an entry only while the receipt's bytes still hash to its sha256 and the row is still FAIL: `history` shows the Gate as the full gate's status followed by `; <row> FAIL, waived: <reason>` (so `FAIL; live/x FAIL, waived: ...`, or `PASS; live/x FAIL, waived: ...` when the row is another attached report's) and Publishable as `with waiver`, and the card shows an amber `Gates FAIL, waived` badge with the row and its reason. `render --readme` still refuses the receipt without `--allow-unpublishable`.
+
+## README layout
+
+`sonde-llm recipe init` writes the README in this order, with `_To write` placeholders where the author writes:
+
+1. The title and the recipe card (managed block `card`), one line on what the repository holds, then **Goal.** in one sentence and four bullet groups: **Model** (checkpoint, footprint, precision, drafter), **Engine** (base image, Dockerfile, launcher), **Window and KV pool** (tokens per request, concurrent slots, KV tokens, as bold numbers) and **Enabled features**.
+2. `## Numbers`: the date, power limits and receipt links; the decode and prefill charts side by side (`docs/img/decode.svg` and `docs/img/prefill.svg`, written by `render --out docs/img`); the managed `numbers` block; `### Quality against BF16` (the KL table and one trade-off); `### Serving checks and probes`.
+3. `## Quick start`: prerequisites, one shell block, a pointer to `docs/CHECKPOINT.md` and the one requirement clients must meet.
+4. `## Changes, configs, and patches applied` (every release, newest first, down to `Base`) and `## Progression across served configurations` (managed block `progression`), the only two sections that describe earlier releases.
+5. `## Hardware` (a two-row table) and `## Method, caveats and repository map`, ending with the licence line.
+
+Every served flag and environment variable, with its reason, and how the model, KV pool and slots fit in memory, go in `docs/CONFIGURATION.md`, not in the README. `recipe lint` checks the prose, the editorial budgets and the managed blocks.

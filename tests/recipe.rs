@@ -29,7 +29,7 @@ fn s(p: &Path) -> &str {
 fn repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("recipe");
-    let (code, _, err) = sonde_llm(&[
+    let (code, out, err) = sonde_llm(&[
         "recipe",
         "init",
         s(&dir),
@@ -41,6 +41,8 @@ fn repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
         "2026",
     ]);
     assert_eq!(code, Some(0), "{err}");
+    // Eleven files and the AGENTS.md symlink.
+    assert_eq!(out.lines().filter(|l| l.starts_with("wrote ")).count(), 12, "{out}");
     let results = tmp.path().join("results");
     put_json(&results.join("b/receipt.json"), &sample());
     let mut older = sample();
@@ -79,7 +81,10 @@ fn init_scaffolds_a_repository_that_lint_reports_only_as_unwritten() {
         "LICENSE",
         "Dockerfile",
         "patches/README.md",
+        "docs/CHECKPOINT.md",
+        "docs/CONFIGURATION.md",
         "scripts/host.env.example",
+        ".gitignore",
     ] {
         assert!(dir.join(f).is_file(), "{f}");
     }
@@ -101,19 +106,37 @@ fn init_scaffolds_a_repository_that_lint_reports_only_as_unwritten() {
     assert_eq!(std::fs::read_link(dir.join("AGENTS.md")).unwrap(), Path::new("CLAUDE.md"));
     assert!(std::fs::read_to_string(dir.join("LICENSE")).unwrap().contains("Copyright (c) 2026 A. Author"));
     let readme = std::fs::read_to_string(dir.join("README.md")).unwrap();
-    // The fixed section order.
-    let order = [
+    // The fixed section order, and nothing else at those levels; the licence is the last line, not a section.
+    let headings: Vec<&str> = readme.lines().filter(|l| l.starts_with("## ") || l.starts_with("### ")).collect();
+    assert_eq!(
+        headings,
+        [
+            "## Numbers",
+            "### Quality against BF16",
+            "### Serving checks and probes",
+            "## Quick start",
+            "## Changes, configs, and patches applied",
+            "## Progression across served configurations",
+            "## Hardware",
+            "## Method, caveats and repository map",
+        ]
+    );
+    let at = |s: &str| readme.find(s).unwrap_or_else(|| panic!("{s}"));
+    let top = [
+        "sonde-llm:card:start",
+        "**Goal.**",
+        "- **Model**",
+        "- **Engine**",
+        "- **Window and KV pool**",
+        "- **Enabled features**",
         "## Numbers",
-        "## Quick start",
-        "## How the configuration fits",
-        "## Progression",
-        "## Served",
-        "## Hardware",
-        "## Method",
     ];
-    let at: Vec<usize> = order.iter().map(|h| readme.find(h).unwrap_or_else(|| panic!("{h}"))).collect();
-    assert!(at.windows(2).all(|w| w[0] < w[1]), "{at:?}");
-    assert!(readme.find("sonde-llm:card:start").unwrap() < readme.find("**Goal.**").unwrap());
+    let top: Vec<usize> = top.into_iter().map(at).collect();
+    assert!(top.windows(2).all(|w| w[0] < w[1]), "{top:?}");
+    let charts = [at("docs/img/decode.svg"), at("docs/img/prefill.svg"), at("sonde-llm:numbers:start")];
+    assert!(at("## Numbers") < charts[0] && charts.windows(2).all(|w| w[0] < w[1]), "{charts:?}");
+    assert!(at("## Progression") < at("sonde-llm:progression:start"));
+    assert!(readme.lines().last().unwrap().starts_with("Original work in this repository is under the MIT licence"));
     // Only the text still to write: the scaffold's own files are stamped, so no licence finding.
     let (code, rules) = lint_rules(&dir);
     assert_eq!(code, Some(1));
@@ -127,6 +150,15 @@ fn init_scaffolds_a_repository_that_lint_reports_only_as_unwritten() {
     let (code, _, _) = sonde_llm(&["recipe", "init", s(&dir), "--name", "X", "--author", "Y", "--force"]);
     assert_eq!(code, Some(0));
     assert!(std::fs::read_to_string(dir.join("README.md")).unwrap().starts_with("# X\n"));
+    // A reference page alone is enough to refuse, before anything is written.
+    let other = dir.parent().unwrap().join("other");
+    std::fs::create_dir_all(other.join("docs")).unwrap();
+    std::fs::write(other.join("docs/CONFIGURATION.md"), "mine\n").unwrap();
+    let (code, _, err) = sonde_llm(&["recipe", "init", s(&other), "--name", "X", "--author", "Y"]);
+    assert_eq!(code, Some(2), "{err}");
+    assert!(err.contains("docs/CONFIGURATION.md already exist") && err.contains("--force"), "{err}");
+    assert_eq!(std::fs::read_dir(&other).unwrap().count(), 1);
+    assert_eq!(std::fs::read_to_string(other.join("docs/CONFIGURATION.md")).unwrap(), "mine\n");
 }
 
 /// The lint's rules other than the scaffold's own placeholders.
@@ -472,6 +504,9 @@ fn evidence_repo() -> (tempfile::TempDir, std::path::PathBuf, String) {
     let (tmp, dir, _) = repo();
     std::fs::write(dir.join("CLAUDE.md"), "# Agents\n\nThe recipe's working notes.\n").unwrap();
     std::fs::write(dir.join("THIRD_PARTY.md"), "# Third-party components\n\nNone.\n").unwrap();
+    for page in ["CHECKPOINT", "CONFIGURATION"] {
+        std::fs::write(dir.join(format!("docs/{page}.md")), "# Reference\n\nWritten.\n").unwrap();
+    }
     let mut receipt = sample();
     let kl = |name: &str| {
         json!({"name": name, "status": "PASS", "reference_model": format!("ref-{name}"), "candidate_model": "cand",

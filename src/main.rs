@@ -942,9 +942,12 @@ impl From<KlLimits> for sonde_llm::kl::Thresholds {
 
 #[derive(Subcommand)]
 enum RecipeCmd {
-    /// Scaffold a new public recipe repository in DIR: README.md in the fixed section order (card, one line, Goal,
-    /// key bullets, Numbers, Quick start, how the configuration fits, the newest-first progression, served
-    /// configuration, hardware, method) with the managed blocks `render --readme` fills, CLAUDE.md and its AGENTS.md
+    /// Scaffold a new public recipe repository in DIR: README.md in the fixed section order (card, one line, Goal with
+    /// its Model, Engine, Window and KV pool, and Enabled features bullets; Numbers with the decode and prefill
+    /// charts from docs/img, Quality against BF16, Serving checks and probes; Quick start; Changes, configs, and
+    /// patches applied; the newest-first progression; Hardware; Method, caveats and repository map, ending with the
+    /// licence line) with the managed blocks `render --readme` fills, docs/CHECKPOINT.md and docs/CONFIGURATION.md
+    /// (served flags with their reasons, and how the model, KV pool and slots fit), CLAUDE.md and its AGENTS.md
     /// symlink, a Dockerfile with one stage per release, the MIT LICENSE, THIRD_PARTY.md, an empty
     /// SOURCE-INVENTORY.json, patches/README.md, scripts/host.env.example and .gitignore; the Dockerfile, host
     /// settings template and patches/README.md start with an MIT SPDX-License-Identifier header. Text to write is
@@ -2205,7 +2208,8 @@ fn run_recipe(cmd: RecipeCmd) -> anyhow::Result<i32> {
             }
             println!(
                 "next: replace each `_To write` line, then `sonde-llm recipe lint {d}` before the first commit and \
-                 `sonde-llm render --receipt <receipt.json> --readme {d}/README.md` after the first qualify",
+                 `sonde-llm render --receipt <receipt.json> --out {d}/docs/img --readme {d}/README.md` after the \
+                 first qualify",
                 d = dir.display()
             );
             Ok(0)

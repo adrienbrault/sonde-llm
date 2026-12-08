@@ -108,7 +108,7 @@ sonde-llm bench --base-url http://127.0.0.1:8000/v1 \
   --profile profile.yaml --mode qualify --gate-report gate.json --receipt-out receipt.json \
   --release r2 --description "Faster decode kernel"
 
-sonde-llm render --receipt receipt.json --out docs/ --readme README.md --history-dir results/
+sonde-llm render --receipt receipt.json --out docs/img --readme README.md --history-dir results/
 ```
 
 ### 4. Scaffold a new recipe repository
@@ -120,7 +120,7 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
   --reasoning-parser deepseek_r1 --tool-parser deepseek_v3
 ```
 
-Creates a public recipe repo (README with managed blocks, staged Dockerfile, `LICENSE`, `THIRD_PARTY.md`, SPDX headers) that passes `recipe lint` and `hygiene` out of the box.
+Creates a public recipe repo: a README in the fixed section order (Goal bullets, Numbers with the `docs/img` decode and prefill charts, Quick start, Changes, Progression, Hardware, Method) with its managed blocks, `docs/CHECKPOINT.md` and `docs/CONFIGURATION.md`, a staged Dockerfile, `LICENSE`, `THIRD_PARTY.md` and SPDX headers. `recipe lint` reports only its `_To write` placeholders until you replace them, and `hygiene` passes.
 
 ## Typical workflow
 

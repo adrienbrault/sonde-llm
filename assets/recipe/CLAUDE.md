@@ -18,9 +18,9 @@ This repository is public: treat every file and every commit as published.
 
 ## README
 
-- The section order is fixed: recipe card, one line on the repository, **Goal**, key bullets, `## Numbers`, `## Quick start`, `## How the configuration fits`, `## Progression across served configurations` (newest first), `## Served configuration`, `## Hardware`, `## Method, caveats and repository map`.
-- Every section except the progression describes only the current release.
-- The `sonde-llm:card`, `sonde-llm:numbers` and `sonde-llm:progression` blocks are generated. Update them with `sonde-llm render <receipt.json> --readme README.md --history-dir <results>`, never by hand; it refuses a receipt of another variant than the README's and a receipt that is not publishable.
+- The section order is fixed: recipe card, one line on the repository, **Goal** with its Model, Engine, Window and KV pool, and Enabled features bullets, `## Numbers` (charts, `### Quality against BF16`, `### Serving checks and probes`), `## Quick start`, `## Changes, configs, and patches applied` (newest first), `## Progression across served configurations` (newest first), `## Hardware`, `## Method, caveats and repository map` (ending with the licence line).
+- Every section except the changes and the progression describes only the current release. Every served flag and environment variable, with its reason, and how the model, KV pool and slots fit in memory, go in `docs/CONFIGURATION.md`; rebuilding or switching the checkpoint goes in `docs/CHECKPOINT.md`.
+- The `sonde-llm:card`, `sonde-llm:numbers` and `sonde-llm:progression` blocks are generated. Update them with `sonde-llm render --receipt <receipt.json> --out docs/img --readme README.md --history-dir <results>`, never by hand; it refuses a receipt of another variant than the README's and a receipt that is not publishable.
 - Report the per-stream decode rate and a measured decode aggregate (the sum of concurrent streams' rates); never multiply a per-stream figure by the concurrency. Report time to first token separately.
 
 ## Prose

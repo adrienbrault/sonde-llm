@@ -1,8 +1,9 @@
 //! `sonde-llm recipe init`: a new public recipe repository with the README in its fixed section order and the
 //! managed blocks `render --readme` fills, the agents' working agreement, a staged Dockerfile, the MIT licence, the
-//! third-party table, an empty source inventory and the host settings template. The Dockerfile, the host settings
-//! template and patches/README.md start with an MIT `SPDX-License-Identifier` header. Text still to write is marked
-//! `_To write`, which `recipe lint` reports until it is replaced.
+//! third-party table, an empty source inventory, the host settings template, and the two reference pages the README
+//! points to (docs/CHECKPOINT.md, docs/CONFIGURATION.md). The Dockerfile, the host settings template and
+//! patches/README.md start with an MIT `SPDX-License-Identifier` header. Text still to write is marked `_To write`,
+//! which `recipe lint` reports until it is replaced.
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,8 @@ const LICENSE: &str = include_str!("../../assets/recipe/LICENSE");
 const HOST_ENV: &str = include_str!("../../assets/recipe/host.env.example");
 const GITIGNORE: &str = include_str!("../../assets/recipe/gitignore");
 const PATCHES: &str = include_str!("../../assets/recipe/patches-README.md");
+const CHECKPOINT: &str = include_str!("../../assets/recipe/docs-CHECKPOINT.md");
+const CONFIGURATION: &str = include_str!("../../assets/recipe/docs-CONFIGURATION.md");
 
 /// What `recipe init` needs to know.
 #[derive(Debug, Clone)]
@@ -34,7 +37,7 @@ pub struct Options {
 
 /// The files written, relative to the repository root, in the order they are written. `AGENTS.md` is a symlink to
 /// `CLAUDE.md` and not listed.
-pub const FILES: [&str; 9] = [
+pub const FILES: [&str; 11] = [
     "README.md",
     "CLAUDE.md",
     "THIRD_PARTY.md",
@@ -42,6 +45,8 @@ pub const FILES: [&str; 9] = [
     "LICENSE",
     "Dockerfile",
     "patches/README.md",
+    "docs/CHECKPOINT.md",
+    "docs/CONFIGURATION.md",
     "scripts/host.env.example",
     ".gitignore",
 ];
@@ -77,7 +82,19 @@ pub fn render(o: &Options) -> Result<Vec<(&'static str, String)>, String> {
     ];
     let fill = |t: &str| vars.iter().fold(t.to_string(), |acc, (k, v)| acc.replace(k, v));
     let inventory = spdx::empty_inventory();
-    let texts = [README, CLAUDE, THIRD_PARTY, &inventory, LICENSE, DOCKERFILE, PATCHES, HOST_ENV, GITIGNORE];
+    let texts = [
+        README,
+        CLAUDE,
+        THIRD_PARTY,
+        &inventory,
+        LICENSE,
+        DOCKERFILE,
+        PATCHES,
+        CHECKPOINT,
+        CONFIGURATION,
+        HOST_ENV,
+        GITIGNORE,
+    ];
     let out: Vec<(&'static str, String)> = FILES.iter().copied().zip(texts.iter().map(|t| fill(t))).collect();
     if let Some((f, _)) = out.iter().find(|(_, t)| t.contains("{{")) {
         return Err(format!("{f}: a template placeholder was left unfilled"));
