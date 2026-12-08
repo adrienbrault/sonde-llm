@@ -8,6 +8,8 @@
 //! * `count-churn` (N20): streams count 1..M exactly while short requests start and end around them.
 //! * `two-turn-replay` (N21): a follow-up that resends turn 1's prompt and generated token IDs gives the same tokens
 //!   from the prefix cache as cold; cache hits, token equality and logprob drift are reported apart.
+//! * `decode-prefill` (N22): greedy generations scored teacher-forced by the same server; argmax agreement and the
+//!   logprob drift between decode and prefill are reported apart.
 //!
 //! Missing evidence is SKIP in auto mode, FAIL against a profile that declares a threshold for the probe and WARN
 //! against one that declares none; a declared threshold missed in either run fails; disagreement without one warns.
@@ -19,8 +21,9 @@ use tokio_util::sync::CancellationToken;
 use super::{Ctx, Probe, run_probe};
 use crate::bench::patient;
 use crate::http::{ApiError, Completion, SendOpts};
-use crate::identity::{Entry, PromptResult, compare_entry};
-use crate::schema::{Finding, Findings, Status, TwoTurnConfig};
+use crate::identity::{Entry, PROMPTS, PromptResult, compare_entry};
+use crate::kl::parse_prompt_logprobs;
+use crate::schema::{DecodePrefillConfig, Finding, Findings, Status, TwoTurnConfig};
 use crate::workload::{filler, nonce};
 
 const COUNT_ID: &str = "count-churn";
@@ -33,6 +36,7 @@ pub async fn run(ctx: &Ctx) -> Vec<Finding> {
     let mut f = Findings::new("behaviour");
     run_count(ctx, &mut f).await;
     run_two_turn(ctx, &mut f).await;
+    run_decode_prefill(ctx, &mut f).await;
     f.items
 }
 
@@ -784,6 +788,256 @@ pub async fn run_two_turn(ctx: &Ctx, f: &mut Findings) {
         Ok(Probe::new(status, detail, metrics))
     });
     run_probe(f, &ctx.client, TWO_TURN_ID, "N21", TWO_TURN_FIX, fut).await;
+}
+
+const DECODE_ID: &str = "decode-prefill";
+const DECODE_FIX: &str = "Find why decode emits tokens, or logprobs, that the same server's prefill does not compute \
+                          for them: a finite wrong state on the decode path (a missed state replay under speculative \
+                          decoding, a stale KV page). A correct engine is close, never exact: set the thresholds from \
+                          a reference build's own run.";
+/// Advisory limits when the profile declares none, as prefill-contention's floor: another reduction order or a
+/// quantized KV cache stays well inside them, a wrong decode state does not.
+const ADVISORY_MIN_AGREEMENT: f64 = 0.9;
+const ADVISORY_MAX_MEAN_DRIFT: f64 = 0.1;
+
+/// One generation scored teacher-forced.
+struct Scored {
+    tokens: usize,
+    /// Generated tokens that are the prefill's argmax at their position.
+    agree: usize,
+    first_disagree: Option<usize>,
+    /// |decode logprob - prefill logprob| per generated token; None without one decode logprob per token.
+    drifts: Option<Vec<f64>>,
+}
+
+struct DecodeRun {
+    concurrency: usize,
+    requests: Vec<Scored>,
+    /// Why the run measured nothing: a refused field or route, no token IDs, no prompt logprobs.
+    refused: Option<String>,
+}
+
+impl DecodeRun {
+    fn label(&self) -> String {
+        format!("c{}", self.concurrency)
+    }
+    fn totals(&self) -> (usize, usize) {
+        (self.requests.iter().map(|r| r.agree).sum(), self.requests.iter().map(|r| r.tokens).sum())
+    }
+    fn agreement(&self) -> Option<f64> {
+        let (agree, tokens) = self.totals();
+        (tokens > 0).then(|| agree as f64 / tokens as f64)
+    }
+    /// (mean, max) |Δ logprob| over every generated token; None when a request lacked decode logprobs.
+    fn drift(&self) -> Option<(f64, f64)> {
+        let all = self.requests.iter().map(|r| r.drifts.clone()).collect::<Option<Vec<_>>>()?.concat();
+        let mean = all.iter().sum::<f64>() / all.len().max(1) as f64;
+        (!all.is_empty()).then(|| (mean, all.iter().copied().fold(0.0, f64::max)))
+    }
+    fn summary(&self) -> String {
+        if let Some(why) = &self.refused {
+            return format!("{}: not measured ({why})", self.label());
+        }
+        let (agree, tokens) = self.totals();
+        let forks = self.requests.iter().filter(|r| r.first_disagree.is_some()).count();
+        let drift = self.drift().map_or_else(
+            || "not returned (no decode logprobs)".to_string(),
+            |(mean, max)| format!("mean {mean:.4}, max {max:.4} nats"),
+        );
+        format!(
+            "{}: argmax agreement {agree}/{tokens} tokens ({:.1} %, {forks}/{} requests with a disagreement); logprob \
+             drift decode vs prefill: {drift}",
+            self.label(),
+            100.0 * self.agreement().unwrap_or(0.0),
+            self.requests.len(),
+        )
+    }
+    fn metrics(&self) -> Value {
+        let requests: Vec<Value> = (self.requests.iter())
+            .map(|r| {
+                let drift = r.drifts.as_ref().map(|d| {
+                    json!({"mean": d.iter().sum::<f64>() / d.len().max(1) as f64,
+                           "max": d.iter().copied().fold(0.0, f64::max)})
+                });
+                json!({"tokens": r.tokens, "agree": r.agree, "first_disagree": r.first_disagree, "drift": drift})
+            })
+            .collect();
+        let (mean, max) = self.drift().unzip();
+        json!({"concurrency": self.concurrency, "refused": self.refused, "agreement": self.agreement(),
+               "mean_abs_dlogprob": mean, "max_abs_dlogprob": max, "requests": requests})
+    }
+}
+
+/// The fixed prompts' generations at `concurrency`, under the run's `salt` when the server takes one, then each scored
+/// teacher-forced, one at a time, under a fresh salt so prefill computes every position.
+async fn decode_run(
+    c: &Ctx,
+    prompts: &[Value],
+    concurrency: usize,
+    salt: Option<String>,
+) -> Result<DecodeRun, ApiError> {
+    let cfg = &c.profile.behaviour.decode_prefill;
+    let mut run = DecodeRun { concurrency, requests: Vec::new(), refused: None };
+    let mut asked = salted(salt.as_deref());
+    for (k, v) in [("return_token_ids", json!(true)), ("logprobs", json!(true)), ("top_logprobs", json!(1))] {
+        asked.insert(k.into(), v);
+    }
+    // Not streamed, so no frame a parser swallows drops a token from the IDs or the logprobs.
+    let mut ask = chat_request(c, cfg.max_tokens, false);
+    ask.extend(asked.clone());
+    let generated: Vec<Result<Completion, ApiError>> = stream::iter(prompts.to_vec())
+        .map(|p| c.client.chat_opts(p, ask.clone(), patient(c)))
+        .buffered(concurrency)
+        .collect()
+        .await;
+    let mut outputs = Vec::new();
+    for r in generated {
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => match lacks(c, CHAT, &e, &asked).await {
+                Some(why) => {
+                    run.refused = Some(format!("the generation: {why}"));
+                    return Ok(run);
+                }
+                None => return Err(e),
+            },
+        };
+        let ids = |v: &Option<Vec<u64>>| v.clone().filter(|v| !v.is_empty());
+        let (Some(p), Some(g)) = (ids(&r.prompt_token_ids), ids(&r.token_ids)) else {
+            run.refused = Some("no prompt or generated token IDs (return_token_ids)".into());
+            return Ok(run);
+        };
+        if let Err(gap) = covered(&r, &g) {
+            run.refused = Some(format!("the generation: {gap}"));
+            return Ok(run);
+        }
+        outputs.push((p, g, r.logprob_values()));
+    }
+    for (prompt, output, decode) in outputs {
+        // The prompt and the generated tokens as one prompt: prefill computes every position, as kl does.
+        let ids = [prompt.as_slice(), output.as_slice()].concat();
+        let mut asked = salted(salt.is_some().then(nonce).as_deref());
+        asked.insert("prompt_logprobs".into(), json!(1));
+        let mut body = asked.clone();
+        for (k, v) in [("model", json!(c.client.model)), ("prompt", json!(ids)), ("max_tokens", json!(1))] {
+            body.insert(k.into(), v);
+        }
+        body.extend([("temperature".to_string(), json!(0)), ("stream".to_string(), json!(false))]);
+        let scored = match c.client.post_json("/completions", &Value::Object(body)).await {
+            Ok(v) => v,
+            Err(e) => {
+                asked.insert("prompt".into(), json!(ids[..ids.len().min(8)]));
+                match lacks(c, "/completions", &e, &asked).await {
+                    Some(why) => {
+                        run.refused = Some(format!("the teacher-forced scoring: {why}"));
+                        return Ok(run);
+                    }
+                    None => return Err(e),
+                }
+            }
+        };
+        let positions = parse_prompt_logprobs(&scored, 1, Some(&ids)).filter(|p| p.len() == ids.len());
+        let Some(at) = positions.map(|p| p[prompt.len()..].to_vec()) else {
+            run.refused = Some("no prompt_logprobs over the prompt and the generated tokens".into());
+            return Ok(run);
+        };
+        let Some(prefill) = at.iter().map(|p| p.logprob).collect::<Option<Vec<f64>>>() else {
+            run.refused = Some("prompt_logprobs left a generated token without its own logprob".into());
+            return Ok(run);
+        };
+        let agrees: Vec<bool> =
+            at.iter().zip(&output).map(|(p, t)| p.top.first().and_then(|a| a.id) == Some(*t)).collect();
+        let drifts = decode
+            .filter(|d| d.len() == output.len())
+            .map(|d| d.iter().zip(&prefill).map(|(a, b)| (a - b).abs()).collect());
+        run.requests.push(Scored {
+            tokens: output.len(),
+            agree: agrees.iter().filter(|a| **a).count(),
+            first_disagree: agrees.iter().position(|a| !a),
+            drifts,
+        });
+    }
+    Ok(run)
+}
+
+fn judge_decode(run: &DecodeRun, cfg: &DecodePrefillConfig) -> Judged {
+    let mut j = Judged::default();
+    let label = run.label();
+    if let Some(why) = &run.refused {
+        j.missing.push(format!("{label}: {why}"));
+        return j;
+    }
+    let n = run.requests.len();
+    let unscored = run.requests.iter().filter(|r| r.drifts.is_none()).count();
+    if unscored > 0 {
+        j.missing.push(format!(
+            "{label}: decode logprobs absent, or not one per generated token, on {unscored}/{n} requests"
+        ));
+    }
+    if let Some(a) = run.agreement() {
+        match cfg.min_agreement {
+            Some(m) if a < m => j.breached.push(format!("{label}: agreement {a:.3} under min_agreement {m}")),
+            None if a < ADVISORY_MIN_AGREEMENT => {
+                j.disagree.push(format!("{label}: agreement {a:.3} under the advisory {ADVISORY_MIN_AGREEMENT}"))
+            }
+            _ => {}
+        }
+    }
+    if let Some((mean, max)) = run.drift() {
+        match cfg.max_mean_drift {
+            Some(m) if mean > m => j.breached.push(format!("{label}: mean drift {mean:.4} over max_mean_drift {m}")),
+            None if mean > ADVISORY_MAX_MEAN_DRIFT => {
+                j.disagree.push(format!("{label}: mean drift {mean:.4} over the advisory {ADVISORY_MAX_MEAN_DRIFT}"))
+            }
+            _ => {}
+        }
+        if let Some(m) = cfg.max_drift.filter(|m| max > *m) {
+            j.breached.push(format!("{label}: max drift {max:.4} over max_drift {m}"));
+        }
+    }
+    j
+}
+
+pub async fn run_decode_prefill(ctx: &Ctx, f: &mut Findings) {
+    let c = ctx.clone();
+    let fut = Box::pin(async move {
+        let cfg = &c.profile.behaviour.decode_prefill;
+        let prompts: Vec<Value> = (0..cfg.requests as usize)
+            .map(|i| json!([{"role": "user", "content": format!("{} (variant {i})", PROMPTS[i % PROMPTS.len()].1)}]))
+            .collect();
+        let salt = salt_isolates(&c).await?;
+        let concurrent = decode_run(&c, &prompts, cfg.requests as usize, salt.fresh()).await?;
+        let control = match concurrent.refused {
+            None => Some(decode_run(&c, &prompts, 1, salt.fresh()).await?),
+            Some(_) => None,
+        };
+        let declared = [cfg.min_agreement, cfg.max_mean_drift, cfg.max_drift].iter().any(Option::is_some);
+        let limits: Vec<String> = [
+            ("min_agreement", cfg.min_agreement),
+            ("max_mean_drift", cfg.max_mean_drift),
+            ("max_drift", cfg.max_drift),
+        ]
+        .iter()
+        .filter_map(|(k, v)| v.map(|v| format!("; {k} {v}")))
+        .collect();
+        let measured = format!(
+            "{} requests of up to {} tokens: {}; control {}{}{}",
+            cfg.requests,
+            cfg.max_tokens,
+            concurrent.summary(),
+            control.as_ref().map_or_else(|| "c1: not run".to_string(), DecodeRun::summary),
+            salt.caveat(),
+            limits.concat(),
+        );
+        let metrics = json!({"max_tokens": cfg.max_tokens, "min_agreement": cfg.min_agreement, "cache_salt": salt.label(),
+                             "max_mean_drift": cfg.max_mean_drift, "max_drift": cfg.max_drift,
+                             "concurrent": concurrent.metrics(), "control": control.as_ref().map(DecodeRun::metrics)});
+        let control = control.as_ref().map(|r| judge_decode(r, cfg));
+        let (status, detail) =
+            verdict(&c, declared, judge_decode(&concurrent, cfg), control, salt.isolates(), measured);
+        Ok(Probe::new(status, detail, metrics))
+    });
+    run_probe(f, &ctx.client, DECODE_ID, "N22", DECODE_FIX, fut).await;
 }
 
 #[cfg(test)]

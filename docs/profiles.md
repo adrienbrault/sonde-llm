@@ -63,7 +63,7 @@ You can also pass `--client-config <path> --provider <name>` to read client-side
 - Set `cache_request` to request token IDs (e.g. `{"return_token_ids": true}`) when the server supports it.
 - Set `cache_identity_gate: true` to enable the **N19** (`prefix-cache-identity`) hard gate: it passes only on a proven hit, two terminal completions, and identical token IDs over every generated token. It fails on any divergence, partial/text-only evidence, or incomplete response.
 
-## Concurrent behaviour probes (N20, N21)
+## Concurrent behaviour probes (N20–N22)
 
 `check --behaviour` and `gate --behaviour` add the opt-in behaviour layer. Each probe runs at its concurrency and again one request at a time (its control), and the row reports both, so a server that disagrees with itself without concurrency is not blamed on concurrency. Both runs send the same fixed prompts, so a reference and a candidate see the same prompts too, each run under its own `cache_salt` once a three-request check shows that the salt isolates. Where it does not (the salt is refused, ignored, or unverified because the server reports no cached tokens), the detail says that the control may have read what the concurrent run cached, and no disagreement is placed on either run. Every field is optional; the defaults keep the layer to a few minutes.
 
@@ -82,6 +82,12 @@ behaviour:
     turn2_tokens: 32                 # the follow-up, sent from the cache and cold (fresh cache_salt)
     min_equal: 4                     # declared: fewer streams equal cached vs. cold fails
     max_drift: 0.5                   # declared: a larger |Δ logprob| cached vs. cold, or a stream without logprobs, fails
+  decode_prefill:                    # N22 decode-prefill
+    requests: 4                      # generations at once, then each scored teacher-forced
+    max_tokens: 128
+    min_agreement: 0.9               # declared: share of generated tokens that are prefill's argmax (absent: under 0.9 warns)
+    max_mean_drift: 0.05             # declared: mean |decode - prefill| logprob, nats (absent: over 0.1 warns)
+    max_drift: 1.0                   # declared: largest single |decode - prefill| logprob
 ```
 
 Without a threshold a disagreement reports `WARN`; a declared threshold missed in either run is `FAIL`. Missing evidence (including a refused evidence field or route) is `SKIP` in discovery mode, `FAIL` when the profile declares a threshold for that probe, and `WARN` otherwise; a request refused for anything else, such as a prompt over the window, fails the row. Set thresholds from the reference build's own run: a reference can miss a long count too.

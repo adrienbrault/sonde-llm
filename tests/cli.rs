@@ -1405,8 +1405,8 @@ async fn check_behaviour_adds_the_behaviour_layer_and_the_smoke_refuses_it() {
         .filter(|f| f["layer"] == "behaviour")
         .map(|f| (f["id"].as_str().unwrap(), f["status"].as_str().unwrap()))
         .collect();
-    // This mock returns no token IDs: the replay is missing evidence, SKIP in auto mode.
-    assert_eq!(rows, [("count-churn", "PASS"), ("two-turn-replay", "SKIP")], "{r}");
+    // This mock returns no token IDs: the replay and the scoring are missing evidence, SKIP in auto mode.
+    assert_eq!(rows, [("count-churn", "PASS"), ("two-turn-replay", "SKIP"), ("decode-prefill", "SKIP")], "{r}");
     let profile = write_json(dir.path(), "profile.json", &healthy_profile());
     let r = run_async(&["gate", "--smoke", "--behaviour", "--base-url", &server.base, "--profile", &profile]).await;
     assert_eq!(r.code, 2, "{r}");

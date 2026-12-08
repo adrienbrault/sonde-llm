@@ -9,7 +9,7 @@ Layers: `preflight` reads the launcher and profile without touching the server; 
 | Category | Needs | What it covers |
 | --- | --- | --- |
 | [Agent capabilities](#agent-capabilities) | N01, N02, N03, N05, N06, N07, N08, N09, N11, N13, N18 | What a coding agent relies on in every turn: images, reasoning, effort and budgets, tool calls, the served window, growing sessions and the Messages API. |
-| [Correctness](#correctness) | N12, N19, N20, N21 | Answers stay right at full speed, at depth and beside other requests. |
+| [Correctness](#correctness) | N12, N19, N20, N21, N22 | Answers stay right at full speed, at depth and beside other requests. |
 | [Interactivity](#interactivity) | N04, N15 | Time to first token and stream continuity under agent traffic: cached prefixes come back fast and a cold prefill does not freeze running streams. |
 | [Speed](#speed) | N14 | Aggregate decode holds when contexts grow. |
 | [Hardware health](#hardware-health) | N16 | GPUs, VRAM, ECC, Xids, preemptions and host memory stay healthy under the load. |
@@ -168,6 +168,16 @@ Missing evidence is never a pass: no token IDs, no `cached_tokens`, a cached sen
 Checks: behaviour: `two-turn-replay`.
 
 Profile fields: `behaviour.two_turn.streams`, `behaviour.two_turn.turn1_tokens`, `behaviour.two_turn.turn2_tokens`, `behaviour.two_turn.min_equal`, `behaviour.two_turn.max_drift`.
+
+### N22 — Decode emits the tokens the same server's prefill ranks first, with the logprobs prefill computes for them.
+
+Motivation: A finite but wrong decode state, such as a recurrent state not replayed after rejected speculative tokens, shifts the next tokens' distribution without garbage or NaNs; prefill never takes that path, so scoring the generated tokens teacher-forced on the same server shows the drift that known answers and NaN canaries miss.
+
+`decode-prefill` (with `--behaviour`) sends `behaviour.decode_prefill.requests` greedy chat generations at once (4, cycling through `identity`'s frozen prompts; the same fixed prompts in every run and every build, each run under its own `cache_salt` once the isolation check of N20 passes, and with N20's caveat and no disagreement placed on either run when it does not), up to `max_tokens` (128) each, not streamed, asking for token IDs, which must cover `usage.completion_tokens`, and each sampled token's logprob. Each prompt plus its generated IDs is then scored teacher-forced, one at a time, on `/v1/completions` with `prompt_logprobs: 1` under a fresh `cache_salt`, so prefill computes every position, read as `kl record` reads it. The row reports two numbers apart: argmax agreement (generated tokens that are the prefill's rank-1 token at their position, and how many requests have a disagreement) and logprob drift (mean and max |decode logprob − prefill logprob| of the same tokens). The control generates the same prompts one at a time. A correct engine is close, never exact (another reduction order, a quantized KV cache): without declared limits, agreement under 0.9 or a mean drift over 0.1 nats warns and the max drift is reported only; declared `min_agreement`, `max_mean_drift` and `max_drift` fail either run that misses them. Set them from a reference build's own run. No token IDs or IDs short of the generated tokens, no prompt logprobs, a refused route or evidence field, or decode logprobs missing or not one per generated token (a server that gives them for the answer only) is missing evidence: SKIP in auto mode, FAIL with a declared limit, WARN otherwise; any other refused request fails the row. Any declared limit, `min_agreement` included, requires decode logprobs: without them the row fails even when agreement was measured.
+
+Checks: behaviour: `decode-prefill`.
+
+Profile fields: `behaviour.decode_prefill.requests`, `behaviour.decode_prefill.max_tokens`, `behaviour.decode_prefill.min_agreement`, `behaviour.decode_prefill.max_mean_drift`, `behaviour.decode_prefill.max_drift`.
 
 ## Interactivity
 

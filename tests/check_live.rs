@@ -476,7 +476,8 @@ async fn behaviour_on(
     thresholds: Option<serde_json::Value>,
 ) -> (Vec<sonde_llm::schema::Finding>, common::Mock) {
     let (faults, server) = (m.faults.clone(), start(m).await);
-    let mut section = json!({"count": {"numbers": 60}, "two_turn": {"turn1_tokens": 96}});
+    let mut section =
+        json!({"count": {"numbers": 60}, "two_turn": {"turn1_tokens": 96}, "decode_prefill": {"max_tokens": 32}});
     for (probe, fields) in thresholds.iter().flat_map(|t| t.as_object().unwrap()) {
         for (k, v) in fields.as_object().unwrap() {
             section[probe][k] = v.clone();
@@ -505,10 +506,11 @@ fn chats_by_salt(server: &common::Mock, needle: &str) -> std::collections::BTree
 
 /// Thresholds that a healthy mock meets exactly.
 fn strict_behaviour() -> serde_json::Value {
-    json!({"count": {"min_exact": 4}, "two_turn": {"min_equal": 4, "max_drift": 0.0}})
+    json!({"count": {"min_exact": 4}, "two_turn": {"min_equal": 4, "max_drift": 0.0},
+           "decode_prefill": {"min_agreement": 1.0, "max_mean_drift": 0.01, "max_drift": 0.01}})
 }
 
-const BEHAVIOUR_ROWS: [&str; 2] = ["count-churn", "two-turn-replay"];
+const BEHAVIOUR_ROWS: [&str; 3] = ["count-churn", "two-turn-replay", "decode-prefill"];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn behaviour_probes_pass_a_healthy_server_beside_their_controls() {
@@ -542,6 +544,14 @@ async fn behaviour_probes_pass_a_healthy_server_beside_their_controls() {
     let m = two.metrics.as_ref().unwrap();
     assert_eq!((m["concurrent"]["hits_past_prompt"].as_u64(), m["control"]["equal"].as_u64()), (Some(4), Some(4)));
     let s0 = &m["concurrent"]["streams"][0];
+    let decode = status_of(&fs, "decode-prefill").unwrap();
+    for want in ["c4: argmax agreement", "(100.0 %, 0/4 requests with a disagreement)", "mean 0.0000, max 0.0000 nats"]
+    {
+        assert!(decode.detail.contains(want), "{want}\n{}", decode.detail);
+    }
+    assert!(decode.detail.contains("; control c1: argmax agreement"), "{}", decode.detail);
+    let m = decode.metrics.as_ref().unwrap();
+    assert_eq!((m["concurrent"]["agreement"].as_f64(), m["control"]["concurrency"].as_u64()), (Some(1.0), Some(1)));
     assert!(s0["cached_tokens_hot"].as_u64().unwrap() > s0["turn1_prompt"].as_u64().unwrap(), "{s0}");
     assert_eq!(
         (s0["cached_tokens_cold"].as_u64(), s0["hot_vs_cold"]["evidence"].as_str()),
@@ -552,7 +562,7 @@ async fn behaviour_probes_pass_a_healthy_server_beside_their_controls() {
 #[tokio::test(flavor = "multi_thread")]
 async fn each_behaviour_fault_warns_in_auto_mode_and_fails_its_row_against_a_profile() {
     // (fault, its row, what its detail says)
-    let cases: [(&str, &str, &[&str]); 3] = [
+    let cases: [(&str, &str, &[&str]); 5] = [
         ("count_slip_concurrent", "count-churn", &["only under concurrency: the c1 control agrees"]),
         // A slip that belongs to the prompt: the control replays the same prompts, so the same stream slips there too.
         (
@@ -570,6 +580,14 @@ async fn each_behaviour_fault_warns_in_auto_mode_and_fails_its_row_against_a_pro
             "two-turn-replay",
             &["cached = cold on 0/4 streams (stream 0 first divergence at token 1"],
         ),
+        // Decode reports logprobs half a nat below prefill's for the same tokens, which it still ranks first.
+        (
+            "decode_drift",
+            "decode-prefill",
+            &["(100.0 %, 0/4 requests with a disagreement); logprob drift decode vs prefill: mean 0.5000"],
+        ),
+        // Decode logprobs one position off: the scorer gives each position its own, so the shift shows as drift.
+        ("decode_lp_shift", "decode-prefill", &["(100.0 %, 0/4 requests with a disagreement); logprob drift"]),
     ];
     for (fault, id, wants) in cases {
         // (thresholds, the faulty row's status): auto reports, declared thresholds enforce, none declared report.
@@ -595,6 +613,11 @@ async fn each_behaviour_fault_warns_in_auto_mode_and_fails_its_row_against_a_pro
     let row = status_of(&fs, "two-turn-replay").unwrap();
     assert_eq!(row.status, Status::Fail, "{}", row.detail);
     assert!(row.detail.contains("c4: max |Δ logprob| 0.3000 over max_drift 0"), "{}", row.detail);
+    // A streamed frame the parser swallows: the ID-bearing generations are not streamed, so their evidence is whole.
+    let fs = behaviour(&["swallow_first"], Some(strict_behaviour())).await;
+    for id in ["two-turn-replay", "decode-prefill"] {
+        assert_eq!(status_of(&fs, id).unwrap().status, Status::Pass, "{}", show(&fs));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -607,7 +630,7 @@ async fn each_control_replays_the_same_prompts_under_its_own_salt() {
         v.sort();
         v
     };
-    for needle in ["Count from 1 to 60,", "Count from 1 to 96,"] {
+    for needle in ["Count from 1 to 60,", "Count from 1 to 96,", " (variant "] {
         let by = chats_by_salt(&server, needle);
         let runs: Vec<&Vec<String>> = by.values().collect();
         assert_eq!((runs.len(), runs[0].len()), (2, 4), "{needle}: {by:?}");
@@ -617,12 +640,20 @@ async fn each_control_replays_the_same_prompts_under_its_own_salt() {
     // Two-turn: each cached follow-up carries its run's turn-1 salt, each cold one a salt of its own.
     let turn1: Vec<String> = chats_by_salt(&server, "Count from 1 to 96,").into_keys().collect();
     let salts: Vec<String> = (server.state.requests.lock().unwrap().iter())
-        .filter(|r| r["prompt"].is_array())
+        .filter(|r| r["prompt"].is_array() && r.get("prompt_logprobs").is_none())
         .map(|r| r["cache_salt"].as_str().unwrap_or("none").to_string())
         .collect();
     let (hot, cold): (Vec<&String>, Vec<&String>) = salts.iter().partition(|s| turn1.contains(s));
     let unique: std::collections::BTreeSet<&&String> = cold.iter().collect();
     assert_eq!((hot.len(), cold.len(), unique.len()), (8, 8, 8), "{salts:?}");
+    // Decode-prefill: every teacher-forced scoring under a salt of its own, none of the generations'.
+    let generated: Vec<String> = chats_by_salt(&server, " (variant ").into_keys().collect();
+    let scoring: std::collections::BTreeSet<String> = (server.state.requests.lock().unwrap().iter())
+        .filter(|r| r.get("prompt_logprobs").is_some())
+        .map(|r| r["cache_salt"].as_str().unwrap_or("none").to_string())
+        .collect();
+    assert_eq!(scoring.len(), 8, "{scoring:?}");
+    assert!(scoring.iter().all(|s| s != "none" && !generated.contains(s)), "{scoring:?}");
     assert_eq!(status_of(&fs, "count-churn").unwrap().metrics.as_ref().unwrap()["cache_salt"], json!("isolates"));
     // A server that refuses the salt: the count runs go unsalted and the detail says the control may have read the
     // cached prompts.
@@ -631,6 +662,12 @@ async fn each_control_replays_the_same_prompts_under_its_own_salt() {
     assert_eq!(row.status, Status::Pass, "{}", row.detail);
     assert!(row.detail.contains("cache_salt refused, so the c1 control may have read what the concurrent run cached"));
     assert_eq!(chats_by_salt(&server, "Count from 1 to 60,").keys().collect::<Vec<_>>(), ["none"]);
+    assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!("refused"));
+    let row = status_of(&fs, "decode-prefill").unwrap();
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    assert!(
+        row.detail.contains("; cache_salt refused, so the c1 control may have read what the concurrent run cached")
+    );
     assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!("refused"));
     // A server that reports no cached tokens: isolation is unverified, so the salts are still sent, with the caveat.
     let (fs, server) = behaviour_on(mode(&[BEHAVIOUR, &["no_cached_tokens"]].concat()), None).await;
@@ -656,6 +693,7 @@ async fn a_salt_not_proven_to_isolate_places_no_blame() {
         row.detail
     );
     assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!("isolates"));
+    assert_eq!(status_of(&fs, "decode-prefill").unwrap().metrics.as_ref().unwrap()["cache_salt"], json!("isolates"));
     // A salt the server ignores or refuses: the runs go unsalted, the control reads the slipped state and slips too, and
     // neither run is blamed.
     for (fault, caveat, label) in [
@@ -677,13 +715,20 @@ async fn a_salt_not_proven_to_isolate_places_no_blame() {
         );
         assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!(label), "{fault}");
         assert_eq!(chats_by_salt(&server, "Count from 1 to 60,").keys().collect::<Vec<_>>(), ["none"], "{fault}");
+        // Decode-prefill takes the same path: its generations go unsalted, with the caveat.
+        let row = status_of(&fs, "decode-prefill").unwrap();
+        assert_eq!(row.status, Status::Pass, "{fault}: {}", row.detail);
+        assert!(row.detail.contains(caveat), "{fault}: {}", row.detail);
+        assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!(label), "{fault}");
+        assert_eq!(chats_by_salt(&server, " (variant ").keys().collect::<Vec<_>>(), ["none"], "{fault}");
     }
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_request_over_the_window_fails_its_row_in_auto_mode_too() {
-    // Turn 1's longer prompts exceed the window: the server refuses the request, not a field, so the row fails, also
-    // when its error quotes the request, and with it every field the probe asked for.
+    // Turn 1's longer prompts exceed the window, and so does the cache_salt isolation check's prompt before
+    // decode-prefill's short ones: the server refuses the request, not a field, so the row fails, also when its error
+    // quotes the request, and with it every field the probe asked for.
     for faults in [BEHAVIOUR.to_vec(), [BEHAVIOUR, &["error_echoes_request"]].concat()] {
         let (fs, _) = behaviour_on(Mode { max_model_len: 200, ..mode(&faults) }, None).await;
         for id in BEHAVIOUR_ROWS {
@@ -713,6 +758,18 @@ async fn a_behaviour_row_without_its_evidence_is_never_passed() {
         ),
         (all(&["ignore_cache_salt"]), "two-turn-replay", "cache_salt ignored?): no cold baseline"),
         (all(&["no_completions"]), "two-turn-replay", "the follow-up: no /completions route"),
+        (without("gen_token_ids"), "decode-prefill", "no prompt or generated token IDs"),
+        (all(&["short_token_ids"]), "decode-prefill", "the generation: token IDs cover"),
+        (all(&["reject_token_ids_field"]), "decode-prefill", "the generation: /chat/completions refuses cache_salt or"),
+        (without("gen_logprobs"), "decode-prefill", "decode logprobs absent, or not one per generated token, on 4/4"),
+        (all(&["logprobs_content_only"]), "decode-prefill", "not one per generated token"),
+        (all(&["no_prompt_logprobs"]), "decode-prefill", "no prompt_logprobs over the prompt and the generated tokens"),
+        (
+            all(&["echo_only"]),
+            "decode-prefill",
+            "the teacher-forced scoring: /completions refuses cache_salt or prompt_logprobs",
+        ),
+        (all(&["no_completions"]), "decode-prefill", "the teacher-forced scoring: no /completions route"),
     ];
     // SKIP in auto mode, FAIL against declared thresholds, WARN against a profile that declares none.
     let modes = [(None, Status::Skip), (Some(strict_behaviour()), Status::Fail), (Some(json!({})), Status::Warn)];

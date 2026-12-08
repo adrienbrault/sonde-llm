@@ -471,6 +471,7 @@ pub struct BehaviourConfig {
     pub request: Map<String, Value>,
     pub count: CountConfig,
     pub two_turn: TwoTurnConfig,
+    pub decode_prefill: DecodePrefillConfig,
 }
 
 impl Default for BehaviourConfig {
@@ -480,6 +481,7 @@ impl Default for BehaviourConfig {
             request: Map::new(),
             count: CountConfig::default(),
             two_turn: TwoTurnConfig::default(),
+            decode_prefill: DecodePrefillConfig::default(),
         }
     }
 }
@@ -524,6 +526,28 @@ pub struct TwoTurnConfig {
 impl Default for TwoTurnConfig {
     fn default() -> Self {
         TwoTurnConfig { streams: 4, turn1_tokens: 1024, turn2_tokens: 32, min_equal: None, max_drift: None }
+    }
+}
+
+/// N22 `decode-prefill`: greedy generations scored teacher-forced by the same server.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DecodePrefillConfig {
+    /// Generations at once.
+    pub requests: u32,
+    /// Tokens each generation decodes at most.
+    pub max_tokens: u64,
+    /// The lowest accepted share of generated tokens that are the prefill's argmax; absent, under 0.9 warns.
+    pub min_agreement: Option<f64>,
+    /// The highest accepted mean |decode - prefill| logprob, in nats; absent, over 0.1 warns.
+    pub max_mean_drift: Option<f64>,
+    /// The highest accepted single |decode - prefill| logprob, in nats; absent, reported only.
+    pub max_drift: Option<f64>,
+}
+
+impl Default for DecodePrefillConfig {
+    fn default() -> Self {
+        DecodePrefillConfig { requests: 4, max_tokens: 128, min_agreement: None, max_mean_drift: None, max_drift: None }
     }
 }
 
@@ -572,6 +596,18 @@ impl BehaviourConfig {
         }
         if t.max_drift.is_some_and(|d| !(d.is_finite() && d >= 0.0)) {
             return Err("behaviour.two_turn.max_drift must be a finite number of nats, at least 0".into());
+        }
+        let d = &self.decode_prefill;
+        if !(2..=64).contains(&d.requests) || d.max_tokens == 0 {
+            return Err("behaviour.decode_prefill needs requests in 2..64 and max_tokens above 0".into());
+        }
+        if d.min_agreement.is_some_and(|a| !(0.0..=1.0).contains(&a)) {
+            return Err("behaviour.decode_prefill.min_agreement must be a fraction in [0, 1]".into());
+        }
+        for (name, v) in [("max_mean_drift", d.max_mean_drift), ("max_drift", d.max_drift)] {
+            if v.is_some_and(|v| !(v.is_finite() && v >= 0.0)) {
+                return Err(format!("behaviour.decode_prefill.{name} must be a finite number of nats, at least 0"));
+            }
         }
         Ok(())
     }
@@ -1775,6 +1811,7 @@ mod tests {
         let b = ok(serde_json::json!({})).unwrap();
         assert_eq!((b.count.streams, b.count.numbers, b.count.churn, b.count.min_exact), (4, 200, 2, None));
         assert_eq!((b.two_turn.streams, b.two_turn.turn1_tokens, b.two_turn.turn2_tokens), (4, 1024, 32));
+        assert_eq!((b.decode_prefill.requests, b.decode_prefill.max_tokens), (4, 128));
         ok(serde_json::json!({"count": {"streams": 12, "min_exact": 11}, "request": {"reasoning_effort": "none"}}))
             .unwrap();
         for (bad, needle) in [
@@ -1785,6 +1822,9 @@ mod tests {
             (serde_json::json!({"two_turn": {"turn1_tokens": 8}}), "behaviour.two_turn"),
             (serde_json::json!({"two_turn": {"streams": 2, "min_equal": 3}}), "min_equal"),
             (serde_json::json!({"two_turn": {"max_drift": -0.1}}), "max_drift"),
+            (serde_json::json!({"decode_prefill": {"requests": 1}}), "behaviour.decode_prefill"),
+            (serde_json::json!({"decode_prefill": {"min_agreement": 95}}), "min_agreement"),
+            (serde_json::json!({"decode_prefill": {"max_mean_drift": -1}}), "max_mean_drift"),
             (serde_json::json!({"request": {"temperature": 1}}), "temperature"),
             (serde_json::json!({"request": {"n": 2}}), "must not set n"),
             (serde_json::json!({"request": {"stop": ["\n"]}}), "must not set stop"),

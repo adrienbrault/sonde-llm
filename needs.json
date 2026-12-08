@@ -291,6 +291,17 @@
         "behaviour": ["two-turn-replay"]
       },
       "profile_fields": ["behaviour.two_turn.streams", "behaviour.two_turn.turn1_tokens", "behaviour.two_turn.turn2_tokens", "behaviour.two_turn.min_equal", "behaviour.two_turn.max_drift"]
+    },
+    {
+      "id": "N22",
+      "category": "correctness",
+      "requirement": "Decode emits the tokens the same server's prefill ranks first, with the logprobs prefill computes for them.",
+      "motivating_incident": "A finite but wrong decode state, such as a recurrent state not replayed after rejected speculative tokens, shifts the next tokens' distribution without garbage or NaNs; prefill never takes that path, so scoring the generated tokens teacher-forced on the same server shows the drift that known answers and NaN canaries miss.",
+      "layers": ["behaviour"],
+      "checks": {
+        "behaviour": ["decode-prefill"]
+      },
+      "profile_fields": ["behaviour.decode_prefill.requests", "behaviour.decode_prefill.max_tokens", "behaviour.decode_prefill.min_agreement", "behaviour.decode_prefill.max_mean_drift", "behaviour.decode_prefill.max_drift"]
     }
   ]
 }

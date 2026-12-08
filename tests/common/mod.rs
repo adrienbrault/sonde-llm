@@ -820,11 +820,24 @@ async fn completions(State(st): State<Arc<St>>, axum::Json(req): axum::Json<Valu
     serve(st, req, false).await
 }
 
+/// The probability the scorer gives token `id` at prompt position `pos` of a token-ID prompt, and decode gives it when
+/// it generates `id` there: in [0.5, 0.9), so it always ranks first.
+fn own_prob(pos: usize, id: u64) -> f64 {
+    0.5 + 0.4 * (tok(&format!("{pos}:{id}"), 0) % 1000) as f64 / 1000.0
+}
+
+/// The chat logprob of `w` generated at prompt position `pos`: what scoring the same token there gives. decode_drift:
+/// half a nat lower; decode_lp_shift: the next position's (an off-by-one between decode and its logprobs).
+fn gen_logprob(mode: &Mode, pos: usize, w: &str) -> f64 {
+    let pos = pos + usize::from(mode.has("decode_lp_shift"));
+    own_prob(pos, tok(w.trim(), 0)).ln() - if mode.has("decode_drift") { 0.5 } else { 0.0 }
+}
+
 /// Teacher-forced prompt logprobs on the completions route: vLLM's `prompt_logprobs` (top-k by rank per prompt token,
 /// plus the token itself when it ranks below them), or `echo` with `logprobs` (the legacy format). Every prompt token
-/// gets the same synthetic distribution: the token itself at 1/2, then alternatives at 1/4, 1/8, … Faults:
-/// no_prompt_logprobs ignores both fields, echo_only refuses `prompt_logprobs`, kl_shift swaps the first two
-/// probabilities at every fourth token.
+/// gets a synthetic distribution: the token itself at 1/2 (in a token-ID prompt, at `own_prob` of its position), then
+/// alternatives at halving shares of the rest. Faults: no_prompt_logprobs ignores both fields, echo_only refuses
+/// `prompt_logprobs`, kl_shift swaps the first two probabilities at every fourth token.
 fn scored(st: &St, req: &Value) -> Option<Response> {
     let mode = &st.mode;
     let k = req["prompt_logprobs"]
@@ -843,12 +856,19 @@ fn scored(st: &St, req: &Value) -> Option<Response> {
         p => p.as_str().unwrap_or("").split_whitespace().map(|w| (tok(w, 0), w.to_string())).collect(),
     };
     let k = k.max(1) as usize;
+    let by_ids = req["prompt"].is_array();
     // (id, text, logprob) most likely first; `own` is the prompt token's index in it.
     let at = |i: usize| -> (Vec<(u64, String, f64)>, usize) {
         let own = words[i].clone();
-        let mut list: Vec<(u64, String)> = vec![own];
-        list.extend((0..k + 1).map(|j| (tok(&format!("alt{j}-{}", words[i].1), 0), format!("alt{j}"))));
+        let mut list: Vec<(u64, String)> = vec![own.clone()];
+        list.extend((0..k + 1).map(|j| (tok(&format!("alt{j}-{}", own.1), 0), format!("alt{j}"))));
         let mut probs: Vec<f64> = (0..list.len()).map(|r| 0.5f64.powi(r as i32 + 1)).collect();
+        // A token-ID prompt (the behaviour probes'): the token's own probability depends on its position, as a real
+        // model's does, so a logprob compared at the wrong position differs; it still ranks first.
+        if by_ids {
+            let q = own_prob(i, own.0);
+            probs = (0..list.len()).map(|r| if r == 0 { q } else { (1.0 - q) * 0.5f64.powi(r as i32) }).collect();
+        }
         if mode.has("kl_shift") && i.is_multiple_of(4) {
             probs.swap(0, 1);
         }
@@ -935,14 +955,13 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
         return bad(StatusCode::BAD_REQUEST, "top_logprobs is not supported");
     }
     let want_logprobs = chat && req["logprobs"] == json!(true) && mode.has("gen_logprobs");
-    // With top_logprobs k, each entry lists itself at -0.05 and k - 1 alternatives 3 nats apart: a margin of 3.
+    // With top_logprobs k, each entry lists itself first and k - 1 alternatives 3 nats apart: a margin of 3.
     let top_k = req["top_logprobs"].as_u64().unwrap_or(0) as usize;
-    let lp_entry = move |w: &str| {
-        let mut e = json!({"token": w, "logprob": if top_k > 0 { -0.05 } else { 0.0 }});
+    let lp_entry = move |w: &str, lp: f64| {
+        let mut e = json!({"token": w, "logprob": lp});
         if top_k > 0 {
-            let alts = (1..top_k).map(|j| json!({"token": format!("alt{j}"), "logprob": -0.05 - 3.0 * j as f64}));
-            e["top_logprobs"] =
-                Value::Array(std::iter::once(json!({"token": w, "logprob": -0.05})).chain(alts).collect());
+            let alts = (1..top_k).map(|j| json!({"token": format!("alt{j}"), "logprob": lp - 3.0 * j as f64}));
+            e["top_logprobs"] = Value::Array(std::iter::once(json!({"token": w, "logprob": lp})).chain(alts).collect());
         }
         e
     };
@@ -1187,8 +1206,9 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
         if want_logprobs {
             let content: Vec<Value> = plan
                 .iter()
-                .filter(|(k, _)| *k == "content" || !mode.has("logprobs_content_only"))
-                .map(|(_, w)| lp_entry(w))
+                .enumerate()
+                .filter(|(_, (k, _))| *k == "content" || !mode.has("logprobs_content_only"))
+                .map(|(j, (_, w))| lp_entry(w, gen_logprob(&mode, prompt_ids.len() + j, w)))
                 .collect();
             choice["logprobs"] = json!({"content": content});
         }
@@ -1376,7 +1396,8 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
                 chunk["choices"][0]["token_ids"] = json!(w.split_whitespace().map(|x| tok(x, 0)).collect::<Vec<_>>());
             }
             if want_logprobs && (*kind == "content" || !mode.has("logprobs_content_only")) {
-                chunk["choices"][0]["logprobs"] = json!({"content": [lp_entry(w)]});
+                let lp = gen_logprob(&mode, prompt_len as usize + i, w);
+                chunk["choices"][0]["logprobs"] = json!({"content": [lp_entry(w, lp)]});
             }
             if continuous {
                 chunk["usage"] = json!({"prompt_tokens": prompt_len, "completion_tokens": sent_tokens,
