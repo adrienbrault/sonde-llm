@@ -418,7 +418,9 @@ enum Command {
         /// `:end`) and nothing else: the card goes to docs/img/recipe-card-<sha8>.png beside the README (the card it
         /// replaces is deleted), the numbers come from the receipt, the progression from --history-dir. Refuses,
         /// writing nothing, a receipt of another variant than the README's blocks record, an unpublishable receipt,
-        /// and malformed markers.
+        /// and malformed markers. The numbers block keeps its evidence declarations (`receipt=<path>`, `kl=<name>,...`)
+        /// and refuses a receipt that is not the declared file, a declared path that is absolute or resolves outside
+        /// the repository, and a receipt that lacks a declared KL report.
         #[arg(long)]
         readme: Option<PathBuf>,
         /// With --readme: the results directory whose qualify receipts of the same variant fill the progression
@@ -909,8 +911,19 @@ enum RecipeCmd {
     /// (CLAUDE.md included), and licences: every file under patches/ and docker/ carries a valid SPDX-License-Identifier
     /// header in its first 10 lines or is listed by path with its SPDX expression in SOURCE-INVENTORY.json or a
     /// THIRD_PARTY.md row, plus its upstream and full commit when taken from elsewhere; an inventory entry with
-    /// neither is one original file (rules spdx, spdx-id, inventory). With --file only prose and scaffold text are
-    /// checked. Prints RECIPE_LINT_OK and exits 0 when clean, else one line per finding and exits 1.
+    /// neither is one original file (rules spdx, spdx-id, inventory). Evidence: the README numbers block's
+    /// `receipt=<path>`, given from README.md, must stay in the repository (an absolute path, or one that leaves it
+    /// through `..` or a symlink, is a finding), exist, be a receipt, match the sha256 the block quotes, and carry
+    /// every KL report its `kl=<name>,...` names (rule evidence). In the prose files every link to a .json or
+    /// .json.gz file (inline or reference-style, percent-decoded, from its file or, starting with `/`, from the
+    /// repository root; code spans and code blocks are not read) must resolve inside the repository (rule link), and
+    /// such a link whose text quotes a hash (`sha256 <hex>`, `sha256:<hex>`, `SHA-256 <hex>`, 8 to 64 hex digits,
+    /// any case) must point at a file with that hash (rule hash); links to other files are not checked. Not caught: a
+    /// code fence inside a blockquote or indented four spaces or more in a list item is read as text, and a
+    /// git-ignored evidence file passes. With --file only prose and scaffold text are checked, and the last line says
+    /// the evidence was not.
+    /// Prints RECIPE_LINT_OK and exits 0 when clean, else one line per finding and exits 1; the last line sums up
+    /// the evidence checked.
     Lint {
         #[arg(default_value = ".")]
         dir: PathBuf,
@@ -2083,15 +2096,19 @@ fn run_recipe(cmd: RecipeCmd) -> anyhow::Result<i32> {
                 None => String::new(),
             };
             let private = sonde_llm::hygiene::deny_rules(&deny).map_err(|e| config_err(format!("deny file: {e}")))?;
-            let (findings, files) = lint::lint(&dir, &file, &private).map_err(config_err)?;
+            let (findings, files, checked) = lint::lint(&dir, &file, &private).map_err(config_err)?;
             for f in &findings {
                 println!("{f}");
             }
+            let evidence = match checked {
+                Some(s) => format!("evidence: {s}"),
+                None => "evidence checks did not run (--file lints prose only)".into(),
+            };
             if findings.is_empty() {
-                println!("RECIPE_LINT_OK ({files} prose file(s))");
+                println!("RECIPE_LINT_OK ({files} prose file(s); {evidence})");
                 Ok(0)
             } else {
-                println!("recipe lint: {} finding(s)", findings.len());
+                println!("recipe lint: {} finding(s); {evidence}", findings.len());
                 Ok(1)
             }
         }

@@ -63,7 +63,8 @@ fn repo() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
 
 fn lint_rules(dir: &Path) -> (Option<i32>, Vec<String>) {
     let (code, out, _) = sonde_llm(&["recipe", "lint", s(dir)]);
-    let rules = out.lines().filter_map(|l| l.split(": ").nth(1)).filter(|r| !r.contains("finding")).map(String::from);
+    let findings = out.lines().filter(|l| !l.starts_with("RECIPE_LINT_OK"));
+    let rules = findings.filter_map(|l| l.split(": ").nth(1)).filter(|r| !r.contains("finding")).map(String::from);
     (code, rules.collect())
 }
 
@@ -441,12 +442,163 @@ fn lint_checks_card_names_stale_cards_and_prose() {
     assert!(lines.contains(&"docs/NOTES.md:1: mannered word: robust  |  A robust result!"), "{out}");
     assert!(lines.contains(&"docs/NOTES.md:1: exclamation mark  |  A robust result!"), "{out}");
     assert!(lines.iter().any(|l| l.starts_with("docs/NOTES.md:2: question in running text")), "{out}");
-    assert_eq!(lines.last(), Some(&"recipe lint: 5 finding(s)"));
+    assert!(lines.last().unwrap().starts_with("recipe lint: 5 finding(s); evidence: "), "{out}");
     // Fixed, it passes.
     std::fs::remove_file(img.join("recipe-card-00000000.png")).unwrap();
     std::fs::remove_file(img.join("recipe-card-11111111.png")).unwrap();
     std::fs::write(dir.join("README.md"), readme.replace("![old](docs/img/recipe-card-00000000.png)\n", "")).unwrap();
     std::fs::write(dir.join("docs/NOTES.md"), "A measured result.\n").unwrap();
     let (code, out, _) = sonde_llm(&["recipe", "lint", s(dir)]);
-    assert_eq!((code, out.trim()), (Some(0), "RECIPE_LINT_OK (2 prose file(s))"));
+    assert_eq!(
+        (code, out.trim()),
+        (
+            Some(0),
+            "RECIPE_LINT_OK (2 prose file(s); evidence: no receipt= on the numbers block (its receipt hash is not \
+             verified); 0 evidence link(s))"
+        )
+    );
+}
+
+/// A recipe whose README numbers block declares its receipt and two named KL reports, rendered from that receipt,
+/// and links the receipt (quoting its hash) and one KL report.
+fn evidence_repo() -> (tempfile::TempDir, std::path::PathBuf, String) {
+    let (tmp, dir, _) = repo();
+    std::fs::write(dir.join("CLAUDE.md"), "# Agents\n\nThe recipe's working notes.\n").unwrap();
+    std::fs::write(dir.join("THIRD_PARTY.md"), "# Third-party components\n\nNone.\n").unwrap();
+    let mut receipt = sample();
+    let kl = |name: &str| {
+        json!({"name": name, "status": "PASS", "reference_model": format!("ref-{name}"), "candidate_model": "cand",
+               "corpus_sha256": "sha256:00", "top_logprobs": 20, "thresholds": {"max_kl": 0.05}, "positions": 1800,
+               "uncovered": 0, "mean_kl": 0.0123, "p95_kl": 0.05, "top1_agreement": 0.971, "top5_agreement": 0.93})
+    };
+    receipt["kl_reports"] = json!([kl("bf16"), kl("bf16-kv")]);
+    put_json(&dir.join("bench/receipt.json"), &receipt);
+    put_json(&dir.join("bench/kl-bf16.json"), &json!({"schema": "sonde-llm/kl-compare/v1"}));
+    let sha = hex::encode(Sha256::digest(std::fs::read(dir.join("bench/receipt.json")).unwrap()));
+    let readme = format!(
+        "# Example on two GPUs\n\n<!-- sonde-llm:numbers:start receipt=bench/receipt.json kl=bf16,bf16-kv -->\n\
+         <!-- sonde-llm:numbers:end -->\n\nThe numbers come from the [receipt sha256 {}](bench/receipt.json); the \
+         [BF16 comparison](bench/kl-bf16.json) holds its positions.\n",
+        &sha[..8]
+    );
+    std::fs::write(dir.join("README.md"), readme).unwrap();
+    let (receipt, readme) = (dir.join("bench/receipt.json"), dir.join("README.md"));
+    let (code, out, err) = sonde_llm(&["render", "--receipt", s(&receipt), "--readme", s(&readme)]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let rendered = std::fs::read_to_string(&readme).unwrap();
+    (tmp, dir, rendered)
+}
+
+#[test]
+fn lint_checks_the_declared_evidence_and_the_evidence_links() {
+    let (_tmp, dir, readme) = evidence_repo();
+    // Rendering kept the declarations and wrote both KL rows.
+    assert!(
+        readme.contains("<!-- sonde-llm:numbers:start variant=base receipt=bench/receipt.json kl=bf16,bf16-kv -->")
+    );
+    assert!(readme.contains("| bf16 | ref-bf16 | 0.0123 | 97.10 % | PASS |"), "{readme}");
+    let (code, out, _) = sonde_llm(&["recipe", "lint", s(&dir)]);
+    assert_eq!(code, Some(0), "{out}");
+    let sha = hex::encode(Sha256::digest(std::fs::read(dir.join("bench/receipt.json")).unwrap()));
+    let summary = format!(
+        "evidence: receipt bench/receipt.json (sha256 {}), KL reports bf16, bf16-kv; 2 evidence link(s))",
+        &sha[..8]
+    );
+    assert!(out.starts_with("RECIPE_LINT_OK (") && out.trim_end().ends_with(&summary), "{out}");
+    let lint = || sonde_llm(&["recipe", "lint", s(&dir)]);
+    let edit = |from: &str, to: &str| std::fs::write(dir.join("README.md"), readme.replace(from, to)).unwrap();
+
+    // A declared KL report the receipt does not carry.
+    edit("kl=bf16,bf16-kv", "kl=bf16,bf16-kv,fp8-kv");
+    let (code, out, _) = lint();
+    assert_eq!(code, Some(1), "{out}");
+    assert!(
+        out.contains(": evidence: kl=bf16,bf16-kv,fp8-kv: bench/receipt.json carries no KL report fp8-kv (it carries bf16, bf16-kv)"),
+        "{out}"
+    );
+    // A link to a KL report that is not there.
+    edit("(bench/kl-bf16.json)", "(bench/kl-gone.json)");
+    let (code, out, _) = lint();
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("README.md:") && l.contains(": link: bench/kl-gone.json: ")), "{out}");
+    // kl= without receipt=.
+    edit(" receipt=bench/receipt.json", "");
+    assert!(lint().1.contains("kl=bf16,bf16-kv declares KL reports but no receipt=<path>"));
+    // Evidence outside the repository: an absolute or escaping receipt=, a receipt symlinked out of the tree, a link
+    // that leaves the repository; and a root-relative link to a missing file.
+    let outside = dir.parent().unwrap().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::copy(dir.join("bench/receipt.json"), outside.join("receipt.json")).unwrap();
+    let absolute = format!("receipt={}", outside.join("receipt.json").display());
+    edit("receipt=bench/receipt.json", &absolute);
+    assert!(lint().1.contains(&format!("evidence: {absolute}: an absolute path")), "{}", lint().1);
+    edit("receipt=bench/receipt.json", "receipt=../outside/receipt.json");
+    let escaped = "evidence: receipt=../outside/receipt.json: ../outside/receipt.json: resolves outside the repository";
+    assert!(lint().1.contains(escaped), "{}", lint().1);
+    #[cfg(unix)]
+    {
+        std::fs::write(dir.join("README.md"), &readme).unwrap();
+        let real = dir.join("bench/receipt.json");
+        std::fs::rename(&real, outside.join("moved.json")).unwrap();
+        std::os::unix::fs::symlink(outside.join("moved.json"), &real).unwrap();
+        let out = lint().1;
+        assert!(
+            out.contains("receipt=bench/receipt.json: bench/receipt.json: resolves outside the repository"),
+            "{out}"
+        );
+        std::fs::remove_file(&real).unwrap();
+        std::fs::rename(outside.join("moved.json"), &real).unwrap();
+    }
+    edit("(bench/kl-bf16.json)", "(../outside/receipt.json)");
+    assert!(lint().1.contains(": link: ../outside/receipt.json: resolves outside the repository"));
+    edit("(bench/kl-bf16.json)", "(/bench/kl-missing.json)");
+    assert!(lint().1.contains(": link: /bench/kl-missing.json: "));
+    // A wrong hash quoted in another spelling.
+    edit(&format!("receipt sha256 {}", &sha[..8]), "receipt SHA-256 deadbeef");
+    assert!(lint().1.contains(": hash: [receipt SHA-256 deadbeef] quotes sha256 deadbeef"));
+    std::fs::write(dir.join("README.md"), &readme).unwrap();
+    assert_eq!(lint().0, Some(0));
+    // The receipt changed after the README quoted it: the block's hash and the link's hash both stop matching.
+    std::fs::write(dir.join("README.md"), &readme).unwrap();
+    let mut bytes = std::fs::read(dir.join("bench/receipt.json")).unwrap();
+    bytes.push(b'\n');
+    std::fs::write(dir.join("bench/receipt.json"), &bytes).unwrap();
+    let (code, out, _) = lint();
+    assert_eq!(code, Some(1), "{out}");
+    let now = hex::encode(Sha256::digest(&bytes));
+    assert!(
+        out.contains(&format!(
+            "evidence: receipt=bench/receipt.json: the numbers block quotes receipt sha256 {}, bench/receipt.json has {}",
+            &sha[..8],
+            &now[..8]
+        )),
+        "{out}"
+    );
+    assert!(out.contains(&format!(": hash: [receipt sha256 {}] quotes sha256 {}", &sha[..8], &sha[..8])), "{out}");
+    // Rendering from another file than the declared receipt, or a receipt without a declared report, is refused.
+    let other = dir.join("other-receipt.json");
+    put_json(&other, &sample());
+    let (code, _, err) = sonde_llm(&["render", "--receipt", s(&other), "--readme", s(&dir.join("README.md"))]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("declares receipt=bench/receipt.json"), "{err}");
+    edit("receipt=bench/receipt.json", "receipt=other-receipt.json");
+    let (code, _, err) = sonde_llm(&["render", "--receipt", s(&other), "--readme", s(&dir.join("README.md"))]);
+    assert_eq!(code, Some(2));
+    assert!(err.contains("carries no KL report bf16"), "{err}");
+    // Nor does it render from a declared receipt outside the repository.
+    let moved = outside.join("receipt.json");
+    for (declared, why) in [
+        ("receipt=../outside/receipt.json", "resolves outside the repository"),
+        (absolute.as_str(), "an absolute path"),
+    ] {
+        edit("receipt=bench/receipt.json", declared);
+        let (code, _, err) = sonde_llm(&["render", "--receipt", s(&moved), "--readme", s(&dir.join("README.md"))]);
+        assert_eq!(code, Some(2));
+        assert!(err.contains(why), "{err}");
+    }
+
+    // `--file` lints prose only, and says the evidence went unchecked.
+    let (code, out, _) = sonde_llm(&["recipe", "lint", s(&dir), "--file", s(&dir.join("README.md"))]);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("evidence checks did not run (--file lints prose only)"), "{out}");
 }

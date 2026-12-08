@@ -2,7 +2,9 @@
 //! [`crate::recipe::blocks`]) from a qualify receipt and, for the progression, a results directory; every other
 //! line stays as written. Two guards keep the numbers comparable: a README records the variant its blocks were
 //! rendered from and refuses another variant's receipt unless forced, and an unpublishable receipt is refused
-//! unless allowed. Everything is planned before the first write, so a refusal leaves the repository untouched.
+//! unless allowed. The numbers block keeps its evidence declarations (`receipt=`, `kl=`; see
+//! [`crate::recipe::blocks::RECEIPT_ATTR`]) and refuses a receipt that would break them. Everything is planned before
+//! the first write, so a refusal leaves the repository untouched.
 
 use std::path::{Path, PathBuf};
 
@@ -87,6 +89,39 @@ pub fn plan(path: &Path, current: &str, o: &Options) -> Result<Plan, String> {
         ));
     }
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // The numbers block's evidence declarations (`recipe lint` checks them): a README never quotes a receipt that
+    // lacks a declared KL report or is not the declared file.
+    if let Some(b) = found.iter().find(|b| b.name == "numbers") {
+        if let Some(rel) = b.attr(blocks::RECEIPT_ATTR) {
+            if rel.starts_with('/') || Path::new(rel).is_absolute() {
+                return Err(format!(
+                    "{}: the numbers block declares receipt={rel}, an absolute path the README would publish: give \
+                     the path from the README",
+                    path.display()
+                ));
+            }
+            let declared =
+                crate::recipe::lint::in_repo(dir, dir, rel).and_then(|p| std::fs::read(p).map_err(|e| e.to_string()));
+            if declared.as_deref().ok() != Some(o.receipt_bytes) {
+                return Err(format!(
+                    "{}: the numbers block declares receipt={rel}, which is not the receipt given ({}): copy the \
+                     receipt into the repository there and render from it",
+                    path.display(),
+                    declared.err().unwrap_or_else(|| "other bytes".into())
+                ));
+            }
+        }
+        if let Some(names) = b.attr(blocks::KL_ATTR) {
+            let carried: Vec<&str> = r.named_kl().into_iter().map(|(n, _)| n).collect();
+            if let Some(missing) = names.split(',').find(|n| !carried.contains(n)) {
+                return Err(format!(
+                    "{}: the numbers block declares kl={names} and the receipt carries no KL report {missing}: \
+                     attach it with `bench --kl-report {missing}=<kl compare --json-out>`",
+                    path.display()
+                ));
+            }
+        }
+    }
     let mut out = Plan { readme: String::new(), write: Vec::new(), remove: Vec::new(), report: Vec::new() };
     let mut updates: Vec<blocks::Update> = Vec::new();
     let attrs = vec![("variant", variant)];
@@ -119,9 +154,13 @@ pub fn plan(path: &Path, current: &str, o: &Options) -> Result<Plan, String> {
             }
             "numbers" => {
                 let sha = hex::encode(Sha256::digest(o.receipt_bytes));
+                let mut kept = attrs.clone();
+                kept.extend(
+                    [blocks::RECEIPT_ATTR, blocks::KL_ATTR].into_iter().filter_map(|k| b.attr(k).map(|v| (k, v))),
+                );
                 updates.push(blocks::Update {
                     name: "numbers",
-                    attrs: attrs.clone(),
+                    attrs: kept,
                     body: markdown::readme_numbers(r, &sha[..8]),
                 });
                 out.report.push(format!("numbers: receipt {} measured {}", &sha[..8], measured_on(r)));

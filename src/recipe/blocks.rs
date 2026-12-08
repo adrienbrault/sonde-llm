@@ -5,6 +5,12 @@
 /// The block names, in README order.
 pub const NAMES: [&str; 3] = ["card", "numbers", "progression"];
 
+/// The `numbers` block's evidence declarations, kept by `render --readme` and checked by `recipe lint`:
+/// `receipt=<path from the README>` names the receipt file its numbers come from, `kl=<name>[,<name>...]` the named
+/// KL reports that receipt must carry.
+pub const RECEIPT_ATTR: &str = "receipt";
+pub const KL_ATTR: &str = "kl";
+
 const PREFIX: &str = "<!-- sonde-llm:";
 const SUFFIX: &str = "-->";
 

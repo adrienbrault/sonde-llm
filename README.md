@@ -146,7 +146,7 @@ Creates a public recipe repo (README with managed blocks, staged Dockerfile, `LI
 | `init` | No | Generates a Day-0 `serve.sh` and `profile.json` starter for vLLM or TabbyAPI with digest-pinned images and caches |
 | `render` | No | Deterministically renders SVG charts (decode concurrency, prefill + decode-at-depth), 1600×900 PNG cards, Markdown tables, and README blocks |
 | `history` | No | Turns a results directory into a newest-first Markdown progression table (plus JSON index) with build and workload boundary tracking |
-| `recipe` | No | `init` scaffolds a public recipe repo; `lint` enforces editorial budgets, prose hygiene, `--deny-file` patterns, SHA-named cards, managed blocks, and SPDX headers |
+| `recipe` | No | `init` scaffolds a public recipe repo; `lint` enforces editorial budgets, prose hygiene, `--deny-file` patterns, SHA-named cards, managed blocks, SPDX headers, and declared evidence (`receipt=`/`kl=` on the numbers block, in-repo links, quoted hashes) |
 | `release` | Unit | Digest-pinned Docker workflow: `bake` image, `manifest` bind (image + checkpoint + flags), `promote` with rollback, `publish`, and scoped `--waive` |
 | `hygiene` | No | Scans a working tree (and optional git history) for credentials and private deny-list patterns |
 

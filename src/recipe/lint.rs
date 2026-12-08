@@ -1,8 +1,9 @@
 //! `sonde-llm recipe lint`: the checks a public recipe repository runs before every commit, as data instead of a
 //! copied script. Prose (the same rules as the recipe repositories' `check-prose.sh`: evaluative or promotional
 //! words, exclamation marks, questions in running text), recipe card images whose names match their sha256, card
-//! images the README no longer shows, managed-block markers, scaffold text still to write, and an SPDX licence for
-//! every file under `patches/` and `docker/` (see [`super::spdx`]).
+//! images the README no longer shows, managed-block markers, scaffold text still to write, an SPDX licence for every
+//! file under `patches/` and `docker/` (see [`super::spdx`]), and the evidence the README declares and links
+//! ([`evidence`]).
 
 use std::path::{Path, PathBuf};
 
@@ -345,9 +346,301 @@ pub fn readme_editorial(readme: &str, private: &[Rule]) -> Vec<Finding> {
     out
 }
 
-/// Every finding for the repository at `root`, or for `files` (prose and placeholders only) when given.
-/// `private`: the owner's deny-file patterns, flagged as internal jargon in README.md (empty without a deny file).
-pub fn lint(root: &Path, files: &[PathBuf], private: &[Rule]) -> Result<(Vec<Finding>, usize), String> {
+/// An inline link `[text](dest "title")`: the destination bare or in `<…>`, the title in `"…"`, `'…'` or `(…)`.
+static INLINE_LINK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r#"\[([^\]]*)\]\(\s*(<[^>]*>|[^)\s]+)(?:\s+(?:"[^"]*"|'[^']*'|\([^)]*\)))?\s*\)"#).expect("pattern")
+});
+/// A link reference definition `[label]: dest`.
+static REF_DEFINITION: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"^ {0,3}\[([^\]]+)\]:\s*(<[^>]*>|\S+)").expect("pattern"));
+/// A full (`[text][label]`), collapsed (`[label][]`) or shortcut (`[label]`) reference link.
+static REF_LINK: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"\[([^\]]*)\](?:\[([^\]]*)\])?").expect("pattern"));
+/// A sha256 quoted in a link's text: `sha256 1a2b3c4d`, `SHA-256: 1A2B…`, `sha256=…`, `sha256 `1a2b3c4d``.
+static QUOTED_SHA: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"(?i)sha-?256[:= ]\s*`?([0-9a-f]{8,64})\b").expect("pattern"));
+/// What `render --readme` writes into the numbers block: `receipt sha256 `<8 hex>``.
+static NUMBERS_SHA: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"receipt sha256 `([0-9a-f]{8,64})`").expect("pattern"));
+
+/// `rel` as the published repository resolves it: from `root` when it starts with `/` (as GitHub does), else from
+/// `base`; canonicalized, so `..` and symlinks resolve, and refused when the result leaves `root`.
+pub fn in_repo(root: &Path, base: &Path, rel: &str) -> Result<PathBuf, String> {
+    let p = match rel.strip_prefix('/') {
+        Some(r) => root.join(r),
+        None => base.join(rel),
+    };
+    let found = p.canonicalize().map_err(|e| e.to_string())?;
+    let root = root.canonicalize().map_err(|e| e.to_string())?;
+    if found.starts_with(&root) { Ok(found) } else { Err("resolves outside the repository".into()) }
+}
+
+/// A link a reader of the rendered Markdown can follow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// 1-based.
+    pub line: usize,
+    pub text: String,
+    /// As written: `<…>` removed, percent-encoding and the fragment kept.
+    pub dest: String,
+    /// A reference link's use (`[text][label]`), whose destination its definition carries.
+    pub reference: bool,
+}
+
+/// The column width of a line's leading whitespace, a tab to the next multiple of four.
+fn indent(line: &str) -> usize {
+    line.chars().take_while(|c| *c == ' ' || *c == '\t').fold(0, |w, c| if c == '\t' { w + 4 - w % 4 } else { w + 1 })
+}
+
+fn is_list_item(t: &str) -> bool {
+    let digits = t.bytes().take_while(u8::is_ascii_digit).count();
+    if digits > 0 {
+        return t[digits..].starts_with(". ") || t[digits..].starts_with(") ");
+    }
+    ["- ", "* ", "+ "].iter().any(|m| t.starts_with(m))
+}
+
+/// The lines a renderer shows as text (1-based numbers): outside ``` and ~~~ fences (indented up to three spaces) and
+/// outside indented code blocks, which start after a blank line outside a list.
+fn text_lines(text: &str) -> Vec<(usize, &str)> {
+    let mut out = Vec::new();
+    let mut fence: Option<(char, usize)> = None;
+    let (mut blank_before, mut indented, mut in_list) = (true, false, false);
+    for (i, line) in text.lines().enumerate() {
+        let (width, t) = (indent(line), line.trim_start_matches([' ', '\t']));
+        let run = |c: char| t.chars().take_while(|x| *x == c).count();
+        if let Some((c, n)) = fence {
+            if width < 4 && run(c) >= n && t[run(c)..].trim().is_empty() {
+                fence = None;
+            }
+            continue;
+        }
+        if t.is_empty() {
+            blank_before = true;
+            continue;
+        }
+        if let Some(c) = t.chars().next().filter(|c| width < 4 && matches!(c, '`' | '~'))
+            && run(c) >= 3
+            && !(c == '`' && t[run(c)..].contains('`'))
+        {
+            fence = Some((c, run(c)));
+            (blank_before, indented) = (false, false);
+            continue;
+        }
+        if width >= 4 && !in_list && (blank_before || indented) {
+            (blank_before, indented) = (false, true);
+            continue;
+        }
+        if is_list_item(t) {
+            in_list = true;
+        } else if width == 0 && blank_before {
+            in_list = false;
+        }
+        (blank_before, indented) = (false, false);
+        out.push((i + 1, line));
+    }
+    out
+}
+
+/// Byte ranges of the code spans in one line: a run of backticks to the next run of the same length.
+fn code_spans(line: &str) -> Vec<std::ops::Range<usize>> {
+    let b = line.as_bytes();
+    let run = |at: usize| b[at..].iter().take_while(|c| **c == b'`').count();
+    let (mut out, mut i) = (Vec::new(), 0);
+    while i < b.len() {
+        if b[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let n = run(i);
+        let mut j = i + n;
+        let mut end = None;
+        while j < b.len() {
+            if b[j] != b'`' {
+                j += 1;
+            } else if run(j) == n {
+                end = Some(j + n);
+                break;
+            } else {
+                j += run(j);
+            }
+        }
+        match end {
+            Some(e) => {
+                out.push(i..e);
+                i = e;
+            }
+            None => i += n,
+        }
+    }
+    out
+}
+
+/// A reference label as matched: case-folded, inner whitespace collapsed.
+fn label(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+/// Every link in Markdown `text`: inline links and images, reference definitions, and reference links resolved to
+/// their definitions; none inside code blocks or code spans.
+pub fn links(text: &str) -> Vec<Link> {
+    let lines = text_lines(text);
+    let defs: std::collections::HashMap<String, String> = lines
+        .iter()
+        .filter_map(|(_, l)| REF_DEFINITION.captures(l))
+        .map(|c| (label(&c[1]), c[2].trim_start_matches('<').trim_end_matches('>').to_string()))
+        .collect();
+    let mut out = Vec::new();
+    for (n, l) in lines {
+        if let Some(c) = REF_DEFINITION.captures(l) {
+            let dest = c[2].trim_start_matches('<').trim_end_matches('>').to_string();
+            out.push(Link { line: n, text: c[1].to_string(), dest, reference: false });
+            continue;
+        }
+        let spans = code_spans(l);
+        let in_code = |at: usize| spans.iter().any(|s| s.contains(&at));
+        let mut taken: Vec<std::ops::Range<usize>> = Vec::new();
+        for m in INLINE_LINK.captures_iter(l) {
+            let whole = m.get(0).expect("match");
+            if in_code(whole.start()) {
+                continue;
+            }
+            taken.push(whole.range());
+            let dest = m[2].trim_start_matches('<').trim_end_matches('>').to_string();
+            out.push(Link { line: n, text: m[1].to_string(), dest, reference: false });
+        }
+        for m in REF_LINK.captures_iter(l) {
+            let whole = m.get(0).expect("match");
+            let overlaps = taken.iter().any(|t| t.start < whole.end() && whole.start() < t.end);
+            if in_code(whole.start()) || overlaps || l[whole.end()..].starts_with('(') {
+                continue;
+            }
+            let key = m.get(2).map(|g| g.as_str()).filter(|g| !g.is_empty()).unwrap_or(&m[1]);
+            if let Some(dest) = defs.get(&label(key)) {
+                out.push(Link { line: n, text: m[1].to_string(), dest: dest.clone(), reference: true });
+            }
+        }
+    }
+    out
+}
+
+/// Evidence findings for the repository at `root` and a summary of what was checked. Declared on the README's
+/// `numbers` block: `receipt=` names the receipt file its numbers were rendered from (the block's quoted sha256 must
+/// match it) and `kl=` the named KL reports that receipt must carry. In every prose file, a link to a JSON file in the
+/// repository (a receipt, a KL report) must resolve there, and one whose text quotes a sha256 must match it. Paths
+/// resolve through [`in_repo`]: a path that leaves the repository (`..`, a symlink, an absolute `receipt=`) fails.
+pub fn evidence(root: &Path, readme: &str, files: &[PathBuf]) -> (Vec<Finding>, String) {
+    let mut out = Vec::new();
+    let mut summary = Vec::new();
+    let numbers = blocks::parse(readme).ok().and_then(|b| b.into_iter().find(|b| b.name == "numbers"));
+    let declared = |key| numbers.as_ref().and_then(|b| b.attr(key).map(str::to_string));
+    let (receipt_attr, kl_attr) = (declared(blocks::RECEIPT_ATTR), declared(blocks::KL_ATTR));
+    let line = numbers.as_ref().map_or(0, |b| b.start + 1);
+    let marker = readme.lines().nth(line.saturating_sub(1)).unwrap_or("").to_string();
+    let finding =
+        |detail: String| Finding { file: "README.md".into(), line, rule: "evidence", detail, text: marker.clone() };
+    let kl_names: Vec<&str> = kl_attr.as_deref().map(|k| k.split(',').collect()).unwrap_or_default();
+    for n in kl_names.iter().filter(|n| !crate::bench::receipt::valid_variant(n)) {
+        out.push(finding(format!("kl={}: {n:?} is not a KL report name", kl_attr.as_deref().unwrap_or(""))));
+    }
+    match (&receipt_attr, &kl_attr) {
+        (None, Some(k)) => out.push(finding(format!(
+            "kl={k} declares KL reports but no receipt=<path> names the receipt that must carry them"
+        ))),
+        (None, None) => summary.push("no receipt= on the numbers block (its receipt hash is not verified)".into()),
+        (Some(rel), _) if rel.starts_with('/') || Path::new(rel).is_absolute() => out.push(finding(format!(
+            "receipt={rel}: an absolute path names a file on this disk, not in the repository (and the README would \
+             publish it): give the path from README.md"
+        ))),
+        (Some(rel), _) => {
+            let at = format!("receipt={rel}");
+            match in_repo(root, root, rel).and_then(|p| std::fs::read(p).map_err(|e| e.to_string())) {
+                Err(e) => out.push(finding(format!("{at}: {rel}: {e}"))),
+                Ok(bytes) => {
+                    let sha = hex::encode(Sha256::digest(&bytes));
+                    let quoted = numbers
+                        .as_ref()
+                        .map(|b| blocks::body(readme, b).join("\n"))
+                        .and_then(|body| NUMBERS_SHA.captures(&body).map(|c| c[1].to_string()));
+                    match quoted {
+                        None => out.push(finding(format!(
+                            "{at}: the numbers block quotes no receipt sha256; render it from {rel}"
+                        ))),
+                        Some(q) if !sha.starts_with(&q) => out.push(finding(format!(
+                            "{at}: the numbers block quotes receipt sha256 {q}, {rel} has {}: render the README from it",
+                            &sha[..8]
+                        ))),
+                        Some(_) => {}
+                    }
+                    match serde_json::from_slice::<crate::bench::receipt::Receipt>(&bytes) {
+                        Ok(r) if crate::bench::receipt::is_receipt_schema(&r.schema) => {
+                            let carried: Vec<&str> = r.named_kl().into_iter().map(|(n, _)| n).collect();
+                            for n in kl_names.iter().filter(|n| !carried.contains(n)) {
+                                out.push(finding(format!(
+                                    "kl={}: {rel} carries no KL report {n} (it carries {}); attach it with `bench \
+                                     --kl-report {n}=<kl compare --json-out>`",
+                                    kl_attr.as_deref().unwrap_or(""),
+                                    if carried.is_empty() { "none".into() } else { carried.join(", ") }
+                                )));
+                            }
+                            let kl = if kl_names.is_empty() {
+                                "no KL report declared".to_string()
+                            } else {
+                                format!("KL reports {}", kl_names.join(", "))
+                            };
+                            summary.push(format!("receipt {rel} (sha256 {}), {kl}", &sha[..8]));
+                        }
+                        Ok(r) => out.push(finding(format!("{at}: {rel} is not a receipt (schema {:?})", r.schema))),
+                        Err(e) => out.push(finding(format!("{at}: {rel} is not a receipt ({e})"))),
+                    }
+                }
+            }
+        }
+    }
+    let mut checked = 0usize;
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(path) else { continue };
+        let file = shown(root, path);
+        let base = path.parent().unwrap_or(root);
+        for link in links(&text) {
+            let raw = link.dest.split(['#', '?']).next().unwrap_or("");
+            let target = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
+            let external = target.is_empty() || target.contains("://") || target.starts_with("//");
+            // Evidence is a receipt or a KL report: a JSON file.
+            if external || target.starts_with("mailto:") || !(target.ends_with(".json") || target.ends_with(".json.gz"))
+            {
+                continue;
+            }
+            let quoted = QUOTED_SHA.captures(&link.text).map(|c| c[1].to_ascii_lowercase());
+            // A reference link resolves on its definition's line; its use is checked only for the hash it quotes.
+            if link.reference && quoted.is_none() {
+                continue;
+            }
+            checked += 1;
+            let line = text.lines().nth(link.line - 1).unwrap_or("");
+            let finding =
+                |rule, detail| Finding { file: file.clone(), line: link.line, rule, detail, text: line.into() };
+            match in_repo(root, base, &target).and_then(|p| std::fs::read(p).map_err(|e| e.to_string())) {
+                Err(e) if !link.reference => out.push(finding("link", format!("{raw}: {e}"))),
+                Err(_) => {}
+                Ok(bytes) => {
+                    let sha = hex::encode(Sha256::digest(&bytes));
+                    if let Some(q) = quoted.filter(|q| !sha.starts_with(q.as_str())) {
+                        let text = &link.text;
+                        out.push(finding("hash", format!("[{text}] quotes sha256 {q}, {raw} has {}", &sha[..8])));
+                    }
+                }
+            }
+        }
+    }
+    summary.push(format!("{checked} evidence link(s)"));
+    (out, summary.join("; "))
+}
+
+/// Every finding for the repository at `root`, or for `files` (prose and placeholders only) when given; the number of
+/// prose files read; and what [`evidence`] checked (None for `files`: the evidence was not checked). `private`: the
+/// owner's deny-file patterns, flagged as internal jargon in README.md (empty without a deny file).
+pub fn lint(root: &Path, files: &[PathBuf], private: &[Rule]) -> Result<(Vec<Finding>, usize, Option<String>), String> {
     if !root.is_dir() {
         return Err(format!("{}: not a directory", root.display()));
     }
@@ -358,15 +651,17 @@ pub fn lint(root: &Path, files: &[PathBuf], private: &[Rule]) -> Result<(Vec<Fin
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         out.extend(prose(&shown(root, path), &text));
     }
+    let mut checked = None;
     if !explicit {
         // CLAUDE.md is the agents' text, not published prose: only its placeholders are checked.
         if let Ok(text) = std::fs::read_to_string(root.join("CLAUDE.md")) {
             out.extend(prose("CLAUDE.md", &text).into_iter().filter(|f| f.rule == "placeholder"));
         }
-        match std::fs::read_to_string(root.join("README.md")) {
+        let readme = std::fs::read_to_string(root.join("README.md"));
+        match &readme {
             Ok(readme) => {
-                out.extend(cards_and_blocks(root, &readme));
-                out.extend(readme_editorial(&readme, private));
+                out.extend(cards_and_blocks(root, readme));
+                out.extend(readme_editorial(readme, private));
             }
             Err(e) => out.push(Finding {
                 file: "README.md".into(),
@@ -376,9 +671,12 @@ pub fn lint(root: &Path, files: &[PathBuf], private: &[Rule]) -> Result<(Vec<Fin
                 text: String::new(),
             }),
         }
+        let (found, summary) = evidence(root, readme.as_deref().unwrap_or(""), &files);
+        out.extend(found);
+        checked = Some(summary);
         out.extend(spdx::findings(root));
     }
-    Ok((out, files.len()))
+    Ok((out, files.len(), checked))
 }
 
 fn shown(root: &Path, path: &Path) -> String {
@@ -413,6 +711,85 @@ mod tests {
         assert!(rules_hit("  # SPDX-License-Identifier: MIT").is_empty());
         // A sentence that mentions the tag is prose.
         assert_eq!(rules_hit("Each file has an SPDX-License-Identifier: line!"), ["exclamation mark"]);
+    }
+
+    #[test]
+    fn links_skip_code_and_read_every_destination_form() {
+        let md = "\
+[a](one.json) `[in code](no.json)` and ``[in `code`](no.json)``
+~~~
+[fenced](no.json)
+~~~
+  ```text
+[fenced too](no.json)
+  ```
+
+    [indented code](no.json)
+
+- a list item
+    - [nested](two.json)
+[angle](<my file.json> \"t\") [single](three.json 'title') [paren](four.json (title))
+![image](img/c.png)
+[full sha256 abcd1234][r] [R][] [r] [undefined][nowhere]
+
+[r]: <five.json>
+";
+        let found = links(md);
+        let got: Vec<(usize, &str, &str, bool)> =
+            found.iter().map(|l| (l.line, l.text.as_str(), l.dest.as_str(), l.reference)).collect();
+        assert_eq!(
+            got,
+            [
+                (1, "a", "one.json", false),
+                (12, "nested", "two.json", false),
+                (13, "angle", "my file.json", false),
+                (13, "single", "three.json", false),
+                (13, "paren", "four.json", false),
+                (14, "image", "img/c.png", false),
+                (15, "full sha256 abcd1234", "five.json", true),
+                (15, "R", "five.json", true),
+                (15, "r", "five.json", true),
+                (17, "r", "five.json", false),
+            ]
+        );
+    }
+
+    #[test]
+    fn evidence_links_resolve_in_the_repository_and_quoted_hashes_match() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(root.join("docs/kl.json"), b"{}").unwrap();
+        std::fs::write(root.join("docs/my file.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("outside.json"), b"{}").unwrap();
+        let sha = hex::encode(Sha256::digest(b"{}"));
+        let (s8, up) = (&sha[..8], sha[..12].to_ascii_uppercase());
+        let card = format!(
+            "# Card\n\n[report]: kl.json\n[gone]: ../bench/gone.json.gz\n\
+             The [comparison sha256:{up}](kl.json#top), the [table](https://example.com/r.json) and ![chart](img/c.png).\n\
+             [a SHA-256 deadbeef](kl.json) [b SHA256 deadbeef](kl.json) [c sha256=DEADBEEF](kl.json) [d sha256 {s8}](kl.json)\n\
+             [spaced](my%20file.json) [rooted](/docs/kl.json) [rooted gone](/bench/kl-missing.json)\n\
+             [escaped](../../outside.json) `[in code](missing.json)` [e sha256 deadbeef][report]\n"
+        );
+        std::fs::write(root.join("docs/CARD.md"), &card).unwrap();
+        let (found, summary) = evidence(&root, "", &[root.join("docs/CARD.md")]);
+        let got: Vec<(usize, &str, &str)> =
+            found.iter().map(|f| (f.line, f.rule, f.detail.split(':').next().unwrap())).collect();
+        assert_eq!(
+            got,
+            [
+                (4, "link", "../bench/gone.json.gz"),
+                (6, "hash", "[a SHA-256 deadbeef] quotes sha256 deadbeef, kl.json has 44136fa3"),
+                (6, "hash", "[b SHA256 deadbeef] quotes sha256 deadbeef, kl.json has 44136fa3"),
+                (6, "hash", "[c sha256=DEADBEEF] quotes sha256 deadbeef, kl.json has 44136fa3"),
+                (7, "link", "/bench/kl-missing.json"),
+                (8, "link", "../../outside.json"),
+                (8, "hash", "[e sha256 deadbeef] quotes sha256 deadbeef, kl.json has 44136fa3"),
+            ],
+            "{found:?}"
+        );
+        assert!(found[5].detail.ends_with("resolves outside the repository") && found[0].file == "docs/CARD.md");
+        assert_eq!(summary, "no receipt= on the numbers block (its receipt hash is not verified); 12 evidence link(s)");
     }
 
     #[test]

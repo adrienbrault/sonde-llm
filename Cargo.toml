@@ -48,6 +48,8 @@ num-integer = "0.1.47"
 num-rational = { version = "0.4.2", default-features = false, features = ["num-bigint-std", "std"] }
 num-traits = "0.2.19"
 regex = "1.13.2"
+# Percent-decodes Markdown link destinations for `recipe lint` (already in the tree through reqwest).
+percent-encoding = "2.3.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # The shortest round-trip digits of a float, ties to even as Python's repr (already in the tree through serde_json).

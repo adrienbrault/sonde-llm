@@ -3242,6 +3242,7 @@ dependencies = [
  "num-integer",
  "num-rational",
  "num-traits",
+ "percent-encoding",
  "png",
  "prometheus-parse",
  "rand_chacha 0.10.0",
