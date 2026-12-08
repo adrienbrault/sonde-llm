@@ -14,6 +14,7 @@ pub mod pyjudge;
 pub mod quality;
 pub mod reasoning;
 pub mod reasoning_history;
+pub mod row_replay;
 pub mod tools;
 pub mod vision;
 

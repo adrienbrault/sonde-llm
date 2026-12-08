@@ -164,6 +164,15 @@ pub struct Usage {
     pub reasoning_tokens: Option<u64>,
 }
 
+/// One sampled token of a choice's `logprobs`, with the alternatives the server listed at its position.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TokenLogprob {
+    pub token: String,
+    pub logprob: Option<f64>,
+    /// `top_logprobs` at this position as (token, logprob), in the server's order.
+    pub top: Vec<(String, f64)>,
+}
+
 /// One completed (or deliberately cancelled) request.
 #[derive(Debug, Clone, Default)]
 pub struct Completion {
@@ -178,6 +187,8 @@ pub struct Completion {
     /// The sampled tokens as text, from `logprobs` (chat `content[].token`, legacy `tokens`) when requested: token
     /// boundaries without token IDs.
     pub logprob_tokens: Option<Vec<String>>,
+    /// The same entries with their logprob and the alternatives the server listed (`top_logprobs`).
+    pub logprobs: Option<Vec<TokenLogprob>>,
     /// Process-relative seconds at submission.
     pub t_submit: f64,
     pub wall_s: f64,
@@ -268,6 +279,77 @@ pub struct SendOpts {
     pub steps: Option<tokio::sync::mpsc::UnboundedSender<f64>>,
 }
 
+/// `gate --only`'s hook on one repeat's client: every completion request the probe sends goes out with its
+/// `max_tokens` replaced when `max_tokens` is set and top logprobs asked for when `top_logprobs` is set, and each
+/// request is kept with its budgets and its parsed response (terminal or not) or its error. The probe itself runs
+/// unchanged and sees exactly what the server answered.
+#[derive(Debug, Default)]
+pub struct Tap {
+    pub max_tokens: Option<u64>,
+    pub top_logprobs: Option<u32>,
+    sent: Mutex<Vec<Tapped>>,
+}
+
+/// One completion request a [`Tap`] saw.
+#[derive(Debug, Clone)]
+pub struct Tapped {
+    /// `/chat/completions` or `/completions`.
+    pub path: String,
+    /// The probe's own `max_tokens`.
+    pub asked_max_tokens: Option<u64>,
+    /// The `max_tokens` sent.
+    pub max_tokens: Option<u64>,
+    /// The response, or why there was none (an HTTP error, a broken stream, the time budget).
+    pub outcome: Result<Completion, String>,
+    /// The HTTP status of an error response.
+    pub status: Option<u16>,
+}
+
+impl Tap {
+    pub fn new(max_tokens: Option<u64>, top_logprobs: Option<u32>) -> Self {
+        Tap { max_tokens, top_logprobs, ..Default::default() }
+    }
+
+    /// Every request seen so far, in completion order.
+    pub fn sent(&self) -> Vec<Tapped> {
+        self.sent.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+
+    async fn send(
+        &self,
+        c: &Client,
+        path: &str,
+        mut body: Value,
+        opts: SendOpts,
+        left: Duration,
+    ) -> ApiResult<Completion> {
+        let asked_max_tokens = body.get("max_tokens").and_then(Value::as_u64);
+        if let Some(o) = body.as_object_mut() {
+            if let Some(m) = self.max_tokens {
+                o.insert("max_tokens".into(), json!(m));
+            }
+            match (self.top_logprobs, path == "/chat/completions") {
+                (Some(k), true) => {
+                    o.insert("logprobs".into(), json!(true));
+                    o.insert("top_logprobs".into(), json!(k));
+                }
+                (Some(k), false) => {
+                    o.insert("logprobs".into(), json!(k));
+                }
+                (None, _) => {}
+            }
+        }
+        let max_tokens = body.get("max_tokens").and_then(Value::as_u64);
+        let out = c.fetch_timed(path, body, opts, left).await;
+        let status = out.as_ref().err().and_then(ApiError::status);
+        let outcome = out.clone().map_err(|e| e.to_string());
+        if let Ok(mut s) = self.sent.lock() {
+            s.push(Tapped { path: path.into(), asked_max_tokens, max_tokens, outcome, status });
+        }
+        out
+    }
+}
+
 fn origin(url: &str) -> Option<String> {
     reqwest::Url::parse(url).ok().map(|u| u.origin().ascii_serialization())
 }
@@ -302,6 +384,8 @@ pub struct Client {
     pub read_timeout: Duration,
     pub deadline: Deadline,
     recent: Arc<Mutex<VecDeque<Value>>>,
+    /// `gate --only`'s hook on every completion request ([`Tap`]); None everywhere else.
+    tap: Option<Arc<Tap>>,
 }
 
 impl std::fmt::Debug for Client {
@@ -366,6 +450,7 @@ impl Client {
             read_timeout: Duration::from_secs_f64(read_timeout_s.max(0.001)),
             deadline,
             recent: Arc::new(Mutex::new(VecDeque::new())),
+            tap: None,
         })
     }
 
@@ -380,6 +465,13 @@ impl Client {
     pub fn with_model(&self, model: &str) -> Client {
         let mut c = self.clone();
         c.model = model.to_string();
+        c
+    }
+
+    /// The same client with every completion request passing through `tap`.
+    pub fn tapped(&self, tap: Arc<Tap>) -> Client {
+        let mut c = self.clone();
+        c.tap = Some(tap);
         c
     }
 
@@ -561,13 +653,29 @@ impl Client {
     /// POST a completion request under the layer deadline.
     pub async fn send(&self, path: &str, body: Value, opts: SendOpts) -> ApiResult<Completion> {
         let left = self.deadline.left()?;
-        match tokio::time::timeout(left, self.send_inner(path, body, opts)).await {
+        let closes = opts.cancel_after_first;
+        let out = match &self.tap {
+            Some(tap) => tap.send(self, path, body, opts, left).await?,
+            None => self.fetch_timed(path, body, opts, left).await?,
+        };
+        // One place decides what counts as a finished answer: an abort, an error or a missing finish_reason is
+        // never handed to a probe as a result, unless the caller closed the stream itself.
+        if !closes && !out.cancelled && !out.terminal_ok() {
+            return Err(protocol(&format!("non-terminal completion (finish_reason {:?})", out.finish)));
+        }
+        Ok(out)
+    }
+
+    /// [`Client::fetch`] within `left`.
+    async fn fetch_timed(&self, path: &str, body: Value, opts: SendOpts, left: Duration) -> ApiResult<Completion> {
+        match tokio::time::timeout(left, self.fetch(path, body, opts)).await {
             Ok(r) => r,
             Err(_) => Err(ApiError::Timeout("time budget exhausted; coverage incomplete".into())),
         }
     }
 
-    async fn send_inner(&self, path: &str, body: Value, opts: SendOpts) -> ApiResult<Completion> {
+    /// Send and parse one completion request, terminal or not.
+    async fn fetch(&self, path: &str, body: Value, opts: SendOpts) -> ApiResult<Completion> {
         let chat = path == "/chat/completions";
         let stream = body.get("stream") == Some(&Value::Bool(true));
         let start = now_s();
@@ -663,11 +771,6 @@ impl Client {
             out.ttft_s = first.map(|f| f - start);
         }
         self.remember(out.excerpt());
-        // One place decides what counts as a finished answer: an abort, an error or a missing finish_reason is
-        // never handed to a probe as a result, unless the caller closed the stream itself.
-        if !opts.cancel_after_first && !out.cancelled && !out.terminal_ok() {
-            return Err(protocol(&format!("non-terminal completion (finish_reason {:?})", out.finish)));
-        }
         Ok(out)
     }
 
@@ -880,6 +983,46 @@ fn logprob_tokens(choice: &Map<String, Value>) -> Option<Vec<String>> {
     lp.get("tokens")?.as_array()?.iter().map(|t| t.as_str().map(String::from)).collect()
 }
 
+/// [`logprob_tokens`] with each token's logprob and alternatives: chat's `content[]` (`top_logprobs` a list of
+/// `{token, logprob}`) or the legacy `tokens` / `token_logprobs` / `top_logprobs` (a `{token: logprob}` map per
+/// position). A position whose alternatives do not all parse keeps none, so no alternative is silently dropped.
+fn logprob_entries(choice: &Map<String, Value>) -> Option<Vec<TokenLogprob>> {
+    let lp = choice.get("logprobs")?;
+    if let Some(content) = lp.get("content").and_then(Value::as_array) {
+        return content
+            .iter()
+            .map(|t| {
+                let top = t.get("top_logprobs").and_then(Value::as_array).and_then(|a| {
+                    a.iter()
+                        .map(|x| Some((x.get("token")?.as_str()?.to_string(), x.get("logprob")?.as_f64()?)))
+                        .collect::<Option<Vec<_>>>()
+                });
+                Some(TokenLogprob {
+                    token: t.get("token")?.as_str()?.to_string(),
+                    logprob: t.get("logprob").and_then(Value::as_f64),
+                    top: top.unwrap_or_default(),
+                })
+            })
+            .collect();
+    }
+    let tokens = lp.get("tokens")?.as_array()?;
+    let at = |key: &str, i: usize| lp.get(key).and_then(Value::as_array).and_then(|a| a.get(i));
+    tokens
+        .iter()
+        .enumerate()
+        .map(|(i, t)| {
+            let top = at("top_logprobs", i)
+                .and_then(Value::as_object)
+                .and_then(|m| m.iter().map(|(k, v)| Some((k.clone(), v.as_f64()?))).collect::<Option<Vec<_>>>());
+            Some(TokenLogprob {
+                token: t.as_str()?.to_string(),
+                logprob: at("token_logprobs", i).and_then(Value::as_f64),
+                top: top.unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
 fn parse_tool_calls(v: Option<&Value>) -> ApiResult<Vec<ToolCall>> {
     let a = match v {
         None | Some(Value::Null) => return Ok(Vec::new()),
@@ -943,6 +1086,7 @@ fn parse_full(data: &Value, chat: bool, out: &mut Completion) -> ApiResult<()> {
     out.prompt_token_ids = parse_ids(data.get("prompt_token_ids"), "prompt_token_ids")?;
     out.token_ids = parse_ids(choice.get("token_ids"), "token_ids")?;
     out.logprob_tokens = logprob_tokens(choice);
+    out.logprobs = logprob_entries(choice);
     Ok(())
 }
 
@@ -1056,6 +1200,9 @@ fn consume(
         }
         if let Some(t) = logprob_tokens(ch) {
             out.logprob_tokens.get_or_insert_with(Vec::new).extend(t);
+        }
+        if let Some(t) = logprob_entries(ch) {
+            out.logprobs.get_or_insert_with(Vec::new).extend(t);
         }
         if let Some(f) = opt_str(ch, "finish_reason", "choice")? {
             out.finish = Some(f.to_string());

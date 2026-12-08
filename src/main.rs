@@ -65,6 +65,43 @@ struct Output {
     strict: bool,
 }
 
+/// `gate --only`: one gate row replayed alone.
+#[derive(Args, Clone, Default)]
+struct RowReplayArgs {
+    /// Replay one gate row instead of running the gate: that row's own probe (prompt, matcher, request settings),
+    /// `--repeats` times with up to `--concurrency` in flight. Prints per repeat PASS/FAIL with the matcher's detail,
+    /// and per request the finish reason, completion tokens, effective max_tokens and the answer; then the pass count,
+    /// finish reasons, completion tokens p50/p90/max and how many requests hit the cap. Rows that cannot run alone
+    /// (multi-row probes, or rows whose repeats would find the earlier repeat's prefix or image cached; image rows
+    /// without `vision: true`) are refused with the replayable IDs. A request that gets no response fails its repeat.
+    /// Its report (`--json-out`, schema sonde-llm/gate-row-replay/v1, command `gate --only`, also written when
+    /// discovery fails) is never gate evidence. Exits 0 when every repeat passes, 1 when one does not or discovery
+    /// fails, 2 on an unknown or unreplayable ID or bad options.
+    #[arg(
+        long,
+        value_name = "CHECK_ID",
+        conflicts_with_all = [
+            "launcher", "checkpoint", "replay", "recorded", "no_cliff", "no_telemetry", "smoke", "strict"
+        ]
+    )]
+    only: Option<String>,
+    /// With --only: repeats (default 10).
+    #[arg(long, requires = "only", value_parser = clap::value_parser!(u32).range(1..))]
+    repeats: Option<u32>,
+    /// With --only: repeats in flight at once (default 1, as the gate sends them); more stresses batching.
+    #[arg(long, requires = "only", value_parser = clap::value_parser!(u32).range(1..))]
+    concurrency: Option<u32>,
+    /// With --only: send every request of the probe at this max_tokens instead of its own; the report states both.
+    #[arg(long, requires = "only", value_parser = clap::value_parser!(u64).range(1..))]
+    max_tokens: Option<u64>,
+    /// With --only: ask for top logprobs on the same requests and report the first answer token's top-1 minus top-2
+    /// logprob, and the sampled token when it is not the top-1. A server that returns none, or refuses the fields on
+    /// one uncounted repeat of the row sent first (an HTTP 400/422 that goes away without them), reports the margin as
+    /// unavailable; the counted repeats then go without the fields.
+    #[arg(long, requires = "only")]
+    margin: bool,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Capability and contract checklist (N01–N13) against a running server.
@@ -124,7 +161,8 @@ enum Command {
         #[command(flatten)]
         out: Output,
     },
-    /// Run preflight, check (with optional replay), and cliff under one budget (`--smoke` for a ~1 min boot check).
+    /// Run preflight, check (with optional replay), and cliff under one budget (`--smoke` for a ~1 min boot check,
+    /// `--only <row>` to replay one row).
     ///
     /// Stops before contacting the server if preflight fails.
     Gate {
@@ -156,9 +194,12 @@ enum Command {
         /// evidence for a publishable receipt.
         #[arg(long, conflicts_with_all = ["replay", "recorded", "no_cliff"])]
         smoke: bool,
-        /// Hard wall-clock seconds; default the sum of the layers' budgets (180 with --smoke).
+        /// Hard wall-clock seconds; default the sum of the layers' budgets (180 with --smoke; with --only, the
+        /// profile's live_budget_s per wave of --concurrency repeats).
         #[arg(long)]
         budget: Option<f64>,
+        #[command(flatten)]
+        row: RowReplayArgs,
         #[command(flatten)]
         out: Output,
     },
@@ -1089,6 +1130,18 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> anyhow::Result<T> {
     serde_json::from_str(&text).map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", path.display())))
 }
 
+/// A gate or check report; a `gate --only` row replay is refused by its schema, never read as gate evidence.
+fn read_gate_report(path: &Path) -> anyhow::Result<GateReport> {
+    let v: serde_json::Value = read_json(path)?;
+    if v["schema"] == sonde_llm::check::row_replay::SCHEMA {
+        return Err(sonde_llm::schema::config_err(format!(
+            "{}: a `gate --only` row replay, never gate evidence: attach the full gate's --json-out",
+            path.display()
+        )));
+    }
+    serde_json::from_value(v).map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", path.display())))
+}
+
 fn read_receipt(path: &Path) -> anyhow::Result<Receipt> {
     let r: Receipt = read_json(path)?;
     r.validate().map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", path.display())))?;
@@ -1171,6 +1224,47 @@ async fn run_gate(
     }
     let report = GateReport::new(command, findings, started.elapsed().as_secs_f64(), out.strict, model);
     write_report(&report, &out)?;
+    Ok(report.exit_code())
+}
+
+/// `gate --only`: one row's probe, repeated (see [`RowReplayArgs`]).
+async fn run_row_replay(target: Target, a: RowReplayArgs, budget: Option<f64>, out: Output) -> anyhow::Result<i32> {
+    use sonde_llm::check::row_replay;
+    use sonde_llm::schema::config_err;
+    let started = Instant::now();
+    let profile = load_profile(&target.profile, target.model.as_deref())?.ok_or_else(|| {
+        config_err("gate --only replays a gate row under its profile: pass --profile or --client-config")
+    })?;
+    let id = a.only.unwrap_or_default();
+    if let Some(why) = row_replay::refusal(&profile, &id) {
+        return Err(config_err(why));
+    }
+    let opts = row_replay::Options {
+        id,
+        repeats: a.repeats.unwrap_or(row_replay::DEFAULT_REPEATS),
+        concurrency: a.concurrency.unwrap_or(1),
+        max_tokens: a.max_tokens,
+        margin: a.margin,
+    };
+    // The counted repeats in waves of --concurrency, plus --margin's uncounted repeats (with the fields, then without).
+    let waves = opts.repeats.div_ceil(opts.concurrency) + if opts.margin { 2 } else { 0 };
+    let budget = budget.unwrap_or(profile.live_budget_s * f64::from(waves));
+    let model = target.model.clone().or(profile.model.clone());
+    let (ctx, discovery) = context(&target, Some(profile), Deadline::after(budget)).await?;
+    let Some(ctx) = ctx else {
+        let elapsed = started.elapsed().as_secs_f64();
+        let why = format!("discovery failed: {}", discovery.detail);
+        print!("{}", GateReport::new(row_replay::COMMAND, vec![discovery], elapsed, false, None).terminal());
+        if let Some(path) = &out.json_out {
+            write_json(path, &row_replay::Report::unreached(&opts, model, why))?;
+        }
+        return Ok(1);
+    };
+    let report = row_replay::run(&ctx, &opts).await.map_err(config_err)?;
+    print!("{}", report.terminal());
+    if let Some(path) = &out.json_out {
+        write_json(path, &report)?;
+    }
     Ok(report.exit_code())
 }
 
@@ -1269,7 +1363,7 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     }
     let gates = gate_report
         .iter()
-        .map(|p| read_json::<GateReport>(p).map(|r| GateSummary::from(&r)))
+        .map(|p| read_gate_report(p).map(|r| GateSummary::from(&r)))
         .collect::<anyhow::Result<Vec<_>>>()?;
     let kl = match &kl_report {
         Some(p) => {
@@ -2134,13 +2228,17 @@ fn main() -> ExitCode {
                 recorded,
                 no_cliff,
                 no_telemetry,
+                row,
                 smoke,
                 budget,
                 out,
-            } => {
-                run_gate(target, launcher, checkpoint, replay, recorded, no_cliff, no_telemetry, smoke, budget, out)
-                    .await
-            }
+            } => match row.only {
+                Some(_) => run_row_replay(target, row, budget, out).await,
+                None => {
+                    run_gate(target, launcher, checkpoint, replay, recorded, no_cliff, no_telemetry, smoke, budget, out)
+                        .await
+                }
+            },
             Command::Bench {
                 target,
                 mode,

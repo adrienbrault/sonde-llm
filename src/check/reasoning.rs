@@ -280,16 +280,7 @@ async fn long_answer(c: &Ctx, budget: Option<u64>) -> Result<Probe, crate::http:
 }
 
 pub async fn run_long_answers(ctx: &Ctx, f: &mut Findings) {
-    let c = ctx.clone();
-    run_probe(
-        f,
-        &ctx.client,
-        "long-visible-answer",
-        "N06,N07",
-        "Allocate output beyond reasoning; correct budget/parser handling; inspect length-only stops.",
-        Box::pin(async move { long_answer(&c, None).await }),
-    )
-    .await;
+    run_long_visible(ctx, f).await;
     if let Some(b) = ctx.profile.thinking_budget {
         let c = ctx.clone();
         run_probe(
@@ -310,6 +301,20 @@ pub async fn run_long_answers(ctx: &Ctx, f: &mut Findings) {
         )
         .fix("Set profile.thinking_budget to the value used by the client when one is configured.");
     }
+}
+
+/// `long-visible-answer` alone (`gate --only` replays it).
+pub async fn run_long_visible(ctx: &Ctx, f: &mut Findings) {
+    let c = ctx.clone();
+    run_probe(
+        f,
+        &ctx.client,
+        "long-visible-answer",
+        "N06,N07",
+        "Allocate output beyond reasoning; correct budget/parser handling; inspect length-only stops.",
+        Box::pin(async move { long_answer(&c, None).await }),
+    )
+    .await;
 }
 
 #[cfg(test)]

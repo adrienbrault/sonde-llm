@@ -160,7 +160,7 @@ pub async fn run_read(ctx: &Ctx, f: &mut Findings) -> bool {
     served || !ctx.auto
 }
 
-async fn run_history(ctx: &Ctx, f: &mut Findings) {
+pub(crate) async fn run_history(ctx: &Ctx, f: &mut Findings) {
     let c = ctx.clone();
     let count = ctx.profile.min_images as usize + 1;
     let fut = Box::pin(async move {

@@ -51,7 +51,12 @@ const CASES: [(&str, &str); 6] = [
 ];
 
 pub async fn run(ctx: &Ctx, f: &mut Findings) {
-    run_cases(ctx, f, &CASES.map(|(name, _)| name)).await;
+    run_cases(ctx, f, &case_names()).await;
+}
+
+/// The known-answer row IDs, in table order.
+pub fn case_names() -> [&'static str; 6] {
+    CASES.map(|(name, _)| name)
 }
 
 /// The known-answer cases named in `names`, in table order (`gate --smoke` runs two of them).
@@ -178,7 +183,7 @@ async fn fib_behaves(c: &Ctx, prompt: &str, mut r: Completion) -> Result<Probe, 
             )
             .await?;
         source = pyjudge::function_source(prompt, &r.message.content).0;
-        detail.push_str(" (64-token body cut by max_tokens; judged on a 256-token retry)");
+        detail.push_str(" (body cut by max_tokens; judged on a retry that stops at the next top-level statement)");
     }
     let body = source[prompt.len().min(source.len())..].to_string();
     let values =

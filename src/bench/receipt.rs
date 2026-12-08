@@ -672,7 +672,7 @@ pub struct GateSummary {
 
 impl GateSummary {
     /// A report of the whole profile. Only `gate` runs it; a preflight-only, auto-mode, --smoke or --no-cliff PASS
-    /// covers part of it (a smoke report's command is `gate --smoke`).
+    /// covers part of it (a smoke report's command is `gate --smoke`, a row replay's `gate --only`).
     pub fn complete(&self) -> bool {
         self.command == "gate" && ["live", "cliff"].iter().all(|l| self.rows.iter().any(|r| r.layer == *l))
     }
@@ -1225,7 +1225,10 @@ mod tests {
     #[test]
     fn only_a_complete_gate_qualifies() {
         let smoke = crate::schema::SMOKE_COMMAND;
-        for (command, drop_layer) in [("check", None), ("preflight", None), ("gate", Some("cliff")), (smoke, None)] {
+        // A row replay that reached a receipt anyway (bench refuses its report) still never qualifies it.
+        let only = crate::check::row_replay::COMMAND;
+        let cases = [("check", None), ("preflight", None), ("gate", Some("cliff")), (smoke, None), (only, None)];
+        for (command, drop_layer) in cases {
             let mut r = sample();
             r.gates[0].command = command.into();
             if let Some(l) = drop_layer {

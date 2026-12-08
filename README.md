@@ -79,6 +79,7 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 |---|---|---|
 | Before stopping a live server | `sonde-llm preflight --launcher serve.sh --profile p.yaml --strict` | < 1 s |
 | Right after boot | `sonde-llm gate --smoke --profile p.yaml --base-url ...` | ~1 min |
+| A gate row failed | `sonde-llm gate --only <row> --repeats 20 --margin --profile p.yaml --base-url ...` | 20 × the row's own time (seconds to minutes) |
 | Find concurrency knee | `sonde-llm bench --mode sweep --profile p.yaml --base-url ...` | ~3–5 min |
 | Compare two builds or flags | `sonde-llm measure ...` + `sonde-llm verdict out/*.json --guard` | ~2 min / block |
 | Quantization or kernel KL vs. reference | `sonde-llm kl record` (once) → `sonde-llm kl score --ref ref.json` | ~1–2 min |
@@ -94,7 +95,7 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 | `preflight` | No | Statically parses launcher scripts (`brush-parser`, never executed) and checks flags, Day-0 settings (`N17`), parsers, context margin, and client config. |
 | `check` | Yes | Runs capability and contract probes (`N01–N13`, optional `N18` `/v1/messages`, `N19` cache identity, `image-ingest`); `--replay` adds growing multi-agent sessions. |
 | `cliff` | Yes (loads) | Tests long-context concurrency (`N14`), cold prefill contention beside decode (`N15`), and GPU/host telemetry (`N16`). |
-| `gate` | Yes | Runs `preflight` → `check` (+ `--replay`) → `cliff` under one wall-clock budget; aborts before hitting the server if `preflight` fails. `--smoke` runs a fast boot check. |
+| `gate` | Yes | Runs `preflight` → `check` (+ `--replay`) → `cliff` under one wall-clock budget; aborts before hitting the server if `preflight` fails. `--smoke` runs a fast boot check. `--only <row>` replays one row's own probe (`--repeats`, `--concurrency`, `--max-tokens`, `--margin` for the first answer token's logprob margin); its report is never gate evidence. |
 | `identity` | `record` only | Records greedy token IDs for six frozen prompts (`record`) and reports the first token divergence between two runs (`compare`). |
 | `kl` | `record`, `score`, `sample` | Measures next-token KL divergence, top-1/top-5 agreement, and `\|Δ logprob\|` against a reference using either the built-in frozen corpus or a custom `--corpus` (`kl sample` generates deterministic long-context corpora at 16K/64K+). Records and reports read and write plain or `.json.gz`. `kl table` joins comparison reports across checkpoints, corpora and boots offline: every run, boot spread, per-category ranges, controls, missing arms, and which orders the runs resolve. |
 | `boot-audit` | No | Parses vLLM or TabbyAPI boot logs into phase timings, KV pool size, and warnings; `--baseline` flags regressions. |

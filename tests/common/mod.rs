@@ -861,13 +861,37 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
     st.requests.lock().unwrap().push(req.clone());
     let stream = req["stream"] == json!(true);
     let nth = st.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // flaky400: every third chat request gets a 400 whatever its fields (a transient rejection, not a refused field).
+    if mode.has("flaky400") && chat && nth % 3 == 2 {
+        return bad(StatusCode::BAD_REQUEST, "transient rejection");
+    }
     // flaky: every fifth streamed request fails outright (an overloaded or crashing worker).
     if mode.has("flaky") && stream && nth % 5 == 4 {
         return bad(StatusCode::INTERNAL_SERVER_ERROR, "worker crashed");
     }
     let want_ids =
         req["return_token_ids"] == json!(true) && !mode.has("no_token_ids") && !mode.has("gateway_count_only");
+    // refuse_stream_logprobs: a server that takes the logprob fields on whole responses but refuses them on streams.
+    let asks_logprobs = req.get("top_logprobs").is_some() || req.get("logprobs").is_some_and(|v| *v != json!(false));
+    if mode.has("refuse_stream_logprobs") && stream && asks_logprobs {
+        return bad(StatusCode::BAD_REQUEST, "logprobs are not supported when streaming");
+    }
+    // reject_top_logprobs: a server that refuses the top_logprobs field outright.
+    if mode.has("reject_top_logprobs") && req.get("top_logprobs").is_some() {
+        return bad(StatusCode::BAD_REQUEST, "top_logprobs is not supported");
+    }
     let want_logprobs = chat && req["logprobs"] == json!(true) && mode.has("gen_logprobs");
+    // With top_logprobs k, each entry lists itself at -0.05 and k - 1 alternatives 3 nats apart: a margin of 3.
+    let top_k = req["top_logprobs"].as_u64().unwrap_or(0) as usize;
+    let lp_entry = move |w: &str| {
+        let mut e = json!({"token": w, "logprob": if top_k > 0 { -0.05 } else { 0.0 }});
+        if top_k > 0 {
+            let alts = (1..top_k).map(|j| json!({"token": format!("alt{j}"), "logprob": -0.05 - 3.0 * j as f64}));
+            e["top_logprobs"] =
+                Value::Array(std::iter::once(json!({"token": w, "logprob": -0.05})).chain(alts).collect());
+        }
+        e
+    };
     let (prompt_ids, raw_ids, rendered) = if chat {
         let r = render(&st, &req);
         (tokens(&r.text, 0), tokens(&r.raw_text, 0), Some(r))
@@ -911,6 +935,16 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
         }
         if let Some(w) = mode.has("cache_shift").then(|| plan_src.reasoning.pop()).flatten() {
             plan_src.content.insert(0, w);
+        }
+    }
+    // bold_every_other: every other completion request answers in markdown bold (a near-tie the matcher rejects).
+    if mode.has("bold_every_other") && nth % 2 == 1 {
+        if let Some(w) = plan_src.content.first_mut() {
+            w.insert_str(0, "**");
+        }
+        if let Some(w) = plan_src.content.last_mut() {
+            let end = w.trim_end().len();
+            w.insert_str(end, "**");
         }
     }
     // nondeterministic: greedy output depends on the request (as with batch-variant kernels).
@@ -1035,7 +1069,7 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
             let content: Vec<Value> = plan
                 .iter()
                 .filter(|(k, _)| *k == "content" || !mode.has("logprobs_content_only"))
-                .map(|(_, w)| json!({"token": w, "logprob": 0.0}))
+                .map(|(_, w)| lp_entry(w))
                 .collect();
             choice["logprobs"] = json!({"content": content});
         }
@@ -1223,7 +1257,7 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
                 chunk["choices"][0]["token_ids"] = json!(w.split_whitespace().map(|x| tok(x, 0)).collect::<Vec<_>>());
             }
             if want_logprobs && (*kind == "content" || !mode.has("logprobs_content_only")) {
-                chunk["choices"][0]["logprobs"] = json!({"content": [{"token": w, "logprob": 0.0}]});
+                chunk["choices"][0]["logprobs"] = json!({"content": [lp_entry(w)]});
             }
             if continuous {
                 chunk["usage"] = json!({"prompt_tokens": prompt_len, "completion_tokens": sent_tokens,
