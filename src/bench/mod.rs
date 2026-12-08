@@ -124,7 +124,8 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
 
     let vision = if ctx.vision_expected() && ctx.client.deadline.left().is_ok() {
         let images = crate::check::vision::INGEST_IMAGES.min(ctx.profile.min_images.max(1));
-        let salt_base = 2000 + (plan.seed.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b))) & 0xfff);
+        let salt_base =
+            2000 + (plan.seed.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b))) & 0xfff);
         match crate::check::vision::measure_ingest(
             ctx,
             images,

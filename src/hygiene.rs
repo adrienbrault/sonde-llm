@@ -37,7 +37,14 @@ pub fn rules(deny: Option<&str>) -> Result<Vec<Rule>, regex::Error> {
         .iter()
         .map(|(label, p)| Ok(Rule { label: (*label).to_string(), re: Regex::new(p)? }))
         .collect::<Result<_, regex::Error>>()?;
-    for (i, line) in deny.unwrap_or_default().lines().enumerate() {
+    out.extend(deny_rules(deny.unwrap_or_default())?);
+    Ok(out)
+}
+
+/// The deny file's own patterns, one case-insensitive rule per pattern line, labelled by line number.
+pub fn deny_rules(deny: &str) -> Result<Vec<Rule>, regex::Error> {
+    let mut out = Vec::new();
+    for (i, line) in deny.lines().enumerate() {
         let p = line.trim();
         if p.is_empty() || p.starts_with('#') || p.starts_with('@') {
             continue;

@@ -740,6 +740,10 @@ enum RecipeCmd {
         /// Lint only these files for prose and scaffold text (relative to the current directory); repeatable.
         #[arg(long)]
         file: Vec<PathBuf>,
+        /// The owner's private patterns (the `hygiene --deny-file` format, kept outside the recipe): a README line
+        /// matching one is internal jargon, reported by pattern number.
+        #[arg(long)]
+        deny_file: Option<PathBuf>,
     },
 }
 
@@ -1455,7 +1459,8 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             let profile = load_profile(&target.profile, target.model.as_deref())?;
             let (ctx, discovery) = context(&target, profile, Deadline::after(budget.unwrap_or(1800.0))).await?;
             let Some(ctx) = ctx else {
-                let report = GateReport::new("kl sample", vec![discovery], started.elapsed().as_secs_f64(), false, None);
+                let report =
+                    GateReport::new("kl sample", vec![discovery], started.elapsed().as_secs_f64(), false, None);
                 print!("{}", report.terminal());
                 return Ok(1);
             };
@@ -1473,7 +1478,11 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                             item.completion_token_ids.len()
                         );
                     }
-                    println!("sampled {} items, {total_comp} completion tokens, corpus {}", c.items.len(), c.corpus_sha256);
+                    println!(
+                        "sampled {} items, {total_comp} completion tokens, corpus {}",
+                        c.items.len(),
+                        c.corpus_sha256
+                    );
                     println!("corpus: {}", out.display());
                     Ok(0)
                 }
@@ -1520,20 +1529,13 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             }
             let t: Thresholds = limits.into();
             t.validate().map_err(config_err)?;
-            let c = match kl_record(
-                &target,
-                loaded.as_ref(),
-                r.top_logprobs,
-                label,
-                image_digest,
-                budget,
-                Some(&r.method),
-            )
-            .await?
-            {
-                Ok(c) => c,
-                Err(code) => return Ok(code),
-            };
+            let c =
+                match kl_record(&target, loaded.as_ref(), r.top_logprobs, label, image_digest, budget, Some(&r.method))
+                    .await?
+                {
+                    Ok(c) => c,
+                    Err(code) => return Ok(code),
+                };
             if let Some(path) = out {
                 write_json(&path, &c)?;
             }
@@ -1697,8 +1699,13 @@ fn run_recipe(cmd: RecipeCmd) -> anyhow::Result<i32> {
             );
             Ok(0)
         }
-        RecipeCmd::Lint { dir, file } => {
-            let (findings, files) = lint::lint(&dir, &file).map_err(config_err)?;
+        RecipeCmd::Lint { dir, file, deny_file } => {
+            let deny = match &deny_file {
+                Some(p) => std::fs::read_to_string(p).map_err(|e| config_err(format!("{}: {e}", p.display())))?,
+                None => String::new(),
+            };
+            let private = sonde_llm::hygiene::deny_rules(&deny).map_err(|e| config_err(format!("deny file: {e}")))?;
+            let (findings, files) = lint::lint(&dir, &file, &private).map_err(config_err)?;
             for f in &findings {
                 println!("{f}");
             }

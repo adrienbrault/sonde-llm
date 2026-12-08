@@ -10,6 +10,7 @@ use regex::Regex;
 use sha2::{Digest, Sha256};
 
 use super::{blocks, spdx};
+use crate::hygiene::Rule;
 
 const WORDS: &str = include_str!("../../assets/recipe/prose-words.txt");
 /// Text `recipe init` leaves for the author to replace.
@@ -79,7 +80,8 @@ impl Rules {
             card_ref: re(r"docs/img/recipe-card-([0-9A-Za-z]*)\.png"),
             md_link_inline: re(r"\[([^\]]+)\]\([^)]+\)"),
             md_link_ref: re(r"\[([^\]]+)\]\[[^\]]+\]"),
-            lab_jargon: re(r"(?i)(^|[^A-Za-z0-9_])(FLAN_[A-Z0-9_]+|OPERA_[A-Z0-9_]+|serve-kit|the owner)([^A-Za-z0-9_-]|$)"),
+            // Generic shorthand only: a lab's own prefixes and host names come from `--deny-file`, so they never ship.
+            lab_jargon: re(r"(?i)(^|[^A-Za-z0-9_])(serve-kit|the owner)([^A-Za-z0-9_-]|$)"),
         }
     }
 }
@@ -211,8 +213,9 @@ pub fn cards_and_blocks(root: &Path, readme: &str) -> Vec<Finding> {
 
 /// Editorial guardrails for a public recipe `README.md`: total body size (excluding reference-link definitions),
 /// per-paragraph/bullet word budget, section bullet caps (`How the configuration fits…`, `Method, caveats…`),
-/// dense multi-metric table cells, and internal lab shorthand leaked into public prose.
-pub fn readme_editorial(readme: &str) -> Vec<Finding> {
+/// dense multi-metric table cells, and internal lab shorthand leaked into public prose: the generic terms, plus every
+/// `private` pattern (the owner's deny file), reported by label so the finding never repeats a private word.
+pub fn readme_editorial(readme: &str, private: &[Rule]) -> Vec<Finding> {
     let rules = &*RULES;
     let mut out = Vec::new();
     let mut fence = false;
@@ -255,12 +258,16 @@ pub fn readme_editorial(readme: &str) -> Vec<Finding> {
         let stripped = rules.md_link_inline.replace_all(line, "$1");
         let plain = rules.md_link_ref.replace_all(&stripped, "$1");
 
-        if let Some(c) = rules.lab_jargon.captures(&plain) {
+        let jargon = match rules.lab_jargon.captures(&plain) {
+            Some(c) => Some(format!("'{}'", &c[2])),
+            None => private.iter().find(|r| r.re.is_match(&plain)).map(|r| r.label.clone()),
+        };
+        if let Some(what) = jargon {
             out.push(Finding {
                 file: "README.md".into(),
                 line: lineno,
                 rule: "internal jargon",
-                detail: format!("'{}' belongs in docs/CONFIGURATION.md or internal notes, not README.md", &c[2]),
+                detail: format!("{what} belongs in docs/CONFIGURATION.md or internal notes, not README.md"),
                 text: line.into(),
             });
         }
@@ -339,7 +346,8 @@ pub fn readme_editorial(readme: &str) -> Vec<Finding> {
 }
 
 /// Every finding for the repository at `root`, or for `files` (prose and placeholders only) when given.
-pub fn lint(root: &Path, files: &[PathBuf]) -> Result<(Vec<Finding>, usize), String> {
+/// `private`: the owner's deny-file patterns, flagged as internal jargon in README.md (empty without a deny file).
+pub fn lint(root: &Path, files: &[PathBuf], private: &[Rule]) -> Result<(Vec<Finding>, usize), String> {
     if !root.is_dir() {
         return Err(format!("{}: not a directory", root.display()));
     }
@@ -358,7 +366,7 @@ pub fn lint(root: &Path, files: &[PathBuf]) -> Result<(Vec<Finding>, usize), Str
         match std::fs::read_to_string(root.join("README.md")) {
             Ok(readme) => {
                 out.extend(cards_and_blocks(root, &readme));
-                out.extend(readme_editorial(&readme));
+                out.extend(readme_editorial(&readme, private));
             }
             Err(e) => out.push(Finding {
                 file: "README.md".into(),
@@ -410,24 +418,32 @@ mod tests {
     #[test]
     fn readme_editorial_catches_drift() {
         let wall = format!("# Model\n\n{}\n", vec!["word"; README_LINE_MAX_WORDS + 5].join(" "));
-        assert!(readme_editorial(&wall).iter().any(|f| f.rule == "wall of text"));
+        assert!(readme_editorial(&wall, &[]).iter().any(|f| f.rule == "wall of text"));
 
-        let jargon = "# Model\n\nSet `FLAN_GDN_SLOTS=1` and run serve-kit for the owner.\n";
-        assert_eq!(readme_editorial(jargon).iter().filter(|f| f.rule == "internal jargon").count(), 1);
+        let jargon = "# Model\n\nSet `LAB_GDN_SLOTS=1` and run serve-kit for the owner.\n";
+        assert_eq!(readme_editorial(jargon, &[]).iter().filter(|f| f.rule == "internal jargon").count(), 1);
 
-        let link_only = "# Model\n\nSee [bench](bench/serve-kit/flan_run.txt) for details.\n";
-        assert!(readme_editorial(link_only).is_empty());
+        // A lab prefix is jargon only through the owner's deny file, and the finding names the rule, not the word.
+        let prefix = "# Model\n\nSet `LAB_GDN_SLOTS=1` before the boot.\n";
+        assert!(readme_editorial(prefix, &[]).is_empty());
+        let private = crate::hygiene::deny_rules("# private\nlab_[a-z0-9_]+\n").unwrap();
+        let found = readme_editorial(prefix, &private);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].detail.starts_with("deny-file pattern 2") && !found[0].detail.contains("LAB_"));
+
+        let link_only = "# Model\n\nSee [bench](bench/serve-kit/lab_run.txt) for details.\n";
+        assert!(readme_editorial(link_only, &private).is_empty());
 
         let dense = "| r15 | `-3.6%` c1 · `-3.0%` p · `-4.4%` c4 · `-4.6%` c8 |\n";
-        assert!(readme_editorial(dense).iter().any(|f| f.rule == "dense table cell"));
+        assert!(readme_editorial(dense, &[]).iter().any(|f| f.rule == "dense table cell"));
 
         let grouped = "| GPU | <ul><li>`+1%` a</li><li>`+2%` b</li><li>`+3%` c</li><li>`+4%` d</li></ul> |\n";
-        assert!(readme_editorial(grouped).is_empty());
+        assert!(readme_editorial(grouped, &[]).is_empty());
 
         let bloat = format!(
             "## How the configuration fits and scales\n{}\n",
             (0..HOW_IT_FITS_MAX_BULLETS + 1).map(|i| format!("- **Item {i}**")).collect::<Vec<_>>().join("\n")
         );
-        assert!(readme_editorial(&bloat).iter().any(|f| f.rule == "section bloat"));
+        assert!(readme_editorial(&bloat, &[]).iter().any(|f| f.rule == "section bloat"));
     }
 }

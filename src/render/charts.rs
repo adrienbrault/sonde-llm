@@ -351,7 +351,17 @@ pub fn sweep_svg(r: &Receipt, t: &Theme) -> Option<String> {
     let left: Vec<Trace> = [throughput, aggregate].into_iter().filter(|tr| !tr.points.is_empty()).collect();
     let right: Vec<Trace> = [per_stream].into_iter().filter(|tr| !tr.points.is_empty()).collect();
     doc = panel(doc, t, PAD, panel_w, "Throughput and decode aggregate · tok/s", &left, &xs, s.knee, XScale::Log2);
-    doc = panel(doc, t, PAD + panel_w + 40.0, panel_w, "Per-stream decode p50 · tok/s", &right, &xs, s.knee, XScale::Log2);
+    doc = panel(
+        doc,
+        t,
+        PAD + panel_w + 40.0,
+        panel_w,
+        "Per-stream decode p50 · tok/s",
+        &right,
+        &xs,
+        s.knee,
+        XScale::Log2,
+    );
     Some(doc.to_string())
 }
 

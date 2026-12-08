@@ -112,7 +112,7 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 | `init` | No | Generates a Day-0 `serve.sh` and `profile.json` starter for vLLM or TabbyAPI with digest-pinned images and caches. |
 | `render` | No | Deterministically renders SVG charts (discrete decode concurrency, stacked prefill + decode-at-depth), a 1600×900 PNG card, Markdown tables, and README managed blocks. |
 | `history` | No | Scans a results directory into a deterministic, newest-first Markdown progression table (plus optional JSON index). |
-| `recipe` | No | `init` scaffolds a public recipe repo; `lint` enforces prose rules, README editorial budgets (size, paragraph length, bullet caps, dense cells, leaked lab jargon), SHA-named cards, managed blocks, and SPDX headers. |
+| `recipe` | No | `init` scaffolds a public recipe repo; `lint` enforces prose rules, README editorial budgets (size, paragraph length, bullet caps, dense cells, leaked lab jargon, plus the owner's private patterns with `--deny-file`), SHA-named cards, managed blocks, and SPDX headers. |
 | `release` | Serving unit | Digest-pinned Docker workflow: `bake` one image ID, `promote` with automatic rollback, `publish` the exact promoted digest. |
 | `hygiene` | No | Scans a working tree (and optionally git history) for credentials and private deny-list patterns. |
 

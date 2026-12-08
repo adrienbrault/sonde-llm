@@ -82,10 +82,8 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 /// Canonical SHA-256 over the corpus's `(id, category, prompt_token_ids, completion_token_ids)`.
 pub fn sampled_corpus_sha256(items: &[SampledItem]) -> String {
-    let canon: Vec<Value> = items
-        .iter()
-        .map(|it| json!([it.id, it.category, it.prompt_token_ids, it.completion_token_ids]))
-        .collect();
+    let canon: Vec<Value> =
+        items.iter().map(|it| json!([it.id, it.category, it.prompt_token_ids, it.completion_token_ids])).collect();
     let bytes = serde_json::to_vec(&canon).expect("canonical JSON serialization");
     sha256_hex(&bytes)
 }
@@ -158,9 +156,8 @@ fn depth_tag(depth: u64) -> String {
 
 /// Deterministic synthetic code corpus so `kl sample --depths ...` works out of the box with no external files.
 fn synthetic_code(min_chars: usize, rot: usize) -> String {
-    let modules = [
-        "scheduler", "kv_pool", "router", "spec_verify", "cache_index", "batch_plan", "metrics", "admission",
-    ];
+    let modules =
+        ["scheduler", "kv_pool", "router", "spec_verify", "cache_index", "batch_plan", "metrics", "admission"];
     let mut out = String::with_capacity(min_chars + 4096);
     let mut idx = 0usize;
     while out.len() < min_chars {
@@ -386,7 +383,8 @@ pub async fn sample(ctx: &Ctx, opts: &SampleOptions) -> Result<Result<SampledCor
                 if comp_ids.is_empty() {
                     return Ok(Err(format!("{id}: server returned empty completion token_ids")));
                 }
-                let finish_reason = resp.pointer("/choices/0/finish_reason").and_then(Value::as_str).map(str::to_string);
+                let finish_reason =
+                    resp.pointer("/choices/0/finish_reason").and_then(Value::as_str).map(str::to_string);
                 items.push(SampledItem {
                     id,
                     category: category.clone(),

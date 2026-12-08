@@ -78,12 +78,12 @@ pub fn salted_png_url(width: u32, height: u32, rgb: [u8; 3], salt: Option<u32>) 
         for _ in 0..n {
             pixels.extend_from_slice(&rgb);
         }
-        if let Some(s) = salt {
-            if pixels.len() >= 3 {
-                pixels[0] = rgb[0].wrapping_sub((s & 0x1f) as u8);
-                pixels[1] = rgb[1].wrapping_add(((s >> 5) & 0x3f) as u8);
-                pixels[2] = rgb[2].wrapping_add(((s >> 11) & 0x3f) as u8);
-            }
+        if let Some(s) = salt
+            && pixels.len() >= 3
+        {
+            pixels[0] = rgb[0].wrapping_sub((s & 0x1f) as u8);
+            pixels[1] = rgb[1].wrapping_add(((s >> 5) & 0x3f) as u8);
+            pixels[2] = rgb[2].wrapping_add(((s >> 11) & 0x3f) as u8);
         }
         w.write_image_data(&pixels).expect("in-memory PNG data");
     }
@@ -274,10 +274,7 @@ mod tests {
     #[test]
     fn png_and_colour() {
         assert!(png_url([255, 0, 0]).starts_with("data:image/png;base64,iVBORw0KGgo"));
-        assert_ne!(
-            salted_png_url(64, 64, [255, 0, 0], Some(1)),
-            salted_png_url(64, 64, [255, 0, 0], Some(2))
-        );
+        assert_ne!(salted_png_url(64, 64, [255, 0, 0], Some(1)), salted_png_url(64, 64, [255, 0, 0], Some(2)));
         assert!(is_red(" Red."));
         assert!(!is_red("reddish"));
     }

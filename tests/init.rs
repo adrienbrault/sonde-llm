@@ -85,7 +85,7 @@ fn vllm_tp1_starter_passes_preflight_once_the_parsers_are_given() {
     assert!(r.out.contains("placeholder of 64 zeros"), "{r}");
     assert!(r.out.contains("preflight --launcher") && r.out.contains("gate --smoke"), "{r}");
     let (text, profile) = starter(&dir);
-    assert!(text.contains("--limit-mm-per-prompt '{\"image\":16}'") && !code(&text).contains("--language-model-only"));
+    assert!(text.contains("--limit-mm-per-prompt '{\"image\":64}'") && !code(&text).contains("--language-model-only"));
     assert_eq!(profile["vision"], true);
     // Without the template's parsers, exactly the rows that need them fail, as init's notes say.
     let (r, bad) = preflight(&dir);

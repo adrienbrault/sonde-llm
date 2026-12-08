@@ -31,7 +31,7 @@ Profile fields: `vision`, `text_only_reason`, `fallback_patterns`.
 
 Motivation: The fifth screenshot hit a per-prompt cap of 4: the cap counts every image in the resent history, not only the newest message.
 
-Checks: preflight: `image-history-cap`; live: `image-history`; replay: `agent0.tool*`.
+Checks: preflight: `image-history-cap`; live: `image-history`, `image-ingest`; replay: `agent0.tool*`.
 
 Profile fields: `min_images`, `replay_images`, `unflagged_image_limit`.
 
