@@ -222,7 +222,7 @@ pub async fn measure_ingest(
     }
     messages.push(json!({"role": "user", "content": "What color were all the screenshots? One word."}));
     let payload = Value::Array(messages);
-    let max_tokens = ctx.profile.max_tokens().min(64);
+    let max_tokens = ctx.profile.max_tokens().min(512);
     let extra = opts(&[("max_tokens", json!(max_tokens)), ("stream", json!(true))]);
 
     let cold = ctx.client.chat(payload.clone(), extra.clone()).await?;
