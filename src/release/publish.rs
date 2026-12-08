@@ -5,6 +5,7 @@ use anyhow::bail;
 use serde::{Deserialize, Serialize};
 
 use super::manifest::Manifest;
+use super::waiver::Waiver;
 use super::{Docker, LONG, QUICK, is_digest};
 
 pub const PUBLISH_SCHEMA: &str = "sonde-llm/publish/v1";
@@ -22,6 +23,8 @@ pub struct PublishOptions {
     pub dry_run: bool,
     /// The release manifest published (already compared with the qualifying receipt's), listed in the record.
     pub manifest: Option<Manifest>,
+    /// The waivers the qualification used, listed in the record.
+    pub waivers: Vec<Waiver>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -34,6 +37,9 @@ pub struct PublishRecord {
     pub pushed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manifest: Option<Manifest>,
+    /// The FAIL rows of the qualifying receipt a human waived for this publication, with their reasons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waivers: Vec<Waiver>,
 }
 
 pub fn today_utc() -> String {
@@ -70,6 +76,7 @@ pub async fn publish(docker: &Docker<'_>, o: &PublishOptions) -> anyhow::Result<
             repo_digest: None,
             pushed: false,
             manifest: o.manifest.clone(),
+            waivers: o.waivers.clone(),
         });
     }
     for t in &tags {
@@ -89,6 +96,7 @@ pub async fn publish(docker: &Docker<'_>, o: &PublishOptions) -> anyhow::Result<
         repo_digest,
         pushed: true,
         manifest: o.manifest.clone(),
+        waivers: o.waivers.clone(),
     })
 }
 
@@ -105,6 +113,7 @@ mod tests {
             latest: true,
             dry_run: false,
             manifest: None,
+            waivers: Vec::new(),
         }
     }
 

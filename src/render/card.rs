@@ -13,6 +13,7 @@ use super::{
     text, text_width,
 };
 use crate::bench::receipt::Receipt;
+use crate::release::waiver::{self, Waiver};
 use crate::schema::Status;
 
 pub const WIDTH: u32 = 1600;
@@ -34,9 +35,14 @@ pub fn file_name(png: &[u8]) -> String {
 
 /// The card as PNG bytes; deterministic for a given receipt.
 pub fn png(r: &Receipt) -> anyhow::Result<Vec<u8>> {
+    png_with(r, &[])
+}
+
+/// [`png`] with the waivers that apply to the receipt (see [`svg_with`]).
+pub fn png_with(r: &Receipt, waivers: &[Waiver]) -> anyhow::Result<Vec<u8>> {
     let mut opt = usvg::Options { font_family: FONT_FAMILY.into(), ..usvg::Options::default() };
     opt.fontdb_mut().load_font_data(FONT.to_vec());
-    let tree = usvg::Tree::from_str(&svg(r), &opt).context("parsing the card SVG")?;
+    let tree = usvg::Tree::from_str(&svg_with(r, waivers), &opt).context("parsing the card SVG")?;
     let mut pixmap = tiny_skia::Pixmap::new(WIDTH, HEIGHT).context("allocating the card pixmap")?;
     resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
     pixmap.encode_png().context("encoding the card PNG")
@@ -50,6 +56,12 @@ fn headline_value(x: f64) -> String {
 /// The card's SVG source: name, model and engine, up to four headline tiles, a badge that is green only for a
 /// publishable receipt, hardware, why the receipt is not publishable (if so), measurement date and mode.
 pub fn svg(r: &Receipt) -> String {
+    svg_with(r, &[])
+}
+
+/// [`svg`] with the waivers that apply to the receipt: each waived row is shown FAIL with its reason, the badge reads
+/// `Gates FAIL, waived` (never green) when only waived rows failed, and the reasons left are listed as before.
+pub fn svg_with(r: &Receipt, waivers: &[Waiver]) -> String {
     let t = &LIGHT;
     let (w, h) = (f64::from(WIDTH), f64::from(HEIGHT));
     let mut doc = Document::new()
@@ -74,8 +86,13 @@ pub fn svg(r: &Receipt) -> String {
 
     let headline = Headline::of(r);
     // Green means publishable: gates that pass beside any other reason to withhold read as a warning.
-    let why = r.unpublishable();
+    let waived = waiver::checks(waivers);
+    let why = r.unpublishable_waiving(&waived);
+    let left = r.gates.iter().map(|g| g.status_waiving(&waived)).max();
     let (badge, badge_left) = match headline.gate {
+        Some(Status::Fail) if left.is_some_and(|s| s < Status::Fail) => {
+            gate_badge(Some(Status::Warn), "Gates FAIL, waived".into(), RIGHT, 120.0)
+        }
         Some(Status::Pass) if !why.is_empty() => gate_badge(Some(Status::Warn), "Not publishable".into(), RIGHT, 120.0),
         gate => gate_badge(gate, gate.map_or_else(|| "No gate report".into(), |s| format!("Gates {s}")), RIGHT, 120.0),
     };
@@ -130,10 +147,15 @@ pub fn svg(r: &Receipt) -> String {
             ellipsize(&hardware, 30.0, RIGHT - LEFT),
         ));
     }
-    if !why.is_empty() {
-        // Why the badge is not green, over at most two lines (the second cut with an ellipsis if reasons remain).
-        let mut lines = vec![format!("Not publishable: {}", why[0])];
-        for reason in &why[1..] {
+    // The waived rows first, on one line; then why the badge is not green, over what is left of two lines (the last
+    // cut with an ellipsis if reasons remain).
+    let mut lines: Vec<String> = Vec::new();
+    if !waivers.is_empty() {
+        lines.push(waivers.iter().map(Waiver::label).collect::<Vec<_>>().join("; "));
+    }
+    if let Some((first, rest)) = why.split_first() {
+        lines.push(format!("Not publishable: {first}"));
+        for reason in rest {
             let last = lines.len() - 1;
             let joined = format!("{}; {reason}", lines[last]);
             if lines.len() == 2 || text_width(&joined, 24.0) <= RIGHT - LEFT {
@@ -143,9 +165,9 @@ pub fn svg(r: &Receipt) -> String {
                 lines.push(reason.clone());
             }
         }
-        for (i, line) in lines.iter().enumerate() {
-            doc = doc.add(text(LEFT, 706.0 + 34.0 * i as f64, 24.0, t.ink, ellipsize(line, 24.0, RIGHT - LEFT)));
-        }
+    }
+    for (i, line) in lines.iter().enumerate() {
+        doc = doc.add(text(LEFT, 706.0 + 34.0 * i as f64, 24.0, t.ink, ellipsize(line, 24.0, RIGHT - LEFT)));
     }
     doc = doc.add(text(LEFT, 800.0, 26.0, t.ink2, format!("Measured {}", measured_on(r)))).add(
         text(RIGHT, 800.0, 26.0, t.ink2, ellipsize(&format!("{} · {} run", r.tool, r.mode), 26.0, 640.0))

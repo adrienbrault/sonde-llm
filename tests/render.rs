@@ -212,6 +212,43 @@ fn mode_and_failed_requests_are_shown_and_only_a_publishable_receipt_is_green() 
 }
 
 #[test]
+fn a_waived_row_stays_a_fail_with_its_reason_on_the_card_and_in_the_markdown() {
+    use sonde_llm::bench::receipt::RowSummary;
+    use sonde_llm::release::waiver::Waiver;
+    use sonde_llm::schema::Status;
+    let mut r = sample();
+    let g = &mut r.gates[0];
+    (g.status, g.counts.fail) = (Status::Fail, 1);
+    let row = RowSummary { layer: "live".into(), id: "chat-canberra".into(), need: "N12".into(), status: Status::Fail };
+    g.rows.push(row);
+    let w = Waiver {
+        receipt_sha256: "ab".repeat(32),
+        check: "live/chat-canberra".into(),
+        reason: "near-tie accepted".into(),
+        waived_utc: "2026-12-08T16:00:00Z".into(),
+        command: "release promote".into(),
+    };
+    let plain = card::svg(&r);
+    assert!(plain.contains("Gates FAIL") && plain.contains("Not publishable: the gate report is FAIL"), "{plain}");
+    let card = card::svg_with(&r, std::slice::from_ref(&w));
+    parse_svg(&card);
+    assert!(
+        card.contains(">Gates FAIL, waived<") && card.contains("live/chat-canberra FAIL, waived: near-tie accepted")
+    );
+    assert!(!card.contains("Not publishable") && !card.contains("#0aac23"), "never green: {card}");
+    let md = markdown::render_with(&r, &[], std::slice::from_ref(&w));
+    assert!(md.contains("**Waived:** live/chat-canberra FAIL, waived: near-tie accepted."), "{md}");
+    assert!(md.contains("| gate | live | chat-canberra | N12 | FAIL, waived: near-tie accepted |"), "{md}");
+    assert!(!md.contains("Not publishable"), "{md}");
+    // Another FAIL beside it is still reported.
+    r.gates[0].counts.fail = 2;
+    let card = card::svg_with(&r, std::slice::from_ref(&w));
+    assert!(
+        card.contains(">Gates FAIL<") && card.contains("Not publishable: the gate report is FAIL beyond the waived")
+    );
+}
+
+#[test]
 fn untrusted_text_is_escaped_in_every_artefact() {
     let mut r = sample();
     r.recipe.name = r#"Evil <script>&"quoted"</script>"#.into();

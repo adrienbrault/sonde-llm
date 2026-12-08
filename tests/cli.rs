@@ -541,6 +541,98 @@ fn a_receipt_qualifies_only_the_manifest_it_measured() {
     assert!(r.err.contains("edited"), "{r}");
 }
 
+/// The sample receipt with its full gate failing on `live/chat-canberra` and, with `second`, on `cliff/telemetry`;
+/// returns its path and the sha256 of its file.
+fn failing_receipt(dir: &Path, name: &str, second: bool) -> (String, String) {
+    use sha2::Digest;
+    let mut r = sample_receipt();
+    let g = &mut r["gates"][0];
+    (g["status"], g["counts"]["fail"]) = (json!("FAIL"), json!(1 + u32::from(second)));
+    let row = json!({"layer": "live", "id": "chat-canberra", "need": "N12", "status": "FAIL"});
+    g["rows"].as_array_mut().unwrap().push(row);
+    if second {
+        g["rows"][3]["status"] = json!("FAIL");
+    }
+    let path = write_json(dir, name, &r);
+    (path.clone(), hex::encode(sha2::Sha256::digest(std::fs::read(&path).unwrap())))
+}
+
+/// `release publish --dry-run` of the sample receipt's image with a stand-in `docker` on PATH that resolves every
+/// reference to that image, so a qualified publication completes and writes its record.
+fn publish_dry(dir: &Path, receipt: &str, extra: &[&str]) -> Run {
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let docker = bin.join("docker");
+    std::fs::write(
+        &docker,
+        format!("#!/bin/sh\ncase \"$*\" in *\"image inspect\"*) echo {} ;; esac\n", screen_digest()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&docker, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let record = dir.join("publish.json");
+    let mut args: Vec<String> =
+        ["release", "publish", "--image-id", &screen_digest(), "--repo", "example.invalid/x"].map(String::from).into();
+    args.extend(["--receipt", receipt, "--dry-run", "--record-out", record.to_str().unwrap()].map(String::from));
+    args.extend(extra.iter().map(|s| s.to_string()));
+    let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
+    let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(&args).env("PATH", path).output().unwrap();
+    Run {
+        code: out.status.code().unwrap_or(-1),
+        out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_waiver_clears_exactly_its_row_and_is_recorded_beside_the_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (receipt, sha) = failing_receipt(dir.path(), "qualify.json", false);
+    let sidecar = dir.path().join("qualify.waivers.json");
+    let record = dir.path().join("publish.json");
+    let spec = format!("{sha}:chat-canberra");
+    let reason = "a bold near-tie on one known answer, accepted";
+
+    let r = publish_dry(dir.path(), &receipt, &[]);
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.err.contains("refusing an unqualified image: the gate report is FAIL"), "{r}");
+    // Each mismatch is invalid input, named, and nothing is recorded.
+    let (wrong, passing, absent) =
+        (format!("{}:chat-canberra", "0".repeat(64)), format!("{sha}:reasoning-history"), format!("{sha}:no-such"));
+    let refused = [
+        (vec!["--waive", spec.as_str()], "has no --reason"),
+        (vec!["--waive", &wrong, "--reason", reason], "no given receipt has that sha256"),
+        (vec!["--waive", &passing, "--reason", reason], "records live/reasoning-history as PASS, not FAIL"),
+        (vec!["--waive", &absent, "--reason", reason], "records no gate row"),
+    ];
+    for (extra, want) in refused {
+        let r = publish_dry(dir.path(), &receipt, &extra);
+        assert_eq!(r.code, 2, "{extra:?}: {r}");
+        assert!(r.err.contains(want), "{extra:?}: {r}");
+        assert!(!sidecar.exists() && !record.exists(), "{extra:?}: {r}");
+    }
+
+    // The exact row: published, the waiver in the record and beside the receipt, the receipt untouched.
+    let before = std::fs::read(&receipt).unwrap();
+    let r = publish_dry(dir.path(), &receipt, &["--waive", &spec, "--reason", reason]);
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.err.contains(&format!("waived live/chat-canberra (the receipt keeps its FAIL): {reason}")), "{r}");
+    let rec: Value = serde_json::from_slice(&std::fs::read(&record).unwrap()).unwrap();
+    let w = &rec["waivers"][0];
+    assert_eq!((w["receipt_sha256"].as_str(), w["check"].as_str()), (Some(sha.as_str()), Some("live/chat-canberra")));
+    assert_eq!((w["reason"].as_str(), w["command"].as_str()), (Some(reason), Some("release publish")));
+    let side: Value = serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    assert_eq!((side["schema"].as_str(), &side["waivers"][0]), (Some("sonde-llm/waivers/v1"), w));
+    assert_eq!(std::fs::read(&receipt).unwrap(), before, "the FAIL stays in the receipt");
+
+    // A second FAIL row that is not waived still refuses, and nothing is recorded for it.
+    let (two, sha2) = failing_receipt(dir.path(), "two.json", true);
+    let r = publish_dry(dir.path(), &two, &["--waive", &format!("{sha2}:chat-canberra"), "--reason", reason]);
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.err.contains("the gate report is FAIL beyond the waived live/chat-canberra"), "{r}");
+    assert!(!dir.path().join("two.waivers.json").exists());
+}
+
 #[test]
 fn release_manifest_takes_flags_from_evidence_first() {
     let dir = tempfile::tempdir().unwrap();

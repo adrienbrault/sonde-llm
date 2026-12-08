@@ -94,6 +94,7 @@ async fn promote_with(
         container: None,
         manifest: None,
         manifest_pin: None,
+        waivers: Vec::new(),
     };
     edit(&mut o);
     let verified = AtomicUsize::new(0);
@@ -262,6 +263,7 @@ async fn a_tag_is_refused_before_anything_changes() {
         container: None,
         manifest: None,
         manifest_pin: None,
+        waivers: Vec::new(),
     };
     let host = Host::default();
     let docker = Docker { runner: &host, target: vec![] };
@@ -288,6 +290,7 @@ async fn a_verify_that_only_warns_rolls_back() {
         container: None,
         manifest: None,
         manifest_pin: None,
+        waivers: Vec::new(),
     };
     let verify = async || -> anyhow::Result<GateReport> {
         let timed_out =
@@ -334,6 +337,24 @@ async fn a_promoted_manifest_is_pinned_with_the_image() {
     assert_eq!(pinned, m, "the unit reads the promoted checkpoint and flags");
     assert_eq!(r.rec.manifest.as_ref(), Some(&m));
     assert_eq!(r.rec.previous_manifest.as_ref().unwrap()["checkpoint"]["revision"], "checkpoint-x");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_record_lists_the_waivers_the_qualification_used() {
+    let server = mock(&[]).await;
+    let waiver = sonde_llm::release::waiver::Waiver {
+        receipt_sha256: "ab".repeat(32),
+        check: "live/chat-canberra".into(),
+        reason: "a near-tie the user accepted".into(),
+        waived_utc: "2026-12-08T16:00:00Z".into(),
+        command: "release promote".into(),
+    };
+    let r = promote_with(&server, &Host::default(), &common::client(&server, 60.0), None, |o| {
+        o.waivers = vec![waiver.clone()];
+    })
+    .await;
+    assert_eq!(r.rec.outcome, "promoted", "{}", r.rec.detail);
+    assert_eq!(r.rec.waivers, [waiver]);
 }
 
 #[tokio::test(flavor = "multi_thread")]

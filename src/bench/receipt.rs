@@ -676,6 +676,32 @@ impl GateSummary {
     pub fn complete(&self) -> bool {
         self.command == "gate" && ["live", "cliff"].iter().all(|l| self.rows.iter().any(|r| r.layer == *l))
     }
+
+    /// The `waived` checks (`layer/id`) it holds a FAIL row of, each once.
+    pub fn waived_rows(&self, waived: &[String]) -> Vec<String> {
+        let failing =
+            |c: &String| self.rows.iter().any(|r| r.status == Status::Fail && format!("{}/{}", r.layer, r.id) == *c);
+        waived.iter().filter(|c| failing(c)).cloned().collect()
+    }
+
+    /// Its status with the waived checks' FAIL rows set aside, judged by its rows: FAIL while any FAIL row is not a
+    /// waived check's only one (another check's, or a second of the same check), and while its counts disagree with
+    /// its rows on the failures (a failure counted without a row, or a row the counts do not hold); otherwise the
+    /// counts without their failures, at least WARN when a row is WARN. Its own status when nothing it holds is
+    /// waived.
+    pub fn status_waiving(&self, waived: &[String]) -> Status {
+        if self.waived_rows(waived).is_empty() {
+            return self.status;
+        }
+        let failing: Vec<String> =
+            self.rows.iter().filter(|r| r.status == Status::Fail).map(|r| format!("{}/{}", r.layer, r.id)).collect();
+        let covered = |c: &String| waived.contains(c) && failing.iter().filter(|f| *f == c).count() == 1;
+        if !failing.iter().all(covered) || self.counts.fail != failing.len() {
+            return Status::Fail;
+        }
+        let rest = Counts { fail: 0, ..self.counts }.overall();
+        if self.rows.iter().any(|r| r.status == Status::Warn) { rest.max(Status::Warn) } else { rest }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -825,6 +851,12 @@ impl Receipt {
     /// Why these numbers may not be published or promoted; empty when they may. Structural validity is
     /// [`Receipt::validate`]'s job; this is the qualification bar on top of it.
     pub fn unpublishable(&self) -> Vec<String> {
+        self.unpublishable_waiving(&[])
+    }
+
+    /// [`Receipt::unpublishable`] with the gate rows `waived` (`layer/id`, waived by a human for this receipt) taken
+    /// out of their reports' judgement; the receipt itself, and every other reason, is unchanged.
+    pub fn unpublishable_waiving(&self, waived: &[String]) -> Vec<String> {
         let mut why = Vec::new();
         if self.mode == "sweep" {
             why.push("mode sweep (an exploration curve; publishable numbers come from qualify)".into());
@@ -847,8 +879,13 @@ impl Receipt {
                     .into(),
             );
         }
-        for g in self.gates.iter().filter(|g| g.status != Status::Pass) {
-            why.push(format!("the {} report is {}", g.command, g.status));
+        for g in &self.gates {
+            let rows = g.waived_rows(waived);
+            match g.status_waiving(waived) {
+                Status::Pass => {}
+                s if rows.is_empty() => why.push(format!("the {} report is {s}", g.command)),
+                s => why.push(format!("the {} report is {s} beyond the waived {}", g.command, rows.join(", "))),
+            }
         }
         match &self.determinism {
             None => why.push("no determinism check".into()),

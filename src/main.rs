@@ -398,6 +398,8 @@ enum Command {
     /// Render SVG charts, a 1600x900 recipe card PNG, Markdown tables, `card-data.json`, and README managed blocks.
     #[cfg(feature = "render")]
     Render {
+        /// The receipt. Rows waived for it (`<stem>.waivers.json` beside it, matching its sha256) show on the card
+        /// and in recipe.md as `FAIL, waived: <reason>`; --readme still needs --allow-unpublishable for it.
         #[arg(long)]
         receipt: PathBuf,
         /// Earlier receipts for the progression table; repeatable.
@@ -440,13 +442,15 @@ enum Command {
     /// hex digits of its digest); one column per floor concurrency any listed receipt measured, with the floor cell's
     /// decode aggregate and its per-stream decode p50 in parentheses (tok/s), or on a sweep row the level's
     /// throughput; TTFT p50 at one stream and at the highest floor concurrency (a sweep's at its levels); the status
-    /// of the attached full `gate` report (live and cliff rows), or none; publishable (yes, or the first reason it is
-    /// not); and the file's path relative to DIR. When any receipt records them: the sonde-llm build that wrote it
-    /// (Build), and its workload (the first 8 hex digits of its sha256, `unknown` without one, and at a boundary the
-    /// components that changed since the previous receipt of the same mode, model and variant; a receipt without a
-    /// workload claims no boundary, and a new build alone is none). — marks a value the receipt does not hold. The
-    /// JSON index holds the same fields per receipt, unrounded, with the image reference and digest in full, the
-    /// sha256 of the file, `workload_sha256` and `workload_changed`.
+    /// of the attached full `gate` report (live and cliff rows), or none, followed by `; <row> FAIL, waived: <reason>`
+    /// for each row a `<stem>.waivers.json` beside the receipt waives while it still matches the file's sha256 (the
+    /// row's FAIL stays, whichever attached report holds it); publishable (yes, `with waiver` when the waived rows were
+    /// all that withheld it, or the first reason it is not); and the file's path relative to DIR. When any receipt
+    /// records them: the sonde-llm build that wrote it (Build), and its workload (the first 8 hex digits of its sha256,
+    /// `unknown` without one, and at a boundary the components that changed since the previous receipt of the same
+    /// mode, model and variant; a receipt without a workload claims no boundary, and a new build alone is none). —
+    /// marks a value the receipt does not hold. The JSON index holds the same fields per receipt, unrounded, with the
+    /// image reference and digest in full, the sha256 of the file, `workload_sha256` and `workload_changed`.
     #[cfg(feature = "render")]
     History {
         /// The results directory, scanned recursively.
@@ -606,6 +610,33 @@ struct Qualified {
     /// Proceed without a publishable receipt, or one that does not qualify this manifest (the reasons are printed).
     #[arg(long)]
     allow_unqualified: bool,
+    /// Waive one FAIL row of the --receipt: `<sha256 of the receipt file>:<check>`, the row as `id` or `layer/id`.
+    /// Only that row leaves the refusal reasons; the FAIL stays in the receipt, and the waiver is recorded beside it
+    /// (`<receipt stem>.waivers.json`) and in the record. Repeatable, each with its own --reason in the same order; a
+    /// sha that is not the receipt's, a row it does not record as FAIL or a missing reason exits 2.
+    #[arg(long = "waive", value_name = "SHA256:CHECK", requires = "receipt")]
+    waive: Vec<String>,
+    /// Why the waived row is accepted: one per --waive, in order.
+    #[arg(long = "reason", requires = "waive")]
+    reason: Vec<String>,
+}
+
+/// What a qualified release carries: the manifest being released and the waivers used.
+struct Cleared {
+    manifest: Option<sonde_llm::release::manifest::Manifest>,
+    waivers: Vec<sonde_llm::release::waiver::Waiver>,
+    receipt: Option<PathBuf>,
+}
+
+impl Cleared {
+    /// Records the waivers beside the receipt, just before the release changes anything: a failure stops it there.
+    fn record_waivers(&self) -> anyhow::Result<()> {
+        if let (Some(path), false) = (&self.receipt, self.waivers.is_empty()) {
+            let sidecar = sonde_llm::release::waiver::record(path, &self.waivers)?;
+            println!("waivers recorded in {}", sidecar.display());
+        }
+        Ok(())
+    }
 }
 
 /// The parts of a release manifest besides the image digest and the boot audit.
@@ -929,7 +960,7 @@ enum Release {
         #[arg(long, default_value_t = 900.0)]
         health_timeout_s: f64,
         #[command(flatten)]
-        qualified: Qualified,
+        qualified: Box<Qualified>,
         #[command(flatten)]
         target: Target,
         #[command(flatten)]
@@ -955,7 +986,7 @@ enum Release {
         #[arg(long)]
         dry_run: bool,
         #[command(flatten)]
-        qualified: Qualified,
+        qualified: Box<Qualified>,
         #[command(flatten)]
         docker: DockerArgs,
         #[arg(long, default_value = "publish.json")]
@@ -1884,6 +1915,14 @@ fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
     let bytes = std::fs::read(&receipt).map_err(|e| config_err(format!("{}: {e}", receipt.display())))?;
     let r: Receipt = serde_json::from_slice(&bytes).map_err(|e| config_err(format!("{}: {e}", receipt.display())))?;
     r.validate().map_err(|e| config_err(format!("{}: {e}", receipt.display())))?;
+    let sha = {
+        use sha2::Digest;
+        hex::encode(sha2::Sha256::digest(&bytes))
+    };
+    let waivers = sonde_llm::release::waiver::applying(&receipt, &r, &sha).map_err(config_err)?;
+    for w in &waivers {
+        eprintln!("note: {} (recorded beside the receipt)", w.label());
+    }
     if r.measure.is_some() {
         return Err(sonde_llm::schema::config_err(format!(
             "{}: a measure block is read by `sonde-llm verdict <block receipts...>` (`--markdown-out` writes its \
@@ -1905,6 +1944,7 @@ fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
                 card,
                 force: a.force,
                 allow_unpublishable: a.allow_unpublishable,
+                waivers: &waivers,
             };
             Some((path, readme::plan(path, &current, &opts).map_err(config_err)?))
         }
@@ -1914,7 +1954,7 @@ fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
         return apply_readme(path, &plan);
     };
     let h = history.iter().map(|p| read_receipt(p)).collect::<anyhow::Result<Vec<_>>>()?;
-    let mut artefacts = render::artefacts(&r, &h)?;
+    let mut artefacts = render::artefacts_with(&r, &h, &waivers)?;
     let recipe = card_recipe.as_deref().map(read_json::<serde_json::Value>).transpose()?;
     // Every check runs before the first write: a refused recipe leaves the output directory untouched.
     let (card, note) = card_data::files(&r, &bytes, recipe).map_err(|e| match &card_recipe {
@@ -2004,13 +2044,14 @@ fn run_history(dir: PathBuf, markdown_out: Option<PathBuf>, json_out: Option<Pat
 }
 
 /// Promote and publish act only on an image (and the checkpoint and flags, which --manifest names and a receipt that
-/// records a manifest requires) that a publishable receipt measured. Returns the manifest being released. A manifest
-/// that is not this image's, or not intact, is an input error that --allow-unqualified does not override.
-fn check_qualified(
-    q: &Qualified,
-    image_ids: &[&str],
-) -> anyhow::Result<Option<sonde_llm::release::manifest::Manifest>> {
+/// records a manifest requires) that a publishable receipt measured, save for the rows waived for it. A manifest that
+/// is not this image's, or not intact, and a waiver that does not match the receipt are input errors that
+/// --allow-unqualified does not override.
+fn check_qualified(q: &Qualified, image_ids: &[&str], command: &str) -> anyhow::Result<Cleared> {
+    use sha2::Digest;
+    use sonde_llm::release::waiver;
     use sonde_llm::schema::config_err;
+    let requests = waiver::requests(&q.waive, &q.reason).map_err(config_err)?;
     let manifest = q.manifest.as_deref().map(sonde_llm::release::manifest::Manifest::read).transpose();
     let manifest = manifest.map_err(config_err)?;
     if let Some(m) = manifest.as_ref().filter(|m| !image_ids.contains(&m.image_digest.as_str())) {
@@ -2020,16 +2061,31 @@ fn check_qualified(
             image_ids.join(" = ")
         )));
     }
-    let why = match &q.receipt {
-        Some(path) => sonde_llm::release::qualify::reasons(&read_receipt(path)?, image_ids, manifest.as_ref()),
-        None => vec!["no receipt given".into()],
+    let (why, waivers) = match &q.receipt {
+        Some(path) => {
+            // The bytes as read: the waiver names the file by their sha256.
+            let bytes = std::fs::read(path).map_err(|e| config_err(format!("{}: {e}", path.display())))?;
+            let r: Receipt =
+                serde_json::from_slice(&bytes).map_err(|e| config_err(format!("{}: {e}", path.display())))?;
+            r.validate().map_err(|e| config_err(format!("{}: {e}", path.display())))?;
+            let sha = hex::encode(sha2::Sha256::digest(&bytes));
+            let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+            let waivers = waiver::resolve(&r, &sha, &requests, command, &now).map_err(config_err)?;
+            let rows = waiver::checks(&waivers);
+            (sonde_llm::release::qualify::reasons(&r, image_ids, manifest.as_ref(), &rows), waivers)
+        }
+        None => (vec!["no receipt given".into()], Vec::new()),
     };
+    for w in &waivers {
+        eprintln!("waived {} (the receipt keeps its FAIL): {}", w.check, w.reason);
+    }
+    let cleared = Cleared { manifest, waivers, receipt: q.receipt.clone() };
     if why.is_empty() {
-        return Ok(manifest);
+        return Ok(cleared);
     }
     if q.allow_unqualified {
         eprintln!("WARNING: proceeding unqualified: {}", why.join("; "));
-        return Ok(manifest);
+        return Ok(cleared);
     }
     anyhow::bail!("refusing an unqualified image: {}", why.join("; "))
 }
@@ -2088,7 +2144,7 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             let digest = image.rsplit_once('@').map_or(image.as_str(), |(_, d)| d);
             let resolved = d.image_id(&image).await.ok();
             let ids: Vec<&str> = std::iter::once(digest).chain(resolved.as_deref()).collect();
-            let manifest = check_qualified(&qualified, &ids)?;
+            let cleared = check_qualified(&qualified, &ids, "release promote")?;
             // Loaded before the cutover: a profile that cannot load must not cost the service two restarts.
             let profile = load_profile(&target.profile, target.model.as_deref())?.ok_or_else(|| {
                 sonde_llm::schema::config_err("promote verifies against a profile: pass --profile or --client-config")
@@ -2107,8 +2163,9 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 restart_timeout: Duration::from_secs_f64(restart_timeout_s),
                 health_timeout: Duration::from_secs_f64(health_timeout_s),
                 container,
-                manifest,
+                manifest: cleared.manifest.clone(),
                 manifest_pin,
+                waivers: cleared.waivers.clone(),
             };
             let verify = async || -> anyhow::Result<GateReport> {
                 let started = Instant::now();
@@ -2123,13 +2180,14 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 print!("{}", r.terminal());
                 Ok(r)
             };
+            cleared.record_waivers()?;
             let rec = sonde_llm::release::promote::promote(&d, &health, &o, verify).await?;
             write_json(&record_out, &rec)?;
             println!("{}: {}", rec.outcome, rec.detail);
             Ok(if rec.outcome == "promoted" { 0 } else { 1 })
         }
         Release::Publish { image_id, repo, date_tag, no_latest, dry_run, qualified, docker, record_out } => {
-            let manifest = check_qualified(&qualified, &[image_id.as_str()])?;
+            let cleared = check_qualified(&qualified, &[image_id.as_str()], "release publish")?;
             let d = Docker { runner: &process, target: docker.target() };
             let o = PublishOptions {
                 image_id,
@@ -2137,8 +2195,10 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 date_tag: date_tag.unwrap_or_else(sonde_llm::release::publish::today_utc),
                 latest: !no_latest,
                 dry_run,
-                manifest,
+                manifest: cleared.manifest.clone(),
+                waivers: cleared.waivers.clone(),
             };
+            cleared.record_waivers()?;
             let rec = sonde_llm::release::publish::publish(&d, &o).await?;
             write_json(&record_out, &rec)?;
             println!(

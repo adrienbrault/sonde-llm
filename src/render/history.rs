@@ -12,13 +12,16 @@ use sha2::{Digest, Sha256};
 use super::markdown::{ABSENT, md, split_tag};
 use super::{fmt_rate, fmt_secs};
 use crate::bench::receipt::{CellKind, Receipt, Workload, is_receipt_schema};
+use crate::release::waiver::{self, Waiver};
 use crate::schema::Status;
 
 /// What the table's columns hold (no digits, so every number on the page is a receipt value).
 const LEGEND: &str = "Floor columns hold the floor cell's decode aggregate with its per-stream decode p50 in \
                       parentheses (tok/s); on a sweep row, the level's throughput. TTFT is the p50 at that \
-                      concurrency (a sweep's at its level). Gate is the attached full gate report's status; \
-                      Publishable is yes or the first reason the receipt is not.";
+                      concurrency (a sweep's at its level). Gate is the attached full gate report's status, followed \
+                      by each row a human waived for this receipt, with its own FAIL and why; Publishable is yes, with \
+                      waiver when the waived rows were all that stood in the way, or the first reason the receipt is \
+                      not.";
 
 /// The Build and Workload columns (no digits, as above).
 const WORKLOAD_LEGEND: &str = "Build is the sonde-llm build that wrote the receipt; a new build alone is no workload \
@@ -90,6 +93,16 @@ pub struct Entry {
     pub workload_changed: Vec<String>,
     #[serde(skip)]
     workload: Option<Workload>,
+    /// Rows a human waived for this receipt (`release promote/publish --waive`), from the sidecar beside it, that still
+    /// match the file's sha256. `gate`, `publishable` and `unpublishable` keep the receipt's own values.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub waivers: Vec<Waiver>,
+    /// With waivers: whether nothing but the waived rows keeps the receipt from publication.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publishable_with_waivers: Option<bool>,
+    /// The first reason left once the waived rows are set aside.
+    #[serde(skip)]
+    left: Option<String>,
     #[serde(skip)]
     measured: DateTime<Utc>,
 }
@@ -129,21 +142,27 @@ pub fn scan(dir: &Path) -> Result<History, String> {
             Ok((Found::Other, _)) => skipped += 1,
             Ok((Found::Measure, _)) => measure_blocks += 1,
             Ok((Found::Receipt(r, measured), bytes)) => {
-                found.push((path, hex::encode(Sha256::digest(&bytes)), r, measured))
+                found.push((path, file, hex::encode(Sha256::digest(&bytes)), r, measured))
             }
             Err(error) => unreadable.push(Unreadable { path, error }),
         }
     }
     let floor_concurrency: Vec<u32> = found
         .iter()
-        .flat_map(|(_, _, r, _)| r.cells.iter().filter(|c| c.kind == CellKind::Floor).map(|c| c.concurrency))
+        .flat_map(|(_, _, _, r, _)| r.cells.iter().filter(|c| c.kind == CellKind::Floor).map(|c| c.concurrency))
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
     let mut receipts: Vec<Entry> = found
         .into_iter()
-        .map(|(path, sha256, r, measured)| {
+        .map(|(path, file, sha256, r, measured)| {
             let why = r.unpublishable();
+            // A sidecar that cannot be read hides no waiver silently: it is listed as unreadable.
+            let waivers = waiver::applying(&file, &r, &sha256).unwrap_or_else(|error| {
+                unreadable.push(Unreadable { path: relative(dir, &waiver::sidecar_path(&file)), error });
+                Vec::new()
+            });
+            let left = r.unpublishable_waiving(&waiver::checks(&waivers));
             Entry {
                 path,
                 sha256,
@@ -163,6 +182,9 @@ pub fn scan(dir: &Path) -> Result<History, String> {
                 workload_sha256: r.workload.as_ref().map(|w| w.sha256.clone()),
                 workload_changed: Vec::new(),
                 workload: r.workload.clone(),
+                publishable_with_waivers: (!waivers.is_empty()).then_some(left.is_empty()),
+                waivers,
+                left: left.into_iter().next(),
                 measured,
             }
         })
@@ -290,8 +312,18 @@ pub fn to_markdown(h: &History) -> String {
         if has_workload {
             cells.push(workload_cell(e));
         }
-        cells.push(e.gate.map_or_else(|| "none".to_string(), |s| s.to_string()));
-        cells.push(e.unpublishable.as_deref().map_or_else(|| "yes".to_string(), md));
+        // The waived row's own FAIL, whatever the full gate's status: the row may be another attached report's.
+        let mut gate = e.gate.map_or_else(|| "none".to_string(), |s| s.to_string());
+        for w in &e.waivers {
+            gate.push_str(&format!("; {}", md(&w.label())));
+        }
+        cells.push(gate);
+        cells.push(match (e.publishable, e.publishable_with_waivers) {
+            (true, _) => "yes".into(),
+            (false, Some(true)) => "with waiver".into(),
+            (false, Some(false)) => e.left.as_deref().map_or_else(String::new, md),
+            (false, None) => e.unpublishable.as_deref().map_or_else(String::new, md),
+        });
         cells.push(md(&e.path));
         out.push(row(&cells));
     }

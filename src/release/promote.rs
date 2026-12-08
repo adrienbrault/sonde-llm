@@ -12,6 +12,7 @@ use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 
 use super::manifest::Manifest;
+use super::waiver::Waiver;
 use super::{Docker, QUICK, is_digest, is_pinned};
 use crate::http::{Client, Deadline};
 use crate::schema::{GateReport, Status};
@@ -35,6 +36,8 @@ pub struct PromoteOptions {
     pub manifest: Option<Manifest>,
     /// File the serving unit (or its host wrapper) reads the manifest from; needs `manifest`.
     pub manifest_pin: Option<PathBuf>,
+    /// The waivers the qualification used, listed in the record.
+    pub waivers: Vec<Waiver>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,6 +60,9 @@ pub struct PromoteRecord {
     /// file, or no manifest pin (`manifest_pin` tells which).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_manifest: Option<serde_json::Value>,
+    /// The FAIL rows of the qualifying receipt a human waived for this promotion, with their reasons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waivers: Vec<Waiver>,
 }
 
 /// Write-then-rename in the same directory, so a reader sees the old pin or the new one, never half of either.
@@ -176,6 +182,7 @@ where
         previous_manifest: previous_manifest.as_deref().map(|b| {
             serde_json::from_slice(b).unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(b).into()))
         }),
+        waivers: o.waivers.clone(),
     };
     let restore_image = || match &previous_pin {
         Some(prev) => write_pin_bytes(&o.pin_file, prev),
@@ -321,6 +328,7 @@ mod tests {
             container: None,
             manifest: None,
             manifest_pin: None,
+            waivers: Vec::new(),
         };
         let verify = async || -> anyhow::Result<GateReport> { unreachable!() };
         assert!(promote(&docker, &client, &o, verify).await.is_err());
@@ -348,6 +356,7 @@ mod tests {
             manifest: Some(Manifest::new(&image, checkpoint, flags).unwrap()),
             // Its directory does not exist: the write fails after the image pin was swapped.
             manifest_pin: Some(dir.path().join("missing/manifest.pin")),
+            waivers: Vec::new(),
         };
         let verify = async || -> anyhow::Result<GateReport> { unreachable!() };
         let err = promote(&docker, &client, &o, verify).await.unwrap_err();

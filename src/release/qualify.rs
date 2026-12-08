@@ -6,8 +6,9 @@ use crate::bench::receipt::Receipt;
 /// Why `r` does not qualify releasing `image_ids` (the reference and what it resolves to) with `released`, the
 /// manifest being released; empty when it does. A receipt that records a manifest binds every release to it, so a
 /// release that names none does not qualify; only a receipt without one is judged on the image digest alone.
-pub fn reasons(r: &Receipt, image_ids: &[&str], released: Option<&Manifest>) -> Vec<String> {
-    let mut why = r.unpublishable();
+/// `waived` gate rows (`layer/id`, already resolved against this receipt) leave the reasons; nothing else does.
+pub fn reasons(r: &Receipt, image_ids: &[&str], released: Option<&Manifest>, waived: &[String]) -> Vec<String> {
+    let mut why = r.unpublishable_waiving(waived);
     match r.recipe.image_digest.as_deref() {
         Some(d) if image_ids.contains(&d) => {}
         Some(d) => why.push(format!("the receipt measured {d}, not this image")),
@@ -52,27 +53,27 @@ mod tests {
         let mut r = receipt();
         let image = r.recipe.image_digest.clone().unwrap();
         r.recipe.manifest = Some(manifest(&image, "checkpoint-x"));
-        assert!(reasons(&r, &[&image], Some(&manifest(&image, "checkpoint-x"))).is_empty());
-        let why = reasons(&r, &[&image], Some(&manifest(&image, "checkpoint-y")));
+        assert!(reasons(&r, &[&image], Some(&manifest(&image, "checkpoint-x")), &[]).is_empty());
+        let why = reasons(&r, &[&image], Some(&manifest(&image, "checkpoint-y")), &[]);
         assert_eq!(why.len(), 1, "{why:?}");
         assert!(why[0].starts_with("checkpoint revision") && why[0].contains("checkpoint-y"), "{why:?}");
         // The receipt binds its manifest: a release that names none does not qualify on the image alone.
-        let why = reasons(&r, &[&image], None);
+        let why = reasons(&r, &[&image], None, &[]);
         assert!(why.len() == 1 && why[0].starts_with("the receipt binds a manifest: pass --manifest"), "{why:?}");
         // A receipt without one is judged on the image, as before manifests.
-        assert!(reasons(&receipt(), &[&image], None).is_empty());
+        assert!(reasons(&receipt(), &[&image], None, &[]).is_empty());
     }
 
     #[test]
     fn a_legacy_receipt_cannot_qualify_a_manifest_and_an_edited_one_is_named() {
         let mut r = receipt();
         let image = r.recipe.image_digest.clone().unwrap();
-        let why = reasons(&r, &[&image], Some(&manifest(&image, "x")));
+        let why = reasons(&r, &[&image], Some(&manifest(&image, "x")), &[]);
         assert!(why.len() == 1 && why[0].contains("records no release manifest"), "{why:?}");
         let mut edited = manifest(&image, "x");
         edited.checkpoint.revision = Some("y".into());
         r.recipe.manifest = Some(edited);
-        let why = reasons(&r, &[&image], Some(&manifest(&image, "y")));
+        let why = reasons(&r, &[&image], Some(&manifest(&image, "y")), &[]);
         assert!(why.len() == 1 && why[0].contains("edited"), "{why:?}");
     }
 }

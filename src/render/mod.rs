@@ -39,6 +39,15 @@ pub struct Artefact {
 /// Every artefact for `receipt`, in a fixed order, without touching the disk. `history` adds a progression table to
 /// the Markdown. Refuses any receipt that fails validation.
 pub fn artefacts(receipt: &Receipt, history: &[Receipt]) -> anyhow::Result<Vec<Artefact>> {
+    artefacts_with(receipt, history, &[])
+}
+
+/// [`artefacts`] with the waivers that apply to `receipt` shown on the card and in the Markdown.
+pub fn artefacts_with(
+    receipt: &Receipt,
+    history: &[Receipt],
+    waivers: &[crate::release::waiver::Waiver],
+) -> anyhow::Result<Vec<Artefact>> {
     check(receipt).context("receipt")?;
     for (i, r) in history.iter().enumerate() {
         check(r).with_context(|| format!("history receipt {}", i + 1))?;
@@ -49,10 +58,11 @@ pub fn artefacts(receipt: &Receipt, history: &[Receipt]) -> anyhow::Result<Vec<A
         .collect();
     // The card advertises a recipe's headline numbers; a sweep has none and is never published.
     if receipt.sweep.is_none() {
-        let png = card::png(receipt)?;
+        let png = card::png_with(receipt, waivers)?;
         out.push(Artefact { file_name: card::file_name(&png), bytes: png });
     }
-    out.push(Artefact { file_name: MARKDOWN_FILE.into(), bytes: markdown::render(receipt, history).into_bytes() });
+    let md = markdown::render_with(receipt, history, waivers);
+    out.push(Artefact { file_name: MARKDOWN_FILE.into(), bytes: md.into_bytes() });
     Ok(out)
 }
 

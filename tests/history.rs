@@ -215,3 +215,79 @@ fn kv_pool_column_appears_when_recorded_and_formats_with_commas() {
     let (rmd, _) = history::readme_table(&h, &h.receipts[0].model, "base", false).unwrap();
     assert!(rmd.contains("| KV pool |") && rmd.contains("| 1,749,215 |"), "{rmd}");
 }
+
+#[test]
+fn a_waived_fail_stays_a_fail_with_its_reason_while_the_receipt_is_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = fixture("sample_receipt.json");
+    let g = &mut r["gates"][0];
+    (g["status"], g["counts"]["fail"]) = (json!("FAIL"), json!(1));
+    g["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"layer": "live", "id": "chat-canberra", "need": "N12", "status": "FAIL"}));
+    put_json(dir.path(), "2026-12-08/qualify.json", &r);
+    let receipt = dir.path().join("2026-12-08/qualify.json");
+    let sha = hex::encode(Sha256::digest(std::fs::read(&receipt).unwrap()));
+    let waiver = |sha: &str, reason: &str| {
+        json!({"receipt_sha256": sha, "check": "live/chat-canberra", "reason": reason,
+               "waived_utc": "2026-12-08T16:00:00Z", "command": "release promote"})
+    };
+    let sidecar = json!({"schema": "sonde-llm/waivers/v1",
+                         "waivers": [waiver(&"cd".repeat(32), "for other bytes"), waiver(&sha, "near-tie accepted")]});
+    put_json(dir.path(), "2026-12-08/qualify.waivers.json", &sidecar);
+
+    let h = history::scan(dir.path()).unwrap();
+    let e = &h.receipts[0];
+    assert_eq!((e.publishable, e.publishable_with_waivers), (false, Some(true)));
+    assert_eq!(e.waivers.len(), 1, "only the waiver for these bytes applies");
+    let md = history::to_markdown(&h);
+    assert!(md.contains("| FAIL; live/chat-canberra FAIL, waived: near-tie accepted | with waiver |"), "{md}");
+    assert_eq!(h.skipped, 1, "the sidecar is no receipt");
+    let index = serde_json::to_value(&h).unwrap();
+    assert_eq!(index["receipts"][0]["gate"], json!("FAIL"));
+    assert_eq!(index["receipts"][0]["waivers"][0]["reason"], json!("near-tie accepted"));
+
+    // The card and recipe.md of `render` find it beside the receipt too.
+    let out = dir.path().join("out");
+    let (code, _, stderr) =
+        sonde_llm(&["render", "--receipt", receipt.to_str().unwrap(), "--out", out.to_str().unwrap()]);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert!(stderr.contains("live/chat-canberra FAIL, waived: near-tie accepted"), "{stderr}");
+    let md = std::fs::read_to_string(out.join("recipe.md")).unwrap();
+    assert!(md.contains("FAIL, waived: near-tie accepted |"), "{md}");
+
+    // Other bytes (an edited receipt) no longer match: plain FAIL, and the reason the receipt is withheld.
+    r["notes"] = json!(["edited after the waiver"]);
+    put_json(dir.path(), "2026-12-08/qualify.json", &r);
+    let h = history::scan(dir.path()).unwrap();
+    assert!(h.receipts[0].waivers.is_empty() && h.receipts[0].publishable_with_waivers.is_none());
+    assert!(history::to_markdown(&h).contains("| FAIL | the gate report is FAIL |"));
+
+    // A sidecar that cannot be read is listed, never silently dropped.
+    put(dir.path(), "2026-12-08/qualify.waivers.json", b"{");
+    let h = history::scan(dir.path()).unwrap();
+    assert_eq!(h.unreadable[0].path, "2026-12-08/qualify.waivers.json");
+}
+
+#[test]
+fn a_waived_fail_of_another_attached_report_never_reads_as_pass() {
+    // The full gate report passes; a second attached check report fails the waived row.
+    let dir = tempfile::tempdir().unwrap();
+    let mut r = fixture("sample_receipt.json");
+    let check = json!({"command": "check", "status": "FAIL", "counts": {"pass": 1, "fail": 1, "warn": 0, "skip": 0},
+                       "rows": [{"layer": "live", "id": "telemetry", "need": "N10", "status": "PASS"},
+                                {"layer": "live", "id": "chat-canberra", "need": "N12", "status": "FAIL"}]});
+    r["gates"].as_array_mut().unwrap().push(check);
+    put_json(dir.path(), "2026-12-08/qualify.json", &r);
+    let sha = hex::encode(Sha256::digest(std::fs::read(dir.path().join("2026-12-08/qualify.json")).unwrap()));
+    let sidecar = json!({"schema": "sonde-llm/waivers/v1", "waivers": [{"receipt_sha256": sha,
+        "check": "live/chat-canberra", "reason": "accepted", "waived_utc": "2026-12-08T16:00:00Z",
+        "command": "release promote"}]});
+    put_json(dir.path(), "2026-12-08/qualify.waivers.json", &sidecar);
+
+    let h = history::scan(dir.path()).unwrap();
+    assert_eq!(h.receipts[0].unpublishable.as_deref(), Some("the check report is FAIL"));
+    let md = history::to_markdown(&h);
+    assert!(md.contains("| PASS; live/chat-canberra FAIL, waived: accepted | with waiver |"), "{md}");
+}

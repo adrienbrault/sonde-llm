@@ -7,6 +7,7 @@ use super::{
     Headline, cell_label, failed_cells, fmt_num, fmt_rate, fmt_secs, hardware_line, measured_on, sorted_cells, streams,
 };
 use crate::bench::receipt::{Cell, CellKind, Determinism, Receipt, Sweep};
+use crate::release::waiver::{self, Waiver};
 use crate::schema::Status;
 
 /// Shown where a value was not measured.
@@ -82,6 +83,12 @@ const COLUMNS: &[Column] = &[
 
 /// The whole Markdown document for `r`; `history` (other receipts, any order) adds the progression table.
 pub fn render(r: &Receipt, history: &[Receipt]) -> String {
+    render_with(r, history, &[])
+}
+
+/// [`render`] with the waivers that apply to `r`: listed under the lead, their rows marked in the gate table, and the
+/// reasons left without them.
+pub fn render_with(r: &Receipt, history: &[Receipt], waivers: &[Waiver]) -> String {
     let mut out = vec![format!("## {}", md(&r.recipe.name)), String::new()];
     let screen = match r.mode.as_str() {
         "screen" => " (reduced counts: for comparisons, not for publication)",
@@ -89,7 +96,11 @@ pub fn render(r: &Receipt, history: &[Receipt]) -> String {
         _ => "",
     };
     out.push(format!("Measured {} with {} in {} mode{screen}.", measured_on(r), md(&r.tool), md(&r.mode)));
-    let why = r.unpublishable();
+    if !waivers.is_empty() {
+        let labels: Vec<String> = waivers.iter().map(Waiver::label).collect();
+        out.extend(["".into(), format!("**Waived:** {}.", md(&labels.join("; ")))]);
+    }
+    let why = r.unpublishable_waiving(&waiver::checks(waivers));
     if !why.is_empty() {
         out.extend(["".into(), format!("**Not publishable:** {}.", md(&why.join("; ")))]);
     }
@@ -112,7 +123,7 @@ pub fn render(r: &Receipt, history: &[Receipt]) -> String {
         out.extend(pressure(r));
     }
     out.extend(["".into(), "### Gates".into(), "".into()]);
-    out.extend(gates(r));
+    out.extend(gates(r, waivers));
     out.extend(["".into(), "### Determinism".into(), "".into(), determinism(r.determinism.as_ref())]);
     if let Some(k) = &r.kl {
         out.extend(["".into(), "### Logprob divergence".into(), "".into(), kl(k)]);
@@ -287,7 +298,7 @@ fn sweep(s: &Sweep, notes: &[String]) -> Vec<String> {
     out
 }
 
-fn gates(r: &Receipt) -> Vec<String> {
+fn gates(r: &Receipt, waivers: &[Waiver]) -> Vec<String> {
     if r.gates.is_empty() {
         return vec!["No gate report in this receipt.".into()];
     }
@@ -314,7 +325,12 @@ fn gates(r: &Receipt) -> Vec<String> {
         .flat_map(|g| g.rows.iter().map(move |row| (g, row)))
         .filter(|(_, row)| row.status != Status::Pass)
         .map(|(g, row)| {
-            table_row(&[md(&g.command), md(&row.layer), md(&row.id), md(&row.need), row.status.to_string()])
+            let check = format!("{}/{}", row.layer, row.id);
+            let status = match waivers.iter().find(|w| w.check == check) {
+                Some(w) if row.status == Status::Fail => format!("FAIL, waived: {}", md(&w.reason)),
+                _ => row.status.to_string(),
+            };
+            table_row(&[md(&g.command), md(&row.layer), md(&row.id), md(&row.need), status])
         })
         .collect();
     if flagged.is_empty() {

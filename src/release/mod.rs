@@ -8,6 +8,7 @@ pub mod manifest;
 pub mod promote;
 pub mod publish;
 pub mod qualify;
+pub mod waiver;
 
 use std::future::Future;
 use std::pin::Pin;

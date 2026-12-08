@@ -32,6 +32,8 @@ pub struct Options<'a> {
     pub force: bool,
     /// Render a receipt that is not publishable (its blocks say so).
     pub allow_unpublishable: bool,
+    /// The waivers that apply to the receipt, shown on sonde-llm's own card.
+    pub waivers: &'a [crate::release::waiver::Waiver],
 }
 
 /// What an update writes, removes and reports, computed before anything is touched.
@@ -94,7 +96,7 @@ pub fn plan(path: &Path, current: &str, o: &Options) -> Result<Plan, String> {
                 let png = match &o.card {
                     Some(p) if p.starts_with(b"\x89PNG\r\n\x1a\n") => p.clone(),
                     Some(_) => return Err("--card is not a PNG file".into()),
-                    None => card::png(r).map_err(|e| format!("rendering the card: {e}"))?,
+                    None => card::png_with(r, o.waivers).map_err(|e| format!("rendering the card: {e}"))?,
                 };
                 let name = card::file_name(&png);
                 let rel = format!("{CARD_DIR}/{name}");
