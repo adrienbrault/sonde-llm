@@ -575,16 +575,49 @@ enum IdentityCmd {
 
 #[derive(Subcommand)]
 enum KlCmd {
-    /// Score the frozen corpus (code, math and reasoning, JSON and tool syntax, prose) on /v1/completions with
-    /// teacher-forced prompt logprobs (vLLM's prompt_logprobs, else echo with logprobs), one item at a time, and write
-    /// every corpus token, its logprob and the top-k next tokens there. Exits 1 when the server offers no prompt
-    /// logprobs (a chat-only server: compare its greedy output with `identity` instead).
+    /// Sample a reusable on-policy corpus from a reference server (BF16 weights or BF16 KV) at one or more context
+    /// depths (e.g. 16K, 64K) to test KV-cache quantization and sparse attention at depth. Saves exact prompt and
+    /// completion token IDs with a canonical `corpus_sha256` for `kl record --corpus` and `kl score --corpus`.
+    Sample {
+        #[command(flatten)]
+        target: Target,
+        /// Write the sampled corpus JSON here.
+        #[arg(long)]
+        out: PathBuf,
+        /// Comma-separated target prompt depths in tokens (default: 16000,64000; pass 0 for short prompts).
+        #[arg(long, value_delimiter = ',', default_values_t = vec![16_000u64, 64_000u64])]
+        depths: Vec<u64>,
+        /// Items per (kind, depth) pair (code + prose).
+        #[arg(long, default_value_t = 2)]
+        per: usize,
+        /// Completion tokens sampled per item.
+        #[arg(long, default_value_t = 512)]
+        max_tokens: u64,
+        /// Enable thinking mode (`chat_template_kwargs.enable_thinking`).
+        #[arg(long)]
+        thinking: bool,
+        /// Optional code source files for long-context excerpts (built-in synthetic code if omitted).
+        #[arg(long = "code")]
+        code_files: Vec<PathBuf>,
+        /// Optional prose source files for long-context excerpts (built-in synthetic ops notebook if omitted).
+        #[arg(long = "prose")]
+        prose_files: Vec<PathBuf>,
+        /// Hard wall-clock seconds for the whole command (default: 1800 s).
+        #[arg(long)]
+        budget: Option<f64>,
+    },
+    /// Score the frozen corpus (or a `--corpus` from `kl sample`) on /v1/completions with teacher-forced prompt
+    /// logprobs (vLLM's prompt_logprobs, else echo with logprobs), one item at a time, and write every scored token,
+    /// its logprob and the top-k next tokens there. Exits 1 when the server offers no prompt logprobs.
     Record {
         #[command(flatten)]
         target: Target,
         /// Write the record here.
         #[arg(long)]
         out: PathBuf,
+        /// Optional sampled corpus JSON from `kl sample` (scores completion tokens only at each item's context depth).
+        #[arg(long)]
+        corpus: Option<PathBuf>,
         /// Alternatives per position, at least 5 (vLLM refuses more than its --max-logprobs, 20 by default).
         #[arg(long, default_value_t = sonde_llm::kl::DEFAULT_TOP_LOGPROBS)]
         top_logprobs: u32,
@@ -622,6 +655,9 @@ enum KlCmd {
         reference: PathBuf,
         #[command(flatten)]
         target: Target,
+        /// Optional sampled corpus JSON (required when the reference was recorded with `--corpus`).
+        #[arg(long)]
+        corpus: Option<PathBuf>,
         /// Also keep the candidate record.
         #[arg(long)]
         out: Option<PathBuf>,
@@ -1359,9 +1395,10 @@ async fn run_identity(cmd: IdentityCmd) -> anyhow::Result<i32> {
     }
 }
 
-/// Records the corpus at `target`; `Err(exit code)` when it could not (discovery failed, or no prompt logprobs).
+/// Records the frozen corpus (or `sampled` when `--corpus` was given) at `target`; `Err(exit code)` when it could not.
 async fn kl_record(
     target: &Target,
+    corpus: Option<&sonde_llm::kl::sampled::SampledCorpus>,
     top_logprobs: u32,
     label: Option<String>,
     image_digest: Option<String>,
@@ -1377,13 +1414,18 @@ async fn kl_record(
     }
     let started = Instant::now();
     let profile = load_profile(&target.profile, target.model.as_deref())?;
-    let (ctx, discovery) = context(target, profile, Deadline::after(budget.unwrap_or(600.0))).await?;
+    let default_budget = if corpus.is_some() { 1800.0 } else { 600.0 };
+    let (ctx, discovery) = context(target, profile, Deadline::after(budget.unwrap_or(default_budget))).await?;
     let Some(ctx) = ctx else {
         let report = GateReport::new("kl record", vec![discovery], started.elapsed().as_secs_f64(), false, None);
         print!("{}", report.terminal());
         return Ok(Err(1));
     };
-    match sonde_llm::kl::record(&ctx, top_logprobs, label, image_digest, prefer).await? {
+    let res = match corpus {
+        Some(c) => sonde_llm::kl::record_sampled(&ctx, c, top_logprobs, label, image_digest).await?,
+        None => sonde_llm::kl::record(&ctx, top_logprobs, label, image_digest, prefer).await?,
+    };
+    match res {
         Ok(r) => Ok(Ok(r)),
         Err(reason) => {
             eprintln!("FAIL: kl record: {reason}");
@@ -1405,11 +1447,45 @@ fn kl_finish(cmp: &sonde_llm::kl::Comparison, json_out: Option<PathBuf>, strict:
 }
 
 async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
-    use sonde_llm::kl::{Record, SCHEMA, Thresholds, compare};
+    use sonde_llm::kl::{Record, SCHEMA, Thresholds, compare, sampled};
     use sonde_llm::schema::config_err;
     match cmd {
-        KlCmd::Record { target, out, top_logprobs, label, image_digest, budget } => {
-            let r = match kl_record(&target, top_logprobs, label, image_digest, budget, None).await? {
+        KlCmd::Sample { target, out, depths, per, max_tokens, thinking, code_files, prose_files, budget } => {
+            let started = Instant::now();
+            let profile = load_profile(&target.profile, target.model.as_deref())?;
+            let (ctx, discovery) = context(&target, profile, Deadline::after(budget.unwrap_or(1800.0))).await?;
+            let Some(ctx) = ctx else {
+                let report = GateReport::new("kl sample", vec![discovery], started.elapsed().as_secs_f64(), false, None);
+                print!("{}", report.terminal());
+                return Ok(1);
+            };
+            let opts = sampled::SampleOptions { depths, per, max_tokens, thinking, code_files, prose_files };
+            match sampled::sample(&ctx, &opts).await? {
+                Ok(c) => {
+                    write_json(&out, &c)?;
+                    let total_comp: usize = c.items.iter().map(|i| i.completion_token_ids.len()).sum();
+                    for item in &c.items {
+                        println!(
+                            "{:16} {:10} {:>6} prompt  {:>4} completion",
+                            item.id,
+                            item.category,
+                            item.prompt_token_ids.len(),
+                            item.completion_token_ids.len()
+                        );
+                    }
+                    println!("sampled {} items, {total_comp} completion tokens, corpus {}", c.items.len(), c.corpus_sha256);
+                    println!("corpus: {}", out.display());
+                    Ok(0)
+                }
+                Err(reason) => {
+                    eprintln!("FAIL: kl sample: {reason}");
+                    Ok(1)
+                }
+            }
+        }
+        KlCmd::Record { target, out, corpus, top_logprobs, label, image_digest, budget } => {
+            let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
+            let r = match kl_record(&target, loaded.as_ref(), top_logprobs, label, image_digest, budget, None).await? {
                 Ok(r) => r,
                 Err(code) => return Ok(code),
             };
@@ -1426,23 +1502,35 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             let cmp = compare(&r, &c, limits.into()).map_err(config_err)?;
             kl_finish(&cmp, json_out, strict)
         }
-        KlCmd::Score { reference, target, out, label, image_digest, limits, json_out, strict, budget } => {
+        KlCmd::Score { reference, target, corpus, out, label, image_digest, limits, json_out, strict, budget } => {
             let r: Record = read_json(&reference)?;
             if r.schema != SCHEMA {
                 return Err(config_err(format!("{}: not a {SCHEMA} record", reference.display())));
             }
+            let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
+            let expected_sha = loaded.as_ref().map_or_else(sonde_llm::kl::corpus_sha256, |c| c.corpus_sha256.clone());
             // Before recording: a reference of another corpus could never compare.
-            if r.corpus_sha256 != sonde_llm::kl::corpus_sha256() {
+            if r.corpus_sha256 != expected_sha {
                 return Err(config_err(format!(
-                    "{}: corpus {} is not this version's {}",
+                    "{}: corpus {} does not match {}",
                     reference.display(),
                     r.corpus_sha256,
-                    sonde_llm::kl::corpus_sha256()
+                    expected_sha
                 )));
             }
             let t: Thresholds = limits.into();
             t.validate().map_err(config_err)?;
-            let c = match kl_record(&target, r.top_logprobs, label, image_digest, budget, Some(&r.method)).await? {
+            let c = match kl_record(
+                &target,
+                loaded.as_ref(),
+                r.top_logprobs,
+                label,
+                image_digest,
+                budget,
+                Some(&r.method),
+            )
+            .await?
+            {
                 Ok(c) => c,
                 Err(code) => return Ok(code),
             };

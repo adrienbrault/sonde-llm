@@ -10,6 +10,7 @@
 //! `record` says so instead of measuring something weaker under the same name.
 
 pub mod corpus;
+pub mod sampled;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -277,6 +278,84 @@ pub async fn record(
         image_digest,
         method: method.into(),
         corpus_sha256: corpus_sha256(),
+        top_logprobs: k,
+        items,
+    }))
+}
+
+/// Scores a sampled corpus (from `kl sample` or compatible tools) by teacher-forcing `[prompt_token_ids...,
+/// completion_token_ids...]` through `/v1/completions` with `prompt_logprobs = k` and keeping only the completion
+/// positions. Every server sees identical token IDs at the same depth.
+pub async fn record_sampled(
+    ctx: &Ctx,
+    corpus: &sampled::SampledCorpus,
+    k: u32,
+    label: Option<String>,
+    image_digest: Option<String>,
+) -> Result<Result<Record, String>, ApiError> {
+    let mut items = Vec::with_capacity(corpus.items.len());
+    for it in &corpus.items {
+        let mut full_ids = Vec::with_capacity(it.prompt_token_ids.len() + it.completion_token_ids.len());
+        full_ids.extend_from_slice(&it.prompt_token_ids);
+        full_ids.extend_from_slice(&it.completion_token_ids);
+        let req = json!({
+            "model": ctx.client.model,
+            "prompt": full_ids,
+            "max_tokens": 1,
+            "temperature": 0,
+            "stream": false,
+            "prompt_logprobs": k,
+        });
+        let body = match ctx.client.post_json("/completions", &req).await {
+            Ok(b) => b,
+            Err(e) if matches!(e.status(), Some(404 | 405 | 501)) => {
+                return Ok(Err(format!(
+                    "the server has no /v1/completions route (HTTP {}): teacher-forced KL needs /v1/completions with \
+                     prompt_logprobs",
+                    e.status().unwrap_or_default()
+                )));
+            }
+            Err(e) if matches!(e.status(), Some(400 | 422)) => {
+                return Ok(Err(format!("{}: /v1/completions refused token-ID prompt_logprobs ({e})", it.id)));
+            }
+            Err(e) => return Err(e),
+        };
+        let Some(all_pos) = parse_prompt_logprobs(&body, k, Some(&full_ids)) else {
+            return Ok(Err(format!("{}: prompt_logprobs missing or malformed in response", it.id)));
+        };
+        if all_pos.len() != full_ids.len() {
+            return Ok(Err(format!(
+                "{}: expected {} prompt_logprobs positions, got {}",
+                it.id,
+                full_ids.len(),
+                all_pos.len()
+            )));
+        }
+        let comp_pos: Vec<Position> = all_pos.into_iter().skip(it.prompt_token_ids.len()).collect();
+        let unplaced = comp_pos.iter().filter(|p| p.top.is_empty() || p.logprob.is_none()).count();
+        if unplaced > 0 {
+            return Ok(Err(format!(
+                "{}: {unplaced} of {} completion positions lacked their own logprob or top-k",
+                it.id,
+                comp_pos.len()
+            )));
+        }
+        let category = if it.thinking && !it.category.ends_with("-think") {
+            format!("{}-think", it.category)
+        } else {
+            it.category.clone()
+        };
+        items.push(Item { id: it.id.clone(), category, positions: comp_pos });
+    }
+    Ok(Ok(Record {
+        schema: SCHEMA.into(),
+        tool: ToolInfo::default(),
+        created_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        model: ctx.client.model.clone(),
+        label,
+        image_digest,
+        method: PROMPT_LOGPROBS.into(),
+        corpus_sha256: corpus.corpus_sha256.clone(),
         top_logprobs: k,
         items,
     }))
