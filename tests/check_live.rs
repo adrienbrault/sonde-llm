@@ -460,22 +460,23 @@ async fn an_opted_in_n19_fails_when_the_pair_never_completes() {
     assert_eq!((fs[0].status, fs.len()), (Status::Warn, 1), "{}", show(&fs));
 }
 
-/// Server features every behaviour probe's evidence needs from the mock.
-const BEHAVIOUR: &[&str] = &[];
+/// Server features every behaviour probe's evidence needs from the mock: token IDs, logprobs, and blocks decode wrote
+/// kept in the prefix cache.
+const BEHAVIOUR: &[&str] = &["gen_token_ids", "gen_logprobs", "decode_cache"];
 
 /// The behaviour layer alone, sized to stay short. `thresholds` (merged into the profile's `behaviour` section) runs
 /// it against a profile; None runs it in auto mode.
 async fn behaviour(faults: &[&'static str], thresholds: Option<serde_json::Value>) -> Vec<sonde_llm::schema::Finding> {
-    behaviour_on(&[BEHAVIOUR, faults].concat(), thresholds).await.0
+    behaviour_on(mode(&[BEHAVIOUR, faults].concat()), thresholds).await.0
 }
 
-/// The same on a mock with exactly these features and faults, returned for the requests it received.
+/// The same on a mock of exactly this mode, returned for the requests it received.
 async fn behaviour_on(
-    faults: &[&'static str],
+    m: Mode,
     thresholds: Option<serde_json::Value>,
 ) -> (Vec<sonde_llm::schema::Finding>, common::Mock) {
-    let server = start(mode(faults)).await;
-    let mut section = json!({"count": {"numbers": 60}});
+    let (faults, server) = (m.faults.clone(), start(m).await);
+    let mut section = json!({"count": {"numbers": 60}, "two_turn": {"turn1_tokens": 96}});
     for (probe, fields) in thresholds.iter().flat_map(|t| t.as_object().unwrap()) {
         for (k, v) in fields.as_object().unwrap() {
             section[probe][k] = v.clone();
@@ -490,12 +491,12 @@ async fn behaviour_on(
     (fs, server)
 }
 
-/// The counting prompts the mock received, by the cache_salt they carried.
-fn counts_by_salt(server: &common::Mock) -> std::collections::BTreeMap<String, Vec<String>> {
+/// The chat prompts containing `needle` that the mock received, by the cache_salt they carried.
+fn chats_by_salt(server: &common::Mock, needle: &str) -> std::collections::BTreeMap<String, Vec<String>> {
     let mut by = std::collections::BTreeMap::<String, Vec<String>>::new();
     for r in server.state.requests.lock().unwrap().iter() {
         let text = r["messages"][0]["content"].as_str().unwrap_or_default();
-        if text.contains("Count from 1 to 60,") {
+        if text.contains(needle) {
             by.entry(r["cache_salt"].as_str().unwrap_or("none").to_string()).or_default().push(text.to_string());
         }
     }
@@ -504,10 +505,10 @@ fn counts_by_salt(server: &common::Mock) -> std::collections::BTreeMap<String, V
 
 /// Thresholds that a healthy mock meets exactly.
 fn strict_behaviour() -> serde_json::Value {
-    json!({"count": {"min_exact": 4}})
+    json!({"count": {"min_exact": 4}, "two_turn": {"min_equal": 4, "max_drift": 0.0}})
 }
 
-const BEHAVIOUR_ROWS: [&str; 1] = ["count-churn"];
+const BEHAVIOUR_ROWS: [&str; 2] = ["count-churn", "two-turn-replay"];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn behaviour_probes_pass_a_healthy_server_beside_their_controls() {
@@ -525,12 +526,33 @@ async fn behaviour_probes_pass_a_healthy_server_beside_their_controls() {
     let m = count.metrics.as_ref().unwrap();
     assert!(m["concurrent"]["churn"]["done"].as_u64().unwrap() > 0, "{m}");
     assert_eq!((m["control"]["concurrency"].as_u64(), m["control"]["churn"]["workers"].as_u64()), (Some(1), Some(0)));
+    // Cache hits, token equality and logprob drift, each its own number, for the run and its control.
+    let two = status_of(&fs, "two-turn-replay").unwrap();
+    for want in
+        ["c4: cache hits: the cached sends read", "4/4 past turn 1's prompt, the cold sends 0;", "cached = cold on 4/4"]
+    {
+        assert!(two.detail.contains(want), "{want}\n{}", two.detail);
+    }
+    assert!(
+        two.detail
+            .contains("logprob drift cached vs cold: max |Δ| 0.0000 over 4/4 streams and 8 positions; control c1"),
+        "{}",
+        two.detail
+    );
+    let m = two.metrics.as_ref().unwrap();
+    assert_eq!((m["concurrent"]["hits_past_prompt"].as_u64(), m["control"]["equal"].as_u64()), (Some(4), Some(4)));
+    let s0 = &m["concurrent"]["streams"][0];
+    assert!(s0["cached_tokens_hot"].as_u64().unwrap() > s0["turn1_prompt"].as_u64().unwrap(), "{s0}");
+    assert_eq!(
+        (s0["cached_tokens_cold"].as_u64(), s0["hot_vs_cold"]["evidence"].as_str()),
+        (Some(0), Some("token_ids"))
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_behaviour_fault_warns_in_auto_mode_and_fails_its_row_against_a_profile() {
     // (fault, its row, what its detail says)
-    let cases: [(&str, &str, &[&str]); 2] = [
+    let cases: [(&str, &str, &[&str]); 3] = [
         ("count_slip_concurrent", "count-churn", &["only under concurrency: the c1 control agrees"]),
         // A slip that belongs to the prompt: the control replays the same prompts, so the same stream slips there too.
         (
@@ -541,6 +563,12 @@ async fn each_behaviour_fault_warns_in_auto_mode_and_fails_its_row_against_a_pro
                 "3/4 exact (stream 2 line 31 reads \"oops\"); control c1: 3/4 exact (stream 2 line 31 reads \"oops\")",
                 "at c1 too: the server disagrees with itself without concurrency",
             ],
+        ),
+        // A cache hit that restores another state: every cached follow-up differs from its cold one.
+        (
+            "cache_fork_content",
+            "two-turn-replay",
+            &["cached = cold on 0/4 streams (stream 0 first divergence at token 1"],
         ),
     ];
     for (fault, id, wants) in cases {
@@ -558,40 +586,59 @@ async fn each_behaviour_fault_warns_in_auto_mode_and_fails_its_row_against_a_pro
             assert!(others.clone().all(|f| f.status == Status::Pass), "{fault} {thresholds:?}\n{}", show(&fs));
         }
     }
+    // A cache hit that moves the logprobs but not the tokens: reported as a drift, enforced only by max_drift.
+    let fs = behaviour(&["cache_drift"], None).await;
+    let row = status_of(&fs, "two-turn-replay").unwrap();
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    assert!(row.detail.contains("cached = cold on 4/4 streams; logprob drift cached vs cold: max |Δ| 0.3000 over"));
+    let fs = behaviour(&["cache_drift"], Some(strict_behaviour())).await;
+    let row = status_of(&fs, "two-turn-replay").unwrap();
+    assert_eq!(row.status, Status::Fail, "{}", row.detail);
+    assert!(row.detail.contains("c4: max |Δ logprob| 0.3000 over max_drift 0"), "{}", row.detail);
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_count_control_replays_the_same_prompts_under_its_own_salt() {
-    let (fs, server) = behaviour_on(BEHAVIOUR, None).await;
-    let row = status_of(&fs, "count-churn").unwrap();
-    assert_eq!(row.status, Status::Pass, "{}", row.detail);
-    // Two salts, one per run, each carrying the same four fixed prompts.
-    let by = counts_by_salt(&server);
-    let runs: Vec<&Vec<String>> = by.values().collect();
-    assert_eq!((runs.len(), runs[0].len()), (2, 4), "{by:?}");
+async fn each_control_replays_the_same_prompts_under_its_own_salt() {
+    let (fs, server) = behaviour_on(mode(BEHAVIOUR), None).await;
+    assert!(fs.iter().all(|f| f.status == Status::Pass), "{}", show(&fs));
+    // Two salts per probe, one per run, each carrying the same four fixed prompts.
     let sorted = |v: &Vec<String>| {
         let mut v = v.clone();
         v.sort();
         v
     };
-    assert_eq!(sorted(runs[0]), sorted(runs[1]));
-    assert!(!by.contains_key("none"), "{by:?}");
-    assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!("isolates"));
-    // A server that refuses the salt: the runs go unsalted and the detail says the control may have read the cached
-    // prompts.
-    let (fs, server) = behaviour_on(&[BEHAVIOUR, &["reject_cache_salt"]].concat(), None).await;
+    for needle in ["Count from 1 to 60,", "Count from 1 to 96,"] {
+        let by = chats_by_salt(&server, needle);
+        let runs: Vec<&Vec<String>> = by.values().collect();
+        assert_eq!((runs.len(), runs[0].len()), (2, 4), "{needle}: {by:?}");
+        assert_eq!(sorted(runs[0]), sorted(runs[1]), "{needle}");
+        assert!(!by.contains_key("none"), "{needle}: {by:?}");
+    }
+    // Two-turn: each cached follow-up carries its run's turn-1 salt, each cold one a salt of its own.
+    let turn1: Vec<String> = chats_by_salt(&server, "Count from 1 to 96,").into_keys().collect();
+    let salts: Vec<String> = (server.state.requests.lock().unwrap().iter())
+        .filter(|r| r["prompt"].is_array())
+        .map(|r| r["cache_salt"].as_str().unwrap_or("none").to_string())
+        .collect();
+    let (hot, cold): (Vec<&String>, Vec<&String>) = salts.iter().partition(|s| turn1.contains(s));
+    let unique: std::collections::BTreeSet<&&String> = cold.iter().collect();
+    assert_eq!((hot.len(), cold.len(), unique.len()), (8, 8, 8), "{salts:?}");
+    assert_eq!(status_of(&fs, "count-churn").unwrap().metrics.as_ref().unwrap()["cache_salt"], json!("isolates"));
+    // A server that refuses the salt: the count runs go unsalted and the detail says the control may have read the
+    // cached prompts.
+    let (fs, server) = behaviour_on(mode(&[BEHAVIOUR, &["reject_cache_salt"]].concat()), None).await;
     let row = status_of(&fs, "count-churn").unwrap();
     assert_eq!(row.status, Status::Pass, "{}", row.detail);
     assert!(row.detail.contains("cache_salt refused, so the c1 control may have read what the concurrent run cached"));
-    assert_eq!(counts_by_salt(&server).keys().collect::<Vec<_>>(), ["none"]);
+    assert_eq!(chats_by_salt(&server, "Count from 1 to 60,").keys().collect::<Vec<_>>(), ["none"]);
     assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!("refused"));
     // A server that reports no cached tokens: isolation is unverified, so the salts are still sent, with the caveat.
-    let (fs, server) = behaviour_on(&[BEHAVIOUR, &["no_cached_tokens"]].concat(), None).await;
+    let (fs, server) = behaviour_on(mode(&[BEHAVIOUR, &["no_cached_tokens"]].concat()), None).await;
     let row = status_of(&fs, "count-churn").unwrap();
     assert_eq!(row.status, Status::Pass, "{}", row.detail);
     assert!(row.detail.contains("; cache_salt isolation unverified (a resend under the same salt reported no cached"));
     assert_eq!(
-        (counts_by_salt(&server).len(), &row.metrics.as_ref().unwrap()["cache_salt"]),
+        (chats_by_salt(&server, "Count from 1 to 60,").len(), &row.metrics.as_ref().unwrap()["cache_salt"]),
         (2, &json!("unverified"))
     );
 }
@@ -615,7 +662,7 @@ async fn a_salt_not_proven_to_isolate_places_no_blame() {
         ("ignore_cache_salt", "; cache_salt ignored (a fresh salt read ", "ignored"),
         ("reject_cache_salt", "; cache_salt refused, so the c1 control may have read", "refused"),
     ] {
-        let (fs, server) = behaviour_on(&[BEHAVIOUR, &["count_slip_kv", fault]].concat(), None).await;
+        let (fs, server) = behaviour_on(mode(&[BEHAVIOUR, &["count_slip_kv", fault]].concat()), None).await;
         let row = status_of(&fs, "count-churn").unwrap();
         assert_eq!(row.status, Status::Warn, "{fault}: {}", row.detail);
         assert!(!row.detail.contains("control c1: 4/4 exact") && !row.detail.contains("at c1 too"), "{}", row.detail);
@@ -629,6 +676,72 @@ async fn a_salt_not_proven_to_isolate_places_no_blame() {
             row.detail
         );
         assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!(label), "{fault}");
-        assert_eq!(counts_by_salt(&server).keys().collect::<Vec<_>>(), ["none"], "{fault}");
+        assert_eq!(chats_by_salt(&server, "Count from 1 to 60,").keys().collect::<Vec<_>>(), ["none"], "{fault}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_over_the_window_fails_its_row_in_auto_mode_too() {
+    // Turn 1's longer prompts exceed the window: the server refuses the request, not a field, so the row fails, also
+    // when its error quotes the request, and with it every field the probe asked for.
+    for faults in [BEHAVIOUR.to_vec(), [BEHAVIOUR, &["error_echoes_request"]].concat()] {
+        let (fs, _) = behaviour_on(Mode { max_model_len: 200, ..mode(&faults) }, None).await;
+        for id in BEHAVIOUR_ROWS {
+            let row = status_of(&fs, id).unwrap();
+            assert_eq!(row.status, Status::Fail, "{faults:?}\n{}", show(&fs));
+            assert!(row.detail.contains("HTTP 400 (context length exceeded)"), "{}", row.detail);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_behaviour_row_without_its_evidence_is_never_passed() {
+    let all = |extra: &[&'static str]| [BEHAVIOUR, extra].concat();
+    let without = |gone: &str| BEHAVIOUR.iter().copied().filter(|f| *f != gone).collect::<Vec<_>>();
+    // (mock features and faults, row, what its detail names)
+    let refused = "turn 1: /chat/completions refuses cache_salt or return_token_ids";
+    let cases: Vec<(Vec<&'static str>, &str, &str)> = vec![
+        (without("gen_token_ids"), "two-turn-replay", "no prompt or generated token IDs"),
+        (all(&["short_token_ids"]), "two-turn-replay", "turn 1: token IDs cover 95 of 96 generated tokens"),
+        (all(&["reject_token_ids_field"]), "two-turn-replay", refused),
+        (all(&["reject_cache_salt"]), "two-turn-replay", refused),
+        (without("decode_cache"), "two-turn-replay", "0/4 cached sends read past turn 1's prompt"),
+        (
+            all(&["no_cached_tokens"]),
+            "two-turn-replay",
+            "no follow-up reports usage.prompt_tokens_details.cached_tokens",
+        ),
+        (all(&["ignore_cache_salt"]), "two-turn-replay", "cache_salt ignored?): no cold baseline"),
+        (all(&["no_completions"]), "two-turn-replay", "the follow-up: no /completions route"),
+    ];
+    // SKIP in auto mode, FAIL against declared thresholds, WARN against a profile that declares none.
+    let modes = [(None, Status::Skip), (Some(strict_behaviour()), Status::Fail), (Some(json!({})), Status::Warn)];
+    let runs = cases.iter().flat_map(|case| modes.iter().map(move |m| (case, m)));
+    // Each run has its own mock: run them at once.
+    let results = futures_util::future::join_all(runs.map(|((faults, id, want), (thresholds, status))| async move {
+        let (fs, _) = behaviour_on(mode(faults), thresholds.clone()).await;
+        let row = status_of(&fs, id).unwrap_or_else(|| panic!("{faults:?}: no {id} row\n{}", show(&fs)));
+        assert_eq!(row.status, *status, "{faults:?} {thresholds:?}\n{}", show(&fs));
+        assert!(row.detail.contains(want), "{faults:?}: {want}\n{}", row.detail);
+    }));
+    results.await;
+    // A declared max_drift needs the follow-ups' logprobs: without them the row fails, though the tokens match.
+    let (fs, _) = behaviour_on(mode(&without("gen_logprobs")), Some(strict_behaviour())).await;
+    let row = status_of(&fs, "two-turn-replay").unwrap();
+    assert_eq!(row.status, Status::Fail, "{}", row.detail);
+    assert!(
+        row.detail.contains("cached = cold on 4/4")
+            && row.detail.contains("no logprob drift to hold to max_drift on 4/4"),
+        "{}",
+        row.detail
+    );
+    // Undeclared, the drift is reported as not measured and the equal tokens pass.
+    let (fs, _) = behaviour_on(mode(&without("gen_logprobs")), None).await;
+    let row = status_of(&fs, "two-turn-replay").unwrap();
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    assert!(
+        row.detail.contains("drift cached vs cold: not measured (4 without logprobs or token IDs)"),
+        "{}",
+        row.detail
+    );
 }

@@ -6,6 +6,8 @@
 //! that isolation is not proven, the control may read what the concurrent run cached, and no disagreement is placed.
 //!
 //! * `count-churn` (N20): streams count 1..M exactly while short requests start and end around them.
+//! * `two-turn-replay` (N21): a follow-up that resends turn 1's prompt and generated token IDs gives the same tokens
+//!   from the prefix cache as cold; cache hits, token equality and logprob drift are reported apart.
 //!
 //! Missing evidence is SKIP in auto mode, FAIL against a profile that declares a threshold for the probe and WARN
 //! against one that declares none; a declared threshold missed in either run fails; disagreement without one warns.
@@ -15,8 +17,10 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{Ctx, Probe, run_probe};
+use crate::bench::patient;
 use crate::http::{ApiError, Completion, SendOpts};
-use crate::schema::{Finding, Findings, Status};
+use crate::identity::{Entry, PromptResult, compare_entry};
+use crate::schema::{Finding, Findings, Status, TwoTurnConfig};
 use crate::workload::{filler, nonce};
 
 const COUNT_ID: &str = "count-churn";
@@ -28,6 +32,7 @@ const COUNT_FIX: &str = "Find which streams break their count only beside other 
 pub async fn run(ctx: &Ctx) -> Vec<Finding> {
     let mut f = Findings::new("behaviour");
     run_count(ctx, &mut f).await;
+    run_two_turn(ctx, &mut f).await;
     f.items
 }
 
@@ -432,6 +437,355 @@ pub async fn run_count(ctx: &Ctx, f: &mut Findings) {
     run_probe(f, &ctx.client, COUNT_ID, "N20", COUNT_FIX, fut).await;
 }
 
+const TWO_TURN_ID: &str = "two-turn-replay";
+const TWO_TURN_FIX: &str = "Find why a request that resends generated token IDs gets another output from the prefix \
+                            cache than from a cold prefill: blocks written during decode (a recurrent-state \
+                            checkpoint, a drafter's pages) restored wrong. A logprob drift with equal tokens is the \
+                            same fault, smaller.";
+
+/// Diverging streams named in a detail; the metrics keep every one.
+const SHOWN: usize = 4;
+
+/// One stream's follow-up, sent from the cache and cold.
+struct Replayed {
+    turn1_prompt: usize,
+    turn1_output: usize,
+    hot_cached: Option<u64>,
+    cold_cached: Option<u64>,
+    /// Cold (baseline) against cached (candidate), ranked and compared as `identity compare` does.
+    same: PromptResult,
+    drift: Drift,
+}
+
+/// One stream's logprob drift, cached against cold.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drift {
+    /// A send without logprobs or token IDs: missing evidence.
+    Unread,
+    /// The sends part at their first token: no position to compare, and token equality already reports the stream.
+    Parted,
+    /// The largest |logprob| difference over the token positions both sends share, and how many they share.
+    Over(f64, usize),
+}
+
+impl Drift {
+    /// (max |Δ|, positions) for the metrics: no positions when the sends part at once, neither when unread.
+    fn shown(self) -> (Option<f64>, Option<usize>) {
+        match self {
+            Drift::Unread => (None, None),
+            Drift::Parted => (None, Some(0)),
+            Drift::Over(d, n) => (Some(d), Some(n)),
+        }
+    }
+}
+
+struct TwoTurnRun {
+    concurrency: usize,
+    streams: Vec<Replayed>,
+    /// Why the run measured nothing: a refused field or route, or token IDs missing or short of the output.
+    refused: Option<String>,
+}
+
+impl TwoTurnRun {
+    fn label(&self) -> String {
+        format!("c{}", self.concurrency)
+    }
+    fn equal(&self) -> usize {
+        self.streams.iter().filter(|s| s.same.divergence.is_none()).count()
+    }
+    /// Streams whose cached send read past turn 1's prompt, into the blocks decode wrote.
+    fn hits(&self) -> usize {
+        self.streams.iter().filter(|s| s.hot_cached.is_some_and(|c| c > s.turn1_prompt as u64)).count()
+    }
+    /// Follow-up sends without `cached_tokens` (read as 0, which is what vLLM omits it for).
+    fn unreported(&self) -> usize {
+        self.streams.iter().map(|s| usize::from(s.hot_cached.is_none()) + usize::from(s.cold_cached.is_none())).sum()
+    }
+    fn counted(&self, d: Drift) -> usize {
+        self.streams.iter().filter(|s| s.drift == d).count()
+    }
+    /// The largest drift over the streams whose sends share a position: (max, streams, positions); None when none do.
+    fn drift(&self) -> Option<(f64, usize, usize)> {
+        let over: Vec<(f64, usize)> = (self.streams.iter())
+            .filter_map(|s| if let Drift::Over(d, n) = s.drift { Some((d, n)) } else { None })
+            .collect();
+        (!over.is_empty()).then(|| over.iter().fold((0.0, 0, 0), |(m, k, p), (d, n)| (f64::max(m, *d), k + 1, p + n)))
+    }
+    /// Why some streams have no drift, for the detail: empty when every stream has one.
+    fn undrifted(&self) -> String {
+        let why: Vec<String> =
+            [(Drift::Unread, "without logprobs or token IDs"), (Drift::Parted, "parted at the first token")]
+                .into_iter()
+                .filter_map(|(d, what)| Some(self.counted(d)).filter(|k| *k > 0).map(|k| format!("{k} {what}")))
+                .collect();
+        if why.is_empty() { String::new() } else { format!(" ({})", why.join(", ")) }
+    }
+    fn summary(&self) -> String {
+        if let Some(why) = &self.refused {
+            return format!("{}: not measured ({why})", self.label());
+        }
+        let n = self.streams.len();
+        let sum = |f: fn(&Replayed) -> u64| self.streams.iter().map(f).sum::<u64>();
+        let hits = match self.unreported() {
+            u if u == 2 * n => "not reported (no usage.prompt_tokens_details.cached_tokens)".to_string(),
+            u => format!(
+                "the cached sends read {} of {} turn-1 tokens, {}/{n} past turn 1's prompt, the cold sends {}{}",
+                sum(|s| s.hot_cached.unwrap_or(0)),
+                sum(|s| (s.turn1_prompt + s.turn1_output) as u64),
+                self.hits(),
+                sum(|s| s.cold_cached.unwrap_or(0)),
+                if u > 0 { format!(" ({u} of {} sends not reported, read as 0)", 2 * n) } else { String::new() },
+            ),
+        };
+        let mut diverged: Vec<String> = (self.streams.iter().enumerate())
+            .filter_map(|(i, s)| {
+                let d = s.same.divergence.as_ref()?;
+                Some(format!("stream {i} {}", d.describe(&s.same.evidence, "cold", "cached")))
+            })
+            .collect();
+        if diverged.len() > SHOWN {
+            let more = diverged.len() - SHOWN;
+            diverged.truncate(SHOWN);
+            diverged.push(format!("{more} more in metrics"));
+        }
+        let drift = match self.drift() {
+            Some((d, k, at)) => format!("max |Δ| {d:.4} over {k}/{n} streams and {at} positions{}", self.undrifted()),
+            None => format!("not measured{}", self.undrifted()),
+        };
+        format!(
+            "{}: cache hits: {hits}; tokens: cached = cold on {}/{n} streams{}; logprob drift cached vs cold: {drift}",
+            self.label(),
+            self.equal(),
+            if diverged.is_empty() { String::new() } else { format!(" ({})", diverged.join("; ")) },
+        )
+    }
+    fn metrics(&self) -> Value {
+        let streams: Vec<Value> = (self.streams.iter())
+            .map(|s| {
+                let (max, at) = s.drift.shown();
+                json!({"turn1_prompt": s.turn1_prompt, "turn1_output": s.turn1_output, "cached_tokens_hot": s.hot_cached,
+                       "cached_tokens_cold": s.cold_cached, "hot_vs_cold": s.same, "max_abs_dlogprob": max,
+                       "drift_positions": at})
+            })
+            .collect();
+        let drift = self.drift();
+        json!({"concurrency": self.concurrency, "refused": self.refused, "hits_past_prompt": self.hits(),
+               "equal": self.equal(), "max_abs_dlogprob": drift.map(|d| d.0), "drift_streams": drift.map(|d| d.1),
+               "drift_positions": drift.map(|d| d.2), "streams": streams})
+    }
+}
+
+/// The follow-up's evidence fields: token IDs, logprobs and the cache salt.
+fn follow_up_fields(salt: &str) -> Map<String, Value> {
+    let mut m = salted(Some(salt));
+    m.extend([("return_token_ids".to_string(), json!(true)), ("logprobs".to_string(), json!(1))]);
+    m
+}
+
+/// The follow-up: turn 1's prompt and generated IDs on the completions route, greedy, with token IDs and logprobs;
+/// under turn 1's salt it reads turn 1's cache, under a fresh one it is cold.
+fn follow_up(c: &Ctx, ids: &[u64], salt: &str) -> Value {
+    let mut b = follow_up_fields(salt);
+    let tokens = c.profile.behaviour.two_turn.turn2_tokens;
+    for (k, v) in [("model", json!(c.client.model)), ("prompt", json!(ids)), ("max_tokens", json!(tokens))] {
+        b.insert(k.into(), v);
+    }
+    b.extend([("temperature".to_string(), json!(0)), ("stream".to_string(), json!(false))]);
+    Value::Object(b)
+}
+
+/// The logprob drift between two sends over the token positions they share before they part.
+fn drift(a: &Completion, b: &Completion) -> Drift {
+    let (Some(x), Some(y), Some(ia), Some(ib)) = (a.logprob_values(), b.logprob_values(), &a.token_ids, &b.token_ids)
+    else {
+        return Drift::Unread;
+    };
+    let shared = ia.iter().zip(ib).take_while(|(p, q)| p == q).count();
+    match shared.min(x.len()).min(y.len()) {
+        _ if shared == 0 => Drift::Parted,
+        0 => Drift::Unread,
+        common => {
+            Drift::Over(x[..common].iter().zip(&y[..common]).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max), common)
+        }
+    }
+}
+
+/// Whether a generation's token IDs cover every generated token, as `identity compare` requires: Err names the gap.
+fn covered(r: &Completion, ids: &[u64]) -> Result<(), String> {
+    match r.gen_tokens() {
+        Some(m) if m == ids.len() as u64 => Ok(()),
+        Some(m) => Err(format!("token IDs cover {} of {m} generated tokens", ids.len())),
+        None => Err(format!("{} token IDs but no usage.completion_tokens to hold them to", ids.len())),
+    }
+}
+
+/// Turn 1 of every prompt at `concurrency` under a salt of the run's own, then each follow-up from the cache (the same
+/// salt) and cold (a fresh one).
+async fn two_turn_run(c: &Ctx, prompts: &[Value], concurrency: usize) -> Result<TwoTurnRun, ApiError> {
+    let cfg = &c.profile.behaviour.two_turn;
+    let salt = nonce();
+    let mut run = TwoTurnRun { concurrency, streams: Vec::new(), refused: None };
+    // Asked to count further than its cap allows, turn 1 ends inside its count, so the follow-up continues it over
+    // every token turn 1 generated: a chat re-render need not reproduce those IDs, and a prompt that leaves them
+    // early never reads the blocks decode wrote. Not streamed, so no frame a parser swallows drops an ID.
+    let mut asked = salted(Some(&salt));
+    asked.insert("return_token_ids".into(), json!(true));
+    let mut ask = chat_request(c, cfg.turn1_tokens, false);
+    ask.extend(asked.clone());
+    let turn1: Vec<Result<Completion, ApiError>> = stream::iter(prompts.to_vec())
+        .map(|p| c.client.chat_opts(p, ask.clone(), patient(c)))
+        .buffered(concurrency)
+        .collect()
+        .await;
+    let mut turns = Vec::new();
+    for r in turn1 {
+        let r = match r {
+            Ok(r) => r,
+            Err(e) => match lacks(c, CHAT, &e, &asked).await {
+                Some(why) => {
+                    run.refused = Some(format!("turn 1: {why}"));
+                    return Ok(run);
+                }
+                None => return Err(e),
+            },
+        };
+        let ids = |v: &Option<Vec<u64>>| v.clone().filter(|v| !v.is_empty());
+        let (Some(p), Some(g)) = (ids(&r.prompt_token_ids), ids(&r.token_ids)) else {
+            run.refused = Some("turn 1 returned no prompt or generated token IDs (return_token_ids)".into());
+            return Ok(run);
+        };
+        if let Err(gap) = covered(&r, &g) {
+            run.refused = Some(format!("turn 1: {gap}"));
+            return Ok(run);
+        }
+        turns.push((p.len(), g.len(), [p, g].concat()));
+    }
+    // Cached first, so the cached sends read turn 1's own blocks, not a cold send's prefill.
+    let send = |bodies: Vec<Value>| {
+        stream::iter(bodies)
+            .map(|b| c.client.send("/completions", b, patient(c)))
+            .buffered(concurrency)
+            .collect::<Vec<Result<Completion, ApiError>>>()
+    };
+    let hot: Vec<Result<Completion, ApiError>> =
+        send(turns.iter().map(|(_, _, ids)| follow_up(c, ids, &salt)).collect()).await;
+    let cold: Vec<Result<Completion, ApiError>> =
+        send(turns.iter().map(|(_, _, ids)| follow_up(c, ids, &nonce())).collect()).await;
+    for ((prompt, output, ids), (hot, cold)) in turns.into_iter().zip(hot.into_iter().zip(cold)) {
+        let (hot, cold) = match (hot, cold) {
+            (Ok(h), Ok(k)) => (h, k),
+            (Err(e), _) | (_, Err(e)) => {
+                // The same evidence fields, and a token-ID prompt, on a one-token follow-up.
+                let mut asked = follow_up_fields(&salt);
+                asked.insert("prompt".into(), json!(ids[..ids.len().min(8)]));
+                match lacks(c, "/completions", &e, &asked).await {
+                    Some(why) => {
+                        run.refused = Some(format!("the follow-up: {why}"));
+                        return Ok(run);
+                    }
+                    None => return Err(e),
+                }
+            }
+        };
+        run.streams.push(Replayed {
+            turn1_prompt: prompt,
+            turn1_output: output,
+            hot_cached: hot.cached_tokens(),
+            cold_cached: cold.cached_tokens(),
+            same: compare_entry(&Entry::of(TWO_TURN_ID, &cold), &Entry::of(TWO_TURN_ID, &hot)),
+            drift: drift(&hot, &cold),
+        });
+    }
+    Ok(run)
+}
+
+fn judge_two_turn(run: &TwoTurnRun, cfg: &TwoTurnConfig) -> Judged {
+    let mut j = Judged::default();
+    let label = run.label();
+    if let Some(why) = &run.refused {
+        j.missing.push(format!("{label}: {why}"));
+        return j;
+    }
+    let n = run.streams.len();
+    match run.unreported() {
+        u if u == 2 * n => {
+            j.missing.push(format!("{label}: no follow-up reports usage.prompt_tokens_details.cached_tokens"))
+        }
+        u if run.hits() < n => j.missing.push(format!(
+            "{label}: {}/{n} cached sends read past turn 1's prompt into the blocks decode wrote{} (prefix caching \
+             off, or blocks longer than turn 1's output: raise behaviour.two_turn.turn1_tokens)",
+            run.hits(),
+            if u > 0 {
+                format!(", {u} of {} sends not reporting cached_tokens, read as 0", 2 * n)
+            } else {
+                String::new()
+            },
+        )),
+        _ => {}
+    }
+    let cold: u64 = run.streams.iter().map(|s| s.cold_cached.unwrap_or(0)).sum();
+    if cold > 0 {
+        j.missing
+            .push(format!("{label}: the cold sends read {cold} cached tokens (cache_salt ignored?): no cold baseline"));
+    }
+    if let Some(s) = run.streams.iter().find(|s| s.same.evidence != "token_ids") {
+        j.missing.push(format!("{label}: the follow-ups compare on {}, not on token IDs", s.same.evidence));
+    }
+    let equal = run.equal();
+    match cfg.min_equal {
+        Some(m) if equal < m as usize => j.breached.push(format!("{label}: {equal}/{n} equal, under min_equal {m}")),
+        None if equal < n => j.disagree.push(format!("{label}: {equal}/{n} equal")),
+        _ => {}
+    }
+    // Held to the streams that measured one; a stream that parted at its first token has none, and equality reports it.
+    if let Some(max) = cfg.max_drift {
+        let unread = run.counted(Drift::Unread);
+        if unread > 0 {
+            j.missing.push(format!(
+                "{label}: no logprob drift to hold to max_drift on {unread}/{n} streams (no follow-up logprobs or token IDs)"
+            ));
+        }
+        if let Some((d, ..)) = run.drift().filter(|d| d.0 > max) {
+            j.breached.push(format!("{label}: max |Δ logprob| {d:.4} over max_drift {max}"));
+        }
+    }
+    j
+}
+
+pub async fn run_two_turn(ctx: &Ctx, f: &mut Findings) {
+    let c = ctx.clone();
+    let fut = Box::pin(async move {
+        let cfg = &c.profile.behaviour.two_turn;
+        let prompts: Vec<Value> =
+            (0..cfg.streams as usize).map(|i| count_prompt("two-turn", i, cfg.turn1_tokens)).collect();
+        let concurrent = two_turn_run(&c, &prompts, cfg.streams as usize).await?;
+        // A server that refuses the evidence refuses it at concurrency 1 too.
+        let control = match concurrent.refused {
+            None => Some(two_turn_run(&c, &prompts, 1).await?),
+            Some(_) => None,
+        };
+        let measured = format!(
+            "{} streams, turn 1 up to {} tokens, follow-ups of {}: {}; control {}{}{}",
+            cfg.streams,
+            cfg.turn1_tokens,
+            cfg.turn2_tokens,
+            concurrent.summary(),
+            control.as_ref().map_or_else(|| "c1: not run".to_string(), TwoTurnRun::summary),
+            cfg.min_equal.map_or_else(String::new, |m| format!("; min_equal {m}")),
+            cfg.max_drift.map_or_else(String::new, |m| format!("; max_drift {m}")),
+        );
+        let metrics = json!({"turn1_tokens": cfg.turn1_tokens, "turn2_tokens": cfg.turn2_tokens,
+                             "min_equal": cfg.min_equal, "max_drift": cfg.max_drift,
+                             "concurrent": concurrent.metrics(), "control": control.as_ref().map(TwoTurnRun::metrics)});
+        let declared = cfg.min_equal.is_some() || cfg.max_drift.is_some();
+        let control = control.as_ref().map(|r| judge_two_turn(r, cfg));
+        // Each run's own salt needs no proof here: a cold send that read cached tokens is already missing evidence.
+        let (status, detail) = verdict(&c, declared, judge_two_turn(&concurrent, cfg), control, true, measured);
+        Ok(Probe::new(status, detail, metrics))
+    });
+    run_probe(f, &ctx.client, TWO_TURN_ID, "N21", TWO_TURN_FIX, fut).await;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,6 +815,78 @@ mod tests {
             run.failing(),
             " (stream 0 ran past 60 to 61 lines, stream 1 stopped after 30 lines (finish length))"
         );
+    }
+
+    #[test]
+    fn drift_is_taken_only_over_shared_positions() {
+        let sent = |ids: Option<Vec<u64>>, lp: &[f64]| Completion {
+            token_ids: ids,
+            logprobs: Some(
+                lp.iter()
+                    .map(|&l| crate::http::TokenLogprob { token: String::new(), logprob: Some(l), top: Vec::new() })
+                    .collect(),
+            ),
+            ..Default::default()
+        };
+        let a = sent(Some(vec![1, 2, 3]), &[-0.1, -0.2, -0.3]);
+        let Drift::Over(d, 2) = drift(&a, &sent(Some(vec![1, 2, 9]), &[-0.1, -0.5, -0.9])) else { panic!() };
+        assert!((d - 0.3).abs() < 1e-9, "{d}");
+        // Sends that part at their first token have no drift, not a drift of 0; one without token IDs is unread.
+        assert_eq!(drift(&a, &sent(Some(vec![9, 2, 3]), &[-0.1, -0.2, -0.3])), Drift::Parted);
+        assert_eq!(drift(&a, &sent(None, &[-0.1, -0.2, -0.3])), Drift::Unread);
+        assert_eq!(drift(&a, &Completion { token_ids: Some(vec![1, 2, 3]), ..Default::default() }), Drift::Unread);
+    }
+
+    #[test]
+    fn a_declared_max_drift_holds_the_streams_that_measured() {
+        let stream = |drift| Replayed {
+            turn1_prompt: 10,
+            turn1_output: 20,
+            hot_cached: Some(16),
+            cold_cached: Some(0),
+            same: PromptResult {
+                name: TWO_TURN_ID.into(),
+                result: "identical".into(),
+                evidence: "token_ids".into(),
+                units: 8,
+                divergence: None,
+            },
+            drift,
+        };
+        let run = |drifts: &[Drift]| TwoTurnRun {
+            concurrency: 4,
+            streams: drifts.iter().copied().map(stream).collect(),
+            refused: None,
+        };
+        let held = |max| TwoTurnConfig { max_drift: Some(max), ..Default::default() };
+        // One stream parted at its first token: the others' drift is still the run's, and nothing is missing.
+        let parted = run(&[Drift::Over(0.62, 5), Drift::Parted, Drift::Over(0.26, 7), Drift::Over(0.1, 3)]);
+        assert_eq!(parted.drift(), Some((0.62, 3, 15)));
+        assert!(
+            parted.summary().contains("max |Δ| 0.6200 over 3/4 streams and 15 positions (1 parted at the first token)"),
+            "{}",
+            parted.summary()
+        );
+        let j = judge_two_turn(&parted, &held(0.5));
+        assert_eq!(
+            (j.breached, j.missing.len()),
+            (vec!["c4: max |Δ logprob| 0.6200 over max_drift 0.5".to_string()], 0)
+        );
+        assert!(judge_two_turn(&parted, &held(0.7)).breached.is_empty());
+        // A stream without logprobs is missing evidence, and the streams that measured are still held to the limit.
+        let unread = run(&[Drift::Over(0.62, 5), Drift::Unread, Drift::Parted, Drift::Over(0.1, 3)]);
+        let j = judge_two_turn(&unread, &held(0.5));
+        assert_eq!(j.breached.len(), 1);
+        assert_eq!(
+            j.missing,
+            ["c4: no logprob drift to hold to max_drift on 1/4 streams (no follow-up logprobs or token IDs)"]
+        );
+        // No stream measured: no drift, and the reasons.
+        let none = run(&[Drift::Unread, Drift::Parted]);
+        assert_eq!(none.drift(), None);
+        assert!(none.summary().ends_with(
+            "drift cached vs cold: not measured (1 without logprobs or token IDs, 1 parted at the first token)"
+        ));
     }
 
     #[test]

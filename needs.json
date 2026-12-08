@@ -280,6 +280,17 @@
         "behaviour": ["count-churn"]
       },
       "profile_fields": ["behaviour.budget_s", "behaviour.request", "behaviour.count.streams", "behaviour.count.numbers", "behaviour.count.churn", "behaviour.count.min_exact"]
+    },
+    {
+      "id": "N21",
+      "category": "correctness",
+      "requirement": "A follow-up that resends a turn's generated token IDs gives the same output from the prefix cache as from a cold prefill.",
+      "motivating_incident": "An engine that checkpoints recurrent state at cache-block boundaries writes the blocks crossed during decode from the decode path, and only a later request whose prompt extends past them reads them. A build whose cached follow-ups differed from cold ones on several streams passed every one-request check, a prompt-only prefix pair included, because none of them resends generated tokens.",
+      "layers": ["behaviour"],
+      "checks": {
+        "behaviour": ["two-turn-replay"]
+      },
+      "profile_fields": ["behaviour.two_turn.streams", "behaviour.two_turn.turn1_tokens", "behaviour.two_turn.turn2_tokens", "behaviour.two_turn.min_equal", "behaviour.two_turn.max_drift"]
     }
   ]
 }

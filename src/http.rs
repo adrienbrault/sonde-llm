@@ -227,6 +227,11 @@ impl Completion {
     pub fn frame_gaps_ms(&self) -> Vec<f64> {
         self.frame_times.windows(2).map(|w| (w[1] - w[0]) * 1000.0).collect()
     }
+    /// The sampled tokens' logprobs, one per entry of [`Completion::logprobs`]; None when the server sent none or an
+    /// entry has no number.
+    pub fn logprob_values(&self) -> Option<Vec<f64>> {
+        self.logprobs.as_ref()?.iter().map(|t| t.logprob).collect()
+    }
     /// A successful terminal choice: stop, length or tool_calls, with [DONE]/a complete body.
     pub fn terminal_ok(&self) -> bool {
         self.done && !self.cancelled && matches!(self.finish.as_deref(), Some("stop" | "length" | "tool_calls" | "eos"))

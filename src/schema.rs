@@ -470,11 +470,17 @@ pub struct BehaviourConfig {
     /// Extra fields on every behaviour chat request (e.g. reasoning turned off).
     pub request: Map<String, Value>,
     pub count: CountConfig,
+    pub two_turn: TwoTurnConfig,
 }
 
 impl Default for BehaviourConfig {
     fn default() -> Self {
-        BehaviourConfig { budget_s: 300.0, request: Map::new(), count: CountConfig::default() }
+        BehaviourConfig {
+            budget_s: 300.0,
+            request: Map::new(),
+            count: CountConfig::default(),
+            two_turn: TwoTurnConfig::default(),
+        }
     }
 }
 
@@ -495,6 +501,29 @@ pub struct CountConfig {
 impl Default for CountConfig {
     fn default() -> Self {
         CountConfig { streams: 4, numbers: 200, churn: 2, min_exact: None }
+    }
+}
+
+/// N21 `two-turn-replay`: a follow-up that resends turn 1's generated token IDs, from the cache and cold.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TwoTurnConfig {
+    /// Conversations at once.
+    pub streams: u32,
+    /// Turn 1's token cap: its count runs past it, so the follow-up resends a count cut short. Raise it past the
+    /// engine's cache block (a recurrent-state checkpoint interval can be thousands of tokens).
+    pub turn1_tokens: u64,
+    /// Tokens of the follow-up, sent from the cache and cold.
+    pub turn2_tokens: u64,
+    /// The fewest streams whose follow-up must be equal cached and cold, in each run; absent, any difference warns.
+    pub min_equal: Option<u32>,
+    /// The largest accepted |logprob| difference between the cached and cold follow-ups; absent, reported only.
+    pub max_drift: Option<f64>,
+}
+
+impl Default for TwoTurnConfig {
+    fn default() -> Self {
+        TwoTurnConfig { streams: 4, turn1_tokens: 1024, turn2_tokens: 32, min_equal: None, max_drift: None }
     }
 }
 
@@ -531,6 +560,18 @@ impl BehaviourConfig {
         }
         if c.min_exact.is_some_and(|m| m > c.streams) {
             return Err("behaviour.count.min_exact must not exceed behaviour.count.streams".into());
+        }
+        let t = &self.two_turn;
+        if !(2..=64).contains(&t.streams) || t.turn1_tokens < 16 || t.turn2_tokens == 0 {
+            return Err(
+                "behaviour.two_turn needs streams in 2..64, turn1_tokens of 16 or more and turn2_tokens above 0".into(),
+            );
+        }
+        if t.min_equal.is_some_and(|m| m > t.streams) {
+            return Err("behaviour.two_turn.min_equal must not exceed behaviour.two_turn.streams".into());
+        }
+        if t.max_drift.is_some_and(|d| !(d.is_finite() && d >= 0.0)) {
+            return Err("behaviour.two_turn.max_drift must be a finite number of nats, at least 0".into());
         }
         Ok(())
     }
@@ -1733,6 +1774,7 @@ mod tests {
         };
         let b = ok(serde_json::json!({})).unwrap();
         assert_eq!((b.count.streams, b.count.numbers, b.count.churn, b.count.min_exact), (4, 200, 2, None));
+        assert_eq!((b.two_turn.streams, b.two_turn.turn1_tokens, b.two_turn.turn2_tokens), (4, 1024, 32));
         ok(serde_json::json!({"count": {"streams": 12, "min_exact": 11}, "request": {"reasoning_effort": "none"}}))
             .unwrap();
         for (bad, needle) in [
@@ -1740,6 +1782,9 @@ mod tests {
             (serde_json::json!({"count": {"streams": 1}}), "behaviour.count"),
             (serde_json::json!({"count": {"numbers": 0}}), "behaviour.count"),
             (serde_json::json!({"count": {"streams": 4, "min_exact": 5}}), "min_exact"),
+            (serde_json::json!({"two_turn": {"turn1_tokens": 8}}), "behaviour.two_turn"),
+            (serde_json::json!({"two_turn": {"streams": 2, "min_equal": 3}}), "min_equal"),
+            (serde_json::json!({"two_turn": {"max_drift": -0.1}}), "max_drift"),
             (serde_json::json!({"request": {"temperature": 1}}), "temperature"),
             (serde_json::json!({"request": {"n": 2}}), "must not set n"),
             (serde_json::json!({"request": {"stop": ["\n"]}}), "must not set stop"),

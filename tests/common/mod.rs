@@ -31,6 +31,9 @@ pub const MODEL: &str = "mock-model";
 pub const ENGINE: &str = "mock-engine";
 pub const ENGINE_VERSION: &str = "0.0.1-mock";
 
+/// The logprob of every generated token: what teacher-forced scoring gives a token at that position (1/2).
+const GEN_LOGPROB: f64 = -std::f64::consts::LN_2;
+
 #[derive(Clone, Debug)]
 pub struct Mode {
     pub faults: Vec<&'static str>,
@@ -943,11 +946,17 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
         }
         e
     };
+    // The legacy completions logprobs (`logprobs: n`): the sampled tokens with theirs.
+    let want_legacy_logprobs = !chat && req["logprobs"].as_u64().is_some() && mode.has("gen_logprobs");
     let (prompt_ids, raw_ids, rendered) = if chat {
         let r = render(&st, &req);
         (tokens(&r.text, 0), tokens(&r.raw_text, 0), Some(r))
     } else {
-        let ids = tokens(req["prompt"].as_str().unwrap_or(""), 0);
+        // A token-ID prompt is taken as given.
+        let ids = match req["prompt"].as_array() {
+            Some(a) => a.iter().filter_map(Value::as_u64).collect(),
+            None => tokens(req["prompt"].as_str().unwrap_or(""), 0),
+        };
         (ids.clone(), ids, None)
     };
     // ignore_cache_salt: a server that takes cache_salt and does not isolate a salted request's cache.
@@ -975,7 +984,12 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
         return bad(StatusCode::BAD_REQUEST, "extra fields not permitted");
     }
     if prompt_ids.len() as u64 > mode.max_model_len {
-        return bad(StatusCode::BAD_REQUEST, "This model's maximum context length is exceeded");
+        // error_echoes_request: the error names every field of the request, as a validator that reports its input does.
+        let input = match req.as_object().filter(|_| mode.has("error_echoes_request")) {
+            Some(o) => format!(" (input: {})", o.keys().cloned().collect::<Vec<_>>().join(", ")),
+            None => String::new(),
+        };
+        return bad(StatusCode::BAD_REQUEST, &format!("This model's maximum context length is exceeded{input}"));
     }
     let echo = rendered.as_ref().is_some_and(|r| r.has_reasoning_field);
     let usage_prompt = if mode.has("gateway_count_only") { raw_ids.len() } else { prompt_ids.len() } as u64;
@@ -1068,6 +1082,13 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
     }
     let truncated = plan.len() > max_tokens || ignore_eos;
     plan.truncate(max_tokens);
+    // decode_cache: the blocks decode writes are cached too, up to the last token (sampled, never computed), so a later
+    // prompt that resends the output reads them.
+    if mode.has("decode_cache") {
+        let generated = plan.iter().map(|(_, w)| tok(w.trim(), 0));
+        let seq: Vec<u64> = prompt_ids.iter().copied().chain(generated).collect();
+        st.cache.lock().unwrap().extend(block_hashes(&seq[..seq.len().saturating_sub(1)], salt));
+    }
     let finish = if truncated {
         "length"
     } else if plan_src.tool {
@@ -1146,7 +1167,20 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
         }
         // gen_token_ids: vLLM's return_token_ids also returns the generated IDs on the choice.
         if want_ids && mode.has("gen_token_ids") {
-            choice["token_ids"] = json!(plan.iter().map(|(_, w)| tok(w.trim(), 0)).collect::<Vec<_>>());
+            let mut ids: Vec<u64> = plan.iter().map(|(_, w)| tok(w.trim(), 0)).collect();
+            // short_token_ids: the list misses the first generated ID while usage counts every token.
+            if mode.has("short_token_ids") && !ids.is_empty() {
+                ids.remove(0);
+            }
+            choice["token_ids"] = json!(ids);
+        }
+        // The legacy completions logprobs; cache_drift: a cache hit moves them by 0.3 nats, the tokens unchanged.
+        if want_legacy_logprobs {
+            let lp = GEN_LOGPROB - if hit && mode.has("cache_drift") { 0.3 } else { 0.0 };
+            let words: Vec<&str> = plan.iter().map(|(_, w)| w.as_str()).collect();
+            let tops: Vec<Value> = words.iter().map(|w| json!({*w: lp})).collect();
+            choice["logprobs"] =
+                json!({"tokens": words, "token_logprobs": vec![lp; words.len()], "top_logprobs": tops});
         }
         // gen_logprobs: OpenAI chat logprobs, one entry per generated piece (logprobs_content_only: answer pieces only,
         // none for the reasoning, as one server does).

@@ -9,7 +9,7 @@ Layers: `preflight` reads the launcher and profile without touching the server; 
 | Category | Needs | What it covers |
 | --- | --- | --- |
 | [Agent capabilities](#agent-capabilities) | N01, N02, N03, N05, N06, N07, N08, N09, N11, N13, N18 | What a coding agent relies on in every turn: images, reasoning, effort and budgets, tool calls, the served window, growing sessions and the Messages API. |
-| [Correctness](#correctness) | N12, N19, N20 | Answers stay right at full speed, at depth and beside other requests. |
+| [Correctness](#correctness) | N12, N19, N20, N21 | Answers stay right at full speed, at depth and beside other requests. |
 | [Interactivity](#interactivity) | N04, N15 | Time to first token and stream continuity under agent traffic: cached prefixes come back fast and a cold prefill does not freeze running streams. |
 | [Speed](#speed) | N14 | Aggregate decode holds when contexts grow. |
 | [Hardware health](#hardware-health) | N16 | GPUs, VRAM, ECC, Xids, preemptions and host memory stay healthy under the load. |
@@ -156,6 +156,18 @@ Motivation: Two quantized builds of one model gave the same known answers one re
 Checks: behaviour: `count-churn`.
 
 Profile fields: `behaviour.budget_s`, `behaviour.request`, `behaviour.count.streams`, `behaviour.count.numbers`, `behaviour.count.churn`, `behaviour.count.min_exact`.
+
+### N21 — A follow-up that resends a turn's generated token IDs gives the same output from the prefix cache as from a cold prefill.
+
+Motivation: An engine that checkpoints recurrent state at cache-block boundaries writes the blocks crossed during decode from the decode path, and only a later request whose prompt extends past them reads them. A build whose cached follow-ups differed from cold ones on several streams passed every one-request check, a prompt-only prefix pair included, because none of them resends generated tokens.
+
+`two-turn-replay` (with `--behaviour`) sends `behaviour.two_turn.streams` conversations at once (4). Turn 1 is a greedy chat request with `return_token_ids`, not streamed, asked to count further than its cap (`turn1_tokens`, 1024) allows, so it ends inside its count; its token IDs must cover every generated token (`usage.completion_tokens`). The follow-up is turn 1's prompt IDs followed by its generated IDs, sent on `/v1/completions` as a token-ID prompt (a chat re-render need not reproduce the generated IDs, and a prompt that leaves them early never reads the blocks decode wrote), greedy, `turn2_tokens` long (32), with token IDs and `logprobs: 1`. Turn 1 and the cached follow-ups carry the run's own `cache_salt`, so a run never reads another run's blocks; every follow-up goes first from the cache, then cold with a fresh salt of its own. The prompts are fixed, and the control sends the same ones. The row reports three numbers apart: cache hits (`cached_tokens` of the cached sends against turn 1's length, how many read past turn 1's prompt into its output, and what the cold sends read), token equality (cached = cold per stream, by token ID, with the first divergence of each stream that differs), and logprob drift (the largest |Δ logprob| over the streams whose sends share a token position, over how many streams and positions; a stream whose sends part at their first token has none, and equality already reports it). A send without `cached_tokens` is read as 0 and said to be. The control repeats the whole probe one conversation at a time.
+
+Missing evidence is never a pass: no token IDs, no `cached_tokens`, a cached send that does not read past turn 1's prompt (prefix caching off, or a cache block longer than turn 1's output: raise `turn1_tokens`), a cold send that read cached tokens (a server that ignores `cache_salt` has no cold baseline), follow-ups compared on anything weaker than token IDs, or a refused route or evidence field (a one-token request refused with the field and answered without it, never read from an error body, which may echo the request; any other refusal, such as a prompt over the window, fails the row). It is SKIP in auto mode, FAIL with a declared `min_equal` or `max_drift`, WARN otherwise. A difference on any stream warns; a declared `min_equal` fails either run with fewer equal streams, and a declared `max_drift` fails a larger drift on the streams that measured one, and counts a stream without logprobs or token IDs as missing evidence. Without it the drift is reported only.
+
+Checks: behaviour: `two-turn-replay`.
+
+Profile fields: `behaviour.two_turn.streams`, `behaviour.two_turn.turn1_tokens`, `behaviour.two_turn.turn2_tokens`, `behaviour.two_turn.min_equal`, `behaviour.two_turn.max_drift`.
 
 ## Interactivity
 
