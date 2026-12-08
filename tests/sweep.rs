@@ -172,6 +172,27 @@ async fn a_growing_preemption_counter_stops_the_sweep() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn no_telemetry_reads_no_metrics_and_leaves_the_preemptions_rule_unused() {
+    let server =
+        start(Mock { load: Some(Load { preempt_above: Some(4), ..Default::default() }), ..Default::default() }).await;
+    let p = sweep_profile(json!({"levels": [1, 2, 4, 8]}));
+    let ctx = Ctx::new(common::client(&server, 120.0), profile(p), false, None);
+    let opts = BenchOptions { mode: Mode::Sweep, no_telemetry: true, ..Default::default() };
+    let r = run_bench(&ctx, &opts).await.unwrap().receipt;
+    r.validate().unwrap();
+    let s = r.sweep.as_ref().unwrap();
+    let table = terminal(s);
+    assert_ne!(s.stop_reason, StopReason::Preemptions, "{table}");
+    assert!(s.levels.iter().all(|l| l.preemptions.is_none()), "{table}");
+    assert_eq!(server.state.scrapes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert!(
+        r.notes.iter().any(|n| n.contains("(--no-telemetry); the preemptions stop rule was not used")),
+        "{:?}",
+        r.notes
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn the_last_level_ends_the_climb_without_a_knee() {
     let (_, s) = sweep(Load::default(), json!({"levels": [1, 2, 4]}), 120.0).await;
     let table = terminal(&s);

@@ -477,3 +477,100 @@ async fn one_profile_runs_one_workload_and_a_floor_change_is_named_by_history_an
         assert!(!readme.contains("Workload changed"), "{readme}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_cell_carries_its_kv_peak_and_the_preemptions_it_took() {
+    // Answers long enough for the half-second scrapes to land while streams decode; the mock counts a preemption
+    // whenever a stream starts beside two others, and its KV gauge rises with the streams in flight.
+    let mut p = bench_profile();
+    p["bench"]["floor_max_tokens"] = json!(300);
+    let run = bench_with(&["preempt"], Mode::Qualify, true, p, 120.0).await;
+    let r = &run.receipt;
+    r.validate().unwrap();
+    let pressure = |id: &str| r.cell(id).and_then(|c| c.pressure.clone()).unwrap_or_else(|| panic!("{id}: {r:?}"));
+    let (c1, c4) = (pressure("floor@c1"), pressure("floor@c4"));
+    // One stream never starts beside two others; four do.
+    assert_eq!(c1.preemptions, Some(0.0), "{c1:?}");
+    assert!(c4.preemptions.is_some_and(|n| n > 0.0), "{c4:?}");
+    // Before, at least one while the cell ran, after.
+    assert!(c1.samples >= 3 && c4.samples >= 3, "{c1:?} {c4:?}");
+    assert!(c4.kv_peak_pct.unwrap() > c1.kv_peak_pct.unwrap() && c1.kv_peak_pct.unwrap() >= 25.0, "{c1:?} {c4:?}");
+    // Every cell is watched, prefill rungs and ceiling passes included.
+    assert!(r.cells.iter().all(|c| c.pressure.as_ref().is_some_and(|p| p.samples >= 2)), "{:?}", r.cells);
+    let noted = |id: &str| {
+        run.notes.iter().any(|n| n.starts_with(&format!("{id}: ")) && n.contains("its throughput includes recompute"))
+    };
+    assert!(noted("floor@c4") && !noted("floor@c1"), "{:?}", run.notes);
+    let back: Receipt = serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap();
+    assert_eq!(&back, r);
+
+    #[cfg(feature = "render")]
+    {
+        let md = sonde_llm::render::markdown::render(r, &[]);
+        assert!(md.contains("| Peak KV (%) | Preemptions |"), "{md}");
+        let n = c4.preemptions.unwrap();
+        assert!(md.contains(&format!("{n} preemptions: throughput includes recompute")), "{md}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn without_metrics_cells_carry_no_pressure_and_the_receipt_says_so_once() {
+    let run = bench(&["no_metrics"], Mode::Qualify, true).await;
+    let r = &run.receipt;
+    r.validate().unwrap();
+    assert!(r.cells.iter().all(|c| c.pressure.is_none() && c.errors == 0), "{:?}", r.cells);
+    let said: Vec<&String> = run.notes.iter().filter(|n| n.starts_with("cell pressure:")).collect();
+    assert_eq!(said.len(), 1, "{:?}", run.notes);
+    assert!(said[0].contains("no Prometheus metrics at") && said[0].contains("HTTP 404"), "{said:?}");
+    assert_eq!(run.notes.len(), 1, "nothing else: {:?}", run.notes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_counter_or_another_process_gives_no_preemptions_and_says_why() {
+    // A counter that only falls, and one URL answering from two processes in turn (the later one's counter is
+    // higher): neither is preemption growth, whatever the two ends read.
+    for (fault, why) in [("counter_reset", "went backwards"), ("two_replicas", "restarted during the cell")] {
+        let run = bench(&[fault], Mode::Qualify, true).await;
+        let r = &run.receipt;
+        r.validate().unwrap();
+        for c in &r.cells {
+            let p = c.pressure.as_ref().unwrap_or_else(|| panic!("{fault}: {c:?}"));
+            assert_eq!(p.preemptions, None, "{fault}: {c:?}");
+            let noted = run.notes.iter().any(|n| n.starts_with(&format!("{}: ", c.id)) && n.contains(why));
+            assert!(noted, "{fault} {}: {:?}", c.id, run.notes);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_counter_missing_before_a_cell_is_no_zero() {
+    // The counter appears only after the run's first scrape: the first cell has it at one end only.
+    let run = bench(&["counter_late"], Mode::Qualify, true).await;
+    let r = &run.receipt;
+    r.validate().unwrap();
+    let first = &r.cells[0];
+    assert_eq!(first.pressure.as_ref().unwrap().preemptions, None, "{first:?}");
+    let noted = |id: &str| run.notes.iter().any(|n| n.starts_with(&format!("{id}: ")) && n.contains("exported only"));
+    assert!(noted(&first.id), "{:?}", run.notes);
+    // Every later cell reads it at both ends.
+    for c in &r.cells[1..] {
+        assert_eq!(c.pressure.as_ref().unwrap().preemptions, Some(0.0), "{c:?}");
+        assert!(!noted(&c.id), "{:?}", run.notes);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_telemetry_reads_no_metrics_and_the_receipt_says_so() {
+    let server = start(Mock::with(&["preempt"])).await;
+    let max_len = Some(server.state.mode.max_model_len);
+    let ctx = Ctx::new(common::client(&server, 120.0), profile(bench_profile()), false, max_len);
+    let opts = BenchOptions { mode: Mode::Qualify, no_telemetry: true, ..Default::default() };
+    let run = run_bench(&ctx, &opts).await.unwrap();
+    let r = &run.receipt;
+    r.validate().unwrap();
+    assert!(r.cells.iter().all(|c| c.pressure.is_none() && c.errors == 0), "{:?}", r.cells);
+    assert_eq!(server.state.scrapes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let said: Vec<&String> = run.notes.iter().filter(|n| n.starts_with("cell pressure:")).collect();
+    assert_eq!(said, ["cell pressure: not sampled (--no-telemetry): cells carry no KV-cache peak or preemption count"]);
+    assert_eq!(r.notes, run.notes);
+}

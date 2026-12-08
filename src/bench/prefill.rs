@@ -109,8 +109,10 @@ pub(crate) fn cold_tokens(ctx: &Ctx) -> u64 {
 async fn legacy_cold_prefill(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Cell {
     let words = cliff::words_for(cold_tokens(ctx), plan.tokens_per_word);
     let jobs = (0..PREFILL_REPS).map(|i| cliff::prompt(words, &format!("{}-prefill-{i}", plan.seed))).collect();
+    let watch = plan.pressure.start(ctx, notes).await;
     let run = runner::closed_loop(ctx, 1, jobs, 1, None).await;
-    runner::finish("prefill", CellKind::Prefill, 1, &run, notes)
+    let pressure = watch.stop(ctx, "prefill", notes).await;
+    Cell { pressure, ..runner::finish("prefill", CellKind::Prefill, 1, &run, notes) }
 }
 
 async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>) -> Vec<Cell> {
@@ -134,6 +136,7 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
         let words = cliff::words_for(target, plan.tokens_per_word).max(prev_words.saturating_add(1));
         let seed = if cold_fallback { format!("{ramp_seed}-cold-{idx}") } else { ramp_seed.clone() };
 
+        let watch = plan.pressure.start(ctx, notes).await;
         let t0 = now_s();
         let mut resp = ctx.client.chat_opts(ramp_prompt(words, &seed), extra.clone(), opts.clone()).await;
         let mut wall_s = now_s() - t0;
@@ -160,10 +163,12 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
             }
         }
 
+        let pressure = watch.stop(ctx, &id, notes).await;
         match resp {
             Ok(c) => {
                 let (cell, measured_prompt) =
                     finish_rung(&id, &c, max_tokens, wall_s, prev_prompt, cold_fallback, idx, notes);
+                let cell = Cell { pressure, ..cell };
                 let had_error = cell.errors > 0;
                 cells.push(cell);
                 if let Some(p) = measured_prompt {
@@ -175,7 +180,7 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
             }
             Err(e) => {
                 notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: {e} (x1)"));
-                cells.push(failed_cell(&id, max_tokens, wall_s));
+                cells.push(Cell { pressure, ..failed_cell(&id, max_tokens, wall_s) });
                 break;
             }
         }
@@ -205,6 +210,7 @@ fn failed_cell(id: &str, max_tokens: u64, wall_s: f64) -> Cell {
         step_ms_p50: None,
         tokens_per_step: None,
         prefill_tok_s: None,
+        pressure: None,
     }
 }
 
@@ -287,6 +293,7 @@ fn finish_rung(
         step_ms_p50: step_ms,
         tokens_per_step: tok_per_step,
         prefill_tok_s: Some(rate),
+        pressure: None,
     };
     (cell, Some(prompt_toks))
 }

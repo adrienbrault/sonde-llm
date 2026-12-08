@@ -102,7 +102,7 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 
 | Command | Touches server | Description |
 |---|---|---|
-| `bench` | Yes (loads) | Fixed-work floor/ceiling qualification (`--mode qualify`) or closed-loop concurrency sweep (`--mode sweep`); `--kl-report` attaches a `kl` comparison to the receipt. |
+| `bench` | Yes (loads) | Fixed-work floor/ceiling qualification (`--mode qualify`, each cell with the server's peak KV use and preemptions when it exports metrics; `--no-telemetry` reads none) or closed-loop concurrency sweep (`--mode sweep`); `--kl-report` attaches a `kl` comparison to the receipt. |
 | `measure` | Yes (loads) | Collects one synchronized steady-state block for paired A/B testing (`--seed`, `--block`, `--arm`, `--class identical\|numerics`). |
 | `verdict` | No | Offline paired sequential test over `measure` blocks: outputs `PASS`, `FAIL`, `VOID`, or `MORE` (`--guard` for 4% regression-guard mode). |
 | `diff` | No | Compares two receipts cell by cell (or two sweeps by knee and peak) and fails past `--threshold-pct`; notes when their workloads differ (naming the components) or one is unknown. |

@@ -80,8 +80,11 @@ pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String
     let mut cells = Vec::new();
     for c in levels {
         let n = cfg.ceiling_rounds * c as usize;
+        let id = format!("ceiling@c{c}");
+        let mut pressure = None;
         let run = match &prompts {
             Ok(p) => {
+                let watch = plan.pressure.start(ctx, notes).await;
                 let mut run = runner::Run {
                     planned: n,
                     max_tokens: gen_tokens,
@@ -95,6 +98,7 @@ pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String
                     run.wall_s += sent.ended_unix_s - sent.started_unix_s;
                     runner::keep(sent.done, &mut run.done, &mut run.failures);
                 }
+                pressure = watch.stop(ctx, &id, notes).await;
                 let missed = run.done.iter().filter(|c| runner::cache_missed(c)).count();
                 run.done.retain(|c| !runner::cache_missed(c));
                 run.failures.extend(std::iter::repeat_n(CACHE_MISS.to_string(), missed));
@@ -102,8 +106,7 @@ pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String
             }
             Err(e) => runner::Run::unsent(n, gen_tokens, format!("not sent: code prompt sizing failed ({e})")),
         };
-        let id = format!("ceiling@c{c}");
-        cells.push(runner::finish(&id, CellKind::Ceiling, c, &run, notes));
+        cells.push(Cell { pressure, ..runner::finish(&id, CellKind::Ceiling, c, &run, notes) });
         runner::note_cache_misses(&id, "request(s)", &run.done, notes);
     }
     if let Some(warm) = warm {

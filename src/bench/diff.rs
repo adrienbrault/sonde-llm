@@ -52,6 +52,8 @@ const METRICS: &[Metric] = &[
     Metric { name: "gen_tokens_p50", get: |c| c.gen_tokens_p50, rule: Rule::Info },
     Metric { name: "early_stops", get: |c| Some(c.early_stops as f64), rule: Rule::Info },
     Metric { name: "wall_s", get: |c| Some(c.wall_s), rule: Rule::Info },
+    Metric { name: "kv_peak_pct", get: |c| c.pressure.as_ref()?.kv_peak_pct, rule: Rule::Info },
+    Metric { name: "preemptions", get: |c| c.pressure.as_ref()?.preemptions, rule: Rule::Info },
 ];
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -773,6 +775,7 @@ mod tests {
             step_ms_p50: Some(30.0),
             tokens_per_step: Some(1.9),
             prefill_tok_s: None,
+            pressure: None,
         }
     }
 

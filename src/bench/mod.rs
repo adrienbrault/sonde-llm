@@ -13,6 +13,7 @@ pub mod fingerprint;
 pub mod measure;
 mod pass;
 mod prefill;
+mod pressure;
 pub mod receipt;
 mod runner;
 pub mod specbench;
@@ -72,6 +73,9 @@ pub struct BenchOptions {
     pub recipe: Recipe,
     /// Hardware facts the caller declares (CPU, interconnect, power policy), copied into the receipt.
     pub hardware_notes: Vec<String>,
+    /// Read no Prometheus metrics: qualify cells carry no cache pressure, and a sweep does not use its preemptions
+    /// stop rule.
+    pub no_telemetry: bool,
 }
 
 /// One bench run: the receipt, the determinism finding (layer `bench`, N12), and notes on anything skipped or
@@ -92,6 +96,8 @@ pub(crate) struct Plan {
     pub seed: String,
     /// The highest concurrency level.
     pub top: u32,
+    /// Each cell's cache pressure, from the server's metrics.
+    pub pressure: pressure::Watch,
 }
 
 /// Every cell in presentation order: floor cells by level, floor-long, ceiling, prefill. Determinism runs first, on
@@ -112,7 +118,15 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
     let hardware = hardware(ctx, &opts.hardware_notes, &mut notes).await;
     let seed = nonce();
     let (tokens_per_word, _) = cliff::tokens_per_word(ctx, &seed).await?;
-    let plan = Plan { prompts, tokens_per_word, seed, top };
+    let pressure = if opts.no_telemetry {
+        notes.push(
+            "cell pressure: not sampled (--no-telemetry): cells carry no KV-cache peak or preemption count".into(),
+        );
+        pressure::Watch::off()
+    } else {
+        pressure::Watch::default()
+    };
+    let plan = Plan { prompts, tokens_per_word, seed, top, pressure };
     let workload = fingerprint::qualify(ctx, &plan.prompts, &levels);
 
     let (determinism, findings) = determinism::run(ctx).await;

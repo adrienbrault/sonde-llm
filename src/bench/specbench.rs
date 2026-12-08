@@ -287,8 +287,10 @@ pub(crate) async fn floor_cell(ctx: &Ctx, plan: &Plan, c: u32, notes: &mut Vec<S
     let id = format!("floor@c{c}");
     // At least one request per slot, so the cell reaches its level.
     let jobs = floor_jobs(ctx, plan, configured.max(c as usize), &id);
+    let watch = plan.pressure.start(ctx, notes).await;
     let run = runner::closed_loop(ctx, c as usize, jobs, cfg.floor_max_tokens, None).await;
-    runner::finish(&id, CellKind::Floor, c, &run, notes)
+    let pressure = watch.stop(ctx, &id, notes).await;
+    Cell { pressure, ..runner::finish(&id, CellKind::Floor, c, &run, notes) }
 }
 
 /// The floor-long stream's prompt tokens at top level `c`, or why the cell is skipped.
@@ -329,8 +331,10 @@ pub(crate) async fn floor_long_cell(ctx: &Ctx, plan: &Plan, notes: &mut Vec<Stri
     // Cold prefill once, outside the timed window, so the long stream decodes from cache like a resumed session.
     let warm = ctx.client.chat_opts(long_prompt.clone(), bench_request(ctx, 1), patient(ctx)).await;
     let jobs = floor_jobs(ctx, plan, cfg.floor_requests.max(c as usize), &id);
+    let watch = plan.pressure.start(ctx, notes).await;
     let run = runner::closed_loop(ctx, c as usize - 1, jobs, cfg.floor_max_tokens, Some(long_prompt)).await;
-    let mut cell = runner::finish(&id, CellKind::FloorLong, c, &run, notes);
+    let pressure = watch.stop(ctx, &id, notes).await;
+    let mut cell = Cell { pressure, ..runner::finish(&id, CellKind::FloorLong, c, &run, notes) };
     runner::note_cache_misses(&id, "long request(s)", &run.done[run.background_from..], notes);
     runner::count_warmup(&mut cell, warm, notes);
     Some(cell)

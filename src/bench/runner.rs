@@ -251,6 +251,7 @@ pub(crate) fn finish(id: &str, kind: CellKind, concurrency: u32, run: &Run, note
         step_ms_p50: None,
         tokens_per_step: None,
         prefill_tok_s: None,
+        pressure: None,
     };
     if prefill {
         // A one-token answer has no decode phase: only the input side of this cell means anything.

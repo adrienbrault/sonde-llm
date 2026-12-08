@@ -164,6 +164,12 @@ enum Command {
     },
     /// Fixed-work floor/ceiling measurements and a determinism digest, written to receipt.json; `--mode sweep`
     /// instead climbs concurrency in one closed loop to the knee.
+    ///
+    /// Each qualify cell also records the server's cache pressure from its Prometheus metrics (telemetry.metrics_url,
+    /// default `<server root>/metrics`), scraped just before, every half second during, and just after the cell: the
+    /// peak KV-cache usage and the preemption counter's growth. A cell that preempted is noted (its throughput
+    /// includes recompute); without metrics the cells carry neither and the receipt says so once. `--no-telemetry`
+    /// turns the scrapes off.
     Bench {
         #[command(flatten)]
         target: Target,
@@ -198,6 +204,11 @@ enum Command {
         hardware_note: Vec<String>,
         #[arg(long, default_value = "receipt.json")]
         receipt_out: PathBuf,
+        /// Read no Prometheus metrics (a server behind a shared gateway, or no scrapes beside the timed requests):
+        /// qualify cells carry no cache pressure and a sweep does not use its preemptions stop rule; the receipt
+        /// says so.
+        #[arg(long)]
+        no_telemetry: bool,
         /// Hard wall-clock seconds; default 2 h for qualify, 15 min for sweep.
         #[arg(long)]
         budget: Option<f64>,
@@ -1098,6 +1109,7 @@ struct BenchArgs {
     boot_audit: Option<PathBuf>,
     hardware_note: Vec<String>,
     receipt_out: PathBuf,
+    no_telemetry: bool,
     budget: Option<f64>,
 }
 
@@ -1114,6 +1126,7 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         boot_audit,
         hardware_note,
         receipt_out,
+        no_telemetry,
         budget,
     } = a;
     let started = Instant::now();
@@ -1178,7 +1191,7 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         variant: ctx.profile.variant.clone(),
         ..Default::default()
     };
-    let opts = sonde_llm::bench::BenchOptions { mode, recipe, hardware_notes: hardware_note };
+    let opts = sonde_llm::bench::BenchOptions { mode, recipe, hardware_notes: hardware_note, no_telemetry };
     let run = sonde_llm::bench::run_bench(&ctx, &opts).await?;
     let mut receipt = run.receipt;
     receipt.gates = gates;
@@ -1958,6 +1971,7 @@ fn main() -> ExitCode {
                 boot_audit,
                 hardware_note,
                 receipt_out,
+                no_telemetry,
                 budget,
             } => {
                 run_bench(BenchArgs {
@@ -1972,6 +1986,7 @@ fn main() -> ExitCode {
                     boot_audit,
                     hardware_note,
                     receipt_out,
+                    no_telemetry,
                     budget,
                 })
                 .await

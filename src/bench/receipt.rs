@@ -771,6 +771,27 @@ pub struct Cell {
     /// Prompt tokens per second of time to the first output frame (prefill cells).
     #[serde(default)]
     pub prefill_tok_s: Option<f64>,
+    /// The server's cache pressure while the cell ran; absent without its Prometheus metrics, and in receipts written
+    /// before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pressure: Option<Pressure>,
+}
+
+/// What the server's metrics said while a cell ran ([`super::pressure`]): a cell whose cache filled and preempted
+/// recomputed requests inside its own time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pressure {
+    /// Scrapes that answered: one just before the cell, one about every half second while it ran, one just after.
+    pub samples: u32,
+    /// The highest KV-cache usage the scrapes while the cell ran read (the fullest engine), in percent; absent without
+    /// the gauge, and for a cell over before its first in-cell scrape (the scrapes around it read an idle server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_peak_pct: Option<f64>,
+    /// The preemption counter just after the cell minus the counter just before it; absent unless both scrapes
+    /// answered and carried it, and when the counter went backwards or the serving process's start time changed (a
+    /// restart), so never negative.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preemptions: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -889,9 +910,14 @@ impl Receipt {
                 c.step_ms_p50,
                 c.tokens_per_step,
                 c.prefill_tok_s,
+                c.pressure.as_ref().and_then(|p| p.kv_peak_pct),
+                c.pressure.as_ref().and_then(|p| p.preemptions),
             ];
             if nums.iter().flatten().any(|x| !x.is_finite() || *x < 0.0) || !c.wall_s.is_finite() {
                 return Err(format!("cell {} has a negative or non-finite value", c.id));
+            }
+            if c.pressure.as_ref().and_then(|p| p.kv_peak_pct).is_some_and(|k| k > 100.0) {
+                return Err(format!("cell {} has a KV-cache peak above 100 %", c.id));
             }
         }
         Ok(())
@@ -1215,6 +1241,15 @@ mod tests {
         r.validate().unwrap();
         r.workload.as_mut().unwrap().components.insert("mode".into(), "sweep".into());
         assert!(r.validate().unwrap_err().contains("does not match its components"));
+    }
+
+    #[test]
+    fn a_kv_peak_is_a_percentage() {
+        let mut r = sample();
+        for (pct, ok) in [(0.0, true), (100.0, true), (170.0, false), (-1.0, false)] {
+            r.cells[0].pressure = Some(Pressure { samples: 3, kv_peak_pct: Some(pct), preemptions: Some(0.0) });
+            assert_eq!(r.validate().is_ok(), ok, "{pct}");
+        }
     }
 
     #[test]

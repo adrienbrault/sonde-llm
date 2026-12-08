@@ -20,6 +20,12 @@ const DEFINITIONS: &str = "Decode p50 and p10 are per-stream rates: the tokens a
                            included: an end-to-end figure, not a decode rate. TTFT is the time to the first output \
                            frame. Early stops are answers that ended before max tokens.";
 
+/// What the cache-pressure columns mean, when a cell has them (no digits, as above).
+const PRESSURE_DEFINITIONS: &str = "Peak KV is the highest KV-cache usage the server's metrics reported while the cell \
+                                    ran; preemptions is the growth of its preemption counter from just before the \
+                                    cell to just after it. A cell that preempted recomputed the evicted requests \
+                                    inside its own time, so its rates read lower at the same step time.";
+
 /// What the Headline rows are (no digits, as above).
 const HEADLINE_DEFINITIONS: &str = "One-agent rates are per-stream decode p50 at one stream; the summed rate is the \
                                     decode aggregate of the floor cell with the most streams, and each is its \
@@ -70,6 +76,8 @@ const COLUMNS: &[Column] = &[
     Column { header: "Step p50 (ms)", value: |c| c.step_ms_p50.map(|v| fmt_num(v, 1)) },
     Column { header: "Tokens per step", value: |c| c.tokens_per_step.map(|v| fmt_num(v, 2)) },
     Column { header: "Prefill (tok/s)", value: |c| c.prefill_tok_s.map(fmt_rate) },
+    Column { header: "Peak KV (%)", value: |c| c.pressure.as_ref()?.kv_peak_pct.map(|v| fmt_num(v, 1)) },
+    Column { header: "Preemptions", value: |c| c.pressure.as_ref()?.preemptions.map(|v| fmt_num(v, 0)) },
 ];
 
 /// The whole Markdown document for `r`; `history` (other receipts, any order) adds the progression table.
@@ -101,6 +109,7 @@ pub fn render(r: &Receipt, history: &[Receipt]) -> String {
         out.extend(["".into(), "### Numbers".into(), "".into()]);
         out.extend(numbers(r));
         out.extend(["".into(), DEFINITIONS.into()]);
+        out.extend(pressure(r));
     }
     out.extend(["".into(), "### Gates".into(), "".into()]);
     out.extend(gates(r));
@@ -142,7 +151,10 @@ pub(crate) fn readme_numbers(r: &Receipt, receipt_sha8: &str) -> String {
     }
     out.extend(["".into(), "<details>".into(), "<summary>Every cell</summary>".into(), "".into()]);
     out.extend(numbers(r));
-    out.extend(["".into(), DEFINITIONS.into(), "".into(), "</details>".into()]);
+    out.push(String::new());
+    out.push(DEFINITIONS.into());
+    out.extend(pressure(r));
+    out.extend(["".into(), "</details>".into()]);
     out.join("\n")
 }
 
@@ -187,6 +199,33 @@ fn numbers(r: &Receipt) -> Vec<String> {
         let mut row = vec![md(&cell_label(c))];
         row.extend(columns.iter().map(|col| (col.value)(c).unwrap_or_else(|| ABSENT.into())));
         out.push(table_row(&row));
+    }
+    out
+}
+
+/// Under the numbers table, when a cell recorded cache pressure: what its columns mean, then one line per cell that
+/// preempted.
+fn pressure(r: &Receipt) -> Vec<String> {
+    if !r.cells.iter().any(|c| c.pressure.is_some()) {
+        return Vec::new();
+    }
+    let mut out = vec![String::new(), PRESSURE_DEFINITIONS.into()];
+    let preempted: Vec<String> = sorted_cells(r)
+        .into_iter()
+        .filter_map(|c| {
+            let p = c.pressure.as_ref()?;
+            let n = p.preemptions.filter(|n| *n > 0.0)?;
+            let kv = p.kv_peak_pct.map_or_else(String::new, |k| format!(" (KV cache peak {} %)", fmt_num(k, 1)));
+            Some(format!(
+                "- **{}**: {} preemptions: throughput includes recompute{kv}.",
+                md(&cell_label(c)),
+                fmt_num(n, 0)
+            ))
+        })
+        .collect();
+    if !preempted.is_empty() {
+        out.push(String::new());
+        out.extend(preempted);
     }
     out
 }

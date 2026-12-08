@@ -18,6 +18,16 @@ Rather than an arbitrary grid, `bench` measures two honest operating bounds plus
 - **Decode aggregate**: the actual sum of concurrently decoding streams' rates over the overlap window — **never** `per-stream median × stream count`.
 - **Secondary metrics**: TTFT p50/p99, engine step time, tokens per step, and end-to-end burst (generated tokens / wall time) are reported separately.
 
+### Cache pressure per cell
+
+A cell whose KV cache fills to the brim can preempt a request and recompute it inside the cell's time: its throughput drops at unchanged step times, which reads as a slower build. While each qualify cell runs, `bench` scrapes the server's Prometheus metrics (`telemetry.metrics_url`, default `<server root>/metrics`, filtered by `telemetry.metrics_model` as the gate's telemetry row reads them) just before the cell, every half second on a task of its own, and just after it. The cell records `pressure`:
+
+- `samples`: the scrapes that answered.
+- `kv_peak_pct`: the highest `vllm:kv_cache_usage_perc` or `vllm:gpu_cache_usage_perc` (the fullest engine when several label sets report one), in percent, from the scrapes while the cell ran. The scrapes around it read an idle server, so a cell that ends before its first in-cell scrape (half a second in, such as a short prefill rung) records none.
+- `preemptions`: `vllm:num_preemptions_total` just after the cell minus just before it. It is absent unless both of those scrapes answered and carried the counter, and when the counter went down at any scrape or `process_start_time_seconds` changed (a restart, or a URL that answers from more than one serving process); each of these gets a note naming the cell. A restart that the server does not show in a start time, and whose counter regrows past its old value between two scrapes, is not detected.
+
+A cell that preempted gets a receipt note, and the rendered numbers table shows Peak KV and Preemptions columns with one line per preempted cell. A server without metrics, or without either series, costs one note; the run never fails for it. `bench --no-telemetry` reads no metrics at all (for a server behind a shared gateway, or to keep the scrapes off the serving process while it is timed): cells carry no `pressure`, a sweep does not use its preemptions stop rule, and the receipt notes it.
+
 ### Fixed-length generation
 
 Answers that stop early before `max_tokens` cover less work than requested and are counted and flagged. To force fixed-length decode:
@@ -52,7 +62,7 @@ The climb stops on the first matching condition (`stop_reason`):
 | `ttft_ceiling` | TTFT p90 exceeded `ttft_p90_max_s`. | `0` |
 | `levels_exhausted` | Reached the last configured concurrency level. | `0` |
 | `errors` | Any request failed during or approaching the level. | `1` |
-| `preemptions` | Prometheus preemption counter increased (`telemetry.metrics_url`). | `1` |
+| `preemptions` | Prometheus preemption counter increased (`telemetry.metrics_url`; not used with `--no-telemetry`). | `1` |
 | `queued` | Some streams emitted no output within `window_max_s`. | `1` |
 | `budget` | Wall-clock `--budget` (default 15 min) expired. | `1` |
 

@@ -780,7 +780,10 @@ pub(crate) async fn run(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchR
         end_at: now_s() + budget - (budget * 0.1).min(2.0),
     };
     let need = cfg.settle_s + cfg.window_min_s;
-    let mut counter = Preemptions { last: None, off: false };
+    let mut counter = Preemptions { last: None, off: opts.no_telemetry };
+    if opts.no_telemetry {
+        notes.push("sweep: metrics not read (--no-telemetry); the preemptions stop rule was not used".into());
+    }
     counter.last = counter.read(ctx, &mut notes).await;
     let t_start = now_s();
     let mut spans: Vec<Span> = Vec::new();

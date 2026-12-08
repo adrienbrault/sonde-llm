@@ -6,7 +6,8 @@
 //! a batch-engine saturation model for streamed chat: every decoding stream steps on one shared engine clock,
 //! per-stream speed falls as streams are added and requests past the slot count queue; it also models step jitter, a
 //! per-instance speed, acceptance by prompt and position, stalls, staggered starts, steps on which a stream sends no
-//! frame, and frames that do not match steps. `/metrics` exports vLLM-named engine counters and a process start time.
+//! frame, and frames that do not match steps. `/metrics` exports vLLM-named engine counters, a KV-cache usage gauge that
+//! rises with the streams in flight, and a process start time.
 //! The completions route also scores a prompt teacher-forced (`prompt_logprobs`, or `echo` with `logprobs`).
 #![allow(dead_code)]
 
@@ -240,7 +241,8 @@ pub struct St {
     served: std::sync::atomic::AtomicU64,
     /// Authorization header of every request received (None when absent), to prove where a key went.
     pub auth_seen: Mutex<Vec<Option<String>>>,
-    scrapes: std::sync::atomic::AtomicU64,
+    /// /metrics requests answered.
+    pub scrapes: std::sync::atomic::AtomicU64,
     /// Load model: streamed chat requests in flight, those decoding, and the decode slots.
     in_flight: Arc<AtomicUsize>,
     decoding: Arc<AtomicUsize>,
@@ -655,20 +657,42 @@ async fn models(State(st): State<Arc<St>>) -> Response {
 }
 
 async fn metrics(State(st): State<Arc<St>>) -> Response {
+    // no_metrics: a server (or a gateway in front of it) without a Prometheus endpoint.
+    if st.mode.has("no_metrics") {
+        return bad(StatusCode::NOT_FOUND, "Not Found");
+    }
+    let nth = st.scrapes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let (mut pre, q, h) = *st.counters.lock().unwrap();
+    // Each stream in flight holds a fifth of the cache: idle 5 %, one stream 25 %, four 85 %.
+    let kv = (0.05 + 0.2 * st.live.lock().unwrap().streams as f64).min(1.0);
     // A server restarted between scrapes: its counters start over below their earlier values.
     if st.mode.has("counter_reset") {
-        pre = 100u64.saturating_sub(5 * st.scrapes.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+        pre = 100_000u64.saturating_sub(5 * nth);
+    }
+    // two_replicas: one metrics URL in front of two serving processes, answering in turn; the second booted later
+    // and has preempted more.
+    let mut start = st.started_unix_s;
+    if st.mode.has("two_replicas") && nth % 2 == 1 {
+        (pre, start) = (pre + 30, start + 1000.0);
     }
     // A gateway that answers /metrics with another backend's exposition.
     let model = if st.mode.has("foreign_metrics") { "another-model" } else { MODEL };
     // stale_metrics: an exposition that never moves (a replica that saw none of the traffic).
     let served = if st.mode.has("stale_metrics") { 0 } else { st.served.load(std::sync::atomic::Ordering::Relaxed) };
+    // counter_late: the preemption counter is created lazily, after the first scrape.
+    let preemptions = if st.mode.has("counter_late") && nth == 0 {
+        String::new()
+    } else {
+        format!(
+            "# HELP vllm:num_preemptions_total preemptions\n# TYPE vllm:num_preemptions_total counter\n\
+             vllm:num_preemptions_total{{model_name=\"{model}\"}} {pre}\n"
+        )
+    };
     let body = format!(
-        "# HELP vllm:num_preemptions_total preemptions\n# TYPE vllm:num_preemptions_total counter\nvllm:num_preemptions_total{{model_name=\"{model}\"}} {pre}\n\
+        "{preemptions}\
          # TYPE vllm:prefix_cache_queries_total counter\nvllm:prefix_cache_queries_total{{model_name=\"{model}\"}} {q}\n\
          # TYPE vllm:prefix_cache_hits_total counter\nvllm:prefix_cache_hits_total{{model_name=\"{model}\"}} {h}\n\
-         # TYPE vllm:kv_cache_usage_perc gauge\nvllm:kv_cache_usage_perc{{model_name=\"{model}\"}} 0.25\n\
+         # TYPE vllm:kv_cache_usage_perc gauge\nvllm:kv_cache_usage_perc{{model_name=\"{model}\"}} {kv}\n\
          # TYPE vllm:request_success_total counter\nvllm:request_success_total{{model_name=\"{model}\"}} {served}\n\
          # TYPE vllm:generation_tokens_total counter\nvllm:generation_tokens_total{{model_name=\"{model}\"}} {gen}\n\
          # TYPE vllm:inter_token_latency_seconds histogram\n\
@@ -678,7 +702,6 @@ async fn metrics(State(st): State<Arc<St>>) -> Response {
          # TYPE process_start_time_seconds gauge\nprocess_start_time_seconds {start}\n",
         gen = st.generated.load(Ordering::SeqCst),
         outputs = st.outputs.load(Ordering::SeqCst),
-        start = st.started_unix_s,
     );
     (StatusCode::OK, body).into_response()
 }

@@ -30,7 +30,8 @@ const PROCESS_START: &[&str] = &["process_start_time_seconds"];
 
 const NVIDIA_QUERY: &str = "index,name,memory.total,memory.free,ecc.errors.uncorrected.volatile.total,power.limit,clocks_throttle_reasons.active";
 
-/// Per-metric sums over all label sets.
+/// Per-metric sums over all label sets, except the KV-cache usage gauge: its highest value (one fraction per engine,
+/// so a sum over data-parallel engines would pass 100 %).
 pub type Samples = BTreeMap<String, f64>;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,9 +81,10 @@ pub fn parse_meminfo(text: &str) -> Result<HostMemory, String> {
     })
 }
 
-/// Per-metric sums over the label sets that belong to `model`. A gateway can answer `/metrics` for another
-/// backend, so samples labelled with another `model_name` never count, and an exposition whose labelled samples
-/// all name other models is an error rather than an empty (healthy-looking) result.
+/// Per-metric sums (the KV-cache usage gauge: the highest value) over the label sets that belong to `model`. A
+/// gateway can answer `/metrics` for another backend, so samples labelled with another `model_name` never count, and
+/// an exposition whose labelled samples all name other models is an error rather than an empty (healthy-looking)
+/// result.
 pub fn parse_metrics(text: &str, model: &str) -> Result<Samples, String> {
     let scrape = prometheus_parse::Scrape::parse(text.lines().map(|l| Ok(l.to_string()))).map_err(|e| e.to_string())?;
     let mut out = Samples::new();
@@ -103,7 +105,8 @@ pub fn parse_metrics(text: &str, model: &str) -> Result<Samples, String> {
             Some(_) => ours = true,
             None => {}
         }
-        *out.entry(s.metric).or_default() += v;
+        let peak = KV_USAGE.contains(&s.metric.as_str());
+        out.entry(s.metric).and_modify(|t| *t = if peak { t.max(v) } else { *t + v }).or_insert(v);
     }
     if !ours && !others.is_empty() {
         let names = others.into_iter().collect::<Vec<_>>().join(", ");
@@ -116,6 +119,17 @@ pub fn parse_metrics(text: &str, model: &str) -> Result<Samples, String> {
 
 fn first_of(s: &Samples, names: &[&str]) -> Option<f64> {
     names.iter().find_map(|n| s.get(*n).copied())
+}
+
+/// The server's KV-cache usage as a fraction (vLLM's `*_usage_perc` gauges hold 0 to 1); None when not exported or
+/// not a fraction.
+pub(crate) fn kv_usage(s: &Samples) -> Option<f64> {
+    first_of(s, KV_USAGE).filter(|k| (0.0..=1.0).contains(k))
+}
+
+/// The server's preemption counter; None when not exported.
+pub(crate) fn preemption_count(s: &Samples) -> Option<f64> {
+    first_of(s, PREEMPTIONS)
 }
 
 /// A field nvidia-smi filled in, or None for its non-values: bracketed (`[N/A]`, `[Not Supported]`, `[Unknown Error]`,
@@ -169,7 +183,7 @@ fn metrics_model(ctx: &Ctx) -> &str {
     ctx.profile.telemetry.metrics_model.as_deref().unwrap_or(&ctx.client.model)
 }
 
-fn metrics_url(ctx: &Ctx) -> String {
+pub(crate) fn metrics_url(ctx: &Ctx) -> String {
     ctx.profile.telemetry.metrics_url.clone().unwrap_or_else(|| format!("{}/metrics", ctx.client.root))
 }
 
@@ -353,7 +367,7 @@ pub(crate) async fn scrape(ctx: &Ctx) -> Result<Samples, String> {
 
 /// The server's preemption counter, read like N16 reads it (metrics URL, model filter); None when not exported.
 pub(crate) async fn preemptions(ctx: &Ctx) -> Result<Option<f64>, String> {
-    scrape(ctx).await.map(|s| first_of(&s, PREEMPTIONS))
+    scrape(ctx).await.map(|s| preemption_count(&s))
 }
 
 /// Prefix reuse on a warm turn, as an agent's resent history sees it: one prompt twice, with the second send's
@@ -600,6 +614,17 @@ mod tests {
         let s = parse_metrics(text, "m").unwrap();
         assert_eq!(first_of(&s, PREEMPTIONS), Some(5.0));
         assert_eq!(first_of(&s, KV_USAGE), Some(0.5));
+    }
+
+    #[test]
+    fn kv_usage_is_the_fullest_engine_never_a_sum() {
+        // Two data-parallel engines: counters add up, the usage fraction does not.
+        let text = "vllm:num_preemptions_total{engine=\"0\"} 2\nvllm:num_preemptions_total{engine=\"1\"} 3\n\
+                    vllm:kv_cache_usage_perc{engine=\"0\"} 0.9\nvllm:kv_cache_usage_perc{engine=\"1\"} 0.8\n";
+        let s = parse_metrics(text, "m").unwrap();
+        assert_eq!((preemption_count(&s), kv_usage(&s)), (Some(5.0), Some(0.9)));
+        // A gauge that is not a fraction is no usage reading.
+        assert_eq!(kv_usage(&parse_metrics("vllm:kv_cache_usage_perc 85\n", "m").unwrap()), None);
     }
 
     #[test]
