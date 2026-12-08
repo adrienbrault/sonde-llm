@@ -1,5 +1,7 @@
 # sonde-llm
 
+![sonde-llm — deterministic serving loop for remote coding agents](docs/img/hero-card.png)
+
 Qualify, gate, benchmark, and release self-hosted OpenAI-compatible LLM servers — built for optimizing multiple models across multiple remote GPU boxes, mostly driven by coding agents like Claude Code.
 
 Works against **vLLM**, **SGLang**, **TabbyAPI**, **llama.cpp**, or any OpenAI-compatible `/v1` endpoint (plus optional Anthropic `/v1/messages` checks).

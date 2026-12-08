@@ -1,0 +1,809 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>sonde-llm — deterministic LLM serving loop</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #141b26;
+    --card: #1a2333;
+    --card2: #1e293b;
+    --border: #263247;
+    --border-hi: #334663;
+    --ink: #f1f5f9;
+    --ink2: #cbd5e1;
+    --mut: #8b9ab2;
+    --orange: #f97316;
+    --orange-bg: rgba(249, 115, 22, 0.14);
+    --orange-bd: rgba(249, 115, 22, 0.35);
+    --cyan: #38bdf8;
+    --cyan-bg: rgba(56, 189, 248, 0.13);
+    --cyan-bd: rgba(56, 189, 248, 0.35);
+    --green: #34d399;
+    --green-bg: rgba(52, 211, 153, 0.13);
+    --green-bd: rgba(52, 211, 153, 0.35);
+    --purple: #a78bfa;
+    --purple-bg: rgba(167, 139, 250, 0.13);
+    --purple-bd: rgba(167, 139, 250, 0.35);
+    --red: #fb7185;
+    --red-bg: rgba(251, 113, 133, 0.14);
+    --red-bd: rgba(251, 113, 133, 0.38);
+  }
+
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+
+  body {
+    width: 1600px;
+    height: 900px;
+    overflow: hidden;
+    background:
+      radial-gradient(900px 420px at 18% 0%, rgba(249, 115, 22, 0.08), transparent 65%),
+      radial-gradient(820px 420px at 88% 10%, rgba(56, 189, 248, 0.08), transparent 65%),
+      var(--bg);
+    color: var(--ink);
+    font-family: 'Inter', system-ui, -apple-system, sans-serif;
+    padding: 28px 34px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Subtle dot grid backdrop */
+  body::before {
+    content: '';
+    position: absolute;
+    inset: 0;
+    background-image: radial-gradient(rgba(148, 163, 184, 0.11) 1px, transparent 1px);
+    background-size: 24px 24px;
+    mask-image: radial-gradient(ellipse 85% 75% at 50% 45%, #000 35%, transparent 100%);
+    pointer-events: none;
+    z-index: 0;
+  }
+
+  body > * { position: relative; z-index: 1; }
+
+  /* HEADER */
+  .header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 20px;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 16px;
+  }
+
+  .logo {
+    width: 58px;
+    height: 58px;
+    border-radius: 14px;
+    background: linear-gradient(145deg, #1d283a, #121824);
+    border: 1px solid var(--border-hi);
+    display: grid;
+    place-items: center;
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    flex: none;
+  }
+
+  .title-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  h1 {
+    font-size: 40px;
+    font-weight: 800;
+    letter-spacing: -0.035em;
+    line-height: 1;
+    color: var(--ink);
+  }
+
+  .pill-tag {
+    font: 700 11.5px 'JetBrains Mono', monospace;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    padding: 5px 11px;
+    border-radius: 99px;
+    background: var(--orange-bg);
+    color: #fdba74;
+    border: 1px solid var(--orange-bd);
+  }
+
+  .pill-tag.cyan {
+    background: var(--cyan-bg);
+    color: #7dd3fc;
+    border-color: var(--cyan-bd);
+  }
+
+  .subtitle {
+    margin-top: 6px;
+    font-size: 16px;
+    font-weight: 500;
+    color: var(--mut);
+  }
+  .subtitle b { color: var(--ink2); font-weight: 600; }
+
+  .repo-pill {
+    font: 600 13.5px 'JetBrains Mono', monospace;
+    color: var(--ink2);
+    background: var(--panel);
+    border: 1px solid var(--border);
+    padding: 9px 16px;
+    border-radius: 99px;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+  .repo-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--green);
+    box-shadow: 0 0 10px var(--green);
+  }
+
+  /* STAGE 1: THE 6-STEP DETERMINISTIC LOOP */
+  .pipeline-panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 18px 20px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+
+  .panel-hd {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .panel-title {
+    font-size: 13px;
+    font-weight: 700;
+    font-family: 'JetBrains Mono', monospace;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: var(--mut);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .panel-title i {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    background: var(--orange);
+    display: inline-block;
+  }
+
+  .panel-sub {
+    font: 500 13px 'JetBrains Mono', monospace;
+    color: var(--mut);
+  }
+
+  .stages {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 14px;
+    position: relative;
+  }
+
+  /* Connecting rail behind cards */
+  .stages::before {
+    content: '';
+    position: absolute;
+    left: 40px;
+    right: 40px;
+    top: 38px;
+    height: 2px;
+    background: linear-gradient(90deg, var(--green), var(--cyan), var(--orange), var(--purple), var(--green));
+    opacity: 0.45;
+    z-index: 0;
+  }
+
+  .stage {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 14px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    position: relative;
+    z-index: 1;
+  }
+
+  /* Arrow chevron on right edge */
+  .stage:not(:last-child)::after {
+    content: '›';
+    position: absolute;
+    right: -12px;
+    top: 24px;
+    width: 14px;
+    height: 24px;
+    display: grid;
+    place-items: center;
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--mut);
+    z-index: 2;
+  }
+
+  .stage-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+
+  .step-num {
+    font: 700 11px 'JetBrains Mono', monospace;
+    color: var(--mut);
+    letter-spacing: 0.06em;
+  }
+
+  .step-time {
+    font: 600 11px 'JetBrains Mono', monospace;
+    color: var(--mut);
+    background: rgba(148, 163, 184, 0.1);
+    padding: 2px 7px;
+    border-radius: 99px;
+  }
+
+  .cmd {
+    font: 700 16.5px 'JetBrains Mono', monospace;
+    color: var(--ink);
+    letter-spacing: -0.02em;
+    line-height: 1.2;
+  }
+  .cmd .plus { color: var(--mut); font-weight: 500; }
+
+  .stage-desc {
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--ink2);
+    flex: 1;
+  }
+
+  .stage-badge {
+    margin-top: 2px;
+    font: 700 11.5px 'JetBrains Mono', monospace;
+    padding: 5px 8px;
+    border-radius: 7px;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    border: 1px solid transparent;
+  }
+  .stage-badge.green { background: var(--green-bg); color: var(--green); border-color: var(--green-bd); }
+  .stage-badge.cyan { background: var(--cyan-bg); color: var(--cyan); border-color: var(--cyan-bd); }
+  .stage-badge.orange { background: var(--orange-bg); color: #fdba74; border-color: var(--orange-bd); }
+  .stage-badge.purple { background: var(--purple-bg); color: var(--purple); border-color: var(--purple-bd); }
+
+  /* LOWER SPLIT: LEFT = MULTI-HOST AGENT SCENE, RIGHT = LIVE CONTRACT & EVIDENCE FEED */
+  .lower {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: 1.12fr 1fr;
+    gap: 18px;
+  }
+
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 18px 20px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-height: 0;
+  }
+
+  /* LEFT SCENE: AGENT -> SONDE-LLM -> MULTIPLE REMOTE GPU BOXES */
+  .scene {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 225px 54px 1fr;
+    align-items: center;
+    gap: 0;
+    min-height: 0;
+  }
+
+  .agent-box {
+    background: linear-gradient(160deg, #1d283b 0%, #151e2d 100%);
+    border: 1px solid var(--orange-bd);
+    border-radius: 14px;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    height: 100%;
+    justify-content: space-between;
+  }
+
+  .agent-hd {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .agent-icon {
+    width: 36px;
+    height: 36px;
+    border-radius: 9px;
+    background: var(--orange-bg);
+    border: 1px solid var(--orange-bd);
+    display: grid;
+    place-items: center;
+    color: var(--orange);
+    font: 800 16px 'JetBrains Mono', monospace;
+  }
+
+  .agent-title {
+    font-size: 16px;
+    font-weight: 800;
+    color: var(--ink);
+    line-height: 1.15;
+  }
+  .agent-sub {
+    font-size: 12px;
+    color: var(--mut);
+    font-weight: 500;
+  }
+
+  .skill-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .skill-chip {
+    font: 600 12px 'JetBrains Mono', monospace;
+    color: var(--ink2);
+    background: rgba(13, 17, 23, 0.65);
+    border: 1px solid var(--border);
+    border-radius: 7px;
+    padding: 6px 9px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .skill-chip span { color: var(--orange); font-size: 11px; }
+
+  .exit-strip {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 5px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    font: 600 11px 'JetBrains Mono', monospace;
+  }
+  .ex {
+    padding: 3px 6px;
+    border-radius: 5px;
+    background: rgba(13, 17, 23, 0.55);
+    color: var(--mut);
+  }
+  .ex b { margin-right: 4px; }
+  .ex.g b { color: var(--green); }
+  .ex.r b { color: var(--red); }
+  .ex.y b { color: #fbbf24; }
+  .ex.c b { color: var(--cyan); }
+
+  /* Connector SVG */
+  .connectors {
+    width: 54px;
+    height: 100%;
+    display: block;
+  }
+
+  /* Remote GPU hosts column */
+  .hosts {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    height: 100%;
+    justify-content: space-between;
+  }
+
+  .host {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .host-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .host-name {
+    font-size: 14.5px;
+    font-weight: 700;
+    color: var(--ink);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .host-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--cyan);
+  }
+  .host-dot.o { background: var(--orange); }
+  .host-dot.p { background: var(--purple); }
+
+  .engine-tag {
+    font: 700 11px 'JetBrains Mono', monospace;
+    color: var(--ink2);
+    background: #101622;
+    border: 1px solid var(--border);
+    padding: 3px 8px;
+    border-radius: 6px;
+  }
+
+  .host-meta {
+    font: 500 12px 'JetBrains Mono', monospace;
+    color: var(--mut);
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .host-meta b { color: var(--ink2); font-weight: 600; }
+
+  /* RIGHT PANEL: REAL CATCHES / EVIDENCE FEED */
+  .terminal {
+    flex: 1;
+    background: #0b0f16;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 9px;
+    font-family: 'JetBrains Mono', monospace;
+    min-height: 0;
+  }
+
+  .term-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding-bottom: 10px;
+    border-bottom: 1px solid #1c2536;
+    font-size: 12px;
+    color: var(--mut);
+  }
+  .term-dots { display: flex; gap: 6px; align-items: center; }
+  .term-dots i { width: 9px; height: 9px; border-radius: 50%; background: #2c384f; display: block; }
+  .term-cmd { color: var(--ink2); font-weight: 600; }
+  .term-cmd em { font-style: normal; color: var(--cyan); }
+
+  .rows {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    flex: 1;
+    justify-content: space-between;
+  }
+
+  .row {
+    display: grid;
+    grid-template-columns: 54px 158px 1fr;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 10px;
+    border-radius: 8px;
+    background: rgba(26, 35, 51, 0.55);
+    border: 1px solid rgba(38, 50, 71, 0.65);
+    font-size: 12px;
+  }
+
+  .row.fail {
+    background: rgba(251, 113, 133, 0.08);
+    border-color: var(--red-bd);
+  }
+
+  .st {
+    font-weight: 700;
+    font-size: 11px;
+    text-align: center;
+    padding: 3px 6px;
+    border-radius: 5px;
+    letter-spacing: 0.05em;
+  }
+  .st.pass { background: var(--green-bg); color: var(--green); }
+  .st.fail { background: var(--red-bg); color: var(--red); }
+
+  .probe {
+    color: var(--ink);
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  .detail {
+    color: var(--mut);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .detail b { color: var(--ink2); font-weight: 600; }
+  .row.fail .detail b { color: #fda4af; }
+
+  .term-foot {
+    padding-top: 8px;
+    border-top: 1px solid #1c2536;
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    font-size: 11px;
+    color: var(--mut);
+    white-space: nowrap;
+  }
+  .term-foot b { color: var(--green); }
+
+  /* FOOTER */
+  .footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 13px;
+    color: var(--mut);
+    padding: 0 2px;
+  }
+  .footer b { color: var(--ink2); font-weight: 600; }
+  .foot-badges {
+    display: flex;
+    gap: 14px;
+    font: 600 12px 'JetBrains Mono', monospace;
+  }
+  .foot-badges span { color: var(--mut); }
+  .foot-badges b { color: var(--ink2); }
+</style>
+</head>
+<body>
+
+  <!-- HEADER -->
+  <header class="header">
+    <div class="brand">
+      <div class="logo">
+        <svg width="34" height="34" viewBox="0 0 34 34" fill="none">
+          <rect x="3" y="3" width="28" height="28" rx="8" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.45"/>
+          <path d="M8 21L13.5 14.5L18.5 18.5L25.5 10.5" stroke="#f97316" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+          <circle cx="25.5" cy="10.5" r="3" fill="#34d399"/>
+          <circle cx="8" cy="21" r="2.2" fill="#38bdf8"/>
+        </svg>
+      </div>
+      <div>
+        <div class="title-row">
+          <h1>sonde-llm</h1>
+          <span class="pill-tag">Multi-Host · Agent-Driven</span>
+          <span class="pill-tag cyan">Zero-Hallucination Receipts</span>
+        </div>
+        <div class="subtitle">
+          One deterministic CLI for <b>humans and coding agents</b> tuning self-hosted LLM servers across remote GPU boxes
+        </div>
+      </div>
+    </div>
+    <div class="repo-pill">
+      <i class="repo-dot"></i>
+      github.com/adrienbrault/sonde-llm
+    </div>
+  </header>
+
+  <!-- 6-STAGE PIPELINE -->
+  <section class="pipeline-panel">
+    <div class="panel-hd">
+      <div class="panel-title"><i></i> The verified serving loop</div>
+      <div class="panel-sub">Same prompts · Same math · Same receipts on every model &amp; server</div>
+    </div>
+
+    <div class="stages">
+      <div class="stage">
+        <div class="stage-top"><span class="step-num">01</span><span class="step-time">&lt;1 s</span></div>
+        <div class="cmd">preflight</div>
+        <div class="stage-desc">Static AST parse of <code style="color:#cbd5e1">serve.sh</code> flags, parsers &amp; context margin. Never executes.</div>
+        <div class="stage-badge green">● PREFLIGHT_OK</div>
+      </div>
+
+      <div class="stage">
+        <div class="stage-top"><span class="step-num">02</span><span class="step-time">1–3 min</span></div>
+        <div class="cmd">gate</div>
+        <div class="stage-desc">Live <code style="color:#cbd5e1">N01–N19</code> probes: prefix cache, tools, reasoning, 32+ images &amp; load cliffs.</div>
+        <div class="stage-badge green">● 88/88 PASS</div>
+      </div>
+
+      <div class="stage">
+        <div class="stage-top"><span class="step-num">03</span><span class="step-time">~2 min/blk</span></div>
+        <div class="cmd">verdict <span class="plus">+</span> kl</div>
+        <div class="stage-desc">Paired A/B blocks (<code style="color:#cbd5e1;white-space:nowrap">--guard</code>) + teacher-forced KL vs reference.</div>
+        <div class="stage-badge cyan">● PASS · 0.015 KL</div>
+      </div>
+
+      <div class="stage">
+        <div class="stage-top"><span class="step-num">04</span><span class="step-time">~5 min</span></div>
+        <div class="cmd">bench</div>
+        <div class="stage-desc">Fixed-work floor/ceiling cells, depth curves (4K→512K), peak KV &amp; sweeps.</div>
+        <div class="stage-badge orange">● receipt.json</div>
+      </div>
+
+      <div class="stage">
+        <div class="stage-top"><span class="step-num">05</span><span class="step-time">atomic</span></div>
+        <div class="cmd">release</div>
+        <div class="stage-desc">Digest-pinned <code style="color:#cbd5e1">bake</code>, manifest binding &amp; <code style="color:#cbd5e1">promote</code> with automatic rollback.</div>
+        <div class="stage-badge purple">● sha256:a2a0…</div>
+      </div>
+
+      <div class="stage">
+        <div class="stage-top"><span class="step-num">06</span><span class="step-time">seconds</span></div>
+        <div class="cmd">render <span class="plus">+</span> lint</div>
+        <div class="stage-desc">Deterministic SVGs, PNG cards, README blocks &amp; private-pattern hygiene.</div>
+        <div class="stage-badge green">● RECIPE_LINT_OK</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- LOWER SPLIT -->
+  <section class="lower">
+    <!-- LEFT: REMOTE MULTI-HOST AGENT LOOP -->
+    <div class="panel">
+      <div class="panel-hd">
+        <div class="panel-title"><i style="background:var(--cyan)"></i> Built for remote multi-host coding agents</div>
+        <div class="panel-sub">No ad-hoc Python probes</div>
+      </div>
+
+      <div class="scene">
+        <div class="agent-box">
+          <div class="agent-hd">
+            <div class="agent-icon">&gt;_</div>
+            <div>
+              <div class="agent-title">Coding Agent</div>
+              <div class="agent-sub">Claude Code · CLI</div>
+            </div>
+          </div>
+
+          <div class="skill-list">
+            <div class="skill-chip">serve-optimize <span>SKILL</span></div>
+            <div class="skill-chip">serve-qualify <span>SKILL</span></div>
+            <div class="skill-chip">serve-release <span>SKILL</span></div>
+          </div>
+
+          <div class="exit-strip">
+            <div class="ex g"><b>0</b>PASS</div>
+            <div class="ex r"><b>1</b>FAIL</div>
+            <div class="ex y"><b>2</b>BAD CFG</div>
+            <div class="ex c"><b>3</b>MORE</div>
+          </div>
+        </div>
+
+        <!-- Fan-out SVG wires -->
+        <svg class="connectors" viewBox="0 0 54 310" fill="none" preserveAspectRatio="none">
+          <path d="M0 155 C24 155, 24 46, 54 46" stroke="#f97316" stroke-width="2" stroke-opacity="0.75"/>
+          <path d="M0 155 L54 155" stroke="#38bdf8" stroke-width="2" stroke-opacity="0.8"/>
+          <path d="M0 155 C24 155, 24 264, 54 264" stroke="#a78bfa" stroke-width="2" stroke-opacity="0.75"/>
+          <circle cx="51" cy="46" r="3" fill="#f97316"/>
+          <circle cx="51" cy="155" r="3" fill="#38bdf8"/>
+          <circle cx="51" cy="264" r="3" fill="#a78bfa"/>
+        </svg>
+
+        <div class="hosts">
+          <div class="host">
+            <div class="host-top">
+              <div class="host-name"><i class="host-dot o"></i> Remote GPU Box A · 2× 32 GB</div>
+              <span class="engine-tag">vLLM · /v1</span>
+            </div>
+            <div class="host-meta">
+              <span>MoE + Spec Decode · NVFP4 KV</span>
+              <b>256K ctx · 16 agents</b>
+            </div>
+          </div>
+
+          <div class="host">
+            <div class="host-top">
+              <div class="host-name"><i class="host-dot"></i> Remote GPU Box B · 4× 80 GB</div>
+              <span class="engine-tag">vLLM / SGLang</span>
+            </div>
+            <div class="host-meta">
+              <span>TP4 + DRAM L2 KV · Custom Kernels</span>
+              <b>512K ctx · 16 agents</b>
+            </div>
+          </div>
+
+          <div class="host">
+            <div class="host-top">
+              <div class="host-name"><i class="host-dot p"></i> Remote GPU Box C · Any OpenAI /v1</div>
+              <span class="engine-tag">TabbyAPI / llama.cpp</span>
+            </div>
+            <div class="host-meta">
+              <span>EXL3 / GGUF · /v1/messages optional</span>
+              <b>Same profile schema</b>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- RIGHT: WHAT IT CATCHES BEFORE YOU SHIP -->
+    <div class="panel">
+      <div class="panel-hd">
+        <div class="panel-title"><i style="background:var(--green)"></i> What it catches before promotion</div>
+        <div class="panel-sub">Real agent failure modes (N01–N19)</div>
+      </div>
+
+      <div class="terminal">
+        <div class="term-bar">
+          <div class="term-dots"><i></i><i></i><i></i></div>
+          <div class="term-cmd">$ <em>sonde-llm</em> gate --replay --strict --profile profile.yaml</div>
+        </div>
+
+        <div class="rows">
+          <div class="row">
+            <span class="st pass">PASS</span>
+            <span class="probe">N04 prefix-cache</span>
+            <span class="detail">turn-2 hit <b>64,512 / 64,900</b> cached_tokens (99.4%)</span>
+          </div>
+          <div class="row">
+            <span class="st pass">PASS</span>
+            <span class="probe">N07 reasoning-wire</span>
+            <span class="detail">effort=high · <b>reasoning_content</b> clean, no &lt;/think&gt;</span>
+          </div>
+          <div class="row">
+            <span class="st pass">PASS</span>
+            <span class="probe">N02 vision-ingest</span>
+            <span class="detail"><b>64 screenshots</b> · cold 1.5 s · warm resend 0.08 s</span>
+          </div>
+          <div class="row">
+            <span class="st pass">PASS</span>
+            <span class="probe">N19 kl-vs-bf16</span>
+            <span class="detail">frozen <b>0.0158</b> · 64K <b>0.0231</b> nats (96% top-1)</span>
+          </div>
+          <div class="row">
+            <span class="st pass">PASS</span>
+            <span class="probe">verdict --guard</span>
+            <span class="detail">c4 <b>+3.1%</b> · c16 <b>+4.7%</b> · 0 regressions (6 pairs)</span>
+          </div>
+          <div class="row fail">
+            <span class="st fail">FAIL</span>
+            <span class="probe">N15 prefill-cliff</span>
+            <span class="detail">33K prefill stalled active decode <b>412 ms &gt; 200 ms</b></span>
+          </div>
+        </div>
+
+        <div class="term-foot">
+          <span>Receipts pin <b>build SHA + workload hash</b></span>
+          <span>No raw keys · No redirects · Static preflight</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- FOOTER -->
+  <footer class="footer">
+    <span><b>Single Rust binary</b> · Zero-hallucination evidence for self-hosted coding-agent inference</span>
+    <div class="foot-badges">
+      <span>ENGINES <b>vLLM · SGLang · TabbyAPI · llama.cpp</b></span>
+      <span>LICENSE <b>MIT</b></span>
+    </div>
+  </footer>
+
+</body>
+</html>
