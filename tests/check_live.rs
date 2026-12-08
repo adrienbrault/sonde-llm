@@ -459,3 +459,176 @@ async fn an_opted_in_n19_fails_when_the_pair_never_completes() {
     let fs = pair(&["hold_headers"], healthy_profile(), false, 2.0).await;
     assert_eq!((fs[0].status, fs.len()), (Status::Warn, 1), "{}", show(&fs));
 }
+
+/// Server features every behaviour probe's evidence needs from the mock.
+const BEHAVIOUR: &[&str] = &[];
+
+/// The behaviour layer alone, sized to stay short. `thresholds` (merged into the profile's `behaviour` section) runs
+/// it against a profile; None runs it in auto mode.
+async fn behaviour(faults: &[&'static str], thresholds: Option<serde_json::Value>) -> Vec<sonde_llm::schema::Finding> {
+    behaviour_on(&[BEHAVIOUR, faults].concat(), thresholds).await.0
+}
+
+/// The same on a mock with exactly these features and faults, returned for the requests it received.
+async fn behaviour_on(
+    faults: &[&'static str],
+    thresholds: Option<serde_json::Value>,
+) -> (Vec<sonde_llm::schema::Finding>, common::Mock) {
+    let server = start(mode(faults)).await;
+    let mut section = json!({"count": {"numbers": 60}});
+    for (probe, fields) in thresholds.iter().flat_map(|t| t.as_object().unwrap()) {
+        for (k, v) in fields.as_object().unwrap() {
+            section[probe][k] = v.clone();
+        }
+    }
+    let p = profile(json!({"model": common::MODEL, "behaviour": section}));
+    let ctx = Ctx::new(common::client(&server, 120.0), p, thresholds.is_none(), Some(300_000));
+    let fs = sonde_llm::check::run_behaviour(&ctx, ctx.client.deadline).await;
+    if std::env::var_os("SONDE_LLM_TEST_VERBOSE").is_some() {
+        eprintln!("--- {faults:?} {thresholds:?}\n{}\n", show(&fs));
+    }
+    (fs, server)
+}
+
+/// The counting prompts the mock received, by the cache_salt they carried.
+fn counts_by_salt(server: &common::Mock) -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut by = std::collections::BTreeMap::<String, Vec<String>>::new();
+    for r in server.state.requests.lock().unwrap().iter() {
+        let text = r["messages"][0]["content"].as_str().unwrap_or_default();
+        if text.contains("Count from 1 to 60,") {
+            by.entry(r["cache_salt"].as_str().unwrap_or("none").to_string()).or_default().push(text.to_string());
+        }
+    }
+    by
+}
+
+/// Thresholds that a healthy mock meets exactly.
+fn strict_behaviour() -> serde_json::Value {
+    json!({"count": {"min_exact": 4}})
+}
+
+const BEHAVIOUR_ROWS: [&str; 1] = ["count-churn"];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn behaviour_probes_pass_a_healthy_server_beside_their_controls() {
+    for thresholds in [None, Some(json!({})), Some(strict_behaviour())] {
+        let fs = behaviour(&[], thresholds.clone()).await;
+        let rows: Vec<&str> = fs.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(rows, BEHAVIOUR_ROWS, "{}", show(&fs));
+        assert!(fs.iter().all(|f| f.status == Status::Pass && f.layer == "behaviour"), "{thresholds:?}\n{}", show(&fs));
+        assert_registered(&fs);
+    }
+    let fs = behaviour(&[], None).await;
+    let count = status_of(&fs, "count-churn").unwrap();
+    assert!(count.detail.contains("c4 with 2 churn workers") && count.detail.contains("4/4 exact"), "{}", count.detail);
+    assert!(count.detail.contains("control c1: 4/4 exact"), "{}", count.detail);
+    let m = count.metrics.as_ref().unwrap();
+    assert!(m["concurrent"]["churn"]["done"].as_u64().unwrap() > 0, "{m}");
+    assert_eq!((m["control"]["concurrency"].as_u64(), m["control"]["churn"]["workers"].as_u64()), (Some(1), Some(0)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn each_behaviour_fault_warns_in_auto_mode_and_fails_its_row_against_a_profile() {
+    // (fault, its row, what its detail says)
+    let cases: [(&str, &str, &[&str]); 2] = [
+        ("count_slip_concurrent", "count-churn", &["only under concurrency: the c1 control agrees"]),
+        // A slip that belongs to the prompt: the control replays the same prompts, so the same stream slips there too.
+        (
+            "count_slip_prompt",
+            "count-churn",
+            &[
+                "c4 with 2 churn workers",
+                "3/4 exact (stream 2 line 31 reads \"oops\"); control c1: 3/4 exact (stream 2 line 31 reads \"oops\")",
+                "at c1 too: the server disagrees with itself without concurrency",
+            ],
+        ),
+    ];
+    for (fault, id, wants) in cases {
+        // (thresholds, the faulty row's status): auto reports, declared thresholds enforce, none declared report.
+        for (thresholds, status) in
+            [(None, Status::Warn), (Some(strict_behaviour()), Status::Fail), (Some(json!({})), Status::Warn)]
+        {
+            let fs = behaviour(&[fault], thresholds.clone()).await;
+            let row = status_of(&fs, id).unwrap_or_else(|| panic!("{fault}: no {id} row\n{}", show(&fs)));
+            assert_eq!(row.status, status, "{fault} {thresholds:?}\n{}", show(&fs));
+            for want in wants {
+                assert!(row.detail.contains(want), "{fault}: {want}\n{}", row.detail);
+            }
+            let others = fs.iter().filter(|f| f.id != id);
+            assert!(others.clone().all(|f| f.status == Status::Pass), "{fault} {thresholds:?}\n{}", show(&fs));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_count_control_replays_the_same_prompts_under_its_own_salt() {
+    let (fs, server) = behaviour_on(BEHAVIOUR, None).await;
+    let row = status_of(&fs, "count-churn").unwrap();
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    // Two salts, one per run, each carrying the same four fixed prompts.
+    let by = counts_by_salt(&server);
+    let runs: Vec<&Vec<String>> = by.values().collect();
+    assert_eq!((runs.len(), runs[0].len()), (2, 4), "{by:?}");
+    let sorted = |v: &Vec<String>| {
+        let mut v = v.clone();
+        v.sort();
+        v
+    };
+    assert_eq!(sorted(runs[0]), sorted(runs[1]));
+    assert!(!by.contains_key("none"), "{by:?}");
+    assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!("isolates"));
+    // A server that refuses the salt: the runs go unsalted and the detail says the control may have read the cached
+    // prompts.
+    let (fs, server) = behaviour_on(&[BEHAVIOUR, &["reject_cache_salt"]].concat(), None).await;
+    let row = status_of(&fs, "count-churn").unwrap();
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    assert!(row.detail.contains("cache_salt refused, so the c1 control may have read what the concurrent run cached"));
+    assert_eq!(counts_by_salt(&server).keys().collect::<Vec<_>>(), ["none"]);
+    assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!("refused"));
+    // A server that reports no cached tokens: isolation is unverified, so the salts are still sent, with the caveat.
+    let (fs, server) = behaviour_on(&[BEHAVIOUR, &["no_cached_tokens"]].concat(), None).await;
+    let row = status_of(&fs, "count-churn").unwrap();
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    assert!(row.detail.contains("; cache_salt isolation unverified (a resend under the same salt reported no cached"));
+    assert_eq!(
+        (counts_by_salt(&server).len(), &row.metrics.as_ref().unwrap()["cache_salt"]),
+        (2, &json!("unverified"))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_salt_not_proven_to_isolate_places_no_blame() {
+    // count_slip_kv: a count started beside another stores a wrong state that a later read of its prompt's blocks
+    // inherits. Under a salt that isolates, the control reads none of it, and the slip is placed on concurrency.
+    let fs = behaviour(&["count_slip_kv"], None).await;
+    let row = status_of(&fs, "count-churn").unwrap();
+    assert_eq!(row.status, Status::Warn, "{}", row.detail);
+    assert!(
+        row.detail.contains("control c1: 4/4 exact; only under concurrency: the c1 control agrees"),
+        "{}",
+        row.detail
+    );
+    assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!("isolates"));
+    // A salt the server ignores or refuses: the runs go unsalted, the control reads the slipped state and slips too, and
+    // neither run is blamed.
+    for (fault, caveat, label) in [
+        ("ignore_cache_salt", "; cache_salt ignored (a fresh salt read ", "ignored"),
+        ("reject_cache_salt", "; cache_salt refused, so the c1 control may have read", "refused"),
+    ] {
+        let (fs, server) = behaviour_on(&[BEHAVIOUR, &["count_slip_kv", fault]].concat(), None).await;
+        let row = status_of(&fs, "count-churn").unwrap();
+        assert_eq!(row.status, Status::Warn, "{fault}: {}", row.detail);
+        assert!(!row.detail.contains("control c1: 4/4 exact") && !row.detail.contains("at c1 too"), "{}", row.detail);
+        assert!(
+            row.detail.contains(caveat)
+                && row.detail.contains(
+                    "; the runs are not proven isolated from each other's cache, so nothing is blamed on concurrency or \
+                     on c1"
+                ),
+            "{fault}: {}",
+            row.detail
+        );
+        assert_eq!(row.metrics.as_ref().unwrap()["cache_salt"], json!(label), "{fault}");
+        assert_eq!(counts_by_salt(&server).keys().collect::<Vec<_>>(), ["none"], "{fault}");
+    }
+}

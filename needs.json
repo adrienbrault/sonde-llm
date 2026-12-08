@@ -10,7 +10,7 @@
     {
       "id": "correctness",
       "title": "Correctness",
-      "summary": "Answers stay right at full speed and at depth."
+      "summary": "Answers stay right at full speed, at depth and beside other requests."
     },
     {
       "id": "interactivity",
@@ -269,6 +269,17 @@
         "live": ["prefix-cache-identity"]
       },
       "profile_fields": ["cache_identity_gate", "cache_request", "cache_records"]
+    },
+    {
+      "id": "N20",
+      "category": "correctness",
+      "requirement": "Long exact answers stay exact while other requests start and finish beside them.",
+      "motivating_incident": "Two quantized builds of one model gave the same known answers one request at a time, yet beside other requests one broke long exact counts, in streams that moved between repeats with batch order (a near tie at the first answer token); the full-precision reference broke a stream too, so only a count measured beside its own control means anything.",
+      "layers": ["behaviour"],
+      "checks": {
+        "behaviour": ["count-churn"]
+      },
+      "profile_fields": ["behaviour.budget_s", "behaviour.request", "behaviour.count.streams", "behaviour.count.numbers", "behaviour.count.churn", "behaviour.count.min_exact"]
     }
   ]
 }

@@ -460,6 +460,82 @@ impl Default for CliffConfig {
     }
 }
 
+/// `--behaviour`: the opt-in concurrent behaviour probes, each run beside its concurrency-1 control. Sizes are small by
+/// default so the layer stays short; an absent threshold reports instead of enforcing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BehaviourConfig {
+    /// Wall-clock budget of the behaviour layer.
+    pub budget_s: f64,
+    /// Extra fields on every behaviour chat request (e.g. reasoning turned off).
+    pub request: Map<String, Value>,
+    pub count: CountConfig,
+}
+
+impl Default for BehaviourConfig {
+    fn default() -> Self {
+        BehaviourConfig { budget_s: 300.0, request: Map::new(), count: CountConfig::default() }
+    }
+}
+
+/// N20 `count-churn`: long exact counts while short requests start and end around them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CountConfig {
+    /// Counting streams decoding at once.
+    pub streams: u32,
+    /// Each stream counts from 1 to this number, one per line.
+    pub numbers: u32,
+    /// Workers that keep sending short requests while the counts decode.
+    pub churn: u32,
+    /// The fewest streams that must count exactly, in the concurrent run and in its control; absent, any miss warns.
+    pub min_exact: Option<u32>,
+}
+
+impl Default for CountConfig {
+    fn default() -> Self {
+        CountConfig { streams: 4, numbers: 200, churn: 2, min_exact: None }
+    }
+}
+
+impl BehaviourConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !(self.budget_s.is_finite() && self.budget_s > 0.0) {
+            return Err("behaviour.budget_s must be a positive finite number".into());
+        }
+        let set = ["temperature", "logprobs", "top_logprobs", "prompt_logprobs", "cache_salt"];
+        if let Some(k) = self.request.keys().find(|k| set.contains(&k.as_str())) {
+            return Err(format!("behaviour.request must not set {k}: the probes set it themselves"));
+        }
+        // Fields that make greedy decode differ from the argmax, end an answer early or return several choices.
+        let unfit = [
+            "n",
+            "best_of",
+            "stop",
+            "stop_token_ids",
+            "min_tokens",
+            "ignore_eos",
+            "logit_bias",
+            "repetition_penalty",
+            "frequency_penalty",
+            "presence_penalty",
+        ];
+        if let Some(k) = self.request.keys().find(|k| unfit.contains(&k.as_str())) {
+            return Err(format!(
+                "behaviour.request must not set {k}: the probes compare greedy, whole, single answers"
+            ));
+        }
+        let c = &self.count;
+        if !(2..=64).contains(&c.streams) || c.churn > 64 || c.numbers == 0 {
+            return Err("behaviour.count needs streams in 2..64, churn in 0..64 and numbers above 0".into());
+        }
+        if c.min_exact.is_some_and(|m| m > c.streams) {
+            return Err("behaviour.count.min_exact must not exceed behaviour.count.streams".into());
+        }
+        Ok(())
+    }
+}
+
 /// N18: the Anthropic Messages route a Claude Code client would use.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -1158,6 +1234,9 @@ pub struct TargetProfile {
     pub variant: Option<String>,
     #[serde(default)]
     pub cliff: CliffConfig,
+    /// The opt-in behaviour layer (`--behaviour`): sizes and thresholds.
+    #[serde(default)]
+    pub behaviour: BehaviourConfig,
     #[serde(default)]
     pub telemetry: TelemetryConfig,
     #[serde(default)]
@@ -1311,6 +1390,7 @@ impl TargetProfile {
             ("replay_request", &self.replay_request),
             ("client_request.extra", &self.client_request.extra),
             ("cliff.request", &self.cliff.request),
+            ("behaviour.request", &self.behaviour.request),
             ("bench.request", &self.bench.request),
         ] {
             // cache_request may ask for token IDs: N04's pair compares its cold and warm outputs on them.
@@ -1350,6 +1430,9 @@ impl TargetProfile {
         }
         if self.cliff.deep_warm_ttft_max_s.is_some_and(|v| !(v.is_finite() && v > 0.0)) {
             return bad("cliff.deep_warm_ttft_max_s must be a positive finite number");
+        }
+        if let Err(e) = self.behaviour.validate() {
+            return bad(&e);
         }
         for f in &self.fallback_patterns {
             if let Err(e) = regex::Regex::new(&f.pattern) {
@@ -1638,6 +1721,36 @@ mod tests {
         for typo in [serde_json::json!({"min_gian": 0.1}), serde_json::json!({"max_concurrency": 8})] {
             let p = serde_json::json!({"bench": {"sweep": typo}});
             assert!(serde_json::from_value::<TargetProfile>(p).is_err());
+        }
+    }
+
+    #[test]
+    fn behaviour_settings_are_validated() {
+        let ok = |v: Value| {
+            let p: TargetProfile =
+                serde_json::from_value(serde_json::json!({"behaviour": v})).map_err(|e| e.to_string())?;
+            p.validate().map(|_| p.behaviour).map_err(|e| e.to_string())
+        };
+        let b = ok(serde_json::json!({})).unwrap();
+        assert_eq!((b.count.streams, b.count.numbers, b.count.churn, b.count.min_exact), (4, 200, 2, None));
+        ok(serde_json::json!({"count": {"streams": 12, "min_exact": 11}, "request": {"reasoning_effort": "none"}}))
+            .unwrap();
+        for (bad, needle) in [
+            (serde_json::json!({"budget_s": 0}), "behaviour.budget_s"),
+            (serde_json::json!({"count": {"streams": 1}}), "behaviour.count"),
+            (serde_json::json!({"count": {"numbers": 0}}), "behaviour.count"),
+            (serde_json::json!({"count": {"streams": 4, "min_exact": 5}}), "min_exact"),
+            (serde_json::json!({"request": {"temperature": 1}}), "temperature"),
+            (serde_json::json!({"request": {"n": 2}}), "must not set n"),
+            (serde_json::json!({"request": {"stop": ["\n"]}}), "must not set stop"),
+            (serde_json::json!({"request": {"repetition_penalty": 1.1}}), "repetition_penalty"),
+            (serde_json::json!({"request": {"ignore_eos": true}}), "ignore_eos"),
+            (serde_json::json!({"request": {"stream": false}}), "behaviour.request"),
+            (serde_json::json!({"request": {"return_token_ids": true}}), "behaviour.request"),
+            (serde_json::json!({"count": {"strems": 4}}), "unknown field"),
+        ] {
+            let e = ok(bad.clone()).unwrap_err();
+            assert!(e.contains(needle), "{bad}: {e}");
         }
     }
 

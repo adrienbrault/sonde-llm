@@ -114,6 +114,10 @@ enum Command {
         /// Private local JSONL replayed after the synthetic replay (never copied into output).
         #[arg(long, requires = "replay")]
         recorded: Option<PathBuf>,
+        /// Also run the opt-in concurrent behaviour probes (N20 count-churn), each beside its concurrency-1 control;
+        /// sizes and thresholds come from the profile's `behaviour` section.
+        #[arg(long)]
+        behaviour: bool,
         /// Hard wall-clock seconds for the whole command.
         #[arg(long)]
         budget: Option<f64>,
@@ -180,6 +184,10 @@ enum Command {
         /// Private local JSONL replayed after the synthetic replay.
         #[arg(long, requires = "replay")]
         recorded: Option<PathBuf>,
+        /// Also run the opt-in concurrent behaviour probes (N20 count-churn), each beside its concurrency-1 control;
+        /// sizes and thresholds come from the profile's `behaviour` section.
+        #[arg(long, conflicts_with = "smoke")]
+        behaviour: bool,
         /// Skip the cliff layer (N14–N16).
         #[arg(long)]
         no_cliff: bool,
@@ -1180,6 +1188,7 @@ async fn run_check(
     target: Target,
     replay: bool,
     recorded: Option<PathBuf>,
+    behaviour: bool,
     budget: Option<f64>,
     out: Output,
 ) -> anyhow::Result<i32> {
@@ -1187,7 +1196,9 @@ async fn run_check(
     let profile = load_profile(&target.profile, target.model.as_deref())?;
     let budget = budget.unwrap_or_else(|| {
         let p = profile.clone().unwrap_or_default();
-        p.live_budget_s + if replay { p.replay_budget_s } else { 0.0 }
+        p.live_budget_s
+            + if replay { p.replay_budget_s } else { 0.0 }
+            + if behaviour { p.behaviour.budget_s } else { 0.0 }
     });
     let deadline = Deadline::after(budget);
     let (ctx, discovery) = context(&target, profile, deadline).await?;
@@ -1195,6 +1206,9 @@ async fn run_check(
     let model = ctx.as_ref().map(|c| c.client.model.clone());
     if let Some(ctx) = ctx {
         findings.extend(check::run_check(&ctx, replay, recorded.as_deref(), deadline).await);
+        if behaviour {
+            findings.extend(check::run_behaviour(&ctx, deadline).await);
+        }
     }
     let report = GateReport::new("check", findings, started.elapsed().as_secs_f64(), out.strict, model);
     write_report(&report, &out)?;
@@ -1299,6 +1313,7 @@ async fn run_gate(
     checkpoint: Option<PathBuf>,
     replay: bool,
     recorded: Option<PathBuf>,
+    behaviour: bool,
     no_cliff: bool,
     no_telemetry: bool,
     smoke: bool,
@@ -1330,6 +1345,7 @@ async fn run_gate(
     } else {
         profile.live_budget_s
             + if replay { profile.replay_budget_s } else { 0.0 }
+            + if behaviour { profile.behaviour.budget_s } else { 0.0 }
             + if no_cliff { 0.0 } else { profile.cliff.budget_s }
     });
     let deadline = Deadline::after(budget);
@@ -1341,6 +1357,9 @@ async fn run_gate(
             findings.extend(check::run_smoke_live(&ctx, deadline).await);
         } else {
             findings.extend(check::run_check(&ctx, replay, recorded.as_deref(), deadline).await);
+            if behaviour {
+                findings.extend(check::run_behaviour(&ctx, deadline).await);
+            }
         }
         // The smoke keeps the whole cliff layer: at the defaults N15 costs about 8 s (a 1 s settle, a 32K-token cold
         // prefill of ~2.5 s at 13K tok/s, a 4 s recovery wait), under the ~10 s it can spare.
@@ -2461,8 +2480,8 @@ fn main() -> ExitCode {
     };
     let result = rt.block_on(async move {
         match cli.command {
-            Command::Check { target, replay, recorded, budget, out } => {
-                run_check(target, replay, recorded, budget, out).await
+            Command::Check { target, replay, recorded, behaviour, budget, out } => {
+                run_check(target, replay, recorded, behaviour, budget, out).await
             }
             Command::Init(args) => run_init(args),
             Command::Preflight { launcher, profile, model, checkpoint, out } => {
@@ -2475,6 +2494,7 @@ fn main() -> ExitCode {
                 checkpoint,
                 replay,
                 recorded,
+                behaviour,
                 no_cliff,
                 no_telemetry,
                 row,
@@ -2484,8 +2504,20 @@ fn main() -> ExitCode {
             } => match row.only {
                 Some(_) => run_row_replay(target, row, budget, out).await,
                 None => {
-                    run_gate(target, launcher, checkpoint, replay, recorded, no_cliff, no_telemetry, smoke, budget, out)
-                        .await
+                    run_gate(
+                        target,
+                        launcher,
+                        checkpoint,
+                        replay,
+                        recorded,
+                        behaviour,
+                        no_cliff,
+                        no_telemetry,
+                        smoke,
+                        budget,
+                        out,
+                    )
+                    .await
                 }
             },
             Command::Bench {

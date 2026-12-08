@@ -8,7 +8,8 @@
 //! per-instance speed, acceptance by prompt and position, stalls, staggered starts, steps on which a stream sends no
 //! frame, and frames that do not match steps. `/metrics` exports vLLM-named engine counters, a KV-cache usage gauge that
 //! rises with the streams in flight, and a process start time.
-//! The completions route also scores a prompt teacher-forced (`prompt_logprobs`, or `echo` with `logprobs`).
+//! The completions route also scores a prompt teacher-forced (`prompt_logprobs`, or `echo` with `logprobs`). A counting
+//! prompt ("Count from 1 to M, one number per line, digits only") answers 1..M, one number per line.
 #![allow(dead_code)]
 
 use std::collections::HashSet;
@@ -264,6 +265,8 @@ pub struct St {
     /// batch_variant: chat requests received, and those inside their overlap window.
     arrivals: std::sync::atomic::AtomicU64,
     overlapping: Arc<AtomicUsize>,
+    /// Counting requests in flight (count_slip_concurrent).
+    counting: Arc<AtomicUsize>,
 }
 
 pub struct Mock {
@@ -299,6 +302,7 @@ pub async fn start(mode: Mode) -> Mock {
         prefill_queue: tokio::sync::Mutex::new(()),
         arrivals: std::sync::atomic::AtomicU64::new(0),
         overlapping: Arc::new(AtomicUsize::new(0)),
+        counting: Arc::new(AtomicUsize::new(0)),
     });
     let app = Router::new()
         .route("/v1/models", get(models))
@@ -542,15 +546,29 @@ struct Gen {
     call: Value,
 }
 
-fn generate(st: &St, req: &Value, chat: bool) -> Gen {
-    let mode = &st.mode;
-    let prompt = if chat {
+/// The text a request asks about: the last user message, or the raw prompt.
+fn prompt_text(req: &Value, chat: bool) -> String {
+    if chat {
         let msgs = req["messages"].as_array().cloned().unwrap_or_default();
         let last = msgs.iter().rev().find(|m| m["role"] == "user").cloned().unwrap_or(json!({}));
         text_of(&last["content"]).0
     } else {
         req["prompt"].as_str().unwrap_or("").to_string()
-    };
+    }
+}
+
+/// M from a counting prompt: "Count from 1 to M, one number per line, digits only".
+fn count_to(prompt: &str) -> Option<u64> {
+    if !prompt.contains("one number per line, digits only") {
+        return None;
+    }
+    let rest = prompt.split("Count from 1 to ").nth(1)?;
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+fn generate(st: &St, req: &Value, chat: bool) -> Gen {
+    let mode = &st.mode;
+    let prompt = prompt_text(req, chat);
     let tools = req.get("tools").is_some();
     let mut tool = false;
     let mut call = json!({"name": "read_file", "arguments": "{\"path\": \"README.md\"}"});
@@ -586,6 +604,9 @@ fn generate(st: &St, req: &Value, chat: bool) -> Gen {
         } else {
             " ok".into()
         }
+    } else if let Some(m) = count_to(&prompt) {
+        // One number per token, each ending its line.
+        (1..=m).map(|i| format!("{i}\n ")).collect()
     } else if tools && prompt.contains("Call write_file") {
         // The literal after "character for character: ", up to the end of its line.
         let literal = prompt.split("character for character: ").nth(1).unwrap_or("").lines().next().unwrap_or("");
@@ -729,23 +750,32 @@ async fn tokenize(State(st): State<Arc<St>>, axum::Json(req): axum::Json<Value>)
     axum::Json(json!({"count": ids.len(), "max_model_len": st.mode.max_model_len, "tokens": ids})).into_response()
 }
 
+/// The chained hash of every whole 16-token block. A `cache_salt` seeds the chain, so a salted request shares no block
+/// with any other salt (vLLM's per-request cache isolation).
+fn block_hashes(ids: &[u64], salt: Option<&str>) -> Vec<u64> {
+    let mut h: u64 = 1469598103934665603 ^ salt.map_or(0, |s| tok(s, 3));
+    let mut out = Vec::new();
+    for block in ids.chunks(16) {
+        for x in block {
+            h = (h ^ x).wrapping_mul(1099511628211);
+        }
+        if block.len() == 16 {
+            out.push(h);
+        }
+    }
+    out
+}
+
 /// Blocks of 16 tokens already seen: the cached prefix length; then remember every block.
-fn cached_prefix(st: &St, ids: &[u64]) -> u64 {
+fn cached_prefix(st: &St, ids: &[u64], salt: Option<&str>) -> u64 {
     if st.mode.has("no_prefix_cache") {
         st.counters.lock().unwrap().1 += ids.len() as u64;
         return 0;
     }
     let mut cache = st.cache.lock().unwrap();
-    let mut h: u64 = 1469598103934665603;
     let mut cached = 0u64;
     let mut still = true;
-    for (k, block) in ids.chunks(16).enumerate() {
-        for x in block {
-            h = (h ^ x).wrapping_mul(1099511628211);
-        }
-        if block.len() < 16 {
-            break;
-        }
+    for (k, h) in block_hashes(ids, salt).into_iter().enumerate() {
         if still && cache.contains(&h) {
             cached = ((k + 1) * 16) as u64;
         } else {
@@ -920,6 +950,8 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
         let ids = tokens(req["prompt"].as_str().unwrap_or(""), 0);
         (ids.clone(), ids, None)
     };
+    // ignore_cache_salt: a server that takes cache_salt and does not isolate a salted request's cache.
+    let salt = req["cache_salt"].as_str().filter(|_| !mode.has("ignore_cache_salt"));
     if let Some(r) = &rendered {
         if mode.has("image_cap_4") && r.images > 4 {
             return bad(StatusCode::BAD_REQUEST, "At most 4 image(s) may be provided in one request.");
@@ -938,13 +970,42 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
             return bad(StatusCode::FORBIDDEN, "forbidden field");
         }
     }
+    // reject_cache_salt: a server that refuses vLLM's cache_salt extension outright.
+    if mode.has("reject_cache_salt") && req.get("cache_salt").is_some() {
+        return bad(StatusCode::BAD_REQUEST, "extra fields not permitted");
+    }
     if prompt_ids.len() as u64 > mode.max_model_len {
         return bad(StatusCode::BAD_REQUEST, "This model's maximum context length is exceeded");
     }
     let echo = rendered.as_ref().is_some_and(|r| r.has_reasoning_field);
     let usage_prompt = if mode.has("gateway_count_only") { raw_ids.len() } else { prompt_ids.len() } as u64;
-    let cached = cached_prefix(&st, &prompt_ids);
+    let cached = cached_prefix(&st, &prompt_ids, salt);
     let mut plan_src = generate(&st, &req, chat);
+    // count_slip_concurrent: a count that starts while another is decoding writes one wrong line halfway.
+    let counting = (chat && count_to(&prompt_text(&req, chat)).is_some()).then(|| Gauge::up(&st.counting));
+    // count_slip_prompt: a count whose prompt text hashes to 0 mod 3 writes that wrong line at any concurrency (a near
+    // tie that belongs to the prompt).
+    let beside = mode.has("count_slip_concurrent") && counting.as_ref().is_some_and(|g| g.1 > 1);
+    let alone =
+        mode.has("count_slip_prompt") && counting.is_some() && tok(&prompt_text(&req, chat), 0).is_multiple_of(3);
+    // count_slip_kv: a count prefilled beside another count stores a wrong state with its prompt's blocks; a later
+    // request that reads most of that prompt from the cache inherits it.
+    let taint = tok(&prompt_text(&req, chat), 99) ^ 0x5eed;
+    let kv_slip = mode.has("count_slip_kv") && counting.is_some() && {
+        let mut cache = st.cache.lock().unwrap();
+        if counting.as_ref().is_some_and(|g| g.1 > 1) {
+            cache.insert(taint);
+            true
+        } else {
+            cached * 2 > prompt_ids.len() as u64 && cache.contains(&taint)
+        }
+    };
+    if beside || alone || kv_slip {
+        let half = plan_src.content.len() / 2;
+        if let Some(w) = plan_src.content.get_mut(half) {
+            *w = "oops\n ".into();
+        }
+    }
     // A cache hit (most of the prompt reused) that restores the wrong state: cache_fork_content changes the answer,
     // cache_fork_reasoning one reasoning word, cache_shift moves the last reasoning word into the answer.
     if cached * 2 > prompt_ids.len() as u64 {
@@ -1295,7 +1356,7 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
                 }
             }
         }
-        drop((decoding, slot, flight));
+        drop((decoding, slot, flight, counting));
         if ok && echo && mode.has("malformed_echo") && !plan.iter().any(|(k, _)| *k == "tool") {
             ok = tx.send(send(json!({"choices": [{"index": 0, "delta": {"tool_calls": "oops"}}]}))).await.is_ok();
         }

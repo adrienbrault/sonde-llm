@@ -4,12 +4,12 @@ Every sonde-llm finding names the need it protects. A need exists only because a
 
 Needs are grouped by category below; gate, check and preflight summaries count their rows the same way (a row naming several needs counts under its first).
 
-Layers: `preflight` reads the launcher and profile without touching the server; `discovery` and `live` probe the running listener; `replay` drives a growing multi-agent session; `cliff` loads the server to find performance cliffs and reads health telemetry; `bench` measures fixed work for the receipt; `identity` compares greedy output between two runs (`identity record` and `identity compare`); `boot` reads an engine's boot log offline (`boot-audit`).
+Layers: `preflight` reads the launcher and profile without touching the server; `discovery` and `live` probe the running listener; `replay` drives a growing multi-agent session; `cliff` loads the server to find performance cliffs and reads health telemetry; `behaviour` (opt-in, `--behaviour`) runs a probe at its concurrency and again one request at a time, its control; `bench` measures fixed work for the receipt; `identity` compares greedy output between two runs (`identity record` and `identity compare`); `boot` reads an engine's boot log offline (`boot-audit`).
 
 | Category | Needs | What it covers |
 | --- | --- | --- |
 | [Agent capabilities](#agent-capabilities) | N01, N02, N03, N05, N06, N07, N08, N09, N11, N13, N18 | What a coding agent relies on in every turn: images, reasoning, effort and budgets, tool calls, the served window, growing sessions and the Messages API. |
-| [Correctness](#correctness) | N12, N19 | Answers stay right at full speed and at depth. |
+| [Correctness](#correctness) | N12, N19, N20 | Answers stay right at full speed, at depth and beside other requests. |
 | [Interactivity](#interactivity) | N04, N15 | Time to first token and stream continuity under agent traffic: cached prefixes come back fast and a cold prefill does not freeze running streams. |
 | [Speed](#speed) | N14 | Aggregate decode holds when contexts grow. |
 | [Hardware health](#hardware-health) | N16 | GPUs, VRAM, ECC, Xids, preemptions and host memory stay healthy under the load. |
@@ -115,7 +115,7 @@ Profile fields: `anthropic.path`, `anthropic.version`, `anthropic.thinking`, `an
 
 ## Correctness
 
-Answers stay right at full speed and at depth.
+Answers stay right at full speed, at depth and beside other requests.
 
 ### N12 — Fast decode still produces correct, nonrepetitive answers.
 
@@ -146,6 +146,16 @@ A correct engine can fork here: a quantized KV cache, or a warm request that rec
 Checks: live: `prefix-cache-identity`.
 
 Profile fields: `cache_identity_gate`, `cache_request`, `cache_records`.
+
+### N20 — Long exact answers stay exact while other requests start and finish beside them.
+
+Motivation: Two quantized builds of one model gave the same known answers one request at a time, yet beside other requests one broke long exact counts, in streams that moved between repeats with batch order (a near tie at the first answer token); the full-precision reference broke a stream too, so only a count measured beside its own control means anything.
+
+`--behaviour` on `check` or `gate` opts into the behaviour layer, under its own cap (`behaviour.budget_s`, 300 s by default). `count-churn` sends `behaviour.count.streams` greedy counting streams at once (4 by default), each after filler of a different length and asked to count from 1 to `behaviour.count.numbers` (200), one number per line, while `behaviour.count.churn` workers (2) keep sending short requests that start and end around them. A stream is exact when every non-empty line is its own number and all of them are there; the detail names each failing stream's first wrong line. The control sends the same prompts one at a time without churn, and when both runs measured, the detail says whether a miss happens only under concurrency or at concurrency 1 too. The prompts are fixed, so a reference and a candidate count the same ones, and each run carries its own `cache_salt` once a check shows that the salt isolates: a prompt of a few cache blocks sent under a fresh salt, under another fresh salt (which must read none of it from the cache) and under the first again (which must read it, so the server reports cache hits at all). A salt that the server refuses or ignores is dropped, and one whose isolation the check cannot show (no cached tokens on the resend) is still sent; either way the detail says that the control may have read what the concurrent run cached (`metrics.cache_salt` is `refused`, `ignored` or `unverified` rather than `isolates`), and no miss is placed on concurrency or on concurrency 1. In auto mode any miss warns; a declared `behaviour.count.min_exact` fails either run that counts fewer streams exactly, and a profile without it reports a miss as WARN. Set it from the reference's own result: a reference model can miss a count too. `behaviour.request` adds fields to every behaviour chat request, such as turning reasoning off; it refuses the fields that move greedy decode off the argmax, end an answer early or ask for several choices (penalties, `logit_bias`, `stop`, `min_tokens`, `ignore_eos`, `n`).
+
+Checks: behaviour: `count-churn`.
+
+Profile fields: `behaviour.budget_s`, `behaviour.request`, `behaviour.count.streams`, `behaviour.count.numbers`, `behaviour.count.churn`, `behaviour.count.min_exact`.
 
 ## Interactivity
 

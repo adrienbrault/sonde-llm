@@ -23,9 +23,10 @@ Every check maps to a documented serving failure mode in [NEEDS.md](NEEDS.md):
 - **Agent contract (`N01–N13`, `N18`)**
   - Multi-turn screenshot history (`>32` images, cold and warm ingestion) and prefix-cache reuse (`cached_tokens`)
   - `reasoning_effort` wiring, `reasoning_content` separation/round-trip, tool-call parsing (including literal `</think>` / `<tool_call>` delimiters), and Anthropic `/v1/messages` streaming
-- **Correctness at speed and depth (`N12`, `N19`)**
+- **Correctness at speed and depth (`N12`, `N19`, `N20`)**
   - Stop-sequence truncation under speculative decoding and deep-context needle recall over cached prefixes
   - Greedy token-level `identity` diffs, cached-vs-cold output equivalence, and teacher-forced `kl` divergence (frozen or on-policy long-context corpora)
+  - Opt-in concurrent behaviour probes (`--behaviour`): long exact counts beside churning requests, each beside its concurrency-1 control
 - **Load cliffs and hardware health (`N14–N16`)**
   - Concurrent long-context throughput and cold-prefill contention beside active decode streams
   - Peak KV use, preemptions, VRAM headroom, host RAM, and ECC/Xid errors
@@ -142,9 +143,9 @@ Creates a public recipe repo (README with managed blocks, staged Dockerfile, `LI
 | Command | Server | What it does |
 |---|---|---|
 | `preflight` | No | Statically parses launcher scripts (`brush-parser`, never executed) for flags, Day-0 settings (`N17`), parsers, and context margin |
-| `check` | Yes | Agent contract probes (`N01–N13`, `N18` `/v1/messages`, `N19` cache identity, vision ingest); `--replay` adds multi-agent sessions |
+| `check` | Yes | Agent contract probes (`N01–N13`, `N18` `/v1/messages`, `N19` cache identity, vision ingest); `--replay` adds multi-agent sessions; `--behaviour` adds concurrent behaviour probes (`N20`) beside c1 controls |
 | `cliff` | Load | Concurrent long-context throughput (`N14`), cold-prefill contention (`N15`), and GPU/host telemetry (`N16`) |
-| `gate` | Load | Runs `preflight → check → cliff` under one budget; `--smoke` for fast boot checks, `--only <row>` for targeted repeats/margins |
+| `gate` | Load | Runs `preflight → check (+ --replay, --behaviour) → cliff` under one budget; `--smoke` for fast boot checks, `--only <row>` for targeted repeats/margins |
 | `identity` | `record`/`repeat` | Records greedy token IDs on six frozen prompts (`record`), reports first-token divergence (`compare`), and checks greedy repeatability per concurrency before an A/A (`repeat`) |
 | `kl` | `record`/`score`/`sample` | Next-token KL divergence, top-1/top-5 agreement, and `\|Δ logprob\|` (`.json`/`.json.gz`); `--prompts` manifests (chat, tools, thinking); `kl export` bundles for outside scorers; offline `kl table` joins runs across checkpoints and corpora |
 | `boot-audit` | No | Parses vLLM or TabbyAPI boot logs into phase timings, KV pool size, and `--baseline` regressions |

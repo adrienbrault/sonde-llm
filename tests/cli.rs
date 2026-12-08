@@ -1391,3 +1391,22 @@ async fn gate_no_telemetry_skips_n16_for_gateway_checks() {
     assert_eq!(tel["status"], "SKIP", "{tel}");
     assert!(tel["detail"].as_str().unwrap().contains("--no-telemetry"), "{tel}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn check_behaviour_adds_the_behaviour_layer_and_the_smoke_refuses_it() {
+    let server = start(checked_mock()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("check.json");
+    let r =
+        run_async(&["check", "--base-url", &server.base, "--behaviour", "--json-out", report.to_str().unwrap()]).await;
+    assert!(r.code == 0 || r.code == 1, "{r}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    let rows: Vec<(&str, &str)> = (v["findings"].as_array().unwrap().iter())
+        .filter(|f| f["layer"] == "behaviour")
+        .map(|f| (f["id"].as_str().unwrap(), f["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(rows, [("count-churn", "PASS")], "{r}");
+    let profile = write_json(dir.path(), "profile.json", &healthy_profile());
+    let r = run_async(&["gate", "--smoke", "--behaviour", "--base-url", &server.base, "--profile", &profile]).await;
+    assert_eq!(r.code, 2, "{r}");
+}

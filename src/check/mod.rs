@@ -6,7 +6,9 @@
 //!
 //! Every probe runs in its own task. A panic, a timeout or a malformed response becomes a FAIL (or an
 //! incomplete-coverage WARN for timeouts) row with that probe's ID: a probe can never vanish from the report.
+//! `--behaviour` adds the concurrent behaviour layer ([`behaviour`], N20 onwards).
 
+pub mod behaviour;
 pub mod cache_usage;
 pub mod context_replay;
 pub mod messages;
@@ -229,6 +231,12 @@ pub async fn run_smoke_live(ctx: &Ctx, deadline: Deadline) -> Vec<Finding> {
     tools::run_modes(&ctx, &mut f, &[false]).await;
     reasoning_history::run(&ctx, &mut f).await;
     f.items
+}
+
+/// `--behaviour`: the concurrent behaviour probes, under their own cap within the deadline.
+pub async fn run_behaviour(ctx: &Ctx, deadline: Deadline) -> Vec<Finding> {
+    let d = ctx.client.deadline.min(deadline).capped(ctx.profile.behaviour.budget_s);
+    behaviour::run(&Ctx { client: ctx.client.scoped(d), ..ctx.clone() }).await
 }
 
 /// Live, then (optionally) replay, each under its own cap within one deadline.
