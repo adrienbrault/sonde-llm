@@ -716,6 +716,67 @@ async fn kl_records_compares_scores_and_travels_with_a_receipt() {
     assert_eq!(r.code, 2, "{r}");
 }
 
+fn gzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    e.write_all(bytes).unwrap();
+    e.finish().unwrap()
+}
+
+fn gunzip(bytes: &[u8]) -> Vec<u8> {
+    use std::io::Read;
+    let mut out = Vec::new();
+    flate2::read::GzDecoder::new(bytes).read_to_end(&mut out).unwrap();
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kl_score_and_compare_read_the_same_legacy_and_gzip_references() {
+    let (reference, untouched) = (start(Mode::default()).await, start(Mode::default()).await);
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+    // A `.gz` out path writes gzip, which both readers take as it is.
+    let zipped = path("ref.json.gz");
+    let r = run_async(&["kl", "record", "--base-url", &reference.base, "--top-logprobs", "8", "--out", &zipped]).await;
+    assert_eq!(r.code, 0, "{r}");
+    let bytes = std::fs::read(&zipped).unwrap();
+    assert!(bytes.starts_with(&[0x1f, 0x8b]), "not gzip");
+    let r = run_async(&["kl", "compare", &zipped, &zipped]).await;
+    assert_eq!(r.code, 0, "{r}");
+    // A pre-rename record, gzipped under a plain name: recognised by content, accepted by score and compare alike.
+    let mut rec: Value = serde_json::from_slice(&gunzip(&bytes)).unwrap();
+    rec["schema"] = json!("serve-kit/kl/v1");
+    let legacy = path("legacy.json");
+    std::fs::write(&legacy, gzip(&serde_json::to_vec(&rec).unwrap())).unwrap();
+    let report = path("kl.json.gz");
+    let r = run_async(&["kl", "score", "--ref", &legacy, "--base-url", &reference.base, "--json-out", &report]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("mean KL 0.0000 nats"), "{r}");
+    assert!(std::fs::read(&report).unwrap().starts_with(&[0x1f, 0x8b]), "report not gzip");
+    let r = run_async(&["kl", "compare", &legacy, &zipped]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("mean KL 0.0000 nats"), "{r}");
+
+    // Refusals are config errors (exit 2) naming the file, and come before the server is contacted.
+    let cut = path("cut.json.gz");
+    std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
+    let mut other = rec.clone();
+    other["schema"] = json!("other/kl/v9");
+    let unknown = write_json(dir.path(), "unknown.json", &other);
+    let mut moved = rec.clone();
+    moved["corpus_sha256"] = json!("sha256:00");
+    let moved_path = path("moved.json.gz");
+    std::fs::write(&moved_path, gzip(&serde_json::to_vec(&moved).unwrap())).unwrap();
+    for (file, says) in [(&cut, "corrupt gzip"), (&unknown, "\"other/kl/v9\""), (&moved_path, "does not match")] {
+        let r = run_async(&["kl", "score", "--ref", file, "--base-url", &untouched.base]).await;
+        assert_eq!(r.code, 2, "{r}");
+        assert!(r.err.contains(file.as_str()) && r.err.contains(says), "{r}");
+        let r = run_async(&["kl", "compare", file, &zipped]).await;
+        assert_eq!(r.code, 2, "{r}");
+    }
+    assert!(untouched.state.auth_seen.lock().unwrap().is_empty(), "the server was contacted");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn kl_record_falls_back_to_echo_and_refuses_a_server_without_prompt_logprobs() {
     let dir = tempfile::tempdir().unwrap();

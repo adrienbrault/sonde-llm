@@ -581,7 +581,7 @@ enum KlCmd {
     Sample {
         #[command(flatten)]
         target: Target,
-        /// Write the sampled corpus JSON here.
+        /// Write the sampled corpus JSON here (gzip when the path ends in `.gz`).
         #[arg(long)]
         out: PathBuf,
         /// Comma-separated target prompt depths in tokens (default: 16000,64000; pass 0 for short prompts).
@@ -612,10 +612,11 @@ enum KlCmd {
     Record {
         #[command(flatten)]
         target: Target,
-        /// Write the record here.
+        /// Write the record here (gzip when the path ends in `.gz`).
         #[arg(long)]
         out: PathBuf,
-        /// Optional sampled corpus JSON from `kl sample` (scores completion tokens only at each item's context depth).
+        /// Optional sampled corpus JSON from `kl sample`, plain or gzip (scores completion tokens only at each item's
+        /// context depth).
         #[arg(long)]
         corpus: Option<PathBuf>,
         /// Alternatives per position, at least 5 (vLLM refuses more than its --max-logprobs, 20 by default).
@@ -636,13 +637,13 @@ enum KlCmd {
     /// corpus tokens, and the five positions diverging most with the text before them. Exits 1 on a breached
     /// threshold (and on WARN under --strict), 2 when the records are not comparable (another corpus or tokenization).
     Compare {
-        /// The reference record.
+        /// The reference record (plain or gzip, current or pre-rename schema).
         reference: PathBuf,
-        /// The candidate record.
+        /// The candidate record (plain or gzip).
         candidate: PathBuf,
         #[command(flatten)]
         limits: KlLimits,
-        /// Also write the comparison as JSON (what `bench --kl-report` attaches).
+        /// Also write the comparison as JSON (what `bench --kl-report` attaches; gzip when the path ends in `.gz`).
         #[arg(long)]
         json_out: Option<PathBuf>,
         #[arg(long)]
@@ -650,15 +651,16 @@ enum KlCmd {
     },
     /// Record the server at --base-url as the reference was recorded (its top-k and method) and compare at once.
     Score {
-        /// The reference record.
+        /// The reference record (plain or gzip, current or pre-rename schema), read and checked against the corpus
+        /// before the server is contacted.
         #[arg(long = "ref")]
         reference: PathBuf,
         #[command(flatten)]
         target: Target,
-        /// Optional sampled corpus JSON (required when the reference was recorded with `--corpus`).
+        /// Optional sampled corpus JSON, plain or gzip (required when the reference was recorded with `--corpus`).
         #[arg(long)]
         corpus: Option<PathBuf>,
-        /// Also keep the candidate record.
+        /// Also keep the candidate record (gzip when the path ends in `.gz`).
         #[arg(long)]
         out: Option<PathBuf>,
         #[arg(long)]
@@ -668,7 +670,7 @@ enum KlCmd {
         image_digest: Option<String>,
         #[command(flatten)]
         limits: KlLimits,
-        /// Also write the comparison as JSON (what `bench --kl-report` attaches).
+        /// Also write the comparison as JSON (what `bench --kl-report` attaches; gzip when the path ends in `.gz`).
         #[arg(long)]
         json_out: Option<PathBuf>,
         #[arg(long)]
@@ -1112,14 +1114,7 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         .collect::<anyhow::Result<Vec<_>>>()?;
     let kl = match &kl_report {
         Some(p) => {
-            let c: sonde_llm::kl::Comparison = read_json(p)?;
-            if c.schema != sonde_llm::kl::COMPARE_SCHEMA {
-                return Err(sonde_llm::schema::config_err(format!(
-                    "{}: not a {} report",
-                    p.display(),
-                    sonde_llm::kl::COMPARE_SCHEMA
-                )));
-            }
+            let c = sonde_llm::kl::io::read_comparison(p).map_err(sonde_llm::schema::config_err)?;
             // The report must be about this image: a digest that differs is another build's divergence.
             if let (Some(scored), Some(served)) = (&c.candidate_image_digest, &image_digest)
                 && scored != served
@@ -1441,7 +1436,7 @@ async fn kl_record(
 fn kl_finish(cmp: &sonde_llm::kl::Comparison, json_out: Option<PathBuf>, strict: bool) -> anyhow::Result<i32> {
     print!("{}", cmp.terminal());
     if let Some(path) = json_out {
-        write_json(&path, cmp)?;
+        sonde_llm::kl::io::write(&path, cmp)?;
     }
     Ok(match cmp.status {
         Status::Fail => 1,
@@ -1451,7 +1446,8 @@ fn kl_finish(cmp: &sonde_llm::kl::Comparison, json_out: Option<PathBuf>, strict:
 }
 
 async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
-    use sonde_llm::kl::{Record, SCHEMA, Thresholds, compare, sampled};
+    use sonde_llm::kl::io::{read_record, write};
+    use sonde_llm::kl::{Thresholds, compare, sampled};
     use sonde_llm::schema::config_err;
     match cmd {
         KlCmd::Sample { target, out, depths, per, max_tokens, thinking, code_files, prose_files, budget } => {
@@ -1467,7 +1463,7 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             let opts = sampled::SampleOptions { depths, per, max_tokens, thinking, code_files, prose_files };
             match sampled::sample(&ctx, &opts).await? {
                 Ok(c) => {
-                    write_json(&out, &c)?;
+                    write(&out, &c)?;
                     let total_comp: usize = c.items.iter().map(|i| i.completion_token_ids.len()).sum();
                     for item in &c.items {
                         println!(
@@ -1498,7 +1494,7 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                 Ok(r) => r,
                 Err(code) => return Ok(code),
             };
-            write_json(&out, &r)?;
+            write(&out, &r)?;
             for item in &r.items {
                 println!("{:16} {:10} {:>5} tokens", item.id, item.category, item.positions.len());
             }
@@ -1507,15 +1503,12 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
         KlCmd::Compare { reference, candidate, limits, json_out, strict } => {
-            let (r, c): (Record, Record) = (read_json(&reference)?, read_json(&candidate)?);
+            let (r, c) = (read_record(&reference).map_err(config_err)?, read_record(&candidate).map_err(config_err)?);
             let cmp = compare(&r, &c, limits.into()).map_err(config_err)?;
             kl_finish(&cmp, json_out, strict)
         }
         KlCmd::Score { reference, target, corpus, out, label, image_digest, limits, json_out, strict, budget } => {
-            let r: Record = read_json(&reference)?;
-            if r.schema != SCHEMA {
-                return Err(config_err(format!("{}: not a {SCHEMA} record", reference.display())));
-            }
+            let r = read_record(&reference).map_err(config_err)?;
             let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
             let expected_sha = loaded.as_ref().map_or_else(sonde_llm::kl::corpus_sha256, |c| c.corpus_sha256.clone());
             // Before recording: a reference of another corpus could never compare.
@@ -1537,7 +1530,7 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                     Err(code) => return Ok(code),
                 };
             if let Some(path) = out {
-                write_json(&path, &c)?;
+                write(&path, &c)?;
             }
             let cmp = compare(&r, &c, t).map_err(config_err)?;
             kl_finish(&cmp, json_out, strict)

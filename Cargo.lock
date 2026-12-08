@@ -3230,6 +3230,7 @@ dependencies = [
  "clap",
  "eventsource-stream",
  "fancy-regex 0.20.2",
+ "flate2",
  "futures-util",
  "getrandom 0.4.3",
  "glob",

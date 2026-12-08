@@ -88,11 +88,11 @@ pub fn sampled_corpus_sha256(items: &[SampledItem]) -> String {
     sha256_hex(&bytes)
 }
 
-/// Load a sampled corpus JSON file and verify its `corpus_sha256` against its token IDs.
+/// Load a sampled corpus JSON file, plain or gzip, and verify its `corpus_sha256` against its token IDs.
 pub fn load_corpus(path: &Path) -> Result<SampledCorpus, String> {
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("cannot read corpus {}: {e}", path.display()))?;
+    let raw = super::io::read_bytes(path).map_err(|e| format!("cannot read corpus {e}"))?;
     let corpus: SampledCorpus =
-        serde_json::from_str(&raw).map_err(|e| format!("invalid sampled corpus {}: {e}", path.display()))?;
+        serde_json::from_slice(&raw).map_err(|e| format!("invalid sampled corpus {}: {e}", path.display()))?;
     if corpus.items.is_empty() {
         return Err(format!("sampled corpus {} has no items", path.display()));
     }

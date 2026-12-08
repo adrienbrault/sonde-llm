@@ -32,6 +32,8 @@ base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 clap = { version = "4.6.10", features = ["derive", "env"] }
 fancy-regex = "0.20.2"
+# Gzip KL records and reports (archives are kept compressed); already in the tree through png.
+flate2 = "1.1.11"
 futures-util = "0.3.34"
 # Sandboxed Python for judging model-written code (raw-fib), run in a worker subprocess.
 monty = "=1.7.0"

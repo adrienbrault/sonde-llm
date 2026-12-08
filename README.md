@@ -93,7 +93,7 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 | `cliff` | Yes (loads) | Tests long-context concurrency (`N14`), cold prefill contention beside decode (`N15`), and GPU/host telemetry (`N16`). |
 | `gate` | Yes | Runs `preflight` → `check` (+ `--replay`) → `cliff` under one wall-clock budget; aborts before hitting the server if `preflight` fails. `--smoke` runs a fast boot check. |
 | `identity` | `record` only | Records greedy token IDs for six frozen prompts (`record`) and reports the first token divergence between two runs (`compare`). |
-| `kl` | `record`, `score`, `sample` | Measures next-token KL divergence, top-1/top-5 agreement, and `\|Δ logprob\|` against a reference using either the built-in frozen corpus or a custom `--corpus` (`kl sample` generates deterministic long-context corpora at 16K/64K+). |
+| `kl` | `record`, `score`, `sample` | Measures next-token KL divergence, top-1/top-5 agreement, and `\|Δ logprob\|` against a reference using either the built-in frozen corpus or a custom `--corpus` (`kl sample` generates deterministic long-context corpora at 16K/64K+). Records and reports read and write plain or `.json.gz`. |
 | `boot-audit` | No | Parses vLLM or TabbyAPI boot logs into phase timings, KV pool size, and warnings; `--baseline` flags regressions. |
 
 ### Benchmark and compare
