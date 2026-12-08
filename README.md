@@ -82,6 +82,7 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 | Find concurrency knee | `sonde-llm bench --mode sweep --profile p.yaml --base-url ...` | ~3–5 min |
 | Compare two builds or flags | `sonde-llm measure ...` + `sonde-llm verdict out/*.json --guard` | ~2 min / block |
 | Quantization or kernel KL vs. reference | `sonde-llm kl record` (once) → `sonde-llm kl score --ref ref.json` | ~1–2 min |
+| KL across checkpoints, corpora and boots | `sonde-llm kl table results/ --markdown-out kl-table.md` | seconds |
 | Full promotion and charts | `gate --replay --strict` → `bench --mode qualify` → `render` | ~8 min |
 
 ## Commands
@@ -95,7 +96,7 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 | `cliff` | Yes (loads) | Tests long-context concurrency (`N14`), cold prefill contention beside decode (`N15`), and GPU/host telemetry (`N16`). |
 | `gate` | Yes | Runs `preflight` → `check` (+ `--replay`) → `cliff` under one wall-clock budget; aborts before hitting the server if `preflight` fails. `--smoke` runs a fast boot check. |
 | `identity` | `record` only | Records greedy token IDs for six frozen prompts (`record`) and reports the first token divergence between two runs (`compare`). |
-| `kl` | `record`, `score`, `sample` | Measures next-token KL divergence, top-1/top-5 agreement, and `\|Δ logprob\|` against a reference using either the built-in frozen corpus or a custom `--corpus` (`kl sample` generates deterministic long-context corpora at 16K/64K+). Records and reports read and write plain or `.json.gz`. |
+| `kl` | `record`, `score`, `sample` | Measures next-token KL divergence, top-1/top-5 agreement, and `\|Δ logprob\|` against a reference using either the built-in frozen corpus or a custom `--corpus` (`kl sample` generates deterministic long-context corpora at 16K/64K+). Records and reports read and write plain or `.json.gz`. `kl table` joins comparison reports across checkpoints, corpora and boots offline: every run, boot spread, per-category ranges, controls, missing arms, and which orders the runs resolve. |
 | `boot-audit` | No | Parses vLLM or TabbyAPI boot logs into phase timings, KV pool size, and warnings; `--baseline` flags regressions. |
 
 ### Benchmark and compare

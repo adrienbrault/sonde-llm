@@ -39,13 +39,13 @@ Every field is optional, and every key a producer adds under `producer` is kept 
 | `engine` | The software that computed the logprobs (`vllm`, `torch`, ...). `kl record` fills it with the model's `owned_by` on `/v1/models`. |
 | `engine_version` | Its version. `kl record` reads `/version` when the server has one. |
 | `execution` | How: `prompt_logprobs` or `echo` (teacher-forced through a serving route; `kl record` copies `method`), `reference-forward` (a forward pass outside the serving engine), or another path the producer names. |
-| `checkpoint` | The weights scored: `org/repo@revision`, or a file's `sha256:...`. `kl record --checkpoint-id` sets it. |
+| `checkpoint` | The weights scored: `org/repo@revision`, or a file's `sha256:...`. `kl record --checkpoint-id` sets it. `kl table` identifies a side by it before any label or `--arm` mapping, so boots of one checkpoint on one image and harness form one arm, and two checkpoints never merge. |
 | `harness` | What drove the engine and how: device, batch size, activation route. |
 | `caveats` | A list of strings: what the numbers do not cover. |
 
 ## Same-harness control
 
-When the reference and the candidate differ in engine (both named) or in execution path, `kl compare` notes that the KL mixes engine and quantization differences. A same-harness control separates the two: the reference's own checkpoint scored the candidate's way (the same engine and execution path), compared against the same reference. Its KL is what the engine difference alone gives. Keep the control's report beside the candidate's.
+When the reference and the candidate differ in engine (both named) or in execution path, `kl compare` notes that the KL mixes engine and quantization differences. A same-harness control separates the two: the reference's own checkpoint scored the candidate's way (the same engine and execution path), compared against the same reference. Its KL is what the engine difference alone gives. Give both comparison reports to `kl table`. It reads a report as a control when its candidate's identity (the checkpoint its record names, else its label as `--arm` maps it, else its label) equals the reference's. The candidate's same-harness floor is the highest KL among the controls on its execution path and, if it names its engine, on that engine; a control by an unnamed engine does not count for a named one. Two arms whose harnesses differ at all (execution path or engine, an unnamed engine against a named one included) are ranked only when each one run otherwise than the reference, and both when they name two different engines, has such a floor, and only when the difference of their means exceeds it (as well as the boot and control spreads, see [comparing](comparing.md)).
 
 ## Minimal example
 

@@ -995,6 +995,93 @@ async fn kl_records_carry_their_producer_into_the_comparison() {
     assert_eq!(cmp["candidate_producer"], ext["producer"], "{cmp}");
 }
 
+/// A `kl compare` report as the table reads it, with two categories.
+fn kl_report(reference: &str, candidate: &str, corpus: &str, mean: f64) -> Value {
+    json!({
+        "schema": "sonde-llm/kl-compare/v1", "need": "N12", "status": "PASS",
+        "reference_model": MODEL, "reference_label": reference, "candidate_model": MODEL, "candidate_label": candidate,
+        "corpus_sha256": corpus, "methods": ["prompt_logprobs", "prompt_logprobs"], "top_logprobs": 20,
+        "matched_by": "token_id", "positions": 100, "uncovered": 0, "mean_kl": mean, "p95_kl": mean * 4.0,
+        "max_kl": mean * 10.0, "top1_agreement": 1.0 - mean, "top5_agreement": 0.9, "delta_positions": 100,
+        "categories": [{"category": "code", "positions": 50, "mean_kl": mean * 0.5, "top1_agreement": 0.99},
+                       {"category": "prose", "positions": 50, "mean_kl": mean * 1.5, "top1_agreement": 0.97}],
+        "worst": [], "thresholds": {}
+    })
+}
+
+#[test]
+fn kl_table_reads_reports_offline_and_keeps_every_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let runs = dir.path().join("runs");
+    let (frozen, other) = ("sha256:".to_string() + &"1".repeat(64), "sha256:".to_string() + &"2".repeat(64));
+    // Three arms over two boots each, one single boot, one rerun of the reference; the archive mixes plain and gzip.
+    let boots = [("a1", 0.010), ("a2", 0.011), ("b1", 0.020), ("b2", 0.021), ("c1", 0.023), ("c2", 0.019)];
+    for (i, (label, mean)) in boots.into_iter().chain([("d1", 0.050), ("ref-r", 0.004)]).enumerate() {
+        let sub = runs.join(label);
+        std::fs::create_dir_all(&sub).unwrap();
+        let text = serde_json::to_vec(&kl_report("ref", label, &frozen, mean)).unwrap();
+        if i % 2 == 0 {
+            std::fs::write(sub.join("kl-vs-ref.json"), &text).unwrap();
+        } else {
+            std::fs::write(sub.join("kl-vs-ref.json.gz"), gzip(&text)).unwrap();
+        }
+        if label != "d1" && label != "ref-r" {
+            write_json(&sub, "kl-other-vs-ref.json", &kl_report("ref", label, &other, mean * 2.0));
+        }
+    }
+    // A record is skipped; a file that is not JSON is listed, not fatal.
+    write_json(&runs, "record.json", &json!({"schema": "sonde-llm/kl/v1", "items": []}));
+    std::fs::write(runs.join("broken.json"), "not json").unwrap();
+    let (md, js) = (dir.path().join("t.md"), dir.path().join("t.json"));
+    let table = |json_out: &Path| {
+        let mut args: Vec<String> = ["kl", "table", runs.to_str().unwrap()].map(String::from).to_vec();
+        for arm in ["a=a1,a2", "b=b1,b2", "c=c1,c2", "ref=ref-r"] {
+            args.extend(["--arm".to_string(), arm.to_string()]);
+        }
+        args.extend(
+            ["--markdown-out", md.to_str().unwrap(), "--json-out", json_out.to_str().unwrap()].map(String::from),
+        );
+        run(args)
+    };
+    let r = table(&js);
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(r.out, std::fs::read_to_string(&md).unwrap());
+    let t: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
+    assert_eq!(
+        (t["schema"].as_str(), t["reports"].as_u64(), t["skipped"].as_u64()),
+        (Some("sonde-llm/kl-table/v1"), Some(14), Some(1))
+    );
+    assert!(t["unreadable"][0]["path"].as_str().unwrap().ends_with("broken.json"), "{t}");
+    let g = t["groups"].as_array().unwrap().iter().find(|g| g["corpus_sha256"] == frozen.as_str()).unwrap();
+    assert_eq!(g["controls"][0]["label"], "ref-r");
+    let arms: Vec<(&str, u64, bool)> = g["arms"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| (a["arm"].as_str().unwrap(), a["count"].as_u64().unwrap(), a["single_run"].as_bool().unwrap()))
+        .collect();
+    assert_eq!(arms, [("a", 2, false), ("b", 2, false), ("c", 2, false), ("d1", 1, true)]);
+    let order: Vec<bool> = g["order"].as_array().unwrap().iter().map(|o| o["resolved"].as_bool().unwrap()).collect();
+    assert_eq!(order, [true, false, true], "{g}");
+    assert!(r.out.contains("the order reverses between runs") && r.out.contains("- d1 has no run against ref"), "{r}");
+    // Offline and deterministic: the same inputs give the same bytes.
+    let again = dir.path().join("again.json");
+    assert_eq!(table(&again).code, 0);
+    assert_eq!(std::fs::read(&js).unwrap(), std::fs::read(&again).unwrap());
+    // A file named that is not a report, or a bad --arm: exit 2.
+    let (record, one) = (runs.join("record.json"), runs.join("a1"));
+    for bad in [vec!["kl", "table", record.to_str().unwrap()], vec!["kl", "table", one.to_str().unwrap(), "--arm", "x"]]
+    {
+        let r = run(bad.into_iter().map(String::from).collect());
+        assert_eq!(r.code, 2, "{r}");
+    }
+    let empty = dir.path().join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    let r = run(vec!["kl".into(), "table".into(), empty.to_str().unwrap().into()]);
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("no kl compare report"), "{r}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn kl_record_falls_back_to_echo_and_refuses_a_server_without_prompt_logprobs() {
     let dir = tempfile::tempdir().unwrap();

@@ -12,6 +12,7 @@
 pub mod corpus;
 pub mod io;
 pub mod sampled;
+pub mod table;
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -666,7 +667,7 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         notes.push(format!(
             "engine or execution path differs: reference {}, candidate {}: this KL mixes engine and quantization \
              differences unless a same-harness control is given (the reference's checkpoint run the candidate's way, \
-             compared against this reference)",
+             compared against this reference; `kl table` reads both reports)",
             describe(r),
             describe(c)
         ));

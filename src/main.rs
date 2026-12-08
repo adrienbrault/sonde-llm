@@ -720,6 +720,27 @@ enum KlCmd {
         #[arg(long)]
         budget: Option<f64>,
     },
+    /// Offline: join `kl compare` / `kl score` reports (--json-out) across checkpoints, corpora and boots into one
+    /// table per reference, corpus and k: every run of every arm (mean KL, p95, top-1), its boot spread,
+    /// per-category min-max and run count, single runs marked, reference repeats as controls (the floor), whether
+    /// each arm's order against the next is resolved, and the arms missing on a corpus. A file reached twice is read
+    /// once. Prints Markdown; the rules are in its legend. Exits 2 when a file named is not a report or none is found.
+    Table {
+        /// Comparison reports (plain or gzip), or directories searched for `*.json` and `*.json.gz`.
+        #[arg(required = true)]
+        inputs: Vec<PathBuf>,
+        /// `NAME=LABEL[,LABEL...]`: runs with these labels are one arm, for boots recorded without --checkpoint-id
+        /// (a checkpoint a record names wins over the mapping); a candidate mapped to the reference's identity is a
+        /// reference repeat. A name none of whose labels occurs in any report is listed as missing. Repeatable.
+        #[arg(long = "arm", value_name = "NAME=LABELS")]
+        arms: Vec<String>,
+        /// Also write the Markdown here.
+        #[arg(long)]
+        markdown_out: Option<PathBuf>,
+        /// Also write the table as JSON (`sonde-llm/kl-table/v1`; gzip when the path ends in `.gz`).
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
 }
 
 /// What `kl record` and `kl score` store about the side they score.
@@ -1674,6 +1695,23 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             }
             let cmp = compare(&r, &c, t).map_err(config_err)?;
             kl_finish(&cmp, json_out, strict)
+        }
+        KlCmd::Table { inputs, arms, markdown_out, json_out } => {
+            use sonde_llm::kl::table;
+            let arms = table::Arms::parse(&arms).map_err(config_err)?;
+            let t = table::build(table::load(&inputs).map_err(config_err)?, &arms);
+            let text = table::to_markdown(&t);
+            print!("{text}");
+            if let Some(path) = markdown_out {
+                if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(path, &text)?;
+            }
+            if let Some(path) = json_out {
+                write(&path, &t)?;
+            }
+            Ok(0)
         }
     }
 }

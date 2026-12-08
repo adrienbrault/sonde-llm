@@ -91,10 +91,26 @@ pub fn read_record(path: &Path) -> Result<Record, String> {
 
 /// A `kl compare` / `kl score` report (`--json-out`), plain or gzip, of a schema this build reads.
 pub fn read_comparison(path: &Path) -> Result<Comparison, String> {
-    let bytes = read_bytes(path)?;
-    let (c, _) = typed::<Comparison>(&bytes, "KL comparison report", &COMPARE_SCHEMAS)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(c)
+    comparison_from(&read_bytes(path)?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// A comparison report from a file's (gunzipped) bytes; an error when they hold another kind of file.
+pub(crate) fn comparison_from(bytes: &[u8]) -> Result<Comparison, String> {
+    Ok(typed::<Comparison>(bytes, "KL comparison report", &COMPARE_SCHEMAS)?.0)
+}
+
+/// The comparison report in `bytes`, or None when they hold another kind of JSON (a record, a receipt, an array):
+/// what a directory walk keeps and what it skips. Only bytes that are not JSON at all, or a report that does not
+/// parse, are errors.
+pub(crate) fn comparison_in(bytes: &[u8]) -> Result<Option<Comparison>, String> {
+    let schema = match head(bytes) {
+        Ok(h) => h.schema,
+        Err(e) => return if serde_json::from_slice::<IgnoredAny>(bytes).is_ok() { Ok(None) } else { Err(e) },
+    };
+    if !schema.is_some_and(|s| COMPARE_SCHEMAS.contains(&s.as_str())) {
+        return Ok(None);
+    }
+    comparison_from(bytes).map(Some)
 }
 
 /// Writes `value` as pretty JSON, gzip-compressed when the path ends in `.gz` (so an archive needs no inflated
