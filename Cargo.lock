@@ -3253,6 +3253,7 @@ dependencies = [
  "ruff_python_parser",
  "ruff_text_size",
  "rustls",
+ "ryu",
  "serde",
  "serde_json",
  "serde_yaml_ng",

@@ -155,8 +155,13 @@ Assistant: Tomorrow in Oslo expect a high of 9 °C and a low of 3 °C, with an 8
 
 /// `sha256:<hex>` over every item's id, category and text.
 pub fn corpus_sha256() -> String {
+    frozen_sha256(CORPUS)
+}
+
+/// The frozen corpus rule over any `(id, category, text)` items, in order: `kl export` recomputes it from a bundle.
+pub fn frozen_sha256<'a>(items: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>) -> String {
     let mut h = Sha256::new();
-    for (id, category, text) in CORPUS {
+    for (id, category, text) in items {
         h.update(format!("{id}\0{category}\0{text}\0").as_bytes());
     }
     format!("sha256:{}", hex::encode(h.finalize()))

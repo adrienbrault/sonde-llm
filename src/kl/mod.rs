@@ -10,6 +10,7 @@
 //! `record` says so instead of measuring something weaker under the same name.
 
 pub mod corpus;
+pub mod export;
 pub mod io;
 pub mod sampled;
 pub mod table;

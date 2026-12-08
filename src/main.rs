@@ -696,21 +696,29 @@ enum IdentityCmd {
 #[derive(Subcommand)]
 enum KlCmd {
     /// Sample a reusable on-policy corpus from a reference server (BF16 weights or BF16 KV) at one or more context
-    /// depths (e.g. 16K, 64K) to test KV-cache quantization and sparse attention at depth. Saves exact prompt and
-    /// completion token IDs with a canonical `corpus_sha256` for `kl record --corpus` and `kl score --corpus`.
+    /// depths (e.g. 16K, 64K) to test KV-cache quantization and sparse attention at depth, or from a `--prompts`
+    /// manifest (chat messages, OpenAI tools, request extras such as thinking on/off). Saves exact prompt and
+    /// completion token IDs with a canonical `corpus_sha256` (covering each prompt as sent) for `kl record --corpus`
+    /// and `kl score --corpus`. A malformed manifest exits 2 naming the entry.
     Sample {
         #[command(flatten)]
         target: Target,
         /// Write the sampled corpus JSON here (gzip when the path ends in `.gz`).
         #[arg(long)]
         out: PathBuf,
+        /// A prompt manifest (`sonde-llm/kl-prompts/v1`): entries with id, category, chat `messages`, optional
+        /// `tools`, `extra_body` (merged into /tokenize and the chat request, e.g. `{"chat_template_kwargs":
+        /// {"enable_thinking": false}}`) and `max_tokens`, rendered by the server's chat template and sampled in order
+        /// instead of the built-in depth prompts.
+        #[arg(long, conflicts_with_all = ["depths", "per", "thinking", "code_files", "prose_files"])]
+        prompts: Option<PathBuf>,
         /// Comma-separated target prompt depths in tokens (default: 16000,64000; pass 0 for short prompts).
         #[arg(long, value_delimiter = ',', default_values_t = vec![16_000u64, 64_000u64])]
         depths: Vec<u64>,
         /// Items per (kind, depth) pair (code + prose).
         #[arg(long, default_value_t = 2)]
         per: usize,
-        /// Completion tokens sampled per item.
+        /// Completion tokens sampled per item (with --prompts: per entry without its own `max_tokens`).
         #[arg(long, default_value_t = 512)]
         max_tokens: u64,
         /// Enable thinking mode (`chat_template_kwargs.enable_thinking`).
@@ -764,6 +772,22 @@ enum KlCmd {
         json_out: Option<PathBuf>,
         #[arg(long)]
         strict: bool,
+    },
+    /// Write a reference record and its corpus as one versioned bundle (`sonde-llm/kl-export/v1`) for a scorer
+    /// outside sonde-llm: per item the prompt as given and its sha256, the token IDs to teacher-force, where the
+    /// scored positions start, and the reference's token, logprob and top-k there, plus the corpus sha256 and a
+    /// `bundle_sha256` over the whole bundle. Exits 2 when the record is of another corpus, misses an item, or names
+    /// no token IDs (an `echo` record).
+    Export {
+        /// The reference record.
+        #[arg(long = "ref")]
+        reference: PathBuf,
+        /// The sampled corpus the reference scored (absent: the built-in frozen corpus).
+        #[arg(long)]
+        corpus: Option<PathBuf>,
+        /// Write the bundle here.
+        #[arg(long)]
+        out: PathBuf,
     },
     /// Record the server at --base-url as the reference was recorded (its top-k and method) and compare at once.
     Score {
@@ -1739,7 +1763,8 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
     use sonde_llm::kl::{Thresholds, compare, sampled};
     use sonde_llm::schema::config_err;
     match cmd {
-        KlCmd::Sample { target, out, depths, per, max_tokens, thinking, code_files, prose_files, budget } => {
+        KlCmd::Sample { target, out, prompts, depths, per, max_tokens, thinking, code_files, prose_files, budget } => {
+            let prompts = prompts.as_deref().map(sampled::load_prompts).transpose().map_err(config_err)?;
             let started = Instant::now();
             let profile = load_profile(&target.profile, target.model.as_deref())?;
             let (ctx, discovery) = context(&target, profile, Deadline::after(budget.unwrap_or(1800.0))).await?;
@@ -1749,7 +1774,8 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                 print!("{}", report.terminal());
                 return Ok(1);
             };
-            let opts = sampled::SampleOptions { depths, per, max_tokens, thinking, code_files, prose_files };
+            let prompts = prompts.unwrap_or_default();
+            let opts = sampled::SampleOptions { depths, per, max_tokens, thinking, code_files, prose_files, prompts };
             match sampled::sample(&ctx, &opts).await? {
                 Ok(c) => {
                     write(&out, &c)?;
@@ -1789,6 +1815,25 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             }
             println!("method {}, top-{}, corpus {}", r.method, r.top_logprobs, r.corpus_sha256);
             println!("record: {}", out.display());
+            Ok(0)
+        }
+        KlCmd::Export { reference, corpus, out } => {
+            let r = read_record(&reference).map_err(config_err)?;
+            let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
+            let b = sonde_llm::kl::export::export(&r, loaded.as_ref())
+                .map_err(|e| config_err(format!("{}: {e}", reference.display())))?;
+            write_json(&out, &b)?;
+            for it in &b.items {
+                println!(
+                    "{:16} {:12} {:>6} tokens, {:>5} scored",
+                    it.id,
+                    it.category,
+                    it.token_ids.len(),
+                    it.positions.len()
+                );
+            }
+            println!("{} items, corpus {} ({}), {}", b.items.len(), b.corpus_sha256, b.corpus_hash, b.schema);
+            println!("bundle: {}", out.display());
             Ok(0)
         }
         KlCmd::Compare { reference, candidate, limits, json_out, strict } => {

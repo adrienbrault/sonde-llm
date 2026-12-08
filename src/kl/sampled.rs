@@ -1,11 +1,13 @@
 //! On-policy / long-context KL corpus sampling (`sonde-llm kl sample`) and loading (`kl record --corpus`).
 //!
 //! Short frozen corpora (< 2K tokens) measure weight quantization well, but never exercise KV-cache quantization or
-//! sparse-attention / indexer top-K selection at depth. `sample` builds deterministic code and prose prompts at
-//! configured token depths (e.g. 16K, 64K), samples completions from a reference server (BF16 weights or BF16 KV),
-//! and saves the exact `prompt_token_ids` and `completion_token_ids` under a canonical `corpus_sha256`. `kl record
-//! --corpus` then teacher-forces only the completion positions on any candidate server so `kl compare` breaks down
-//! KL, p95, and top-1 agreement per `(kind, depth)` category.
+//! sparse-attention / indexer top-K selection at depth, nor chat templates, tool schemas and thinking switches.
+//! `sample` builds deterministic code and prose prompts at configured token depths (e.g. 16K, 64K), or renders the
+//! entries of a prompt manifest (`--prompts`: chat messages, OpenAI tools, request extras such as
+//! `chat_template_kwargs`), samples completions from a reference server (BF16 weights or BF16 KV), and saves the exact
+//! `prompt_token_ids` and `completion_token_ids` under a canonical `corpus_sha256` that also covers each prompt as
+//! sent. `kl record --corpus` then teacher-forces only the completion positions on any candidate server so `kl
+//! compare` breaks down KL, p95, and top-1 agreement per category.
 
 use std::path::{Path, PathBuf};
 
@@ -16,7 +18,29 @@ use sha2::{Digest, Sha256};
 use crate::check::Ctx;
 use crate::http::ApiError;
 
-pub const SAMPLED_CORPUS_SCHEMA: &str = "sonde-llm/kl-corpus/v1";
+/// What `kl sample` writes: the hash covers each item's prompt as sent ([`prompt_sha256`]) and its token IDs.
+pub const SAMPLED_CORPUS_SCHEMA: &str = "sonde-llm/kl-corpus/v2";
+/// Corpora written before v2 (and by external tools under their own schema strings): the hash covers token IDs only.
+pub const SAMPLED_CORPUS_SCHEMA_V1: &str = "sonde-llm/kl-corpus/v1";
+/// `kl sample --prompts`: the chat prompts to sample, before any token exists.
+pub const PROMPTS_SCHEMA: &str = "sonde-llm/kl-prompts/v1";
+/// Request fields `kl sample` sets itself, and their aliases (`max_completion_tokens` wins over `max_tokens` on
+/// vLLM; `n` would sample choices the corpus never keeps); an entry's `extra_body` may not set them.
+const RESERVED: [&str; 11] = [
+    "model",
+    "messages",
+    "tools",
+    "max_tokens",
+    "max_completion_tokens",
+    "n",
+    "seed",
+    "stream",
+    "return_token_ids",
+    "add_generation_prompt",
+    "prompt",
+];
+/// The first item's seed; each next item takes the next one, in plan order.
+const FIRST_SEED: u64 = 2000;
 
 const CODE_TASK: &str = "Above is an excerpt of a code base. Walk through how its main components fit together, naming \
     the functions and the data that flows between them, in the order a reader should study them.";
@@ -43,6 +67,8 @@ const SHORT_PROSE_PROMPTS: &[&str] = &[
 pub struct SampledItem {
     pub id: String,
     pub category: String,
+    /// Built-in sampling with `--thinking` (the reports group the item under `<category>-think`); the request it
+    /// sent is in `extra_body`.
     #[serde(default)]
     pub thinking: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -51,10 +77,35 @@ pub struct SampledItem {
     pub depth_target: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub messages: Option<Value>,
+    /// OpenAI `tools` sent with the messages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Value>,
+    /// Request fields merged into `/tokenize` and `/chat/completions` (e.g. `chat_template_kwargs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<Map<String, Value>>,
+    /// [`prompt_sha256`] of [`SampledItem::prompt`]; set in v2 corpora.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_sha256: Option<String>,
     pub prompt_token_ids: Vec<u64>,
     pub completion_token_ids: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_reason: Option<String>,
+}
+
+impl SampledItem {
+    /// The prompt as sent: `messages`, then `tools` and `extra_body` where present.
+    pub fn prompt(&self) -> Value {
+        let mut p = Map::new();
+        for (k, v) in [("messages", &self.messages), ("tools", &self.tools)] {
+            if let Some(v) = v {
+                p.insert(k.into(), v.clone());
+            }
+        }
+        if let Some(e) = &self.extra_body {
+            p.insert("extra_body".into(), Value::Object(e.clone()));
+        }
+        Value::Object(p)
+    }
 }
 
 /// A sampled KL corpus written by `kl sample` (or compatible external tools) and consumed by `kl record --corpus`.
@@ -69,30 +120,150 @@ pub struct SampledCorpus {
     pub items: Vec<SampledItem>,
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut s = String::with_capacity(7 + digest.len() * 2);
-    s.push_str("sha256:");
-    for b in digest {
-        use std::fmt::Write as _;
-        let _ = write!(s, "{b:02x}");
+impl SampledCorpus {
+    /// The hash its items give under its schema's rule.
+    pub fn expected_sha256(&self) -> String {
+        if self.schema == SAMPLED_CORPUS_SCHEMA {
+            sampled_corpus_sha256_v2(&self.items)
+        } else {
+            sampled_corpus_sha256(&self.items)
+        }
     }
-    s
 }
 
-/// Canonical SHA-256 over the corpus's `(id, category, prompt_token_ids, completion_token_ids)`.
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(bytes)))
+}
+
+/// `v` with every object's keys sorted, recursively: `serde_json` keeps insertion order here (`preserve_order`).
+fn canonical(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => {
+            let mut keys: Vec<&String> = m.keys().collect();
+            keys.sort();
+            Value::Object(keys.into_iter().map(|k| (k.clone(), canonical(&m[k]))).collect())
+        }
+        Value::Array(a) => Value::Array(a.iter().map(canonical).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Writes floats as Python's `repr` does (`1e-05`, `0.0001`, `1e+16`, `2.0`), where serde_json writes `0.00001` and
+/// `1e16`: the canonical JSON then reproduces outside Rust.
+struct PyFloats;
+
+impl serde_json::ser::Formatter for PyFloats {
+    fn write_f64<W: ?Sized + std::io::Write>(&mut self, w: &mut W, value: f64) -> std::io::Result<()> {
+        w.write_all(py_repr(value).as_bytes())
+    }
+}
+
+/// Python's `repr` of a finite float. The digits are ryu's, the shortest that round-trip, an exact tie rounded to
+/// even as Python rounds it (Rust's `{:e}` rounds it up); only the layout is Python's: fixed notation for a decimal
+/// point position in (-4, 16], else `d.ddde±XX`.
+fn py_repr(x: f64) -> String {
+    let mut buffer = ryu::Buffer::new();
+    let text = buffer.format_finite(x.abs());
+    let (mantissa, exp) = text.split_once(['e', 'E']).unwrap_or((text, "0"));
+    let exp: i32 = exp.parse().expect("ryu writes an integer exponent");
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    let all = format!("{int}{frac}");
+    let digits = all.trim_start_matches('0');
+    // The value is 0.<digits> x 10^decpt.
+    let decpt = int.len() as i32 + exp - (all.len() - digits.len()) as i32;
+    let digits = digits.trim_end_matches('0');
+    let body = if digits.is_empty() {
+        "0.0".to_string()
+    } else if decpt <= -4 || decpt > 16 {
+        let (head, tail) = digits.split_at(1);
+        let dot = if tail.is_empty() { String::new() } else { format!(".{tail}") };
+        let e = decpt - 1;
+        format!("{head}{dot}e{}{:02}", if e < 0 { '-' } else { '+' }, e.unsigned_abs())
+    } else if decpt <= 0 {
+        format!("0.{}{digits}", "0".repeat(decpt.unsigned_abs() as usize))
+    } else if (decpt as usize) < digits.len() {
+        let (int, frac) = digits.split_at(decpt as usize);
+        format!("{int}.{frac}")
+    } else {
+        format!("{digits}{}.0", "0".repeat(decpt as usize - digits.len()))
+    };
+    if x.is_sign_negative() { format!("-{body}") } else { body }
+}
+
+/// Parses JSON text as Python's `json.loads` reads it where serde_json differs: an integer `-0` is the integer 0
+/// (serde_json reads the float -0.0, which [`canonical_json`] writes `-0.0` where Python writes `0`).
+pub fn parse_json(text: &str) -> serde_json::Result<Value> {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut in_string, mut escaped) = (false, false);
+    for (i, c) in text.char_indices() {
+        if in_string {
+            match c {
+                _ if escaped => escaped = false,
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+        } else if c == '"' {
+            in_string = true;
+        } else if c == '-'
+            && bytes.get(i + 1) == Some(&b'0')
+            && !matches!(bytes.get(i + 2), Some(b'.' | b'e' | b'E' | b'0'..=b'9'))
+        {
+            continue;
+        }
+        out.push(c);
+    }
+    serde_json::from_str(&out)
+}
+
+/// The JSON a hash is taken over: keys sorted, compact, UTF-8, floats as Python's `repr`; byte for byte Python's
+/// `json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` of the same JSON text, read here with
+/// [`parse_json`] (integers within 64 bits).
+pub fn canonical_json(v: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    canonical(v).serialize(&mut serde_json::Serializer::with_formatter(&mut out, PyFloats)).expect("in-memory JSON");
+    out
+}
+
+/// `sha256:<hex>` of a prompt's [`canonical_json`].
+pub fn prompt_sha256(prompt: &Value) -> String {
+    sha256_hex(&canonical_json(prompt))
+}
+
+/// The v1 rule: canonical SHA-256 over the corpus's `(id, category, prompt_token_ids, completion_token_ids)`.
 pub fn sampled_corpus_sha256(items: &[SampledItem]) -> String {
     let canon: Vec<Value> =
         items.iter().map(|it| json!([it.id, it.category, it.prompt_token_ids, it.completion_token_ids])).collect();
-    let bytes = serde_json::to_vec(&canon).expect("canonical JSON serialization");
-    sha256_hex(&bytes)
+    sha256_hex(&serde_json::to_vec(&canon).expect("canonical JSON serialization"))
 }
 
-/// Load a sampled corpus JSON file, plain or gzip, and verify its `corpus_sha256` against its token IDs.
+/// The v2 rule: `(id, category, prompt_sha256, prompt_token_ids, completion_token_ids)`, the prompt hash recomputed,
+/// so two corpora that differ only in a request extra (thinking on or off) never compare.
+pub fn sampled_corpus_sha256_v2(items: &[SampledItem]) -> String {
+    let canon: Vec<Value> = items
+        .iter()
+        .map(|it| {
+            json!([it.id, it.category, prompt_sha256(&it.prompt()), it.prompt_token_ids, it.completion_token_ids])
+        })
+        .collect();
+    sha256_hex(&serde_json::to_vec(&canon).expect("canonical JSON serialization"))
+}
+
+/// Load a sampled corpus JSON file, plain or gzip, and verify its `corpus_sha256` (and, in v2, each `prompt_sha256`).
 pub fn load_corpus(path: &Path) -> Result<SampledCorpus, String> {
     let raw = super::io::read_bytes(path).map_err(|e| format!("cannot read corpus {e}"))?;
+    let raw = String::from_utf8(raw).map_err(|e| format!("invalid sampled corpus {}: {e}", path.display()))?;
+    let value = parse_json(&raw).map_err(|e| format!("invalid sampled corpus {}: {e}", path.display()))?;
+    if value.get("schema").and_then(Value::as_str) == Some(PROMPTS_SCHEMA) {
+        return Err(format!(
+            "{} is a prompt manifest, not a sampled corpus: sample it first with `kl sample --prompts {}`",
+            path.display(),
+            path.display()
+        ));
+    }
     let corpus: SampledCorpus =
-        serde_json::from_slice(&raw).map_err(|e| format!("invalid sampled corpus {}: {e}", path.display()))?;
+        serde_json::from_value(value).map_err(|e| format!("invalid sampled corpus {}: {e}", path.display()))?;
     if corpus.items.is_empty() {
         return Err(format!("sampled corpus {} has no items", path.display()));
     }
@@ -103,16 +274,99 @@ pub fn load_corpus(path: &Path) -> Result<SampledCorpus, String> {
         if it.completion_token_ids.is_empty() {
             return Err(format!("sampled corpus item {} has empty completion_token_ids", it.id));
         }
+        if corpus.schema == SAMPLED_CORPUS_SCHEMA {
+            let expected = prompt_sha256(&it.prompt());
+            if it.prompt_sha256.as_deref() != Some(expected.as_str()) {
+                return Err(format!(
+                    "sampled corpus {} item {}: prompt_sha256 {} does not match its prompt ({expected})",
+                    path.display(),
+                    it.id,
+                    it.prompt_sha256.as_deref().unwrap_or("(missing)")
+                ));
+            }
+        }
     }
-    let expected = sampled_corpus_sha256(&corpus.items);
+    let expected = corpus.expected_sha256();
     if corpus.corpus_sha256 != expected {
         return Err(format!(
-            "sampled corpus {} hash mismatch: file says {}, token IDs hash to {expected}",
+            "sampled corpus {} hash mismatch: file says {}, its items hash to {expected}",
             path.display(),
             corpus.corpus_sha256
         ));
     }
     Ok(corpus)
+}
+
+/// One `--prompts` manifest entry: a chat prompt to sample, rendered by the server's template.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptEntry {
+    pub id: String,
+    pub category: String,
+    /// OpenAI chat messages.
+    pub messages: Value,
+    /// OpenAI `tools`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools: Option<Value>,
+    /// Request fields merged into `/tokenize` and `/chat/completions`, such as `{"chat_template_kwargs":
+    /// {"enable_thinking": false}}`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extra_body: Option<Map<String, Value>>,
+    /// Completion tokens for this entry; default `--max-tokens`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u64>,
+}
+
+/// Reads a `--prompts` manifest (`{"schema": PROMPTS_SCHEMA, "prompts": [...]}`); an error names the entry.
+pub fn load_prompts(path: &Path) -> Result<Vec<PromptEntry>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("cannot read prompts {}: {e}", path.display()))?;
+    let value = parse_json(&raw).map_err(|e| format!("prompts {}: {e}", path.display()))?;
+    parse_prompts(&value).map_err(|e| format!("prompts {}: {e}", path.display()))
+}
+
+fn parse_prompts(value: &Value) -> Result<Vec<PromptEntry>, String> {
+    let schema = value.get("schema").and_then(Value::as_str);
+    if schema != Some(PROMPTS_SCHEMA) {
+        return Err(format!("schema {schema:?}, expected {PROMPTS_SCHEMA:?}"));
+    }
+    let list = value.get("prompts").and_then(Value::as_array).ok_or("no `prompts` array")?;
+    if list.is_empty() {
+        return Err("`prompts` is empty".into());
+    }
+    let mut out: Vec<PromptEntry> = Vec::with_capacity(list.len());
+    for (i, raw) in list.iter().enumerate() {
+        let id = raw.get("id").and_then(Value::as_str).unwrap_or("");
+        let at = format!("entry {i} (id {id:?})");
+        let mut e: PromptEntry = serde_json::from_value(raw.clone()).map_err(|err| format!("{at}: {err}"))?;
+        let problem = if e.id.trim().is_empty() {
+            Some("an empty id".to_string())
+        } else if out.iter().any(|o| o.id == e.id) {
+            Some("a duplicate id".into())
+        } else if e.category.trim().is_empty() {
+            Some("an empty category".into())
+        } else if !e
+            .messages
+            .as_array()
+            .is_some_and(|m| !m.is_empty() && m.iter().all(|x| x.get("role").and_then(Value::as_str).is_some()))
+        {
+            Some("`messages` is not a non-empty array of messages with a `role`".into())
+        } else if e.tools.as_ref().is_some_and(|t| !t.as_array().is_some_and(|a| a.iter().all(Value::is_object))) {
+            Some("`tools` is not an array of tool objects".into())
+        } else if let Some(k) = e.extra_body.iter().flat_map(|m| m.keys()).find(|k| RESERVED.contains(&k.as_str())) {
+            Some(format!("`extra_body` sets `{k}`, which kl sample sets itself"))
+        } else if e.max_tokens == Some(0) {
+            Some("`max_tokens` must be at least 1".into())
+        } else {
+            None
+        };
+        if let Some(p) = problem {
+            return Err(format!("{at}: {p}"));
+        }
+        // An empty object sends nothing: keep it out of the prompt hash.
+        e.extra_body = e.extra_body.filter(|m| !m.is_empty());
+        out.push(e);
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone)]
@@ -129,6 +383,8 @@ pub struct SampleOptions {
     pub code_files: Vec<PathBuf>,
     /// Optional prose source files; if empty, deterministic synthetic operations notebook entries are generated.
     pub prose_files: Vec<PathBuf>,
+    /// A `--prompts` manifest: when given, its entries are sampled instead of the depth plan.
+    pub prompts: Vec<PromptEntry>,
 }
 
 impl Default for SampleOptions {
@@ -140,6 +396,7 @@ impl Default for SampleOptions {
             thinking: false,
             code_files: Vec::new(),
             prose_files: Vec::new(),
+            prompts: Vec::new(),
         }
     }
 }
@@ -298,9 +555,101 @@ fn ids_of(v: &Value) -> Option<Vec<u64>> {
     v.as_array()?.iter().map(Value::as_u64).collect()
 }
 
-/// Sample a deterministic on-policy corpus from the target server at the requested context depths.
+/// One item to sample: the prompt as it will be sent, and the token IDs `/tokenize` rendered it to.
+struct Planned {
+    id: String,
+    category: String,
+    thinking: bool,
+    depth_target: Option<u64>,
+    messages: Value,
+    tools: Option<Value>,
+    extra_body: Option<Map<String, Value>>,
+    max_tokens: u64,
+    prompt_ids: Vec<u64>,
+}
+
+/// Samples one planned item on `/chat/completions` with `return_token_ids`, checking the prompt IDs against `/tokenize`.
+async fn sample_one(ctx: &Ctx, p: Planned, seed: u64) -> Result<Result<SampledItem, String>, ApiError> {
+    let id = &p.id;
+    let mut body = Map::new();
+    body.insert("model".into(), json!(ctx.client.model));
+    body.insert("messages".into(), p.messages.clone());
+    if let Some(t) = &p.tools {
+        body.insert("tools".into(), t.clone());
+    }
+    body.insert("max_tokens".into(), json!(p.max_tokens));
+    body.insert("seed".into(), json!(seed));
+    body.insert("stream".into(), json!(false));
+    body.insert("return_token_ids".into(), json!(true));
+    for (k, v) in p.extra_body.iter().flatten() {
+        body.insert(k.clone(), v.clone());
+    }
+    let resp = ctx.client.post_json("/chat/completions", &Value::Object(body)).await?;
+    let prompt_ids = ["/prompt_token_ids", "/choices/0/prompt_token_ids"]
+        .iter()
+        .find_map(|ptr| resp.pointer(ptr).and_then(ids_of))
+        .unwrap_or_else(|| p.prompt_ids.clone());
+    if prompt_ids != p.prompt_ids {
+        return Ok(Err(format!(
+            "{id}: prompt_token_ids ({}) differ from /tokenize ({})",
+            prompt_ids.len(),
+            p.prompt_ids.len()
+        )));
+    }
+    let Some(comp_ids) = resp.pointer("/choices/0/token_ids").and_then(ids_of) else {
+        return Ok(Err(format!(
+            "{id}: server returned no completion token_ids (return_token_ids requires vLLM Python frontend or equivalent)"
+        )));
+    };
+    if comp_ids.is_empty() {
+        return Ok(Err(format!("{id}: server returned empty completion token_ids")));
+    }
+    let finish_reason = resp.pointer("/choices/0/finish_reason").and_then(Value::as_str).map(str::to_string);
+    let mut item = SampledItem {
+        id: p.id,
+        category: p.category,
+        thinking: p.thinking,
+        seed: Some(seed),
+        depth_target: p.depth_target,
+        messages: Some(p.messages),
+        tools: p.tools,
+        extra_body: p.extra_body,
+        prompt_sha256: None,
+        prompt_token_ids: prompt_ids,
+        completion_token_ids: comp_ids,
+        finish_reason,
+    };
+    item.prompt_sha256 = Some(prompt_sha256(&item.prompt()));
+    Ok(Ok(item))
+}
+
+/// `/tokenize` of a manifest entry, as the chat route renders it: its tools and request extras included.
+async fn plan_entry(ctx: &Ctx, e: &PromptEntry, max_tokens: u64) -> Result<Result<Planned, String>, ApiError> {
+    let mut tok_extra = e.extra_body.clone().unwrap_or_default();
+    if let Some(t) = &e.tools {
+        tok_extra.insert("tools".into(), t.clone());
+    }
+    let tok = ctx.client.tokenize_messages(&e.messages, &tok_extra, None).await?;
+    let Some(prompt_ids) = tok.tokens.filter(|t| !t.is_empty()) else {
+        return Ok(Err(format!("{}: /tokenize returned no token IDs", e.id)));
+    };
+    Ok(Ok(Planned {
+        id: e.id.clone(),
+        category: e.category.clone(),
+        thinking: false,
+        depth_target: None,
+        messages: e.messages.clone(),
+        tools: e.tools.clone(),
+        extra_body: e.extra_body.clone(),
+        max_tokens: e.max_tokens.unwrap_or(max_tokens),
+        prompt_ids,
+    }))
+}
+
+/// Sample a deterministic on-policy corpus from the target server: the `--prompts` entries when given, else the
+/// built-in code and prose prompts at the requested context depths.
 pub async fn sample(ctx: &Ctx, opts: &SampleOptions) -> Result<Result<SampledCorpus, String>, ApiError> {
-    if opts.depths.is_empty() {
+    if opts.prompts.is_empty() && opts.depths.is_empty() {
         return Ok(Err("depths list is empty".into()));
     }
     if opts.per == 0 {
@@ -311,23 +660,34 @@ pub async fn sample(ctx: &Ctx, opts: &SampleOptions) -> Result<Result<SampledCor
     }
 
     let mut items = Vec::new();
-    let mut seed_counter = 2000u64;
+    let mut seed = FIRST_SEED;
+    for e in &opts.prompts {
+        let planned = match plan_entry(ctx, e, opts.max_tokens).await? {
+            Ok(p) => p,
+            Err(reason) => return Ok(Err(reason)),
+        };
+        match sample_one(ctx, planned, seed).await? {
+            Ok(item) => items.push(item),
+            Err(reason) => return Ok(Err(reason)),
+        }
+        seed += 1;
+    }
+    let depths: &[u64] = if opts.prompts.is_empty() { &opts.depths } else { &[] };
+    // The built-in prompts' thinking switch, sent to /tokenize and the chat route alike.
+    let mut extra = Map::new();
+    extra.insert("chat_template_kwargs".into(), json!({"enable_thinking": opts.thinking}));
 
-    for &depth in &opts.depths {
+    for &depth in depths {
         for is_code in [true, false] {
             let kind = if is_code { "code" } else { "prose" };
             let category = format!("{kind}{}", depth_tag(depth));
             for r in 0..opts.per {
                 let id = format!("{category}-{r}");
-                let seed = seed_counter;
-                seed_counter += 1;
 
-                let (msgs, expected_prompt_ids) = if depth == 0 {
+                let (msgs, prompt_ids) = if depth == 0 {
                     let bank = if is_code { SHORT_CODE_PROMPTS } else { SHORT_PROSE_PROMPTS };
                     let msgs = json!([{"role": "user", "content": bank[r % bank.len()]}]);
-                    let mut tok_extra = Map::new();
-                    tok_extra.insert("chat_template_kwargs".into(), json!({"enable_thinking": opts.thinking}));
-                    let tok = ctx.client.tokenize_messages(&msgs, &tok_extra, None).await?;
+                    let tok = ctx.client.tokenize_messages(&msgs, &extra, None).await?;
                     let Some(ids) = tok.tokens else {
                         return Ok(Err(format!("{id}: /tokenize returned no token IDs")));
                     };
@@ -353,118 +713,222 @@ pub async fn sample(ctx: &Ctx, opts: &SampleOptions) -> Result<Result<SampledCor
                         Err(e) => return Ok(Err(format!("{id}: {e}"))),
                     }
                 };
-
-                let body = json!({
-                    "model": ctx.client.model,
-                    "messages": msgs,
-                    "max_tokens": opts.max_tokens,
-                    "seed": seed,
-                    "stream": false,
-                    "return_token_ids": true,
-                    "chat_template_kwargs": {"enable_thinking": opts.thinking},
-                });
-                let resp = ctx.client.post_json("/chat/completions", &body).await?;
-                let prompt_ids = ["/prompt_token_ids", "/choices/0/prompt_token_ids"]
-                    .iter()
-                    .find_map(|p| resp.pointer(p).and_then(ids_of))
-                    .unwrap_or_else(|| expected_prompt_ids.clone());
-                if prompt_ids != expected_prompt_ids {
-                    return Ok(Err(format!(
-                        "{id}: prompt_token_ids ({}) differ from /tokenize ({})",
-                        prompt_ids.len(),
-                        expected_prompt_ids.len()
-                    )));
-                }
-                let Some(comp_ids) = resp.pointer("/choices/0/token_ids").and_then(ids_of) else {
-                    return Ok(Err(format!(
-                        "{id}: server returned no completion token_ids (return_token_ids requires vLLM Python frontend or equivalent)"
-                    )));
-                };
-                if comp_ids.is_empty() {
-                    return Ok(Err(format!("{id}: server returned empty completion token_ids")));
-                }
-                let finish_reason =
-                    resp.pointer("/choices/0/finish_reason").and_then(Value::as_str).map(str::to_string);
-                items.push(SampledItem {
+                let planned = Planned {
                     id,
                     category: category.clone(),
                     thinking: opts.thinking,
-                    seed: Some(seed),
                     depth_target: (depth > 0).then_some(depth),
-                    messages: Some(msgs),
-                    prompt_token_ids: prompt_ids,
-                    completion_token_ids: comp_ids,
-                    finish_reason,
-                });
+                    messages: msgs,
+                    tools: None,
+                    extra_body: Some(extra.clone()),
+                    max_tokens: opts.max_tokens,
+                    prompt_ids,
+                };
+                match sample_one(ctx, planned, seed).await? {
+                    Ok(item) => items.push(item),
+                    Err(reason) => return Ok(Err(reason)),
+                }
+                seed += 1;
             }
         }
     }
 
-    let corpus_sha256 = sampled_corpus_sha256(&items);
-    Ok(Ok(SampledCorpus {
+    let mut corpus = SampledCorpus {
         schema: SAMPLED_CORPUS_SCHEMA.into(),
         created_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         model: ctx.client.model.clone(),
         max_tokens: Some(opts.max_tokens),
-        corpus_sha256,
+        corpus_sha256: String::new(),
         items,
-    }))
+    };
+    corpus.corpus_sha256 = corpus.expected_sha256();
+    Ok(Ok(corpus))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn canonical_hash_matches_python_schema() {
-        let items = vec![SampledItem {
+    fn item(extra: Option<Value>) -> SampledItem {
+        SampledItem {
             id: "code16k-0".into(),
             category: "code16k".into(),
             thinking: false,
             seed: Some(2000),
             depth_target: Some(16000),
             messages: None,
+            tools: None,
+            extra_body: extra.and_then(|v| v.as_object().cloned()),
+            prompt_sha256: None,
             prompt_token_ids: vec![1, 2, 3],
             completion_token_ids: vec![4, 5],
             finish_reason: Some("stop".into()),
-        }];
-        let h = sampled_corpus_sha256(&items);
+        }
+    }
+
+    fn corpus(schema: &str, mut items: Vec<SampledItem>) -> SampledCorpus {
+        for it in &mut items {
+            it.prompt_sha256 = (schema == SAMPLED_CORPUS_SCHEMA).then(|| prompt_sha256(&it.prompt()));
+        }
+        let mut c = SampledCorpus {
+            schema: schema.into(),
+            created_utc: "2026-12-08T00:00:00Z".into(),
+            model: "test-model".into(),
+            max_tokens: Some(512),
+            corpus_sha256: String::new(),
+            items,
+        };
+        c.corpus_sha256 = c.expected_sha256();
+        c
+    }
+
+    #[test]
+    fn canonical_hash_matches_python_schema() {
+        let h = sampled_corpus_sha256(&[item(None)]);
         // Must match hashlib.sha256(b'[["code16k-0","code16k",[1,2,3],[4,5]]]').hexdigest()
         let direct = sha256_hex(br#"[["code16k-0","code16k",[1,2,3],[4,5]]]"#);
         assert_eq!(h, direct);
+        // A prompt hashes with its keys sorted, whatever order it was written in.
+        let p = json!({"messages": [{"role": "user", "content": "hi"}], "extra_body": {"b": 1, "a": [true]}});
+        assert_eq!(
+            prompt_sha256(&p),
+            sha256_hex(br#"{"extra_body":{"a":[true],"b":1},"messages":[{"content":"hi","role":"user"}]}"#)
+        );
+    }
+
+    #[test]
+    fn canonical_json_is_pythons_json_dumps() {
+        // json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False) of the same value in Python.
+        let v = json!({"z": [1e-5, 0.0001, 1e16, 1e15, -0.0, 2.0, 0.1, 123.456, -1.2345e-5, 1.5e300, 5e-324, 3],
+                       "a": "é\n\u{1}\"", "m": {"b": 1, "a": null}});
+        let py = r#"{"a":"é\n\u0001\"","m":{"a":null,"b":1},"z":[1e-05,0.0001,1e+16,1000000000000000.0,-0.0,2.0,0.1,123.456,-1.2345e-05,1.5e+300,5e-324,3]}"#;
+        assert_eq!(String::from_utf8(canonical_json(&v)).unwrap(), py);
+    }
+
+    #[test]
+    fn py_repr_is_pythons_repr_ties_included() {
+        // repr(float(s)) == s in Python for each: exact decimal ties Python rounds to even (widened float32 logprobs,
+        // large magnitudes), confident tokens' logprobs, then the layout boundaries.
+        let pinned = [
+            "-23.975112915039062",
+            "-17.237136840820312",
+            "-1.8136672973632812",
+            "-19.707962036132812",
+            "-29.980728149414062",
+            "-25.112869262695312",
+            "2234491198984608.2",
+            "-651758406200498.2",
+            "1125903713108412.2",
+            "-1.1536734234596224e-07",
+            "-3.54578588712684e-09",
+            "-2.2886572992319998e-07",
+            "-1.0728171684348808e-09",
+            "-5.9305915733887105e-09",
+            "0.0",
+            "-0.0",
+            "2.0",
+            "0.1",
+            "0.30000000000000004",
+            "123.456",
+            "0.0001",
+            "9.999999999999999e-05",
+            "1e-05",
+            "-1.2345e-05",
+            "1000000000000000.0",
+            "9999999999999998.0",
+            "1e+16",
+            "1.2345678901234568e+16",
+            "1e+22",
+            "1.5e+300",
+            "1.7976931348623157e+308",
+            "2.2250738585072014e-308",
+            "5e-324",
+        ];
+        for s in pinned {
+            assert_eq!(py_repr(s.parse().unwrap()), s);
+            // Read as JSON, the same double: serde_json's float parse round-trips.
+            assert_eq!(String::from_utf8(canonical_json(&parse_json(s).unwrap())).unwrap(), s);
+        }
+    }
+
+    #[test]
+    fn an_integer_minus_zero_reads_as_python_reads_it() {
+        let text = r#"[-0, -0.0, -0e0, 0, {"a": "-0", "b\"-0": -0, "c": [-0E1, -0.5, -10]}]"#;
+        let py = r#"[0,-0.0,-0.0,0,{"a":"-0","b\"-0":0,"c":[-0.0,-0.5,-10]}]"#;
+        assert_eq!(String::from_utf8(canonical_json(&parse_json(text).unwrap())).unwrap(), py);
+        assert!(parse_json("[-0, oops]").is_err());
     }
 
     #[test]
     fn load_corpus_validates_hash_and_rejects_tampering() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("corpus.json");
-        let items = vec![SampledItem {
-            id: "code16k-0".into(),
-            category: "code16k".into(),
-            thinking: false,
-            seed: Some(2000),
-            depth_target: Some(16000),
-            messages: None,
-            prompt_token_ids: vec![10, 20, 30],
-            completion_token_ids: vec![40, 50],
-            finish_reason: Some("stop".into()),
-        }];
-        let mut corpus = SampledCorpus {
-            schema: SAMPLED_CORPUS_SCHEMA.into(),
-            created_utc: "2026-12-08T00:00:00Z".into(),
-            model: "test-model".into(),
-            max_tokens: Some(512),
-            corpus_sha256: sampled_corpus_sha256(&items),
-            items,
-        };
-        std::fs::write(&path, serde_json::to_string(&corpus).unwrap()).unwrap();
-        let loaded = load_corpus(&path).unwrap();
-        assert_eq!(loaded.corpus_sha256, corpus.corpus_sha256);
+        let mut c = corpus(SAMPLED_CORPUS_SCHEMA_V1, vec![item(None)]);
+        std::fs::write(&path, serde_json::to_string(&c).unwrap()).unwrap();
+        assert_eq!(load_corpus(&path).unwrap().corpus_sha256, c.corpus_sha256);
+        c.items[0].completion_token_ids[0] = 99;
+        std::fs::write(&path, serde_json::to_string(&c).unwrap()).unwrap();
+        assert!(load_corpus(&path).unwrap_err().contains("hash mismatch"));
+        // A prompt manifest is not a corpus: the error says what to run.
+        std::fs::write(&path, json!({"schema": PROMPTS_SCHEMA, "prompts": []}).to_string()).unwrap();
+        assert!(load_corpus(&path).unwrap_err().contains("kl sample --prompts"));
+    }
 
-        corpus.items[0].completion_token_ids[0] = 99;
-        std::fs::write(&path, serde_json::to_string(&corpus).unwrap()).unwrap();
-        let err = load_corpus(&path).unwrap_err();
-        assert!(err.contains("hash mismatch"), "{err}");
+    #[test]
+    fn the_v2_hash_covers_the_prompt_as_sent() {
+        let (on, off) = (
+            json!({"chat_template_kwargs": {"enable_thinking": true}}),
+            json!({"chat_template_kwargs": {"enable_thinking": false}}),
+        );
+        // The same token IDs: v1 cannot tell the two apart, v2 can.
+        let (a, b) =
+            (corpus(SAMPLED_CORPUS_SCHEMA, vec![item(Some(on))]), corpus(SAMPLED_CORPUS_SCHEMA, vec![item(Some(off))]));
+        assert_ne!(a.corpus_sha256, b.corpus_sha256);
+        assert_eq!(sampled_corpus_sha256(&a.items), sampled_corpus_sha256(&b.items));
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corpus.json");
+        std::fs::write(&path, serde_json::to_string(&a).unwrap()).unwrap();
+        assert_eq!(load_corpus(&path).unwrap(), a);
+        // An edited extra without its prompt hash, then with it but not the corpus hash: both refused.
+        let mut edited = a.clone();
+        edited.items[0].extra_body = b.items[0].extra_body.clone();
+        std::fs::write(&path, serde_json::to_string(&edited).unwrap()).unwrap();
+        assert!(load_corpus(&path).unwrap_err().contains("prompt_sha256"));
+        edited.items[0].prompt_sha256 = b.items[0].prompt_sha256.clone();
+        std::fs::write(&path, serde_json::to_string(&edited).unwrap()).unwrap();
+        assert!(load_corpus(&path).unwrap_err().contains("hash mismatch"));
+    }
+
+    #[test]
+    fn a_manifest_entry_is_refused_by_name() {
+        let entry = json!({"id": "tool-0", "category": "tool", "messages": [{"role": "user", "content": "weather?"}],
+                           "tools": [{"type": "function", "function": {"name": "get_weather"}}],
+                           "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}, "max_tokens": 64});
+        let ok = parse_prompts(&json!({"schema": PROMPTS_SCHEMA, "prompts": [entry.clone(), {"id": "chat-0",
+            "category": "chat", "messages": [{"role": "user", "content": "hi"}], "extra_body": {}}]}))
+        .unwrap();
+        assert_eq!((ok.len(), ok[0].max_tokens, ok[1].extra_body.is_none()), (2, Some(64), true));
+        let bad = |patch: Value| {
+            let mut e = entry.clone();
+            for (k, v) in patch.as_object().unwrap() {
+                e[k] = v.clone();
+            }
+            parse_prompts(&json!({"schema": PROMPTS_SCHEMA, "prompts": [{"id": "fine", "category": "c",
+                "messages": [{"role": "user", "content": "x"}]}, e]}))
+            .unwrap_err()
+        };
+        let err = bad(json!({"thinking": true}));
+        assert!(err.starts_with("entry 1 (id \"tool-0\"): ") && err.contains("unknown field `thinking`"), "{err}");
+        assert!(bad(json!({"id": "fine"})).contains("a duplicate id"));
+        assert!(bad(json!({"messages": []})).contains("`messages`"));
+        assert!(bad(json!({"messages": [{"content": "no role"}]})).contains("`messages`"));
+        assert!(bad(json!({"tools": {"type": "function"}})).contains("`tools`"));
+        assert!(bad(json!({"extra_body": {"max_tokens": 5}})).contains("sets `max_tokens`"));
+        assert!(bad(json!({"extra_body": {"max_completion_tokens": 4}})).contains("sets `max_completion_tokens`"));
+        assert!(bad(json!({"max_tokens": 0})).contains("at least 1"));
+        assert!(bad(json!({"category": " "})).contains("empty category"));
+        assert!(parse_prompts(&json!({"schema": "x", "prompts": [entry]})).unwrap_err().contains("schema"));
+        assert!(parse_prompts(&json!({"schema": PROMPTS_SCHEMA, "prompts": []})).unwrap_err().contains("empty"));
     }
 
     #[test]

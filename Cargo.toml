@@ -50,7 +50,10 @@ num-traits = "0.2.19"
 regex = "1.13.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# The shortest round-trip digits of a float, ties to even as Python's repr (already in the tree through serde_json).
+ryu = "1.0.23"
 serde = { version = "1.0.229", features = ["derive"] }
+# float_roundtrip: a float read back is the double written, so hashes over canonical JSON survive a file hop.
 serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtrip"] }
 serde_yaml_ng = "0.10.0"
 sha2 = "0.11.3"

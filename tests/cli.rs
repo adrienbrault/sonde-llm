@@ -1175,6 +1175,108 @@ fn kl_table_reads_reports_offline_and_keeps_every_run() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn kl_samples_a_prompt_manifest_and_exports_the_reference() {
+    let server = start(Mode::with(&["gen_token_ids"])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+    let tools = json!([{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object"}}}]);
+    let manifest = |thinking: bool| {
+        json!({"schema": "sonde-llm/kl-prompts/v1", "prompts": [
+            {"id": "chat-0", "category": "chat", "messages": [{"role": "user", "content": "Plan a short trip."}],
+             "extra_body": {"chat_template_kwargs": {"enable_thinking": thinking}}, "max_tokens": 8},
+            {"id": "tool-0", "category": "tool", "messages": [{"role": "user", "content": "Read the config file."}],
+             "tools": tools, "extra_body": {"chat_template_kwargs": {"enable_thinking": thinking}}}
+        ]})
+    };
+    let (on, off) =
+        (write_json(dir.path(), "on.json", &manifest(true)), write_json(dir.path(), "off.json", &manifest(false)));
+    let (c_on, c_off) = (path("c-on.json"), path("c-off.json"));
+    for (m, out) in [(&on, &c_on), (&off, &c_off)] {
+        let r = run_async(&[
+            "kl",
+            "sample",
+            "--base-url",
+            &server.base,
+            "--prompts",
+            m,
+            "--max-tokens",
+            "16",
+            "--out",
+            out,
+        ])
+        .await;
+        assert_eq!(r.code, 0, "{r}");
+    }
+    let read = |p: &str| -> Value { serde_json::from_str(&std::fs::read_to_string(p).unwrap()).unwrap() };
+    let (a, b) = (read(&c_on), read(&c_off));
+    assert_eq!(a["schema"], "sonde-llm/kl-corpus/v2");
+    let tool = &a["items"][1];
+    assert_eq!((tool["category"].as_str(), &tool["tools"]), (Some("tool"), &tools), "{a}");
+    assert_eq!(a["items"][0]["extra_body"]["chat_template_kwargs"]["enable_thinking"], true);
+    assert!(a["items"][0]["prompt_sha256"].as_str().unwrap().starts_with("sha256:"));
+    // The mock's template ignores the thinking switch: the same token IDs, yet two corpora that never compare.
+    assert_eq!(a["items"][0]["prompt_token_ids"], b["items"][0]["prompt_token_ids"]);
+    assert_ne!(a["corpus_sha256"], b["corpus_sha256"]);
+    // The tool schema reached the rendered prompt; the entry's own budget beat --max-tokens.
+    assert!(
+        tool["prompt_token_ids"].as_array().unwrap().len()
+            > a["items"][0]["prompt_token_ids"].as_array().unwrap().len()
+    );
+    let sent = server.state.requests.lock().unwrap().clone();
+    let chat: Vec<&Value> = sent.iter().filter(|r| r.get("messages").is_some() && r.get("seed").is_some()).collect();
+    assert_eq!((chat[0]["max_tokens"].as_u64(), chat[1]["max_tokens"].as_u64()), (Some(8), Some(16)), "{chat:?}");
+    assert_eq!(chat[1]["chat_template_kwargs"]["enable_thinking"], true);
+
+    // Record the corpus teacher-forced, then export it with the reference for an outside scorer.
+    let rec = path("rec.json");
+    let r = run_async(&[
+        "kl",
+        "record",
+        "--base-url",
+        &server.base,
+        "--corpus",
+        &c_on,
+        "--top-logprobs",
+        "5",
+        "--out",
+        &rec,
+    ])
+    .await;
+    assert_eq!(r.code, 0, "{r}");
+    let bundle = path("bundle.json");
+    let r = run_async(&["kl", "export", "--ref", &rec, "--corpus", &c_on, "--out", &bundle]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("(sampled/v2), sonde-llm/kl-export/v1"), "{r}");
+    let (x, record) = (read(&bundle), read(&rec));
+    assert_eq!((x["schema"].as_str(), &x["corpus_sha256"]), (Some("sonde-llm/kl-export/v1"), &a["corpus_sha256"]));
+    for i in 0..2 {
+        let (item, src) = (&x["items"][i], &a["items"][i]);
+        assert_eq!(item["positions"], record["items"][i]["positions"]);
+        assert_eq!(item["prompt_sha256"], src["prompt_sha256"]);
+        assert_eq!(item["scored_from"].as_u64(), Some(src["prompt_token_ids"].as_array().unwrap().len() as u64));
+        assert_eq!(item["prompt"]["messages"], src["messages"]);
+    }
+    let parsed: sonde_llm::kl::export::Bundle = serde_json::from_value(x).unwrap();
+    parsed.verify().unwrap();
+    // Without its corpus the reference cannot be exported; a manifest is no corpus to record.
+    let r = run_async(&["kl", "export", "--ref", &rec, "--out", &bundle]).await;
+    assert_eq!(r.code, 2, "{r}");
+    let r = run_async(&["kl", "record", "--base-url", &server.base, "--corpus", &on, "--out", &rec]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("kl sample --prompts"), "{r}");
+    // A malformed manifest is a config error naming the entry; --prompts replaces the depth plan.
+    let mut bad = manifest(true);
+    bad["prompts"][1]["thinking"] = json!(true);
+    let bad = write_json(dir.path(), "bad.json", &bad);
+    let r = run_async(&["kl", "sample", "--base-url", &server.base, "--prompts", &bad, "--out", &c_on]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("entry 1 (id \"tool-0\")") && r.err.contains("thinking"), "{r}");
+    let r = run_async(&["kl", "sample", "--base-url", &server.base, "--prompts", &on, "--depths", "0", "--out", &c_on])
+        .await;
+    assert_eq!(r.code, 2, "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn kl_record_falls_back_to_echo_and_refuses_a_server_without_prompt_logprobs() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("r.json");

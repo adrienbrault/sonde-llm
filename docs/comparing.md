@@ -124,3 +124,65 @@ sonde-llm bench --base-url ... --profile p.yaml --mode qualify --kl-report kl.js
 - **Provenance.** A record carries a `producer` block: the engine and its version (as the server names them on `/v1/models` and `/version`), the execution path (`prompt_logprobs`, `echo`, or an external producer's own, such as `reference-forward`), the checkpoint (`--checkpoint-id`), the harness and caveats. The comparison report keeps both sides' blocks as written (`reference_producer`, `candidate_producer`). When the engines (both named) or the execution paths differ, the verdict says the KL mixes engine and quantization differences unless a same-harness control is given: the reference's checkpoint scored the candidate's way and compared against the same reference. A program that writes records itself follows [the producer schema](kl-records.md).
 - **Across checkpoints, corpora and boots.** `sonde-llm kl table <reports or directories> [--arm NAME=LABEL,...] [--markdown-out t.md] [--json-out t.json]` reads comparison reports offline. Directories are searched for `*.json` and `*.json.gz`: JSON that is not a comparison report (another schema, or not an object) is skipped, files that are not JSON, corrupt gzip, or a comparison report that does not parse are listed as unreadable, and a file whose content (gunzipped) equals one already read, such as `x.json` beside `x.json.gz` or one directory given twice, is read once and listed as a duplicate. A side's identity is the checkpoint its record names (`producer.checkpoint`, `--checkpoint-id`), else its label as `--arm` maps it, else its label; failing those, the reference is known by its model and a candidate by its report's path, which makes it its own arm, never a control. Runs are grouped by corpus, k (`top_logprobs`) and reference: its identity, model, image and harness (engine and execution path). In a group, a run whose candidate identity equals the reference's is a control (a reference repeat); every other run belongs to the arm of its identity, image, engine, engine version and execution path. The group keeps the producer block of its first report's reference (engine version, caveats, other keys) and lists its caveats. Every run is kept (mean KL, p95, top-1), beside the arm's mean over its runs, its boot spread (max − min of mean KL), its per-category min–max and its count; a single run is marked as one. Two harnesses match when their execution paths are equal and they do not name two different engines. The floor is the highest KL among the controls whose harness matches the reference's; an arm's same-harness floor is the highest among the controls on its execution path and, if it names one, its engine. Arms are sorted by mean KL, and each pair of adjacent arms is ranked only when all of these hold, else listed as not resolved with the first that fails: (1) when their harnesses differ at all (an unnamed engine against a named one included), each arm whose harness does not match the reference's (both, when they name two different engines) has a same-harness floor; (2) they are not both single runs; (3) their runs do not overlap (runs that interleave say the order reverses between runs); (4) the difference of their means exceeds the widest of each multi-run arm's boot spread, the group's widest boot spread when one of them is a single run, the spread of two or more controls whose harness matches each arm's, and the same-harness floors of (1). An arm without a run on a corpus its reference has another report on (controls included), and an `--arm` name none of whose labels occurs in any report, are listed as missing. JSON schema `sonde-llm/kl-table/v1`; exit 2 when a file named is not a report or no report is found.
 - **On a receipt.** `bench --kl-report kl.json` attaches the comparison; one that scored another image than `--image-digest` is refused (exit 2), one that names no image is noted, and a comparison without thresholds renders as measured, not judged.
+
+### Sampled corpora and prompt manifests
+
+The frozen corpus is short raw text. `kl sample` writes a corpus the reference itself sampled, as exact prompt and completion token IDs, either from built-in code and prose prompts at context depths (`--depths 16000,64000`) or from a prompt manifest (`--prompts`) of chat messages, tool schemas and request extras such as a thinking switch. `kl record --corpus` and `kl score --corpus` then teacher-force only the completion tokens, so the comparison covers the chat template and the model's own outputs.
+
+```sh
+sonde-llm kl sample --base-url http://127.0.0.1:8000/v1 --prompts prompts.json --max-tokens 512 --out corpus.json
+sonde-llm kl record --base-url http://127.0.0.1:8000/v1 --corpus corpus.json --label bf16 --out ref.json
+sonde-llm kl score --ref ref.json --corpus corpus.json --base-url http://127.0.0.1:8000/v1 --json-out kl.json
+```
+
+```json
+{"schema": "sonde-llm/kl-prompts/v1", "prompts": [
+  {"id": "tool-0-think", "category": "tool-think",
+   "messages": [{"role": "user", "content": "What is the weather in Oslo tomorrow?"}],
+   "tools": [{"type": "function", "function": {"name": "get_weather",
+              "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+   "extra_body": {"chat_template_kwargs": {"enable_thinking": true}},
+   "max_tokens": 256}
+]}
+```
+
+- **Rendering.** Each entry is rendered as the built-in prompts are: `/tokenize` with its `messages`, `tools` and `extra_body`, then `/v1/chat/completions` with the same fields, a per-item seed and `return_token_ids`; the two prompt token lists must match. `extra_body` is merged into both requests and may not set the fields `kl sample` sets itself or their aliases (`model`, `messages`, `tools`, `max_tokens`, `max_completion_tokens`, `n`, `seed`, `stream`, `return_token_ids`, `add_generation_prompt`, `prompt`). Entries without `max_tokens` use `--max-tokens`.
+- **Refusals.** A wrong schema, an unknown entry field, a missing or duplicate id, an empty category, messages without a `role`, tools that are not objects, a reserved `extra_body` key or `max_tokens` 0 exit 2 naming the entry. A manifest given to `--corpus` exits 2: it has no tokens until `kl sample` samples it.
+- **Hash.** A `sonde-llm/kl-corpus/v2` corpus stores each item's `prompt_sha256` (the prompt as sent: `messages`, `tools`, `extra_body`) and hashes `[id, category, prompt_sha256, prompt_token_ids, completion_token_ids]` per item, so two manifests that differ only in thinking on or off never compare, even where the template renders them alike. Corpora under any other schema (v1, external tools) keep the v1 hash over token IDs only.
+
+### Export for an outside scorer
+
+`kl export` writes a reference record and its corpus as one versioned bundle, so a scorer in another language can score a candidate on the same token IDs without reading this source:
+
+```sh
+sonde-llm kl export --ref ref.json --corpus corpus.json --out bundle.json   # omit --corpus for the frozen corpus
+```
+
+```json
+{
+  "schema": "sonde-llm/kl-export/v1",
+  "tool": {"name": "sonde-llm", "version": "0.1.0"},
+  "created_utc": "2026-12-08T12:00:00Z",
+  "corpus_sha256": "sha256:…",
+  "corpus_hash": "sampled/v2",
+  "bundle_sha256": "sha256:…",
+  "reference": {"model": "org/model", "label": "bf16", "method": "prompt_logprobs", "top_logprobs": 20,
+                "created_utc": "2026-12-08T11:00:00Z"},
+  "items": [{
+    "id": "chat-0", "category": "chat",
+    "prompt": {"messages": [{"role": "user", "content": "Hi"}],
+               "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}},
+    "prompt_sha256": "sha256:…",
+    "token_ids": [101, 102, 103, 201, 202],
+    "scored_from": 3,
+    "positions": [
+      {"id": 201, "logprob": -0.11, "top": [{"id": 201, "logprob": -0.11}, {"id": 305, "logprob": -2.4}]},
+      {"id": 202, "logprob": -0.02, "top": [{"id": 202, "logprob": -0.02}, {"id": 17, "logprob": -4.1}]}
+    ]
+  }]
+}
+```
+
+- **Scoring.** Send each item's `token_ids` as the prompt to `/v1/completions` (`max_tokens` 1, `prompt_logprobs` k); positions `scored_from` onward pair with `positions` in order, and each carries the reference's token, its logprob and its top-k (most likely first). A position with an empty `top` is context only (the frozen corpus's first token). `category` is what `kl compare` groups by; the metrics are those above.
+- **Hashes.** Each is `sha256:` and a hex digest. `bundle_sha256` and `prompt_sha256` hash canonical JSON: keys sorted, no whitespace, UTF-8, floats written as Python's `repr` writes them (the shortest digits that read back to the same double, an exact tie rounded to even; `1e-05`, `0.0001`, `1e+16`), which is byte for byte Python's `json.dumps(v, sort_keys=True, separators=(",", ":"), ensure_ascii=False)` of `json.loads` of the bundle text (integers within 64 bits; an integer `-0` reads as `0`, as in Python). Every float in the bundle reads back to the double that was hashed. `bundle_sha256` covers the whole bundle without its own key, so token IDs, positions, categories and reference metadata are all pinned: check it first. `prompt_sha256` covers the item's `prompt`. `corpus_hash` names how `corpus_sha256` is recomputed, with `corpus_category` in place of `category` where present and `token_ids` split at `scored_from`: `frozen` is the sha256 of `id\0category\0text\0` over the items in order; `sampled/v1` of the compact JSON `[[id, category, prompt_token_ids, completion_token_ids], ...]`; `sampled/v2` adds `prompt_sha256` after `category`.
+- **Refusals.** A reference of another corpus, one that misses an item or tokenized it otherwise (a scored position without its token ID included), a sampled reference without its `--corpus`, and an `echo` record of the frozen corpus (no token IDs) exit 2. Records under the pre-rename `serve-kit/kl/v1` schema export as `kl compare` reads them.

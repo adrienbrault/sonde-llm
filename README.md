@@ -1,8 +1,18 @@
 # sonde-llm
 
-Qualify, gate, benchmark, and release self-hosted OpenAI-compatible LLM servers for coding-agent workloads.
+Qualify, gate, benchmark, and release self-hosted OpenAI-compatible LLM servers — built for optimizing multiple models across multiple remote GPU boxes, mostly driven by coding agents like Claude Code.
 
 Works against **vLLM**, **SGLang**, **TabbyAPI**, **llama.cpp**, or any OpenAI-compatible `/v1` endpoint (plus optional Anthropic `/v1/messages` checks).
+
+## Why it exists
+
+When you tune several self-hosted models across remote machines with coding agents in the loop, the same failure modes keep burning hours:
+
+- **Synthetic benchmarks miss what breaks real agents** — a server can pass `200 OK` and print great `tok/s` while silently missing prefix cache on turn 2, ignoring `reasoning_effort`, leaking literal `<tool_call>` / `</think>` tokens, truncating stop sequences under speculative decoding, choking on >16 screenshots, or freezing 8 active coding streams during one cold prefill.
+- **Ad-hoc agent scripts drift across models and boxes** — left to themselves, coding agents rewrite slightly different Python probes and benchmark loops per model, call a `+3%` win off one noisy boot, or ship a kernel/quant tweak that quietly degraded output quality.
+- **Remote releases and public recipes are easy to corrupt** — unpinned image tags, undocumented flag changes, hand-copied README numbers, and accidentally leaked hostnames or private paths.
+
+`sonde-llm` gives both humans and coding agents one deterministic CLI (and [agent skills](#documentation)) for the whole loop: static `preflight` → live contract `gate` → paired `measure`/`verdict` and teacher-forced `kl` → fixed-work `bench` → digest-pinned `release` → receipt-driven `render` and `recipe lint`.
 
 ## What it checks
 
@@ -117,7 +127,7 @@ Creates a public recipe repo (README with managed blocks, staged Dockerfile, `LI
 | `cliff` | Load | Concurrent long-context throughput (`N14`), cold-prefill contention (`N15`), and GPU/host telemetry (`N16`) |
 | `gate` | Load | Runs `preflight → check → cliff` under one budget; `--smoke` for fast boot checks, `--only <row>` for targeted repeats/margins |
 | `identity` | `record` | Records greedy token IDs on six frozen prompts (`record`) and reports first-token divergence (`compare`) |
-| `kl` | `record`/`score`/`sample` | Next-token KL divergence, top-1/top-5 agreement, and `\|Δ logprob\|` (`.json`/`.json.gz`); offline `kl table` joins runs across checkpoints and corpora |
+| `kl` | `record`/`score`/`sample` | Next-token KL divergence, top-1/top-5 agreement, and `\|Δ logprob\|` (`.json`/`.json.gz`); `--prompts` manifests (chat, tools, thinking); `kl export` bundles for outside scorers; offline `kl table` joins runs across checkpoints and corpora |
 | `boot-audit` | No | Parses vLLM or TabbyAPI boot logs into phase timings, KV pool size, and `--baseline` regressions |
 
 ### Benchmark and compare

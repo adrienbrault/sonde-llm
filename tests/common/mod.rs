@@ -799,13 +799,17 @@ fn scored(st: &St, req: &Value) -> Option<Response> {
     if vllm && mode.has("echo_only") {
         return Some(bad(StatusCode::BAD_REQUEST, "unknown field prompt_logprobs"));
     }
-    let words: Vec<&str> = req["prompt"].as_str().unwrap_or("").split_whitespace().collect();
+    // A text prompt is tokenized word by word; a token-ID prompt (a sampled corpus) is taken as given.
+    let words: Vec<(u64, String)> = match &req["prompt"] {
+        Value::Array(ids) => ids.iter().filter_map(Value::as_u64).map(|id| (id, format!("<{id}>"))).collect(),
+        p => p.as_str().unwrap_or("").split_whitespace().map(|w| (tok(w, 0), w.to_string())).collect(),
+    };
     let k = k.max(1) as usize;
     // (id, text, logprob) most likely first; `own` is the prompt token's index in it.
     let at = |i: usize| -> (Vec<(u64, String, f64)>, usize) {
-        let own = (tok(words[i], 0), words[i].to_string());
+        let own = words[i].clone();
         let mut list: Vec<(u64, String)> = vec![own];
-        list.extend((0..k + 1).map(|j| (tok(&format!("alt{j}-{}", words[i]), 0), format!("alt{j}"))));
+        list.extend((0..k + 1).map(|j| (tok(&format!("alt{j}-{}", words[i].1), 0), format!("alt{j}"))));
         let mut probs: Vec<f64> = (0..list.len()).map(|r| 0.5f64.powi(r as i32 + 1)).collect();
         if mode.has("kl_shift") && i.is_multiple_of(4) {
             probs.swap(0, 1);
@@ -834,7 +838,7 @@ fn scored(st: &St, req: &Value) -> Option<Response> {
         return Some(axum::Json(json!({"id": "cmpl-mock", "object": "text_completion", "model": MODEL, "choices": [choice], "usage": usage})).into_response());
     }
     let (mut tokens, mut values, mut tops) = (Vec::new(), Vec::new(), Vec::new());
-    for (i, w) in words.iter().enumerate() {
+    for (i, (_, w)) in words.iter().enumerate() {
         tokens.push(json!(w));
         if i == 0 {
             values.push(Value::Null);
