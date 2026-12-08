@@ -231,9 +231,11 @@ enum Command {
         #[arg(long)]
         gate_report: Vec<PathBuf>,
         /// A `kl compare` or `kl score` report (--json-out) of the same image, attached to the receipt so its
-        /// divergence from a reference travels with its speed.
-        #[arg(long)]
-        kl_report: Option<PathBuf>,
+        /// divergence from a reference travels with its speed; repeatable. `NAME=PATH` names it (letters, digits,
+        /// `.`, `_`, `+`, `-`; e.g. `bf16=kl-bf16.json`), a bare PATH is named `kl`. An invalid name or one given twice
+        /// exits 2.
+        #[arg(long, value_name = "[NAME=]PATH")]
+        kl_report: Vec<String>,
         /// Served GPU KV pool size in tokens (recorded in the receipt and shown in `history`).
         #[arg(long, conflicts_with = "boot_audit")]
         kv_pool: Option<u64>,
@@ -1330,7 +1332,7 @@ struct BenchArgs {
     image: Option<String>,
     image_digest: Option<String>,
     gate_report: Vec<PathBuf>,
-    kl_report: Option<PathBuf>,
+    kl_report: Vec<String>,
     kv_pool: Option<u64>,
     boot_audit: Option<PathBuf>,
     manifest: ManifestArgs,
@@ -1395,6 +1397,24 @@ fn build_manifest(
     Manifest::new(digest, checkpoint, flags).map(Some).map_err(config_err)
 }
 
+/// `bench --kl-report [NAME=]PATH`: an argument naming an existing file, or without `=`, is a bare path named
+/// [`sonde_llm::kl::DEFAULT_KL_NAME`]; any other argument must start with a valid name.
+fn kl_report_arg(arg: &str) -> anyhow::Result<(String, PathBuf)> {
+    if Path::new(arg).is_file() {
+        return Ok((sonde_llm::kl::DEFAULT_KL_NAME.into(), arg.into()));
+    }
+    match arg.split_once('=') {
+        Some((name, path)) if !path.is_empty() && sonde_llm::bench::receipt::valid_variant(name) => {
+            Ok((name.into(), path.into()))
+        }
+        Some((name, _)) => Err(sonde_llm::schema::config_err(format!(
+            "--kl-report {arg}: {name:?} is not a report name (letters, digits, `.`, `_`, `+`, `-`, then =PATH) and \
+             no file has that path"
+        ))),
+        None => Ok((sonde_llm::kl::DEFAULT_KL_NAME.into(), arg.into())),
+    }
+}
+
 async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     let BenchArgs {
         target,
@@ -1420,22 +1440,28 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         .iter()
         .map(|p| read_gate_report(p).map(|r| GateSummary::from(&r)))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let kl = match &kl_report {
-        Some(p) => {
-            let c = sonde_llm::kl::io::read_comparison(p).map_err(sonde_llm::schema::config_err)?;
-            // The report must be about this image: a digest that differs is another build's divergence.
-            if let (Some(scored), Some(served)) = (&c.candidate_image_digest, &image_digest)
-                && scored != served
-            {
-                return Err(sonde_llm::schema::config_err(format!(
-                    "{}: the KL report scored image {scored}, not --image-digest {served}",
-                    p.display()
-                )));
-            }
-            Some(sonde_llm::kl::KlSummary::from(&c))
+    let named = kl_report.iter().map(|a| kl_report_arg(a)).collect::<anyhow::Result<Vec<_>>>()?;
+    for (i, (name, _)) in named.iter().enumerate() {
+        if named[..i].iter().any(|(n, _)| n == name) {
+            return Err(sonde_llm::schema::config_err(format!(
+                "--kl-report {name} is given twice: name each report (NAME=PATH)"
+            )));
         }
-        None => None,
-    };
+    }
+    let mut kl_reports = Vec::with_capacity(named.len());
+    for (name, p) in named {
+        let c = sonde_llm::kl::io::read_comparison(&p).map_err(sonde_llm::schema::config_err)?;
+        // The report must be about this image: a digest that differs is another build's divergence.
+        if let (Some(scored), Some(served)) = (&c.candidate_image_digest, &image_digest)
+            && scored != served
+        {
+            return Err(sonde_llm::schema::config_err(format!(
+                "{}: the KL report {name} scored image {scored}, not --image-digest {served}",
+                p.display()
+            )));
+        }
+        kl_reports.push(sonde_llm::kl::NamedKl { name, summary: sonde_llm::kl::KlSummary::from(&c) });
+    }
     let kv_pool_tokens = match (kv_pool, &boot_audit) {
         (Some(n), _) => Some(n),
         (None, Some(p)) => {
@@ -1478,19 +1504,21 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     let run = sonde_llm::bench::run_bench(&ctx, &opts).await?;
     let mut receipt = run.receipt;
     receipt.gates = gates;
-    if let Some(k) = &kl {
-        if k.candidate_model != ctx.client.model {
-            receipt
-                .notes
-                .push(format!("the KL report scored model {}, not the served {}", k.candidate_model, ctx.client.model));
+    for k in &kl_reports {
+        let (name, s) = (&k.name, &k.summary);
+        if s.candidate_model != ctx.client.model {
+            receipt.notes.push(format!(
+                "the KL report {name} scored model {}, not the served {}",
+                s.candidate_model, ctx.client.model
+            ));
         }
-        if k.candidate_image_digest.is_none() {
-            receipt
-                .notes
-                .push("the KL report names no image digest (kl record --image-digest): not tied to this image".into());
+        if s.candidate_image_digest.is_none() {
+            receipt.notes.push(format!(
+                "the KL report {name} names no image digest (kl record --image-digest): not tied to this image"
+            ));
         }
     }
-    receipt.kl = kl;
+    receipt.kl_reports = kl_reports;
     receipt.kv_pool_tokens = kv_pool_tokens;
     receipt.validate().map_err(|e| anyhow::anyhow!("bench produced an invalid receipt: {e}"))?;
     write_json(&receipt_out, &receipt)?;

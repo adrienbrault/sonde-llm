@@ -125,8 +125,13 @@ pub fn render_with(r: &Receipt, history: &[Receipt], waivers: &[Waiver]) -> Stri
     out.extend(["".into(), "### Gates".into(), "".into()]);
     out.extend(gates(r, waivers));
     out.extend(["".into(), "### Determinism".into(), "".into(), determinism(r.determinism.as_ref())]);
-    if let Some(k) = &r.kl {
-        out.extend(["".into(), "### Logprob divergence".into(), "".into(), kl(k)]);
+    let kls = r.named_kl();
+    if !kls.is_empty() {
+        out.extend(["".into(), "### Logprob divergence".into(), "".into()]);
+        out.extend(kl_table(&kls));
+        for (name, k) in &kls {
+            out.extend(["".into(), format!("**{}.** {}", md(name), kl(k))]);
+        }
     }
     out.extend(["".into(), "### Provenance".into(), "".into()]);
     out.extend(provenance(r));
@@ -159,6 +164,11 @@ pub(crate) fn readme_numbers(r: &Receipt, receipt_sha8: &str) -> String {
         out.extend(["".into()]);
         out.extend(headline(&n, r));
         out.extend(["".into(), HEADLINE_DEFINITIONS.into()]);
+    }
+    let kls = r.named_kl();
+    if !kls.is_empty() {
+        out.push(String::new());
+        out.extend(kl_table(&kls));
     }
     out.extend(["".into(), "<details>".into(), "<summary>Every cell</summary>".into(), "".into()]);
     out.extend(numbers(r));
@@ -478,6 +488,35 @@ pub(crate) fn md(s: &str) -> String {
     out
 }
 
+/// One row per named KL report (`bench --kl-report NAME=PATH`): the reference, mean KL, top-1 agreement and how it was
+/// judged.
+fn kl_table(kls: &[(&str, &crate::kl::KlSummary)]) -> Vec<String> {
+    let mut out = vec![
+        table_row(&["KL report", "Reference", "Mean KL (nats)", "Top-1 agreement", "Status"].map(String::from)),
+        table_row(&["---", "---", "---:", "---:", "---"].map(String::from)),
+    ];
+    for (name, k) in kls {
+        let reference = match &k.reference_label {
+            Some(l) => format!("{} ({})", md(&k.reference_model), md(l)),
+            None => md(&k.reference_model),
+        };
+        let judged = k.thresholds.max_kl.is_some() || k.thresholds.min_top1.is_some();
+        let status = match (judged, k.status) {
+            (true, s) => s.to_string(),
+            (false, Status::Pass) => "measured, not judged".into(),
+            (false, s) => format!("{s}, not judged"),
+        };
+        out.push(table_row(&[
+            md(name),
+            reference,
+            format!("{:.4}", k.mean_kl),
+            format!("{:.2} %", k.top1_agreement * 100.0),
+            status,
+        ]));
+    }
+    out
+}
+
 /// `bench --kl-report`: the served model's teacher-forced divergence from its reference.
 fn kl(k: &crate::kl::KlSummary) -> String {
     let side = |m: &str, l: &Option<String>| match l {
@@ -567,8 +606,43 @@ mod tests {
             text.contains("**PASS** against mean KL at most 0.05") && text.contains("4-bit &lt;weights&gt;"),
             "{text}"
         );
-        let unjudged = kl(&crate::kl::KlSummary { thresholds: crate::kl::Thresholds::default(), ..k });
+        let unjudged = kl(&crate::kl::KlSummary { thresholds: crate::kl::Thresholds::default(), ..k.clone() });
         assert!(unjudged.contains("measured, not judged") && !unjudged.contains("PASS"), "{unjudged}");
+
+        // A receipt with named reports renders one row each, in the README block and the receipt page alike.
+        let mut r: Receipt = serde_json::from_str(include_str!("../../tests/fixtures/sample_receipt.json")).unwrap();
+        let bf16 = crate::kl::NamedKl { name: "bf16".into(), summary: k.clone() };
+        let kv = crate::kl::NamedKl {
+            name: "bf16-kv".into(),
+            summary: crate::kl::KlSummary {
+                thresholds: crate::kl::Thresholds::default(),
+                status: Status::Warn,
+                mean_kl: 0.0456,
+                ..k.clone()
+            },
+        };
+        r.kl_reports = vec![bf16, kv];
+        r.validate().unwrap();
+        for text in [readme_numbers(&r, "0123abcd"), render(&r, &[])] {
+            assert!(text.contains("| KL report | Reference | Mean KL (nats) | Top-1 agreement | Status |"), "{text}");
+            assert!(text.contains("| bf16 | ref-bf16 | 0.0123 | 97.10 % | PASS |"), "{text}");
+            assert!(text.contains("| bf16-kv | ref-bf16 | 0.0456 | 97.10 % | WARN, not judged |"), "{text}");
+        }
+        assert!(render(&r, &[]).contains("**bf16-kv.** Teacher-forced"));
+        // An older receipt's single `kl` reads as one report named `kl`.
+        let mut old = serde_json::to_value(&r).unwrap();
+        old.as_object_mut().unwrap().remove("kl_reports");
+        old["kl"] = serde_json::to_value(&k).unwrap();
+        let old: Receipt = serde_json::from_value(old).unwrap();
+        assert_eq!(old.named_kl(), [(crate::kl::DEFAULT_KL_NAME, &k)]);
+        assert!(readme_numbers(&old, "0123abcd").contains("| kl | ref-bf16 | 0.0123 | 97.10 % | PASS |"));
+        // Two reports under one name, or both forms at once, do not validate.
+        let mut dup = r.clone();
+        dup.kl_reports[1].name = "bf16".into();
+        assert!(dup.validate().unwrap_err().contains("attached twice"));
+        let mut both = r.clone();
+        both.kl = Some(k);
+        assert!(both.validate().unwrap_err().contains("not both"));
     }
 
     #[test]

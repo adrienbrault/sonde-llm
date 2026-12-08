@@ -938,6 +938,17 @@ pub struct KlSummary {
     pub mean_abs_delta_logprob: Option<f64>,
 }
 
+/// The name a bare `bench --kl-report PATH` gives its report, and a receipt's single legacy `kl` reads as.
+pub const DEFAULT_KL_NAME: &str = "kl";
+
+/// A `kl compare` report on a receipt, under the name `bench --kl-report NAME=PATH` gave it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NamedKl {
+    pub name: String,
+    #[serde(flatten)]
+    pub summary: KlSummary,
+}
+
 impl From<&Comparison> for KlSummary {
     fn from(c: &Comparison) -> Self {
         KlSummary {

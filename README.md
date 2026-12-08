@@ -134,7 +134,7 @@ Creates a public recipe repo (README with managed blocks, staged Dockerfile, `LI
 
 | Command | Server | What it does |
 |---|---|---|
-| `bench` | Load | Fixed-work floor/ceiling qualification (`--mode qualify`, with peak KV use and preemptions) or concurrency sweep (`--mode sweep`); `--kl-report` attaches KL |
+| `bench` | Load | Fixed-work floor/ceiling qualification (`--mode qualify`, with peak KV use and preemptions) or concurrency sweep (`--mode sweep`); `--kl-report [NAME=]PATH` (repeatable) attaches named KL comparisons |
 | `measure` | Load | Collects one synchronized steady-state block for paired A/B testing (`--seed`, `--block`, `--arm`, `--class identical\|numerics`) |
 | `verdict` | No | Offline paired sequential test over `measure` blocks: `PASS`, `FAIL`, `VOID`, or `MORE` (`--guard` for 4% regression guard) |
 | `diff` | No | Cell-by-cell receipt diff (or sweep knee/peak diff) failing past `--threshold-pct`; flags workload-fingerprint changes |

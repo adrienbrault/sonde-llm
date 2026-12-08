@@ -795,6 +795,7 @@ mod tests {
             sweep: None,
             measure: None,
             kl: None,
+            kl_reports: Vec::new(),
             kv_pool_tokens: None,
             vision: None,
             workload: None,

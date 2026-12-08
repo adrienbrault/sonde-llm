@@ -922,9 +922,35 @@ async fn kl_records_compares_scores_and_travels_with_a_receipt() {
     ])
     .await;
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
-    assert_eq!(saved["kl"]["top1_agreement"].as_f64(), Some(top1), "{r}");
-    assert_eq!(saved["kl"]["status"], "FAIL", "{saved}");
-    assert!(saved["notes"].to_string().contains("names no image digest"), "{saved}");
+    // A bare path is the report named `kl`; the legacy single field is no longer written.
+    let first = &saved["kl_reports"][0];
+    assert_eq!((first["name"].as_str(), first["top1_agreement"].as_f64()), (Some("kl"), Some(top1)), "{r}");
+    assert_eq!((&first["status"], saved.get("kl")), (&json!("FAIL"), None), "{saved}");
+    assert!(saved["notes"].to_string().contains("the KL report kl names no image digest"), "{saved}");
+    // Several named reports attach in order; a name given twice is refused before anything is measured.
+    let named = |args: &[&str]| {
+        let mut a = vec!["bench", "--base-url", &shifted.base, "--profile", &profile, "--mode", "sweep"];
+        a.extend_from_slice(args);
+        a.extend(["--receipt-out", &receipt]);
+        a.into_iter().map(String::from).collect::<Vec<_>>()
+    };
+    let (bf16, kv) = (format!("bf16={report}"), format!("bf16-kv={report}"));
+    let r =
+        run_async(&named(&["--kl-report", &bf16, "--kl-report", &kv]).iter().map(String::as_str).collect::<Vec<_>>())
+            .await;
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+    let names: Vec<&str> =
+        saved["kl_reports"].as_array().unwrap().iter().map(|k| k["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["bf16", "bf16-kv"], "{r}");
+    let dup = named(&["--kl-report", &bf16, "--kl-report", &format!("bf16={report}")]);
+    let r = run_async(&dup.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("--kl-report bf16 is given twice"), "{r}");
+    // An invalid name is reported as such, not as a missing file.
+    let bad = format!("bad name={report}");
+    let r = run_async(&named(&["--kl-report", &bad]).iter().map(String::as_str).collect::<Vec<_>>()).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("\"bad name\" is not a report name"), "{r}");
     // A report of another image is refused; one of this image attaches without that note.
     let (scored, served) = (format!("sha256:{}", "aa".repeat(32)), format!("sha256:{}", "bb".repeat(32)));
     let tied = path("tied.json");
@@ -969,7 +995,8 @@ async fn kl_records_compares_scores_and_travels_with_a_receipt() {
     bench(scored).await;
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
     assert!(
-        saved["kl"]["candidate_image_digest"].is_string() && !saved["notes"].to_string().contains("names no image"),
+        saved["kl_reports"][0]["candidate_image_digest"].is_string()
+            && !saved["notes"].to_string().contains("names no image"),
         "{saved}"
     );
     // A reference of another corpus is refused before anything is recorded.

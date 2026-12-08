@@ -45,9 +45,14 @@ pub struct Receipt {
     /// One block of a `measure` run (which has no cells).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub measure: Option<Block>,
-    /// `bench --kl-report`: the served model's teacher-forced divergence from a reference, beside its speed.
+    /// One `bench --kl-report` from before reports were named: still read (as [`crate::kl::DEFAULT_KL_NAME`]),
+    /// never written; see [`Receipt::named_kl`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kl: Option<crate::kl::KlSummary>,
+    /// `bench --kl-report [NAME=]PATH`: the served model's teacher-forced divergence from each named reference, beside
+    /// its speed.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub kl_reports: Vec<crate::kl::NamedKl>,
     /// `bench --kv-pool` / `--boot-audit`: served GPU KV pool size in tokens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_pool_tokens: Option<u64>,
@@ -901,6 +906,15 @@ impl Receipt {
         why
     }
 
+    /// Every attached KL report with its name, in attachment order: `kl_reports`, else a single legacy `kl`.
+    pub fn named_kl(&self) -> Vec<(&str, &crate::kl::KlSummary)> {
+        if self.kl_reports.is_empty() {
+            self.kl.iter().map(|k| (crate::kl::DEFAULT_KL_NAME, k)).collect()
+        } else {
+            self.kl_reports.iter().map(|k| (k.name.as_str(), &k.summary)).collect()
+        }
+    }
+
     /// Fails on a wrong schema tag or impossible numbers, so a renderer never draws a broken receipt.
     pub fn validate(&self) -> Result<(), String> {
         if !is_receipt_schema(&self.schema) {
@@ -929,6 +943,19 @@ impl Receipt {
             (None, true) => return Err("receipt mode measure without a measure section".into()),
             (Some(_), false) => return Err(format!("a measure section in a {} receipt", self.mode)),
             (None, false) => {}
+        }
+        if self.kl.is_some() && !self.kl_reports.is_empty() {
+            return Err("a receipt carries the legacy `kl` or `kl_reports`, not both".into());
+        }
+        let mut names = std::collections::BTreeSet::new();
+        for k in &self.kl_reports {
+            // A name is quoted in a README marker (`kl=`), so it follows the variant's alphabet.
+            if !valid_variant(&k.name) {
+                return Err(format!("KL report name {:?} must be letters, digits, `.`, `_`, `+` or `-`", k.name));
+            }
+            if !names.insert(&k.name) {
+                return Err(format!("KL report {} attached twice", k.name));
+            }
         }
         let mut ids = std::collections::BTreeSet::new();
         for c in &self.cells {
