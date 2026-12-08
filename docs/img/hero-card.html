@@ -311,11 +311,11 @@
     min-height: 0;
   }
 
-  /* LEFT SCENE: AGENT -> SONDE-LLM -> MULTIPLE REMOTE GPU BOXES */
+  /* LEFT SCENE: AGENT -> SONDE-LLM HUB -> 5 TOOLING LEAVES */
   .scene {
     flex: 1;
     display: grid;
-    grid-template-columns: 225px 54px 1fr;
+    grid-template-columns: 186px 26px 104px 36px 1fr;
     align-items: center;
     gap: 0;
     min-height: 0;
@@ -325,10 +325,10 @@
     background: linear-gradient(160deg, #1d283b 0%, #151e2d 100%);
     border: 1px solid var(--orange-bd);
     border-radius: 14px;
-    padding: 16px;
+    padding: 13px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 9px;
     height: 100%;
     justify-content: space-between;
   }
@@ -336,29 +336,30 @@
   .agent-hd {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 9px;
   }
 
   .agent-icon {
-    width: 36px;
-    height: 36px;
-    border-radius: 9px;
+    width: 32px;
+    height: 32px;
+    border-radius: 8px;
     background: var(--orange-bg);
     border: 1px solid var(--orange-bd);
     display: grid;
     place-items: center;
     color: var(--orange);
-    font: 800 16px 'JetBrains Mono', monospace;
+    font: 800 14px 'JetBrains Mono', monospace;
+    flex: none;
   }
 
   .agent-title {
-    font-size: 16px;
+    font-size: 14.5px;
     font-weight: 800;
     color: var(--ink);
     line-height: 1.15;
   }
   .agent-sub {
-    font-size: 12px;
+    font-size: 11px;
     color: var(--mut);
     font-weight: 500;
   }
@@ -366,53 +367,84 @@
   .skill-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 5px;
   }
   .skill-chip {
-    font: 600 12px 'JetBrains Mono', monospace;
+    font: 600 11px 'JetBrains Mono', monospace;
     color: var(--ink2);
     background: rgba(13, 17, 23, 0.65);
     border: 1px solid var(--border);
-    border-radius: 7px;
-    padding: 6px 9px;
+    border-radius: 6px;
+    padding: 5px 7px;
     display: flex;
     align-items: center;
     justify-content: space-between;
   }
-  .skill-chip span { color: var(--orange); font-size: 11px; }
+  .skill-chip span { color: var(--orange); font-size: 10px; }
 
   .exit-strip {
     display: grid;
     grid-template-columns: 1fr 1fr;
-    gap: 5px;
-    padding-top: 8px;
+    gap: 4px;
+    padding-top: 7px;
     border-top: 1px solid var(--border);
-    font: 600 11px 'JetBrains Mono', monospace;
+    font: 600 10.5px 'JetBrains Mono', monospace;
   }
   .ex {
-    padding: 3px 6px;
+    padding: 3px 5px;
     border-radius: 5px;
     background: rgba(13, 17, 23, 0.55);
     color: var(--mut);
   }
-  .ex b { margin-right: 4px; }
+  .ex b { margin-right: 3px; }
   .ex.g b { color: var(--green); }
   .ex.r b { color: var(--red); }
   .ex.y b { color: #fbbf24; }
   .ex.c b { color: var(--cyan); }
 
-  /* Connector SVG */
+  /* Center sonde-llm hub node */
+  .hub {
+    background: linear-gradient(160deg, #1b2a40 0%, #111927 100%);
+    border: 1.5px solid var(--cyan-bd);
+    box-shadow: 0 0 24px rgba(56, 189, 248, 0.16), inset 0 1px 0 rgba(255,255,255,0.06);
+    border-radius: 13px;
+    padding: 12px 8px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    text-align: center;
+  }
+  .hub-name {
+    font: 800 13.5px 'JetBrains Mono', monospace;
+    color: var(--ink);
+    letter-spacing: -0.02em;
+  }
+  .hub-sub {
+    font: 600 10px 'JetBrains Mono', monospace;
+    color: #7dd3fc;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+  }
+
+  /* Connector SVGs */
+  .wire-in {
+    width: 26px;
+    height: 100%;
+    display: block;
+  }
   .connectors {
-    width: 54px;
+    width: 36px;
     height: 100%;
     display: block;
   }
 
-  /* Remote GPU hosts column */
+  /* 5 compact tooling leaves */
   .hosts {
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 7px;
     height: 100%;
     justify-content: space-between;
   }
@@ -420,11 +452,11 @@
   .host {
     background: var(--card);
     border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 12px 14px;
+    border-radius: 10px;
+    padding: 8px 12px;
     display: flex;
     flex-direction: column;
-    gap: 6px;
+    gap: 3px;
   }
 
   .host-top {
@@ -435,40 +467,44 @@
   }
 
   .host-name {
-    font-size: 14.5px;
+    font-size: 13px;
     font-weight: 700;
     color: var(--ink);
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
+    white-space: nowrap;
   }
 
   .host-dot {
-    width: 8px;
-    height: 8px;
+    width: 7px;
+    height: 7px;
     border-radius: 50%;
     background: var(--cyan);
+    flex: none;
   }
   .host-dot.o { background: var(--orange); }
+  .host-dot.g { background: var(--green); }
   .host-dot.p { background: var(--purple); }
+  .host-dot.y { background: #fbbf24; }
 
   .engine-tag {
-    font: 700 11px 'JetBrains Mono', monospace;
+    font: 600 10.5px 'JetBrains Mono', monospace;
     color: var(--ink2);
     background: #101622;
     border: 1px solid var(--border);
-    padding: 3px 8px;
-    border-radius: 6px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    white-space: nowrap;
   }
 
   .host-meta {
-    font: 500 12px 'JetBrains Mono', monospace;
+    font: 500 11px 'JetBrains Mono', monospace;
     color: var(--mut);
-    display: flex;
-    justify-content: space-between;
-    gap: 10px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
-  .host-meta b { color: var(--ink2); font-weight: 600; }
 
   /* RIGHT PANEL: REAL CATCHES / EVIDENCE FEED */
   .terminal {
@@ -596,11 +632,11 @@
       <div>
         <div class="title-row">
           <h1>sonde-llm</h1>
-          <span class="pill-tag">Multi-Host · Agent-Driven</span>
-          <span class="pill-tag cyan">Zero-Hallucination Receipts</span>
+          <span class="pill-tag">Agent-Driven · Receipt-First</span>
+          <span class="pill-tag cyan">Zero-Hallucination Evidence</span>
         </div>
         <div class="subtitle">
-          One deterministic CLI for <b>humans and coding agents</b> tuning self-hosted LLM servers across remote GPU boxes
+          One deterministic CLI for <b>humans and coding agents</b> qualifying, benchmarking, and shipping self-hosted LLM servers
         </div>
       </div>
     </div>
@@ -664,11 +700,11 @@
 
   <!-- LOWER SPLIT -->
   <section class="lower">
-    <!-- LEFT: REMOTE MULTI-HOST AGENT LOOP -->
+    <!-- LEFT: AGENT + RECEIPTS & TOOLING STACK -->
     <div class="panel">
       <div class="panel-hd">
-        <div class="panel-title"><i style="background:var(--cyan)"></i> Built for remote multi-host coding agents</div>
-        <div class="panel-sub">No ad-hoc Python probes</div>
+        <div class="panel-title"><i style="background:var(--cyan)"></i> Receipts &amp; tooling enabled by the loop</div>
+        <div class="panel-sub">One schema · Offline diffs · Safe deploys</div>
       </div>
 
       <div class="scene">
@@ -695,48 +731,76 @@
           </div>
         </div>
 
-        <!-- Fan-out SVG wires -->
-        <svg class="connectors" viewBox="0 0 54 310" fill="none" preserveAspectRatio="none">
-          <path d="M0 155 C24 155, 24 46, 54 46" stroke="#f97316" stroke-width="2" stroke-opacity="0.75"/>
-          <path d="M0 155 L54 155" stroke="#38bdf8" stroke-width="2" stroke-opacity="0.8"/>
-          <path d="M0 155 C24 155, 24 264, 54 264" stroke="#a78bfa" stroke-width="2" stroke-opacity="0.75"/>
-          <circle cx="51" cy="46" r="3" fill="#f97316"/>
-          <circle cx="51" cy="155" r="3" fill="#38bdf8"/>
-          <circle cx="51" cy="264" r="3" fill="#a78bfa"/>
+        <!-- Wire: Agent -> sonde-llm hub -->
+        <svg class="wire-in" viewBox="0 0 26 310" fill="none" preserveAspectRatio="none">
+          <line x1="0" y1="155" x2="26" y2="155" stroke="#f97316" stroke-width="2.2" stroke-opacity="0.8"/>
+          <circle cx="23" cy="155" r="3" fill="#f97316"/>
+        </svg>
+
+        <!-- Center hub: sonde-llm -->
+        <div class="hub">
+          <svg width="28" height="28" viewBox="0 0 34 34" fill="none">
+            <rect x="3" y="3" width="28" height="28" rx="8" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.5"/>
+            <path d="M8 21L13.5 14.5L18.5 18.5L25.5 10.5" stroke="#f97316" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <circle cx="25.5" cy="10.5" r="3" fill="#34d399"/>
+          </svg>
+          <div class="hub-name">sonde-llm</div>
+          <div class="hub-sub">1 CLI · 1 schema</div>
+        </div>
+
+        <!-- 5-way fan-out wires -->
+        <svg class="connectors" viewBox="0 0 36 310" fill="none" preserveAspectRatio="none">
+          <path d="M0 155 C18 155, 16 28, 36 28" stroke="#f97316" stroke-width="1.8" stroke-opacity="0.8"/>
+          <path d="M0 155 C18 155, 16 91, 36 91" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.8"/>
+          <path d="M0 155 L36 155" stroke="#fbbf24" stroke-width="1.8" stroke-opacity="0.8"/>
+          <path d="M0 155 C18 155, 16 219, 36 219" stroke="#a78bfa" stroke-width="1.8" stroke-opacity="0.8"/>
+          <path d="M0 155 C18 155, 16 282, 36 282" stroke="#34d399" stroke-width="1.8" stroke-opacity="0.8"/>
+          <circle cx="33" cy="28" r="2.6" fill="#f97316"/>
+          <circle cx="33" cy="91" r="2.6" fill="#38bdf8"/>
+          <circle cx="33" cy="155" r="2.6" fill="#fbbf24"/>
+          <circle cx="33" cy="219" r="2.6" fill="#a78bfa"/>
+          <circle cx="33" cy="282" r="2.6" fill="#34d399"/>
         </svg>
 
         <div class="hosts">
           <div class="host">
             <div class="host-top">
-              <div class="host-name"><i class="host-dot o"></i> Remote GPU Box A · 2× 32 GB</div>
-              <span class="engine-tag">vLLM · /v1</span>
+              <div class="host-name"><i class="host-dot o"></i> Receipts &amp; Provenance</div>
+              <span class="engine-tag">receipt.json · kl.json.gz</span>
             </div>
-            <div class="host-meta">
-              <span>MoE + Spec Decode · NVFP4 KV</span>
-              <b>256K ctx · 16 agents</b>
-            </div>
+            <div class="host-meta">Build SHA · workload hash · peak KV · manifest pins</div>
           </div>
 
           <div class="host">
             <div class="host-top">
-              <div class="host-name"><i class="host-dot"></i> Remote GPU Box B · 4× 80 GB</div>
-              <span class="engine-tag">vLLM / SGLang</span>
+              <div class="host-name"><i class="host-dot"></i> Paired A/B &amp; KL Quality</div>
+              <span class="engine-tag">verdict · kl table</span>
             </div>
-            <div class="host-meta">
-              <span>TP4 + DRAM L2 KV · Custom Kernels</span>
-              <b>512K ctx · 16 agents</b>
-            </div>
+            <div class="host-meta">Sequential --guard tests · cross-run KL · greedy diff</div>
           </div>
 
           <div class="host">
             <div class="host-top">
-              <div class="host-name"><i class="host-dot p"></i> Remote GPU Box C · Any OpenAI /v1</div>
-              <span class="engine-tag">TabbyAPI / llama.cpp</span>
+              <div class="host-name"><i class="host-dot y"></i> History &amp; Progression</div>
+              <span class="engine-tag">history · diff</span>
             </div>
-            <div class="host-meta">
-              <span>EXL3 / GGUF · /v1/messages optional</span>
-              <b>Same profile schema</b>
+            <div class="host-meta">Auto progression tables · workload-boundary flags</div>
+          </div>
+
+          <div class="host">
+            <div class="host-top">
+              <div class="host-name"><i class="host-dot p"></i> Digest-Pinned Releases</div>
+              <span class="engine-tag">bake · promote · --waive</span>
             </div>
+            <div class="host-meta">Manifest binding · atomic rollback · scoped waivers</div>
+          </div>
+
+          <div class="host">
+            <div class="host-top">
+              <div class="host-name"><i class="host-dot g"></i> Charts, Cards &amp; Hygiene</div>
+              <span class="engine-tag">render · recipe lint</span>
+            </div>
+            <div class="host-meta">Deterministic SVGs/PNG · editorial lint · leak scan</div>
           </div>
         </div>
       </div>
