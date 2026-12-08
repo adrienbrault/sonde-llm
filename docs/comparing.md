@@ -2,6 +2,21 @@
 
 `measure` and `verdict` provide a rigorous, paired sequential A/B test for comparing two builds or serving settings. `measure` collects one **block** of synchronized steady-state passes on the server; `verdict` reads block receipts offline and decides `PASS`, `FAIL`, `VOID`, or `MORE`.
 
+## Before a long A/A: `identity repeat`
+
+`--class identical` decides on step time and needs tokens per step decided flat, which holds only when the same prompts give the same tokens pass after pass. Some servers fork alone at c1, others only when batched at c4 or c8, and a shape that samples without a fixed seed forks by design; tokens per step then follows the text, so an A/A under class identical says `MORE` until tokens per step settles and ends `FAIL` ("still undecided at the cap of N pairs ... the owner's call") if it has not by `max_pairs`. It settles flat only when the fork noise is small. Run the short check first, on the shapes the comparison will measure:
+
+```sh
+sonde-llm identity repeat --base-url http://127.0.0.1:8000/v1 --profile p.yaml [--concurrency 1,4,8] [--repeats 4] [--max-tokens 256] --json-out repeat.json
+```
+
+- One level per `bench.shapes` entry, two shapes at one concurrency included; `--concurrency` picks the concurrencies (default every shape's), names the shapes it leaves out, and a concurrency no shape uses gets one level with the bench request alone.
+- A level sends what `measure` sends for its shape: the bench request, then the shape's fields, sampling included. c streams on short frozen prompts, which stand in for the shape's context (the report says so), are each warmed first with the level's own request as `measure` prefills with its own, then send the same requests `--repeats` rounds together.
+- A shape that samples (temperature above 0, or none set) without a fixed `seed` is not sent: its output differs by design.
+- Per level it prints whether every round repeated round 1 on token IDs (else logprob tokens, else text, named), or the first divergence: round, stream, token index and both values.
+- The advice, per level and for the comparison (a block's class covers every shape): output that repeats at every level supports `--class identical`; one level that forks or samples calls for `--class numerics` (decode rate decides, over fresh prompts per pass) or reading the blocks with `verdict --guard` (4 % margin; tokens per step refuses a PASS only on a credible regression). A level not measured, or a shape not checked, leaves the comparison without advice: run again.
+- It is advice: exit `0` when every level ran to the end, `1` when discovery or a request failed (a fork seen in the rounds before the failure still stands), `2` on invalid options. A fork past `--max-tokens` is not seen, and text evidence cannot see a token-level fork that reads alike. Short frozen prompts sent whole (not streamed) can miss a fork that appears only at the shape's long context or only when streaming.
+
 ## How `measure` works
 
 One `measure` run measures every shape in `bench.shapes` once and writes a `mode: "measure"` receipt (never publishable):

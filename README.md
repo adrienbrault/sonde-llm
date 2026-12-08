@@ -111,6 +111,7 @@ Creates a public recipe repo (README with managed blocks, staged Dockerfile, `LI
 | Right after boot | `gate --smoke --profile p.yaml --base-url ...` | ~1 min |
 | Re-checking one failed row | `gate --only <row> --repeats 20 --margin ...` | seconds–min |
 | Finding the concurrency knee | `bench --mode sweep --profile p.yaml --base-url ...` | ~3–5 min |
+| Before a long A/A | `identity repeat --profile p.yaml --base-url ...` (picks `--class` or `--guard`) | 1–3 min |
 | A/B comparing builds or flags | `measure ...` → `verdict out/*.json --guard` | ~2 min / block |
 | Checking quant or kernel KL | `kl record` (once) → `kl score --ref ref.json` | ~1–2 min |
 | Joining KL across runs | `kl table results/ --markdown-out kl-table.md` | seconds |
@@ -126,7 +127,7 @@ Creates a public recipe repo (README with managed blocks, staged Dockerfile, `LI
 | `check` | Yes | Agent contract probes (`N01–N13`, `N18` `/v1/messages`, `N19` cache identity, vision ingest); `--replay` adds multi-agent sessions |
 | `cliff` | Load | Concurrent long-context throughput (`N14`), cold-prefill contention (`N15`), and GPU/host telemetry (`N16`) |
 | `gate` | Load | Runs `preflight → check → cliff` under one budget; `--smoke` for fast boot checks, `--only <row>` for targeted repeats/margins |
-| `identity` | `record` | Records greedy token IDs on six frozen prompts (`record`) and reports first-token divergence (`compare`) |
+| `identity` | `record`/`repeat` | Records greedy token IDs on six frozen prompts (`record`), reports first-token divergence (`compare`), and checks greedy repeatability per concurrency before an A/A (`repeat`) |
 | `kl` | `record`/`score`/`sample` | Next-token KL divergence, top-1/top-5 agreement, and `\|Δ logprob\|` (`.json`/`.json.gz`); `--prompts` manifests (chat, tools, thinking); `kl export` bundles for outside scorers; offline `kl table` joins runs across checkpoints and corpora |
 | `boot-audit` | No | Parses vLLM or TabbyAPI boot logs into phase timings, KV pool size, and `--baseline` regressions |
 

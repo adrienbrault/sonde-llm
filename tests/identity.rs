@@ -1,5 +1,6 @@
 //! `identity record` and `identity compare` against the mock: the evidence the server allows (token IDs, logprob
-//! tokens, text), the request it is recorded with, and the comparison's first divergence and exit codes.
+//! tokens, text), the request it is recorded with, and the comparison's first divergence and exit codes; `identity
+//! repeat`'s levels, their requests and its advice.
 
 mod common;
 
@@ -126,4 +127,177 @@ async fn logprobs_for_the_answer_only_never_prove_the_reasoning() {
     let r = compare(p("base.json"), p("cand.json")).await;
     assert_eq!(r.code, 1, "{}", r.out);
     assert!(r.out.contains("DIVERGED  count      logprobs+text first divergence at char 7"), "{}", r.out);
+}
+
+/// `identity repeat` against a mock with `faults`; its exit, output and report, and the request bodies it sent.
+async fn repeat(faults: &[&'static str], profile: Option<Value>, extra: &[&str]) -> (Run, Value, Vec<Value>) {
+    let server = start(Mode::with(faults)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("repeat.json");
+    let mut args: Vec<String> = ["identity", "repeat", "--base-url", &server.base, "--max-tokens", "16"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    if let Some(p) = profile {
+        let path = dir.path().join("profile.json");
+        std::fs::write(&path, p.to_string()).unwrap();
+        args.extend(["--profile".to_string(), path.to_str().unwrap().to_string()]);
+    }
+    args.extend(["--json-out".to_string(), report.to_str().unwrap().to_string()]);
+    args.extend(extra.iter().map(|s| s.to_string()));
+    let r = run(args).await;
+    let v = std::fs::read_to_string(&report).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+    let sent = server.state.requests.lock().unwrap().clone();
+    (r, v, sent)
+}
+
+fn level(v: &Value, c: u64) -> &Value {
+    v["levels"].as_array().unwrap().iter().find(|l| l["concurrency"] == c).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeat_says_identical_where_greedy_output_repeats_and_numerics_or_guard_where_batching_forks_it() {
+    // A deterministic server: every level repeats on token IDs.
+    let (r, v, _) = repeat(&["gen_token_ids"], None, &["--concurrency", "1,4", "--repeats", "3"]).await;
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!((v["schema"].as_str(), v["need"].as_str()), (Some("sonde-llm/identity-repeat/v1"), Some("N12")));
+    for (c, pairs) in [(1, 2), (4, 8)] {
+        let l = level(&v, c);
+        assert_eq!((l["identical"].as_bool(), l["compared"].as_u64()), (Some(true), Some(pairs)), "{l}");
+        assert_eq!((l["evidence"].clone(), l["recommend"].clone()), (json!(["token_ids"]), json!(["identical"])));
+    }
+    assert_eq!(v["recommend"], json!(["identical"]));
+    assert!(r.out.contains("c4   IDENTICAL") && r.out.contains("recommend identical (need N12)"), "{}", r.out);
+
+    // Output that changes whenever another request is in flight: c1 repeats, c4 forks.
+    let (r, v, _) =
+        repeat(&["gen_token_ids", "batch_variant"], None, &["--concurrency", "1,4", "--repeats", "3"]).await;
+    assert_eq!(r.code, 0, "advice, not a failure: {}", r.out);
+    assert_eq!(level(&v, 1)["recommend"], json!(["identical"]));
+    let l = level(&v, 4);
+    assert_eq!((l["identical"].as_bool(), l["diverged"].as_u64()), (Some(false), Some(8)), "{l}");
+    let f = &l["first_divergence"];
+    assert_eq!((f["evidence"].as_str(), f["round"].as_u64()), (Some("token_ids"), Some(2)), "{l}");
+    assert!(f["divergence"]["index"].as_u64().is_some(), "{l}");
+    assert_eq!(
+        (l["recommend"].clone(), v["recommend"].clone()),
+        (json!(["numerics", "--guard"]), json!(["numerics", "--guard"]))
+    );
+    assert!(l["why"].as_str().unwrap().contains("forked at c4 (token"), "{l}");
+    assert!(r.out.contains("c4   FORKED        8 of 8 pairs diverged on token_ids"), "{}", r.out);
+    assert!(r.out.contains("recommend numerics or --guard (need N12): output forks at c4"), "{}", r.out);
+
+    // Without token IDs or logprobs the text decides, and the advice says what text cannot see.
+    let (r, v, _) = repeat(&[], None, &["--concurrency", "2", "--repeats", "2"]).await;
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!(level(&v, 2)["evidence"], json!(["text"]));
+    assert!(level(&v, 2)["why"].as_str().unwrap().contains("on text"), "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeat_runs_one_level_per_shape_with_what_measure_sends_and_refuses_bad_options() {
+    let shapes = json!({"bench": {"shapes": [
+        {"id": "decode@c2", "concurrency": 2, "context_tokens": 100, "content": "prose", "request": {"top_k": 1}},
+        {"id": "code@c2", "concurrency": 2, "context_tokens": 32000, "content": "code",
+         "request": {"chat_template_kwargs": {"enable_thinking": false}}},
+        {"id": "chat@c1", "concurrency": 1, "context_tokens": 100, "content": "prose", "request": {"temperature": 0.7}},
+        {"id": "seeded@c1", "concurrency": 1, "context_tokens": 100, "content": "prose",
+         "request": {"temperature": 0.7, "seed": 7}}
+    ]}});
+    let (r, v, sent) = repeat(&["gen_token_ids"], Some(shapes.clone()), &[]).await;
+    assert_eq!(r.code, 0, "advice, not a failure: {}", r.out);
+    let levels: Vec<(u64, &str)> = v["levels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|l| (l["concurrency"].as_u64().unwrap(), l["shape"].as_str().unwrap()))
+        .collect();
+    // Every shape gets its own level, two at c2 included: none is dropped.
+    assert_eq!(levels, vec![(1, "chat@c1"), (1, "seeded@c1"), (2, "decode@c2"), (2, "code@c2")]);
+    let shape = |id: &str| v["levels"].as_array().unwrap().iter().find(|l| l["shape"] == id).unwrap().clone();
+
+    // Measure samples chat@c1 without a seed: identical is unreachable, and nothing is sent for it.
+    let l = shape("chat@c1");
+    assert_eq!(
+        (l["sampled"].as_bool(), l["identical"].as_bool(), l["compared"].as_u64()),
+        (Some(true), Some(false), Some(0))
+    );
+    assert_eq!(l["recommend"], json!(["numerics", "--guard"]));
+    assert!(l["why"].as_str().unwrap().contains("temperature 0.7 without a fixed seed"), "{l}");
+    assert!(sent.iter().all(|b| b["temperature"] != 0.7 || b["seed"] == 7), "{sent:?}");
+    // With a seed it is sent as measure sends it, sampling included, and judged.
+    let seeded: Vec<&Value> = sent.iter().filter(|b| b["seed"] == 7).collect();
+    assert_eq!(seeded.len(), 1 + 4, "one warm-up, four rounds: {sent:?}");
+    assert!(seeded.iter().all(|b| b["temperature"] == 0.7), "{seeded:?}");
+    assert_eq!(shape("seeded@c1")["identical"].as_bool(), Some(true));
+
+    // Each c2 shape warms and runs with its own request: two warm-ups at max_tokens 1, then 2 streams x 4 rounds.
+    for (field, id) in [("top_k", "decode@c2"), ("chat_template_kwargs", "code@c2")] {
+        let own: Vec<&Value> = sent.iter().filter(|b| b.get(field).is_some()).collect();
+        assert_eq!(own.len(), 2 + 2 * 4, "{id}: {sent:?}");
+        assert_eq!(own.iter().filter(|b| b["max_tokens"] == 1).count(), 2, "{id}: {own:?}");
+        assert!(own.iter().all(|b| b["temperature"] == 0 && b["return_token_ids"] == true), "{id}: {own:?}");
+        assert!(own.iter().filter(|b| b["max_tokens"] != 1).all(|b| b["max_tokens"] == 16), "{id}: {own:?}");
+        assert_eq!(shape(id)["identical"].as_bool(), Some(true), "{id}");
+    }
+    assert!(shape("code@c2")["stands_in_for"].as_str().unwrap().contains("32000-token code context"));
+    assert!(r.out.contains("short frozen prompts stand in for the shape's 32000-token code context"), "{}", r.out);
+    assert!(r.out.contains("c1   chat@c1 SAMPLED"), "{}", r.out);
+    // One sampled shape decides the comparison.
+    assert_eq!(v["recommend"], json!(["numerics", "--guard"]));
+    assert!(v["why"].as_str().unwrap().contains("chat@c1 (c1) sample without a fixed seed"), "{v}");
+
+    // Shapes at a concurrency left out are named, and identical is not claimed for the comparison.
+    let (r, v, _) = repeat(&["gen_token_ids"], Some(shapes), &["--concurrency", "2"]).await;
+    assert_eq!(r.code, 0, "{}", r.out);
+    assert_eq!((v["levels"].as_array().unwrap().len(), v["unchecked"].clone()), (2, json!(["chat@c1", "seeded@c1"])));
+    assert_eq!(v["recommend"], json!([]));
+    assert!(r.out.contains("not checked (concurrency not asked): chat@c1, seeded@c1"), "{}", r.out);
+
+    for extra in [&["--repeats", "1", "--concurrency", "1"][..], &[][..], &["--concurrency", "0"][..]] {
+        let (r, _, sent) = repeat(&[], None, extra).await;
+        assert_eq!(r.code, 2, "{extra:?}: {}", r.out);
+        assert!(sent.is_empty(), "{extra:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_budget_that_runs_out_mid_level_never_leaves_identical_and_keeps_a_fork_already_seen() {
+    // One negotiation, four warm-ups, then rounds of four: the server stops answering in round 3.
+    let args = ["--concurrency", "4", "--repeats", "3", "--budget", "6"];
+    let (r, v, _) = repeat(&["gen_token_ids", "stall_late"], None, &args).await;
+    assert_eq!(r.code, 1, "{}", r.out);
+    let l = level(&v, 4);
+    assert_eq!((l["identical"].clone(), l["compared"].as_u64()), (Value::Null, Some(4)), "{l}");
+    assert!(l["error"].as_str().unwrap().starts_with("round 3"), "{l}");
+    assert!(l["why"].as_str().unwrap().contains("after 2 complete round(s)"), "{l}");
+    assert_eq!(v["recommend"], json!([]), "two rounds that repeated are not a measured level: {v}");
+    assert!(v["why"].as_str().unwrap().contains("c4 not measured: run again"), "{v}");
+    assert!(r.out.contains("c4   NOT MEASURED  round 3"), "{}", r.out);
+
+    // The rounds before the failure forked: that fork stands, and so does the advice it calls for.
+    let (r, v, _) = repeat(&["gen_token_ids", "batch_variant", "stall_late"], None, &args).await;
+    assert_eq!(r.code, 1, "{}", r.out);
+    let l = level(&v, 4);
+    assert_eq!((l["identical"].as_bool(), l["diverged"].as_u64()), (Some(false), Some(4)), "{l}");
+    assert!(l["error"].as_str().unwrap().starts_with("round 3"), "{l}");
+    assert_eq!(v["recommend"], json!(["numerics", "--guard"]));
+    assert!(r.out.contains("then a request failed: round 3"), "{}", r.out);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_whose_discovery_fails_still_writes_its_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let report = dir.path().join("repeat.json");
+    let args = ["identity", "repeat", "--base-url", "http://127.0.0.1:9/v1", "--concurrency", "1", "--json-out"];
+    let mut args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    args.push(report.to_str().unwrap().to_string());
+    let r = run(args).await;
+    assert_eq!(r.code, 1, "{}", r.out);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(
+        (v["schema"].as_str(), v["levels"].clone(), v["recommend"].clone()),
+        (Some("sonde-llm/identity-repeat/v1"), json!([]), json!([]))
+    );
+    assert!(v["error"].as_str().unwrap().starts_with("discovery failed"), "{v}");
 }

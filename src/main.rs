@@ -681,6 +681,44 @@ enum IdentityCmd {
         #[arg(long)]
         budget: Option<f64>,
     },
+    /// Before a long A/A: whether output repeats at each level the comparison will run.
+    ///
+    /// One level per `bench.shapes` entry (at each --concurrency asked for, default every shape's; a concurrency no
+    /// shape uses gets one level with the bench request alone). A level sends what `measure` sends for its shape (the
+    /// bench request, then the shape's fields, sampling included), on c streams of short frozen prompts that stand in
+    /// for the shape's context, each warmed first with the level's own request as `measure` prefills with its own;
+    /// the same requests run --repeats rounds together, with the evidence `record` negotiates (token IDs, else logprob
+    /// tokens, else text, which the report names). Per level: identical across rounds, or the first divergence
+    /// (round, stream, index, both values), and the verdict reading it supports with why: `identical` where output
+    /// repeats; `numerics` or `--guard` where it forks, or where the shape samples without a fixed seed (not sent).
+    /// Under class identical, tokens per step that follows the text keeps the verdict at MORE until it settles, and
+    /// FAIL if it is still undecided at max_pairs; it settles flat only when the fork noise is small. `identical`
+    /// for the comparison needs every shape's level measured and repeating. Short prompts sent whole (not streamed)
+    /// can miss a fork that appears only at the shape's long context or only when streaming. Advice only: exits 0
+    /// when every level ran to the end, 1 when discovery or a request failed (a fork seen before the failure still
+    /// stands), 2 on invalid options.
+    Repeat {
+        #[command(flatten)]
+        target: Target,
+        /// Concurrencies, comma-separated (e.g. 1,4,8); default the distinct concurrencies of the profile's
+        /// bench.shapes. Shapes at a concurrency left out are named as not checked.
+        #[arg(long, value_delimiter = ',', value_parser = clap::value_parser!(u32).range(1..=256))]
+        concurrency: Vec<u32>,
+        /// Rounds per level; round 1 is the reference the others are compared with.
+        #[arg(long, default_value_t = sonde_llm::identity::repeat::DEFAULT_ROUNDS,
+              value_parser = clap::value_parser!(u32).range(2..))]
+        repeats: u32,
+        /// Tokens per request; a fork past it is not seen.
+        #[arg(long, default_value_t = sonde_llm::identity::repeat::DEFAULT_MAX_TOKENS,
+              value_parser = clap::value_parser!(u64).range(1..))]
+        max_tokens: u64,
+        /// Also write the report as JSON.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Hard wall-clock seconds for the whole command.
+        #[arg(long)]
+        budget: Option<f64>,
+    },
     /// Diff a candidate record against a baseline: per prompt, identical or its first divergence (index in the
     /// common evidence, baseline vs candidate value there, and the text around it). Exits 1 on a divergence or a
     /// missing prompt (and on text-only identity under --strict), 2 when the records are not comparable.
@@ -1726,6 +1764,41 @@ async fn run_identity(cmd: IdentityCmd) -> anyhow::Result<i32> {
             }
             println!("record: {}", out.display());
             Ok(0)
+        }
+        IdentityCmd::Repeat { target, concurrency, repeats, max_tokens, json_out, budget } => {
+            use sonde_llm::identity::repeat;
+            let started = Instant::now();
+            let profile = load_profile(&target.profile, target.model.as_deref())?;
+            let mut levels: Vec<u32> = match concurrency.is_empty() {
+                true => profile.iter().flat_map(|p| p.bench.shapes.iter().map(|s| s.concurrency)).collect(),
+                false => concurrency,
+            };
+            levels.sort_unstable();
+            levels.dedup();
+            if levels.is_empty() {
+                return Err(sonde_llm::schema::config_err(
+                    "identity repeat needs --concurrency, or a profile whose bench.shapes name the levels",
+                ));
+            }
+            let opts = repeat::Options { concurrency: levels, rounds: repeats, max_tokens };
+            let model = target.model.clone().or(profile.as_ref().and_then(|p| p.model.clone()));
+            let (ctx, discovery) = context(&target, profile, Deadline::after(budget.unwrap_or(600.0))).await?;
+            let Some(ctx) = ctx else {
+                let why = format!("discovery failed: {}", discovery.detail);
+                let report =
+                    GateReport::new("identity repeat", vec![discovery], started.elapsed().as_secs_f64(), false, None);
+                print!("{}", report.terminal());
+                if let Some(path) = json_out {
+                    write_json(&path, &repeat::Report::unreached(model, &opts, why))?;
+                }
+                return Ok(1);
+            };
+            let r = repeat::run(&ctx, &opts).await?;
+            print!("{}", r.terminal());
+            if let Some(path) = json_out {
+                write_json(&path, &r)?;
+            }
+            Ok(r.exit_code())
         }
         IdentityCmd::Compare { base, cand, json_out, strict } => {
             let (b, c): (Record, Record) = (read_json(&base)?, read_json(&cand)?);

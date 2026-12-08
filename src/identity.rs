@@ -19,6 +19,8 @@ pub const COMPARE_SCHEMA: &str = "sonde-llm/identity-compare/v1";
 pub const NEED: &str = "N12";
 pub const DEFAULT_MAX_TOKENS: u64 = 128;
 
+pub mod repeat;
+
 /// The frozen prompts: changing one changes [`prompt_set`], and records of different sets never compare.
 pub const PROMPTS: [(&str, &str); 6] = [
     ("count", "Count from 1 to 40, separated by commas."),
@@ -131,32 +133,32 @@ async fn send(ctx: &Ctx, text: &str, req: &Map<String, Value>) -> Result<Complet
     ctx.client.chat_opts(messages(text), req.clone(), patient(ctx)).await
 }
 
-/// Records the frozen prompts, sequentially (batching can change greedy output on batch-variant kernels).
-pub async fn record(ctx: &Ctx, max_tokens: u64, label: Option<String>) -> Result<Record, ApiError> {
-    let base = base_request(ctx, max_tokens);
-    let (first_name, first_text) = PROMPTS[0];
-    // The first prompt decides the request: the strongest evidence field the server accepts and answers.
-    let mut chosen: Option<(Map<String, Value>, Completion)> = None;
+/// The request `text` decides: `base` with the strongest evidence field the server accepts and answers, else `base`
+/// (text), with that request's completion.
+async fn negotiate(
+    ctx: &Ctx,
+    base: &Map<String, Value>,
+    text: &str,
+) -> Result<(Map<String, Value>, Completion), ApiError> {
     for (field, _) in ASKS {
         let mut req = base.clone();
         req.insert(field.into(), json!(true));
-        match send(ctx, first_text, &req).await {
-            Ok(c) if Entry::of(first_name, &c).evidence != "text" => {
-                chosen = Some((req, c));
-                break;
-            }
+        match send(ctx, text, &req).await {
+            Ok(c) if Entry::of("", &c).evidence != "text" => return Ok((req, c)),
             Ok(_) => {}
             Err(e) if matches!(e.status(), Some(400 | 422)) => {}
             Err(e) => return Err(e),
         }
     }
-    let (req, first) = match chosen {
-        Some(x) => x,
-        None => {
-            let c = send(ctx, first_text, &base).await?;
-            (base, c)
-        }
-    };
+    let c = send(ctx, text, base).await?;
+    Ok((base.clone(), c))
+}
+
+/// Records the frozen prompts, sequentially (batching can change greedy output on batch-variant kernels).
+pub async fn record(ctx: &Ctx, max_tokens: u64, label: Option<String>) -> Result<Record, ApiError> {
+    let (first_name, first_text) = PROMPTS[0];
+    // The first prompt decides the request: the strongest evidence field the server accepts and answers.
+    let (req, first) = negotiate(ctx, &base_request(ctx, max_tokens), first_text).await?;
     let mut entries = vec![Entry::of(first_name, &first)];
     for (name, text) in &PROMPTS[1..] {
         entries.push(Entry::of(name, &send(ctx, text, &req).await?));

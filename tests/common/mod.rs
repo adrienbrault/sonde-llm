@@ -261,6 +261,9 @@ pub struct St {
     pub requests: Mutex<Vec<Value>>,
     /// serial_prefill: the one short prompt being prefilled.
     prefill_queue: tokio::sync::Mutex<()>,
+    /// batch_variant: chat requests received, and those inside their overlap window.
+    arrivals: std::sync::atomic::AtomicU64,
+    overlapping: Arc<AtomicUsize>,
 }
 
 pub struct Mock {
@@ -294,6 +297,8 @@ pub async fn start(mode: Mode) -> Mock {
             .unwrap_or(0.0),
         requests: Mutex::new(Vec::new()),
         prefill_queue: tokio::sync::Mutex::new(()),
+        arrivals: std::sync::atomic::AtomicU64::new(0),
+        overlapping: Arc::new(AtomicUsize::new(0)),
     });
     let app = Router::new()
         .route("/v1/models", get(models))
@@ -869,10 +874,22 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
     if mode.has("flaky400") && chat && nth % 3 == 2 {
         return bad(StatusCode::BAD_REQUEST, "transient rejection");
     }
+    // stall_late: from the 14th chat or completion request on, the server stops answering (a budget runs out mid-run).
+    if mode.has("stall_late") && nth >= 13 {
+        tokio::time::sleep(Duration::from_secs(600)).await;
+    }
     // flaky: every fifth streamed request fails outright (an overloaded or crashing worker).
     if mode.has("flaky") && stream && nth % 5 == 4 {
         return bad(StatusCode::INTERNAL_SERVER_ERROR, "worker crashed");
     }
+    // batch_variant: greedy output depends on the batch (a batch-variant kernel): a chat request that overlaps another
+    // within its first 40 ms (one in flight when it arrives, or one arriving meanwhile) answers differently.
+    let batched = mode.has("batch_variant") && chat && {
+        let seen = st.arrivals.fetch_add(1, Ordering::SeqCst);
+        let window = Gauge::up(&st.overlapping);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        window.1 > 1 || st.arrivals.load(Ordering::SeqCst) > seen + 1
+    };
     let want_ids =
         req["return_token_ids"] == json!(true) && !mode.has("no_token_ids") && !mode.has("gateway_count_only");
     // refuse_stream_logprobs: a server that takes the logprob fields on whole responses but refuses them on streams.
@@ -950,6 +967,9 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
             let end = w.trim_end().len();
             w.insert_str(end, "**");
         }
+    }
+    if batched {
+        plan_src.content.insert(0, format!("b{nth} "));
     }
     // nondeterministic: greedy output depends on the request (as with batch-variant kernels).
     if mode.has("nondeterministic") {
