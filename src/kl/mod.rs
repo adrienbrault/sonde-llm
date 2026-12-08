@@ -72,8 +72,78 @@ pub struct Item {
     pub positions: Vec<Position>,
 }
 
+/// Who computed a record's logprobs, and how: what a comparison needs to tell an engine difference from a
+/// quantization one. Every field is optional. Keys this build does not know are kept as written (`extra`), so an
+/// external producer's provenance survives a read and reaches the comparison report.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Producer {
+    /// The software that computed the logprobs, as it names itself (`owned_by` on `/v1/models` for a server).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_version: Option<String>,
+    /// How the distributions were obtained: [`PROMPT_LOGPROBS`] or [`ECHO`] through a serving route, or another path
+    /// such as `reference-forward` (a forward pass outside the serving engine).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<String>,
+    /// The weights scored: `org/repo@revision`, a file's `sha256:...`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
+    /// What drove the engine, and how (device, batch size, activation route).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
+    /// What the numbers do not cover, in the producer's words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caveats: Vec<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// How one side's logprobs were computed: the engine, when named, and the execution path (the producer's, else the
+/// record's method).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+pub struct Harness {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine: Option<String>,
+    pub execution: String,
+}
+
+impl Harness {
+    pub fn of(producer: Option<&Producer>, method: &str) -> Harness {
+        Harness {
+            engine: producer.and_then(|p| p.engine.clone()),
+            execution: producer.and_then(|p| p.execution.clone()).unwrap_or_else(|| method.to_string()),
+        }
+    }
+
+    /// The same execution path, and no two named engines that differ: an unnamed engine is no evidence of another.
+    pub fn matches(&self, other: &Harness) -> bool {
+        self.execution == other.execution && !matches!((&self.engine, &other.engine), (Some(a), Some(b)) if a != b)
+    }
+
+    /// `by <engine> via <execution>`.
+    pub fn show(&self) -> String {
+        format!("by {} via {}", self.engine.as_deref().unwrap_or("an unnamed engine"), self.execution)
+    }
+}
+
+/// Top-level keys of a [`Record`] file, the ones this build reads.
+pub const RECORD_FIELDS: [&str; 11] = [
+    "schema",
+    "tool",
+    "created_utc",
+    "model",
+    "label",
+    "image_digest",
+    "method",
+    "corpus_sha256",
+    "top_logprobs",
+    "items",
+    "producer",
+];
+
 /// `kl record` output.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub schema: String,
     pub tool: ToolInfo,
@@ -89,6 +159,33 @@ pub struct Record {
     /// Alternatives asked for at each position.
     pub top_logprobs: u32,
     pub items: Vec<Item>,
+    /// Who computed these logprobs and how; absent in records written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub producer: Option<Producer>,
+    /// Top-level keys of the file outside [`RECORD_FIELDS`], listed by [`io::read_record`] so a comparison says they
+    /// were not read instead of dropping them unseen.
+    #[serde(skip)]
+    pub unknown_fields: Vec<String>,
+}
+
+/// What sonde knows of the producer of a record it scores: the execution path, and the engine as the server names
+/// it (`owned_by` of the model on `/v1/models`, `version` on `/version` as vLLM serves it), each only when reported.
+async fn producer(ctx: &Ctx, method: &str) -> Producer {
+    let engine = match ctx.client.get("/models", false).await {
+        Ok((200, v)) => v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["id"].as_str() == Some(ctx.client.model.as_str()))
+            .and_then(|m| m["owned_by"].as_str())
+            .map(str::to_string),
+        _ => None,
+    };
+    let engine_version = match ctx.client.get("/version", true).await {
+        Ok((200, v)) => v["version"].as_str().map(str::to_string),
+        _ => None,
+    };
+    Producer { engine, engine_version, execution: Some(method.into()), ..Default::default() }
 }
 
 /// The request that scores `text` by `method`: one generated token, greedy.
@@ -282,6 +379,8 @@ pub async fn record(
         corpus_sha256: corpus_sha256(),
         top_logprobs: k,
         items,
+        producer: Some(producer(ctx, method).await),
+        unknown_fields: Vec::new(),
     }))
 }
 
@@ -360,6 +459,8 @@ pub async fn record_sampled(
         corpus_sha256: corpus.corpus_sha256.clone(),
         top_logprobs: k,
         items,
+        producer: Some(producer(ctx, PROMPT_LOGPROBS).await),
+        unknown_fields: Vec::new(),
     }))
 }
 
@@ -442,6 +543,11 @@ pub struct Comparison {
     pub reference_image_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_image_digest: Option<String>,
+    /// The records' producers as written, unknown keys included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_producer: Option<Producer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_producer: Option<Producer>,
     pub corpus_sha256: String,
     /// [method of the reference, method of the candidate].
     pub methods: [String; 2],
@@ -517,6 +623,14 @@ fn kl_divergence(p: &[(Key, f64)], q: &[(Key, f64)]) -> f64 {
     kl.max(0.0)
 }
 
+/// `<engine> <version> via <execution>` of a record, for the provenance note.
+fn describe(r: &Record) -> String {
+    let p = r.producer.as_ref();
+    let engine = p.and_then(|p| p.engine.as_deref()).unwrap_or("an unnamed engine");
+    let version = p.and_then(|p| p.engine_version.as_deref()).map(|v| format!(" {v}")).unwrap_or_default();
+    format!("{engine}{version} via {}", Harness::of(p, &r.method).execution)
+}
+
 fn same_token(a: &Position, b: &Position) -> Option<bool> {
     match (a.id, b.id, &a.text, &b.text) {
         (Some(x), Some(y), _, _) => Some(x == y),
@@ -546,6 +660,24 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
     }
     if r.method != c.method {
         notes.push(format!("scored by {} vs {}", r.method, c.method));
+    }
+    let (rh, ch) = (Harness::of(r.producer.as_ref(), &r.method), Harness::of(c.producer.as_ref(), &c.method));
+    if !rh.matches(&ch) {
+        notes.push(format!(
+            "engine or execution path differs: reference {}, candidate {}: this KL mixes engine and quantization \
+             differences unless a same-harness control is given (the reference's checkpoint run the candidate's way, \
+             compared against this reference)",
+            describe(r),
+            describe(c)
+        ));
+    }
+    for (x, which) in [(r, "reference"), (c, "candidate")] {
+        if !x.unknown_fields.is_empty() {
+            notes.push(format!(
+                "the {which} carries fields outside {SCHEMA} ({}): not read; provenance belongs under `producer`",
+                x.unknown_fields.join(", ")
+            ));
+        }
     }
     let (mut kls, mut top1, mut top5, mut deltas) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut cats: BTreeMap<String, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
@@ -674,6 +806,8 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         candidate_label: c.label.clone(),
         reference_image_digest: r.image_digest.clone(),
         candidate_image_digest: c.image_digest.clone(),
+        reference_producer: r.producer.clone(),
+        candidate_producer: c.producer.clone(),
         corpus_sha256: r.corpus_sha256.clone(),
         methods: [r.method.clone(), c.method.clone()],
         top_logprobs: k as u32,
@@ -928,6 +1062,7 @@ mod tests {
                     .chain((1..40).map(pos))
                     .collect(),
             }],
+            ..Default::default()
         }
     }
 
@@ -971,6 +1106,14 @@ mod tests {
         assert!(
             compare(&r, &same, Thresholds { max_kl: None, min_top1: Some(95.0) }).unwrap_err().contains("fraction")
         );
+    }
+
+    #[test]
+    fn record_fields_lists_every_key_a_record_writes() {
+        let mut r = record(0.0);
+        (r.label, r.image_digest, r.producer) = (Some("l".into()), Some("sha256:00".into()), Some(Producer::default()));
+        let v = serde_json::to_value(&r).unwrap();
+        assert_eq!(v.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), RECORD_FIELDS);
     }
 
     #[test]

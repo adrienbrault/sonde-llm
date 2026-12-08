@@ -10,7 +10,7 @@ use std::path::Path;
 use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{COMPARE_SCHEMA, Comparison, LEGACY_COMPARE_SCHEMA, LEGACY_SCHEMA, Record, SCHEMA};
+use super::{COMPARE_SCHEMA, Comparison, LEGACY_COMPARE_SCHEMA, LEGACY_SCHEMA, RECORD_FIELDS, Record, SCHEMA};
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
@@ -83,8 +83,9 @@ fn typed<T: DeserializeOwned>(bytes: &[u8], what: &str, accepted: &[&str]) -> Re
 /// A KL record, plain or gzip, of a schema this build reads.
 pub fn read_record(path: &Path) -> Result<Record, String> {
     let bytes = read_bytes(path)?;
-    let (r, _) =
+    let (mut r, h) =
         typed::<Record>(&bytes, "KL record", &RECORD_SCHEMAS).map_err(|e| format!("{}: {e}", path.display()))?;
+    r.unknown_fields = h.keys.into_iter().filter(|k| !RECORD_FIELDS.contains(&k.as_str())).collect();
     Ok(r)
 }
 
@@ -114,9 +115,11 @@ pub fn write<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::{Value, json};
+
     use super::*;
-    use crate::kl::{Item, Position, Thresholds, compare};
-    use crate::schema::ToolInfo;
+    use crate::kl::{Item, PROMPT_LOGPROBS, Position, Producer, Thresholds, compare};
+    use crate::schema::{Status, ToolInfo};
 
     fn record(schema: &str) -> Record {
         Record {
@@ -130,6 +133,7 @@ mod tests {
             corpus_sha256: "sha256:00".into(),
             top_logprobs: 5,
             items: vec![Item { id: "a".into(), category: "code".into(), positions: vec![Position::default()] }],
+            ..Default::default()
         }
     }
 
@@ -200,5 +204,56 @@ mod tests {
         old.schema = LEGACY_COMPARE_SCHEMA.into();
         write(&q, &old).unwrap();
         assert_eq!(read_comparison(&q).unwrap(), old);
+    }
+
+    /// The minimal record docs/kl-records.md publishes for producers.
+    fn documented_example() -> String {
+        const MARK: &str = "<!-- minimal-record -->\n```json\n";
+        let page = include_str!("../../docs/kl-records.md");
+        let start = page.find(MARK).expect("the page marks its example") + MARK.len();
+        let end = start + page[start..].find("\n```").expect("the example's fence closes");
+        page[start..end].to_string()
+    }
+
+    #[test]
+    fn the_documented_producer_example_reads_compares_and_keeps_its_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("ext.json");
+        std::fs::write(&p, documented_example()).unwrap();
+        let ext = read_record(&p).unwrap();
+        assert!(ext.unknown_fields.is_empty());
+        let c = compare(&ext, &ext, Thresholds::default()).unwrap();
+        assert_eq!((c.status, c.positions, c.uncovered), (Status::Pass, 2, 0));
+        assert!(c.mean_kl.abs() < 1e-12);
+        assert_eq!(c.candidate_producer.as_ref().and_then(|p| p.checkpoint.as_deref()), Some("org/model@0123abc"));
+
+        // Keys a producer adds under `producer` reach the report; top-level ones outside the schema are named.
+        let mut v: Value = serde_json::from_str(&documented_example()).unwrap();
+        v["producer"]["batch_size"] = json!(4);
+        v["note"] = json!("free text");
+        std::fs::write(&p, v.to_string()).unwrap();
+        let more = read_record(&p).unwrap();
+        assert_eq!(more.unknown_fields, ["note"]);
+        let c = compare(&ext, &more, Thresholds::default()).unwrap();
+        assert_eq!(serde_json::to_value(&c).unwrap()["candidate_producer"]["batch_size"], 4);
+        assert!(c.notes.iter().any(|n| n.contains("fields outside") && n.contains("(note)")), "{:?}", c.notes);
+
+        // Against a served reference: another engine and execution path, said once.
+        let served = Record {
+            method: PROMPT_LOGPROBS.into(),
+            producer: Some(Producer {
+                engine: Some("vllm".into()),
+                engine_version: Some("1.2.3".into()),
+                execution: Some(PROMPT_LOGPROBS.into()),
+                ..Default::default()
+            }),
+            ..ext.clone()
+        };
+        let t = compare(&served, &ext, Thresholds::default()).unwrap().terminal();
+        assert_eq!(t.matches("engine or execution path differs").count(), 1, "{t}");
+        assert!(t.contains("reference vllm 1.2.3 via prompt_logprobs, candidate torch via reference-forward"), "{t}");
+        // The same engine named on one side only is no evidence of another.
+        let unnamed = Record { producer: None, ..served.clone() };
+        assert!(!compare(&unnamed, &served, Thresholds::default()).unwrap().terminal().contains("differs"));
     }
 }

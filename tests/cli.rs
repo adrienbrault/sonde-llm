@@ -5,7 +5,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use common::{MODEL, Mode, healthy_profile, start};
+use common::{ENGINE, ENGINE_VERSION, MODEL, Mode, healthy_profile, start};
 use serde_json::{Value, json};
 
 struct Run {
@@ -951,6 +951,48 @@ async fn kl_score_and_compare_read_the_same_legacy_and_gzip_references() {
         assert_eq!(r.code, 2, "{r}");
     }
     assert!(untouched.state.auth_seen.lock().unwrap().is_empty(), "the server was contacted");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kl_records_carry_their_producer_into_the_comparison() {
+    let reference = start(Mode::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+    let ref_rec = path("ref.json");
+    let args = ["kl", "record", "--base-url", &reference.base, "--checkpoint-id", "org/base@1", "--out", &ref_rec];
+    let r = run_async(&args).await;
+    assert_eq!(r.code, 0, "{r}");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(&ref_rec).unwrap()).unwrap();
+    let want = json!({"engine": ENGINE, "engine_version": ENGINE_VERSION, "execution": "prompt_logprobs",
+                      "checkpoint": "org/base@1"});
+    assert_eq!(rec["producer"], want, "{rec}");
+    // Score fills the candidate's the same way; one engine and path on both sides is no provenance note.
+    let report = path("kl.json");
+    let args = ["kl", "score", "--ref", &ref_rec, "--base-url", &reference.base, "--checkpoint-id", "org/q@2"];
+    let r = run_async(&[&args[..], &["--json-out", &report]].concat()).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(!r.out.contains("engine or execution path differs"), "{r}");
+    let cmp: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(
+        (&cmp["reference_producer"]["checkpoint"], &cmp["candidate_producer"]["checkpoint"]),
+        (&json!("org/base@1"), &json!("org/q@2"))
+    );
+    // An external producer's record: its provenance reaches the report, the terminal says once that engines differ,
+    // and a field it wrote outside the schema is named rather than dropped.
+    let mut ext = rec.clone();
+    ext["method"] = json!("reference-forward");
+    ext["producer"] = json!({"engine": "torch", "execution": "reference-forward", "checkpoint": "org/q@2",
+                             "harness": "one card, batch 4", "caveats": ["not the serving engine"], "batch_size": 4});
+    ext["quant_note"] = json!("free text");
+    let ext_rec = write_json(dir.path(), "ext.json", &ext);
+    let r = run_async(&["kl", "compare", &ref_rec, &ext_rec, "--json-out", &report]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(r.out.matches("engine or execution path differs").count(), 1, "{r}");
+    let both =
+        format!("reference {ENGINE} {ENGINE_VERSION} via prompt_logprobs, candidate torch via reference-forward");
+    assert!(r.out.contains(&both) && r.out.contains("(quant_note): not read"), "{r}");
+    let cmp: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(cmp["candidate_producer"], ext["producer"], "{cmp}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

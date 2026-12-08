@@ -670,12 +670,8 @@ enum KlCmd {
         /// Alternatives per position, at least 5 (vLLM refuses more than its --max-logprobs, 20 by default).
         #[arg(long, default_value_t = sonde_llm::kl::DEFAULT_TOP_LOGPROBS)]
         top_logprobs: u32,
-        /// A label stored in the record (e.g. the arm or quantization).
-        #[arg(long)]
-        label: Option<String>,
-        /// The exact image scored (`sha256:...`), stored in the record.
-        #[arg(long)]
-        image_digest: Option<String>,
+        #[command(flatten)]
+        tags: KlTags,
         /// Hard wall-clock seconds for the whole command.
         #[arg(long)]
         budget: Option<f64>,
@@ -711,11 +707,8 @@ enum KlCmd {
         /// Also keep the candidate record (gzip when the path ends in `.gz`).
         #[arg(long)]
         out: Option<PathBuf>,
-        #[arg(long)]
-        label: Option<String>,
-        /// The exact image scored (`sha256:...`), stored in the candidate record.
-        #[arg(long)]
-        image_digest: Option<String>,
+        #[command(flatten)]
+        tags: KlTags,
         #[command(flatten)]
         limits: KlLimits,
         /// Also write the comparison as JSON (what `bench --kl-report` attaches; gzip when the path ends in `.gz`).
@@ -727,6 +720,21 @@ enum KlCmd {
         #[arg(long)]
         budget: Option<f64>,
     },
+}
+
+/// What `kl record` and `kl score` store about the side they score.
+#[derive(Args, Clone)]
+struct KlTags {
+    /// A label stored in the record (e.g. the arm or quantization).
+    #[arg(long)]
+    label: Option<String>,
+    /// The exact image scored (`sha256:...`), stored in the record.
+    #[arg(long)]
+    image_digest: Option<String>,
+    /// The checkpoint scored (`org/repo@revision`, a file's `sha256:...`), stored as the record's
+    /// `producer.checkpoint`; `kl table` groups boots of one checkpoint by it.
+    #[arg(long)]
+    checkpoint_id: Option<String>,
 }
 
 #[derive(Args, Clone, Copy)]
@@ -1529,11 +1537,11 @@ async fn kl_record(
     target: &Target,
     corpus: Option<&sonde_llm::kl::sampled::SampledCorpus>,
     top_logprobs: u32,
-    label: Option<String>,
-    image_digest: Option<String>,
+    tags: KlTags,
     budget: Option<f64>,
     prefer: Option<&str>,
 ) -> anyhow::Result<Result<sonde_llm::kl::Record, i32>> {
+    let KlTags { label, image_digest, checkpoint_id } = tags;
     use sonde_llm::schema::config_err;
     if top_logprobs < sonde_llm::kl::MIN_TOP_LOGPROBS {
         return Err(config_err(format!("--top-logprobs must be at least {}", sonde_llm::kl::MIN_TOP_LOGPROBS)));
@@ -1555,7 +1563,12 @@ async fn kl_record(
         None => sonde_llm::kl::record(&ctx, top_logprobs, label, image_digest, prefer).await?,
     };
     match res {
-        Ok(r) => Ok(Ok(r)),
+        Ok(mut r) => {
+            if checkpoint_id.is_some() {
+                r.producer.get_or_insert_default().checkpoint = checkpoint_id;
+            }
+            Ok(Ok(r))
+        }
         Err(reason) => {
             eprintln!("FAIL: kl record: {reason}");
             Ok(Err(1))
@@ -1618,9 +1631,9 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                 }
             }
         }
-        KlCmd::Record { target, out, corpus, top_logprobs, label, image_digest, budget } => {
+        KlCmd::Record { target, out, corpus, top_logprobs, tags, budget } => {
             let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
-            let r = match kl_record(&target, loaded.as_ref(), top_logprobs, label, image_digest, budget, None).await? {
+            let r = match kl_record(&target, loaded.as_ref(), top_logprobs, tags, budget, None).await? {
                 Ok(r) => r,
                 Err(code) => return Ok(code),
             };
@@ -1637,7 +1650,7 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             let cmp = compare(&r, &c, limits.into()).map_err(config_err)?;
             kl_finish(&cmp, json_out, strict)
         }
-        KlCmd::Score { reference, target, corpus, out, label, image_digest, limits, json_out, strict, budget } => {
+        KlCmd::Score { reference, target, corpus, out, tags, limits, json_out, strict, budget } => {
             let r = read_record(&reference).map_err(config_err)?;
             let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
             let expected_sha = loaded.as_ref().map_or_else(sonde_llm::kl::corpus_sha256, |c| c.corpus_sha256.clone());
@@ -1652,13 +1665,10 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             }
             let t: Thresholds = limits.into();
             t.validate().map_err(config_err)?;
-            let c =
-                match kl_record(&target, loaded.as_ref(), r.top_logprobs, label, image_digest, budget, Some(&r.method))
-                    .await?
-                {
-                    Ok(c) => c,
-                    Err(code) => return Ok(code),
-                };
+            let c = match kl_record(&target, loaded.as_ref(), r.top_logprobs, tags, budget, Some(&r.method)).await? {
+                Ok(c) => c,
+                Err(code) => return Ok(code),
+            };
             if let Some(path) = out {
                 write(&path, &c)?;
             }

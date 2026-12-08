@@ -136,6 +136,7 @@ Run `sonde-llm <command> --help` for full options.
 - [Target profiles](docs/profiles.md) — profile schema, annotated example, and Day-0 acceptances.
 - [Benchmarking and sweeps](docs/benchmarking.md) — qualification cells, decode aggregates, sweep knee detection, rendering, and history.
 - [Comparing builds](docs/comparing.md) — paired sequential `measure` & `verdict`, change classes, `--guard`, and teacher-forced `kl`.
+- [KL records](docs/kl-records.md) — the record schema for external KL producers: fields, units, positions and alternatives, the `producer` block, a minimal example.
 - [Recipe images and release](RECIPES.md) — staged recipe Dockerfiles from bind-mounted experiments to digest-pinned releases.
 - **Agent skills:** [serve-optimize](skills/serve-optimize/SKILL.md), [serve-qualify](skills/serve-qualify/SKILL.md), [serve-release](skills/serve-release/SKILL.md).
 

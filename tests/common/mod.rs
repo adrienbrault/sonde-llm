@@ -26,6 +26,9 @@ use axum::routing::{get, post};
 use serde_json::{Value, json};
 
 pub const MODEL: &str = "mock-model";
+/// What the mock names itself: `owned_by` on /v1/models and `version` on /version, as vLLM reports them.
+pub const ENGINE: &str = "mock-engine";
+pub const ENGINE_VERSION: &str = "0.0.1-mock";
 
 #[derive(Clone, Debug)]
 pub struct Mode {
@@ -299,6 +302,7 @@ pub async fn start(mode: Mode) -> Mock {
         .route("/tokenize", post(tokenize))
         .route("/v1/messages", post(messages))
         .route("/metrics", get(metrics))
+        .route("/version", get(|| async { axum::Json(json!({"version": ENGINE_VERSION})) }))
         .route("/v1/moved/models", get(|| async { axum::response::Redirect::temporary("/v1/models") }))
         .layer(axum::middleware::from_fn_with_state(state.clone(), record_auth))
         .with_state(state.clone());
@@ -650,10 +654,8 @@ fn bad(status: StatusCode, msg: &str) -> Response {
 }
 
 async fn models(State(st): State<Arc<St>>) -> Response {
-    axum::Json(
-        json!({"object": "list", "data": [{"id": MODEL, "object": "model", "max_model_len": st.mode.max_model_len}]}),
-    )
-    .into_response()
+    let card = json!({"id": MODEL, "object": "model", "owned_by": ENGINE, "max_model_len": st.mode.max_model_len});
+    axum::Json(json!({"object": "list", "data": [card]})).into_response()
 }
 
 async fn metrics(State(st): State<Arc<St>>) -> Response {
