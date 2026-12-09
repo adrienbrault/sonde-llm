@@ -2,6 +2,8 @@
 //! and the decision precedence. No hosts, models, timings or paths are real; every receipt is generated here.
 
 use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -132,14 +134,14 @@ fn input(name: String, receipt: Value) -> Input {
     Input { name, block, gpus: r.hardware.gpus, notes: r.notes, tool_build: r.tool_build }
 }
 
-/// Paired blocks, arms sorted by block index by `verdict` itself. Same boot when `boots` names one id.
-fn inputs(
+/// The receipt JSON of every paired block, named `<arm>-b<N>.json`; `verdict` sorts the arms by block index.
+fn paired_receipts(
     pairs: usize,
     base_shapes: &[Shape],
     cand_shapes: &[Shape],
     floors: bool,
     boots: (Option<&str>, Option<&str>),
-) -> Vec<Input> {
+) -> Vec<(String, Value)> {
     let ids: Vec<&str> = base_shapes.iter().map(|s| s.id).collect();
     let cfg = verdict_cfg(floors, &ids);
     let mut out = Vec::new();
@@ -150,11 +152,24 @@ fn inputs(
             ArmOrder::CandidateFirst => (t + 10.0, t),
         };
         let base = block_json(k, "base", boots.0, base_start, base_shapes, &cfg, 30 + k as u32);
-        out.push(input(format!("base-b{k}.json"), receipt_json(base)));
+        out.push((format!("base-b{k}.json"), receipt_json(base)));
         let cand = block_json(k, "candidate", boots.1, cand_start, cand_shapes, &cfg, 40 + k as u32);
-        out.push(input(format!("candidate-b{k}.json"), receipt_json(cand)));
+        out.push((format!("candidate-b{k}.json"), receipt_json(cand)));
     }
     out
+}
+
+fn inputs(
+    pairs: usize,
+    base_shapes: &[Shape],
+    cand_shapes: &[Shape],
+    floors: bool,
+    boots: (Option<&str>, Option<&str>),
+) -> Vec<Input> {
+    paired_receipts(pairs, base_shapes, cand_shapes, floors, boots)
+        .into_iter()
+        .map(|(name, receipt)| input(name, receipt))
+        .collect()
 }
 
 fn meta(inputs: &[Input]) -> Meta {
@@ -212,6 +227,7 @@ fn decided_same_boot_full_coverage_gain() {
     assert_eq!(out.coverage.as_ref().unwrap().status, "complete");
     assert_eq!(out.modeled.as_ref().unwrap().share, 0.0);
     assert!(out.score.as_ref().unwrap().credible_positive.unwrap());
+    assert!(!out.score.as_ref().unwrap().speed_only);
     assert!(out.score.as_ref().unwrap().lower_bound.unwrap() > 0.0);
     assert!(out.scope.contains("not a promotion gate"));
     assert!(out.gates_not_read.iter().any(|g| g == "tail latency"));
@@ -278,6 +294,7 @@ fn one_pair_is_blocked_and_insufficient_with_no_interval() {
     assert_eq!(score.lower_bound, None);
     assert_eq!(score.upper_bound, None);
     assert_eq!(score.credible_positive, None);
+    assert!(score.speed_only, "a blocked point estimate is speed only");
     assert!(score.covered_saved_s_per_request_hour.unwrap() > 0.0);
 }
 
@@ -343,4 +360,219 @@ fn output_is_deterministic_with_a_frozen_clock() {
     assert_eq!(first.matches("created_utc").count(), 1);
     assert!(first.contains(CLOCK));
     assert!(!first.contains("started_unix_s"), "block clocks never enter the score receipt");
+}
+
+struct Cli {
+    code: i32,
+    out: String,
+    err: String,
+}
+
+fn cli(args: &[String]) -> Cli {
+    let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(args).output().unwrap();
+    Cli {
+        code: out.status.code().unwrap_or(-1),
+        out: String::from_utf8_lossy(&out.stdout).into_owned(),
+        err: String::from_utf8_lossy(&out.stderr).into_owned(),
+    }
+}
+
+fn arg(path: &Path) -> String {
+    path.display().to_string()
+}
+
+fn write_pairs(
+    dir: &Path,
+    pairs: usize,
+    base_shapes: &[Shape],
+    cand_shapes: &[Shape],
+    floors: bool,
+    boots: (Option<&str>, Option<&str>),
+) {
+    for (name, value) in paired_receipts(pairs, base_shapes, cand_shapes, floors, boots) {
+        std::fs::write(dir.join(name), serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    }
+}
+
+fn write_profile(path: &Path, objective: Objective, weights: &[(&str, f64)], margin: Option<f64>) -> Vec<u8> {
+    let weights: serde_json::Map<String, Value> = weights.iter().map(|(id, w)| ((*id).to_string(), json!(w))).collect();
+    let value = json!({
+        "schema": score::WORKLOAD_SCHEMA, "name": "synthetic workload", "objective": objective.as_str(),
+        "margin_s_per_request_hour": margin, "min_coverage": 0.8, "weights": weights
+    });
+    let bytes = serde_json::to_vec_pretty(&value).unwrap();
+    std::fs::write(path, &bytes).unwrap();
+    bytes
+}
+
+fn qualify_receipt(cells: &[(&str, &str, u32, f64, f64)]) -> Value {
+    json!({
+        "schema": "sonde-llm/receipt/v1", "tool": "sonde-llm synthetic", "tool_build": BUILD,
+        "created_utc": CLOCK, "recipe": {"name": "synthetic", "model": "mock-model"},
+        "hardware": {"gpus": [], "notes": []}, "mode": "qualify", "gates": [],
+        "cells": cells.iter().map(|(id, kind, concurrency, decode, ttft)| json!({
+            "id": id, "kind": kind, "concurrency": concurrency, "requests": 1, "errors": 0, "wall_s": 1.0,
+            "decode_tok_s_p50": decode, "ttft_s_p50": ttft
+        })).collect::<Vec<_>>()
+    })
+}
+
+#[test]
+fn invalid_profile_exits_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let (base, cand) = gain_case();
+    write_pairs(dir.path(), 1, &base[..1], &cand[..1], false, (Some("boot-1"), Some("boot-1")));
+    let profile = dir.path().join("workload.json");
+    std::fs::write(
+        &profile,
+        r#"{"schema":"sonde-llm/workload/v1","name":"bad","objective":"improvement","margin_s_per_request_hour":null,"min_coverage":0.8,"weights":{}}"#,
+    )
+    .unwrap();
+    let base = dir.path().join("base-b0.json");
+    let cand = dir.path().join("candidate-b0.json");
+    let r = cli(&["score".into(), arg(&base), arg(&cand), "--workload".into(), arg(&profile)]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.err.contains("weights must not be empty"), "{}", r.err);
+}
+
+#[test]
+fn qualify_pair_is_not_decidable_exit_2() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.json");
+    let cand = dir.path().join("candidate.json");
+    std::fs::write(
+        &base,
+        serde_json::to_string_pretty(&qualify_receipt(&[
+            ("floor@c1", "floor", 1, 10.0, 0.5),
+            ("ceiling@c1", "ceiling", 1, 20.0, 0.4),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    std::fs::write(
+        &cand,
+        serde_json::to_string_pretty(&qualify_receipt(&[
+            ("floor@c2", "floor", 2, 9.0, 0.6),
+            ("prefill@c1", "prefill", 1, 5.0, 1.0),
+        ]))
+        .unwrap(),
+    )
+    .unwrap();
+    let profile = dir.path().join("workload.json");
+    write_profile(&profile, Objective::Improvement, &[("code@c1", 120.0)], None);
+    let out = dir.path().join("score.json");
+    let r = cli(&[
+        "score".into(),
+        "--qualify-base".into(),
+        arg(&base),
+        "--qualify-candidate".into(),
+        arg(&cand),
+        "--workload".into(),
+        arg(&profile),
+        "--json-out".into(),
+        arg(&out),
+    ]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(v["schema"], "sonde-llm/workload-score/v1");
+    assert_eq!(v["decision"], "not_decidable");
+    assert_eq!(v["next"], "produce paired measure blocks for these shapes");
+    assert!(v["score"].is_null());
+    assert!(v["coverage"].is_null());
+    assert!(v["inputs"]["verdict"].is_null());
+    assert_eq!(v["not_decidable"]["readable_cells"].as_array().unwrap().len(), 4);
+    let kinds: Vec<&str> =
+        v["not_decidable"]["readable_cells"].as_array().unwrap().iter().filter_map(|c| c["kind"].as_str()).collect();
+    assert_eq!(kinds, ["ceiling", "floor", "floor", "prefill"]);
+    assert!(v["not_decidable"]["unreadable"].as_array().unwrap().iter().any(|u| u == "measure block"), "{v}");
+}
+
+#[test]
+fn blocked_one_pair_exits_1_not_3() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    let (base, cand) = gain_case();
+    write_pairs(&run, 1, &base[..1], &cand[..1], false, (Some("boot-1"), Some("boot-1")));
+    let profile = dir.path().join("workload.json");
+    write_profile(&profile, Objective::Improvement, &[("code@c1", 120.0)], None);
+    let out = dir.path().join("score.json");
+    let r = cli(&[
+        "score".into(),
+        "--run-dir".into(),
+        arg(&run),
+        "--base".into(),
+        "base".into(),
+        "--candidate".into(),
+        "candidate".into(),
+        "--workload".into(),
+        arg(&profile),
+        "--json-out".into(),
+        arg(&out),
+    ]);
+    assert_eq!(r.code, 1, "the score's map, never verdict's 3:\n{}", r.out);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(v["decision"], "blocked");
+    assert_eq!(v["insufficient"], true);
+    assert_eq!(v["inputs"]["verdict"]["exit"], 3, "the verdict's own exit is quoted for reference");
+    assert!(v["score"]["lower_bound"].is_null());
+}
+
+#[test]
+fn out_refuses_a_reweight_without_force() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = dir.path().join("run");
+    std::fs::create_dir(&run).unwrap();
+    let (base, cand) = gain_case();
+    write_pairs(&run, 3, &base, &cand, false, (Some("boot-1"), Some("boot-1")));
+    let first = dir.path().join("workload-a.json");
+    let first_bytes = write_profile(&first, Objective::Improvement, &[("code@c1", 120.0), ("code@c2", 900.0)], None);
+    let out_dir = dir.path().join("out");
+    let r = cli(&[
+        "score".into(),
+        "--run-dir".into(),
+        arg(&run),
+        "--workload".into(),
+        arg(&first),
+        "--out".into(),
+        arg(&out_dir),
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let score_json = out_dir.join("workload-score.json");
+    let copied = out_dir.join("workload-profile.json");
+    assert_eq!(std::fs::read(&copied).unwrap(), first_bytes);
+    let before: Value = serde_json::from_str(&std::fs::read_to_string(&score_json).unwrap()).unwrap();
+    let first_sha = score::sha256_bytes(&first_bytes);
+    assert_eq!(before["profile"]["sha256"], first_sha);
+    assert!(before["reweighted_from"].is_null());
+
+    let second = dir.path().join("workload-b.json");
+    let second_bytes = write_profile(&second, Objective::Improvement, &[("code@c1", 100.0), ("code@c2", 800.0)], None);
+    let r = cli(&[
+        "score".into(),
+        "--run-dir".into(),
+        arg(&run),
+        "--workload".into(),
+        arg(&second),
+        "--out".into(),
+        arg(&out_dir),
+    ]);
+    assert_eq!(r.code, 2, "{}", r.err);
+    assert!(r.err.contains("profile"), "{}", r.err);
+
+    let r = cli(&[
+        "score".into(),
+        "--run-dir".into(),
+        arg(&run),
+        "--workload".into(),
+        arg(&second),
+        "--out".into(),
+        arg(&out_dir),
+        "--force".into(),
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let after: Value = serde_json::from_str(&std::fs::read_to_string(&score_json).unwrap()).unwrap();
+    assert_eq!(after["profile"]["sha256"], score::sha256_bytes(&second_bytes));
+    assert_eq!(after["reweighted_from"], first_sha);
+    assert_eq!(std::fs::read(&copied).unwrap(), second_bytes);
 }

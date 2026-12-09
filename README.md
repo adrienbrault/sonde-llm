@@ -157,6 +157,7 @@ Creates a public recipe repo: a README in the fixed section order (Goal bullets,
 | `bench` | Load | Fixed-work floor/ceiling qualification (`--mode qualify`, with peak KV use and preemptions) or concurrency sweep (`--mode sweep`); `--kl-report [NAME=]PATH` (repeatable) attaches named KL comparisons; `--release`/`--description` label the README progression row |
 | `measure` | Load | Collects one synchronized steady-state block for paired A/B testing (`--seed`, `--block`, `--arm`, `--class identical\|numerics\|kernel`); `--run-dir DIR` writes `<arm>-b<N>.json` and refuses, before any load, a block that could not be compared with the run's others; re-measures once a shape whose frames bunch or whose stalls pass its margin, and marks it void if the retry is still disturbed |
 | `verdict` | No | Offline paired sequential test over `measure` blocks (files, or `--run-dir DIR` by arm and block): `PASS`, `FAIL`, `VOID`, or `MORE` (`--guard` for 4% regression guard); refuses two runs or two tool builds; drops a pair whose cell is void from the reported read, but a `PASS` must also survive the read with the dropped summaries counted (and is refused when the candidate voided more); `--kl-report PATH` shows a judged KL report and gates a kernel `PASS` on its re-judged metrics and every paired candidate block's digest |
+| `score` | No | Weighs completed paired `measure` blocks by exact shape IDs from a private `--workload` profile (`sonde-llm/workload/v1`): saved request-seconds per baseline request-hour over the covered weight, with a paired one-sided interval; `decided` (0) only for verdict `PASS`, full coverage, no modeled decode, same boot, every pair usable and no covered regression; otherwise `not_met`/`covered`/`blocked`/`insufficient` (1), or `not_decidable`/invalid (2). Not a promotion gate |
 | `diff` | No | Cell-by-cell receipt diff (or sweep knee/peak diff) failing past `--threshold-pct`; flags workload-fingerprint changes |
 
 ### Publish and maintain
@@ -174,7 +175,7 @@ Run `sonde-llm <command> --help` for full options.
 
 ## Exit codes and security
 
-- **Exit codes:** `0` PASS (or WARN without `--strict`), `1` FAIL (or WARN with `--strict`), `2` invalid input / config / incomparable blocks, `3` `verdict` needs another pair (`MORE`).
+- **Exit codes:** `0` PASS (or WARN without `--strict`), `1` FAIL (or WARN with `--strict`), `2` invalid input / config / incomparable blocks, `3` `verdict` needs another pair (`MORE`). `score` has its own map and never reuses verdict's: `0` decided, `1` not_met / covered / blocked / insufficient, `2` invalid / incomparable / not_decidable.
 - **Machine output:** `--json-out <file>` writes the structured JSON report.
 - **Security defaults:**
   - API keys are passed by env-var name (`--api-key-env OPENAI_API_KEY`), never raw values.

@@ -1,4 +1,4 @@
-# Comparing Builds (`measure` and `verdict`)
+# Comparing Builds (`measure`, `verdict` and `score`)
 
 `measure` and `verdict` provide a rigorous, paired sequential A/B test for comparing two builds or serving settings. `measure` collects one **block** of synchronized steady-state passes on the server; `verdict` reads block receipts offline and decides `PASS`, `FAIL`, `VOID`, or `MORE`.
 
@@ -120,6 +120,39 @@ Enable **regression guard** mode either in the profile (`bench.verdict.guard: tr
 - Under **`--class numerics`** (drafter, draft-width, or numerics changes), **per-stream decode rate (`tok/s`)** decides directly at the guard margin so changes that trade slower steps for higher acceptance pass when net decode speeds up.
 - Under **`--class kernel`**, step time decides like `identical`; tokens per step is reported and never blocks, decode rate refuses a `PASS` only on a credible regression past the margin, and `verdict --kl-report` gates the `PASS`.
 - Kernel or graph changes smaller than ~4% still belong to an op microbenchmark or a fixed-draft step-time benchmark outside `sonde-llm`.
+
+## Workload score (`score`)
+
+`sonde-llm score` is a sibling of `verdict`, not a flag on it. It runs the same `verdict` gate once over completed `measure` blocks (comparability, pairing, voids, boot design, PASS/FAIL/VOID/MORE), then weighs every covered shape by a private workload profile. It is **not a promotion gate**: it does not read daily acceptance, qualify, serving, tail-latency or capacity gates, and it says so in every result. It cannot turn a non-PASS verdict into a score PASS.
+
+```sh
+sonde-llm score out/base-b0.json out/candidate-b0.json ... --workload workload.json --json-out score.json
+sonde-llm score --run-dir out --base base --candidate candidate --workload workload.json --out score/
+sonde-llm score --qualify-base old-base.json --qualify-candidate old-candidate.json --workload workload.json --out score/
+```
+
+The profile is `sonde-llm/workload/v1`:
+
+```json
+{"schema": "sonde-llm/workload/v1", "name": "private workload profile", "objective": "improvement",
+ "margin_s_per_request_hour": 0.0, "min_coverage": 0.8,
+ "weights": {"code@c1": 120.0, "code@c4": 900.0}}
+```
+
+- `weights` keys are exact `ShapeConfig.id` values; each value is baseline model-request seconds per baseline request-hour. At concurrency c one baseline hour holds more than 3600 request-seconds, so the weights are not required to sum to 3600: coverage is `covered_weight / the profile's own total`.
+- `objective` is `improvement` (the paired lower bound must be above 0) or `rebase` (the lower bound must not be below `-margin_s_per_request_hour`; that margin is required and >= 0). `min_coverage` is in [0, 1] and is reported, but a `decided` result requires complete coverage regardless.
+- The profile is read at score time. The tool cannot prove it predates the measurements; it freezes the exact bytes and their sha256 at this invocation. `--out DIR` copies the bytes to `DIR/workload-profile.json` and refuses to overwrite a `workload-score.json` with another profile's sha256 unless `--force`, which records `reweighted_from`.
+
+Measurements:
+
+- `T = ttft_s_p50 + answer_tokens / decode_tok_s` per shape and arm; TTFT and decode are exclusive and no aggregate throughput is mixed in. Every timed pass in both arms must have `gen_tokens == answer_tokens` (the shape's fixed work), a summary, no void on that pair, and positive finite TTFT and decode; otherwise the shape's weight is uncovered.
+- Per pair `d_b = ln(T_base / T_candidate)` through `stats::rule::speed_log_ratio` (positive: the candidate is faster); per-pair `s_i = Σ_covered w_b · (1 − exp(−d_b))`. The headline is `mean(s_i)` and each shape's `saved_s_per_request_hour` is the mean over pairs of the same term, so the table adds up to the headline.
+- A pair is dropped whole when any covered shape is void in either arm; the weight vector never changes between pairs. Fewer than 2 usable pairs means no paired interval (`insufficient`).
+- `decode_in_window: true` (every current `measure` block) makes the decode term a modeled whole-answer time (`modeled_decode`); there is no modeled TTFT and no answer-length scaling. Any modeled shape, any uncovered shape, or a one-boot-per-arm design prevents `decided` and reports `covered` with a paired-only interval (which excludes the verdict's boot floor).
+
+Decisions and exits: `decided` 0; `not_met`, `covered`, `blocked` (verdict not PASS) and `insufficient` (fewer than 2 usable pairs, also flagged beside `blocked`) 1; `not_decidable` (old `qualify` receipts with no measure block), invalid profiles and incomparable blocks 2. The score never uses `verdict`'s exit code. `decided` needs verdict PASS, full coverage, no modeled decode, a same-boot design, every pair usable and no covered shape with a credible regression (`credibly_positive(&[-d_b]) == Some(true)`); a net gain cannot hide a covered regression, which ends `not_met` with the shape named. `not_decidable` is a first-class result: the JSON lists the readable qualify cells and the unreadable pieces.
+
+Artifacts: `--json-out` writes `sonde-llm/workload-score/v1` JSON, `--markdown-out` writes Markdown, and `--out DIR` writes `workload-score.json`, `workload-score.md` and the exact `workload-profile.json`. Buckets are sorted by shape ID and every field except `created_utc` is deterministic for the same inputs. The receipt names the gates it did not read.
 
 ## Profile settings (`bench.verdict`)
 

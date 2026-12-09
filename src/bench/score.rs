@@ -295,7 +295,9 @@ pub struct BucketRecord {
     pub decode_in_window: Option<bool>,
     pub skip_steps: Option<usize>,
     pub tail_share: Option<f64>,
+    #[serde(rename = "base_T")]
     pub base_t: Option<f64>,
+    #[serde(rename = "candidate_T")]
     pub candidate_t: Option<f64>,
     /// Per usable pair, in pair order.
     pub d_b: Vec<f64>,
@@ -315,6 +317,8 @@ pub struct ScoreRecord {
     /// Uncertainty is always paired-only; a one-boot-per-arm interval also excludes the verdict's boot floor.
     pub paired_only: bool,
     pub boot_floor_excluded: bool,
+    /// The verdict was not PASS: the point estimate is a speed reading, never an objective decision.
+    pub speed_only: bool,
     pub biggest_contributor: Option<Contributor>,
     pub regressions: Vec<String>,
 }
@@ -575,6 +579,7 @@ pub fn score(
         credible_positive,
         paired_only: true,
         boot_floor_excluded: v.design == Design::OneBootPerArm,
+        speed_only: v.outcome != Outcome::Pass,
         biggest_contributor,
         regressions: regressions.clone(),
     };
@@ -1061,7 +1066,8 @@ pub fn to_markdown(out: &ScoreOutput) -> String {
     }
     if let Some(score) = &out.score {
         s.push_str(&format!(
-            "Saved: {} s/request-hour; one-sided interval [{}, {}]; credible positive: {}; regressions: {}.\n\n",
+            "Saved{}: {} s/request-hour; one-sided interval [{}, {}]; credible positive: {}; regressions: {}.\n\n",
+            if score.speed_only { " (speed only; no objective decision)" } else { "" },
             num(score.covered_saved_s_per_request_hour),
             num(score.lower_bound),
             num(score.upper_bound),

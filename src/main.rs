@@ -410,6 +410,68 @@ enum Command {
         #[arg(long)]
         json_out: Option<PathBuf>,
     },
+    /// Score completed paired measure blocks against a private workload profile.
+    ///
+    /// Runs the same verdict gate once (PASS/FAIL/VOID/MORE) over the blocks, then weighs every covered shape's
+    /// measured request time (`ttft_s_p50 + answer_tokens / decode_tok_s`) by the exact shape-ID weights of
+    /// `--workload`. It is not a promotion gate. Exits 0 `decided`; 1 `not_met`, `covered`, `blocked` or
+    /// `insufficient`; 2 invalid input, incomparable blocks or `not_decidable` (old qualify receipts). `verdict`'s own
+    /// 0/1/2/3 map is unchanged.
+    Score {
+        /// Block receipts of both arms, in any order.
+        #[arg(required_unless_present_any = ["run_dir", "qualify_base"], conflicts_with_all = ["run_dir", "qualify_base"])]
+        blocks: Vec<PathBuf>,
+        /// Read DIR/<base>-b<N>.json and DIR/<candidate>-b<N>.json instead of naming files.
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["blocks", "qualify_base"], required_unless_present_any = ["blocks", "qualify_base"])]
+        run_dir: Option<PathBuf>,
+        /// The base arm's label; the blocks' other label is the candidate.
+        #[arg(long, default_value = "base")]
+        base: String,
+        /// The candidate arm's label: named in `next` (default `candidate`); with blocks, theirs must match it.
+        #[arg(long)]
+        candidate: Option<String>,
+        /// Private workload profile (`sonde-llm/workload/v1`): exact shape IDs to baseline request-seconds per
+        /// baseline request-hour.
+        #[arg(long, value_name = "PATH")]
+        workload: PathBuf,
+        /// The arms' shared request extras may differ: the arm switch is a request field.
+        #[arg(long)]
+        allow_request_diff: bool,
+        /// Accept blocks without GPU state; the arms' power caps and clock throttling then go unchecked.
+        #[arg(long)]
+        waive_gpu_state: bool,
+        /// Blocks that carry no boot id ran on the boot of the others: both arms in one process.
+        #[arg(long, conflicts_with = "assume_different_boots")]
+        assume_same_boot: bool,
+        /// Blocks that carry no boot id ran one boot per arm.
+        #[arg(long)]
+        assume_different_boots: bool,
+        /// Read the blocks as a regression guard even under a flatness rule (same forward as `verdict --guard`).
+        #[arg(long)]
+        guard: bool,
+        /// A judged KL comparison to show beside the outcome, and to gate a class `kernel` PASS (as `verdict`).
+        #[arg(long)]
+        kl_report: Option<PathBuf>,
+        /// Two non-measure receipts for the old-receipt path: the result is `not_decidable` (exit 2), never a score.
+        #[arg(long, value_name = "PATH", requires = "qualify_candidate", conflicts_with_all = ["blocks", "run_dir"])]
+        qualify_base: Option<PathBuf>,
+        /// The candidate's non-measure receipt, with --qualify-base.
+        #[arg(long, value_name = "PATH", requires = "qualify_base", conflicts_with_all = ["blocks", "run_dir"])]
+        qualify_candidate: Option<PathBuf>,
+        /// Also write the workload score as Markdown.
+        #[arg(long)]
+        markdown_out: Option<PathBuf>,
+        /// Also write the workload score as JSON.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Write workload-score.json, workload-score.md and the exact workload bytes to DIR; refuses an existing score
+        /// receipt of another profile sha256 unless --force, which records reweighted_from.
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// Overwrite a score receipt of another profile, recording `reweighted_from`.
+        #[arg(long, requires = "out")]
+        force: bool,
+    },
     /// Compare two receipts cell by cell; exits 1 on a regression beyond the threshold.
     ///
     /// Under the header, a note when the receipts measured different workloads (naming each differing component with
@@ -1780,6 +1842,25 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     Ok(if report.exit_code() != 0 || errors { 1 } else { 0 })
 }
 
+struct ScoreArgs {
+    blocks: Vec<PathBuf>,
+    run_dir: Option<PathBuf>,
+    base: String,
+    candidate: Option<String>,
+    workload: PathBuf,
+    allow_request_diff: bool,
+    waive_gpu_state: bool,
+    assume: Option<sonde_llm::bench::verdict::BootAssumption>,
+    guard: bool,
+    kl_report: Option<PathBuf>,
+    qualify_base: Option<PathBuf>,
+    qualify_candidate: Option<PathBuf>,
+    json_out: Option<PathBuf>,
+    markdown_out: Option<PathBuf>,
+    out: Option<PathBuf>,
+    force: bool,
+}
+
 struct MeasureArgs {
     seed: String,
     block: u32,
@@ -1933,6 +2014,167 @@ next: block 0: measure {}",
         write_json(&path, &v)?;
     }
     Ok(v.outcome.exit_code())
+}
+
+fn run_score(a: ScoreArgs) -> anyhow::Result<i32> {
+    use sonde_llm::bench::score;
+    use sonde_llm::bench::verdict::{self, FidelityEvidence, Input, Options};
+    use sonde_llm::schema::config_err;
+
+    let (profile, profile_bytes, profile_sha256) = score::Profile::read(&a.workload).map_err(config_err)?;
+    let mut opts = Options {
+        base: a.base.clone(),
+        candidate: a.candidate.clone(),
+        allow_request_diff: a.allow_request_diff,
+        waive_gpu_state: a.waive_gpu_state,
+        assume: a.assume,
+        guard: a.guard,
+        fidelity: None,
+    };
+    if let Some(path) = &a.kl_report {
+        let comparison = sonde_llm::kl::io::read_comparison(path).map_err(config_err)?;
+        opts.fidelity = Some(FidelityEvidence { path: path.display().to_string(), comparison });
+    }
+    let mode = if a.qualify_base.is_some() {
+        "qualify"
+    } else if a.run_dir.is_some() {
+        "run-dir"
+    } else {
+        "blocks"
+    };
+    let base_label = opts.base.clone();
+    let candidate_label = opts.candidate.clone().unwrap_or_else(|| "candidate".into());
+    let qualify = a.qualify_base.is_some();
+    let paths: Vec<PathBuf> = if let (Some(base), Some(candidate)) = (&a.qualify_base, &a.qualify_candidate) {
+        vec![base.clone(), candidate.clone()]
+    } else if let Some(dir) = &a.run_dir {
+        verdict::run_dir_blocks(dir, &[base_label.as_str(), candidate_label.as_str()]).map_err(config_err)?
+    } else {
+        a.blocks.clone()
+    };
+    if paths.is_empty() {
+        return Err(config_err("score needs block receipts: name files or pass --run-dir"));
+    }
+
+    // Read each receipt once, keeping its exact bytes for the audit hash.
+    let mut receipts = Vec::new();
+    for path in &paths {
+        let bytes = std::fs::read(path).map_err(|e| config_err(format!("{}: {e}", path.display())))?;
+        receipts.push((path.clone(), bytes, read_receipt(path)?));
+    }
+    let mut meta = score::Meta {
+        mode: mode.into(),
+        files: Vec::new(),
+        profile_source: a.workload.display().to_string(),
+        profile_sha256: profile_sha256.clone(),
+    };
+    for (path, bytes, receipt) in &receipts {
+        meta.files.push(score::BlockFile {
+            path: path.display().to_string(),
+            sha256: score::sha256_bytes(bytes),
+            workload_sha256: receipt.workload.as_ref().map(|w| w.sha256.clone()),
+            prompt_set_sha256: receipt.prompt_set.as_ref().map(|p| p.sha256.clone()),
+        });
+    }
+    let created_utc = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let any_measure = receipts.iter().any(|(_, _, r)| r.measure.is_some());
+    let mut out = if receipts.iter().any(|(_, _, r)| r.measure.is_none()) {
+        if qualify && any_measure {
+            return Err(config_err(
+                "--qualify-base/--qualify-candidate read non-measure receipts; pass measure blocks positionally or \
+                 with --run-dir",
+            ));
+        }
+        let files: Vec<score::ReceiptFile> = receipts
+            .iter()
+            .enumerate()
+            .map(|(i, (path, bytes, receipt))| score::ReceiptFile {
+                path: path.display().to_string(),
+                sha256: score::sha256_bytes(bytes),
+                arm: if qualify {
+                    Some(if i == 0 { base_label.clone() } else { candidate_label.clone() })
+                } else {
+                    receipt.measure.as_ref().map(|b| b.arm.clone())
+                },
+                receipt: receipt.clone(),
+            })
+            .collect();
+        score::not_decidable(&files, &base_label, &candidate_label, &profile, &meta, &created_utc)
+    } else {
+        let mut inputs = Vec::new();
+        for (path, _, receipt) in receipts {
+            let block = receipt.measure.clone().expect("checked above");
+            inputs.push(Input {
+                name: path.display().to_string(),
+                block,
+                gpus: receipt.hardware.gpus,
+                notes: receipt.notes,
+                tool_build: receipt.tool_build,
+            });
+        }
+        score::score(&inputs, &opts, &profile, &meta, &created_utc).map_err(config_err)?
+    };
+
+    if let Some(dir) = &a.out {
+        std::fs::create_dir_all(dir)?;
+        let score_path = dir.join("workload-score.json");
+        if score_path.is_file() {
+            let previous = match existing_profile_sha(&score_path) {
+                Ok(Some(sha)) => Some(sha),
+                Ok(None) => {
+                    if !a.force {
+                        return Err(config_err(format!(
+                            "{}: an existing file is not a workload score receipt; pass --force to overwrite",
+                            score_path.display()
+                        )));
+                    }
+                    None
+                }
+                Err(e) if a.force => {
+                    eprintln!("warning: overwriting {e:#}");
+                    None
+                }
+                Err(e) => return Err(e),
+            };
+            if let Some(previous) = previous
+                && previous != profile_sha256
+            {
+                if !a.force {
+                    return Err(config_err(format!(
+                        "{}: an existing score receipt freezes profile {}; this profile is {}: pass --force to \
+                         overwrite and record reweighted_from",
+                        score_path.display(),
+                        previous,
+                        profile_sha256
+                    )));
+                }
+                out.reweighted_from = Some(previous);
+            }
+        }
+        let copied = dir.join("workload-profile.json");
+        std::fs::write(&copied, &profile_bytes)?;
+        out.profile.bytes_file = copied.display().to_string();
+        write_json(&score_path, &out)?;
+        std::fs::write(dir.join("workload-score.md"), score::to_markdown(&out))?;
+    }
+    if let Some(path) = a.json_out {
+        write_json(&path, &out)?;
+    }
+    if let Some(path) = a.markdown_out {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, score::to_markdown(&out))?;
+    }
+    print!("{}", score::terminal(&out));
+    Ok(out.decision.exit_code())
+}
+
+fn existing_profile_sha(path: &Path) -> anyhow::Result<Option<String>> {
+    let v: serde_json::Value = read_json(path).map_err(|e| {
+        sonde_llm::schema::config_err(format!("{}: not a workload score receipt ({e:#})", path.display()))
+    })?;
+    Ok(v.get("profile").and_then(|p| p.get("sha256")).and_then(|s| s.as_str()).map(str::to_string))
 }
 
 async fn run_identity(cmd: IdentityCmd) -> anyhow::Result<i32> {
@@ -2802,6 +3044,50 @@ fn main() -> ExitCode {
                 let opts =
                     Options { base, candidate, allow_request_diff, waive_gpu_state, assume, guard, fidelity: None };
                 run_verdict(blocks, run_dir, seed, opts, kl_report, markdown_out, json_out)
+            }
+            Command::Score {
+                blocks,
+                run_dir,
+                base,
+                candidate,
+                workload,
+                allow_request_diff,
+                waive_gpu_state,
+                assume_same_boot,
+                assume_different_boots,
+                guard,
+                kl_report,
+                qualify_base,
+                qualify_candidate,
+                markdown_out,
+                json_out,
+                out,
+                force,
+            } => {
+                use sonde_llm::bench::verdict::BootAssumption;
+                let assume = match (assume_same_boot, assume_different_boots) {
+                    (true, _) => Some(BootAssumption::SameBoot),
+                    (_, true) => Some(BootAssumption::DifferentBoots),
+                    _ => None,
+                };
+                run_score(ScoreArgs {
+                    blocks,
+                    run_dir,
+                    base,
+                    candidate,
+                    workload,
+                    allow_request_diff,
+                    waive_gpu_state,
+                    assume,
+                    guard,
+                    kl_report,
+                    qualify_base,
+                    qualify_candidate,
+                    json_out,
+                    markdown_out,
+                    out,
+                    force,
+                })
             }
             Command::Diff { base, new, threshold_pct, markdown_out } => {
                 run_diff(base, new, threshold_pct, markdown_out)
