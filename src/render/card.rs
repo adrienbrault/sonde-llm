@@ -120,6 +120,28 @@ pub fn svg_with(r: &Receipt, waivers: &[Waiver]) -> String {
     if let Some(v) = headline.cold_prefill {
         tiles.push(("Cold prefill".into(), headline_value(v), "tok/s input"));
     }
+    // A preempted cell's tile still shows its number, but the card says which ones were capacity-bound.
+    let mut bounded: Vec<String> = Vec::new();
+    if headline.ceiling_decode_c1_bound {
+        bounded.push(format!("ceiling at {}", streams(1)));
+    }
+    if headline.ceiling_decode_aggregate_bound
+        && let Some((n, _)) = headline.ceiling_decode_aggregate
+    {
+        bounded.push(format!("ceiling at {}", streams(n)));
+    }
+    if headline.floor_decode_aggregate_bound
+        && let Some((n, _)) = headline.floor_decode_aggregate
+    {
+        bounded.push(format!("floor at {}", streams(n)));
+    }
+    if headline.cold_prefill_bound {
+        bounded.push("cold prefill".into());
+    }
+    if !bounded.is_empty() {
+        let note = format!("Capacity-bound (measured preemptions): {}", bounded.join(", "));
+        doc = doc.add(text(LEFT, 580.0, 22.0, t.ink2, ellipsize(&note, 22.0, RIGHT - LEFT)));
+    }
     let tile_w = (RIGHT - LEFT) / tiles.len().max(1) as f64;
     for (i, (label, value, unit)) in tiles.iter().enumerate() {
         let x0 = LEFT + i as f64 * tile_w;

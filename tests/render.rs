@@ -12,7 +12,7 @@ use fancy_regex::Regex;
 use resvg::usvg;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use sonde_llm::bench::receipt::{CellKind, Hardware, Receipt, StopReason};
+use sonde_llm::bench::receipt::{CellKind, Hardware, Pressure, Receipt, StopReason};
 use sonde_llm::render::{self, Artefact, card, card_data, markdown};
 
 fn fixtures() -> PathBuf {
@@ -577,6 +577,28 @@ fn the_mixed_cell_shows_its_long_stream_depth() {
     assert!(md.contains("| Long prompt tokens |"), "{md}");
     let row = md.lines().find(|l| l.starts_with("| Floor + long context · 8 streams |")).unwrap();
     assert!(row.contains("| 65,536 |"), "{row}");
+}
+
+#[test]
+fn a_preempted_cell_is_labelled_and_its_number_still_shows() {
+    let mut r = sample();
+    let bound = r.cells.iter_mut().find(|c| c.id == "floor@c8").unwrap();
+    bound.pressure = Some(Pressure { samples: 3, kv_peak_pct: Some(96.0), preemptions: Some(2.0) });
+    assert!(bound.capacity_bound());
+    let h = render::Headline::of(&r);
+    assert!(h.floor_decode_aggregate_bound && h.floor_decode_aggregate.is_some());
+    let artefacts = render::artefacts(&r, &[]).unwrap();
+    let md = find(&artefacts, "recipe.md");
+    // The numbers table and the headline row keep the rate, now read as the bound.
+    assert!(md.contains("| Floor · 8 streams · capacity-bound |"), "{md}");
+    assert!(md.contains("8 agents · fresh prompts, summed · capacity-bound |"), "{md}");
+    assert!(find(&artefacts, "decode.svg").contains("Floor · 8 streams · capacity-bound"), "labelled tooltip missing");
+    // The card names the level, and card-data's method does too; a cell without pressure claims nothing.
+    let card = card::svg(&r);
+    assert!(card.contains("Capacity-bound (measured preemptions): floor at 8 streams"), "{card}");
+    let data = card_data::data(&r, b"").unwrap().unwrap();
+    assert!(data["method"].as_str().unwrap().contains("capacity-bound at 8 agents"), "{data}");
+    assert!(!r.cells.iter().find(|c| c.id == "floor@c1").unwrap().capacity_bound());
 }
 
 #[test]

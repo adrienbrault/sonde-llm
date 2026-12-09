@@ -111,17 +111,28 @@ fn check(r: &Receipt) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A cell whose KV cache preempted a request: its rate carries this label wherever it is a speed result.
+pub(crate) const CAPACITY_BOUND: &str = " · capacity-bound";
+
 /// The numbers a recipe leads with; each is absent when its cell was not measured.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Headline {
     /// Per-stream decode p50 of the ceiling cell at one stream.
     pub ceiling_decode_c1: Option<f64>,
+    /// The cell behind `ceiling_decode_c1` preempted inside the cell.
+    pub ceiling_decode_c1_bound: bool,
     /// (streams, decode aggregate tok/s) of the ceiling cell with the most streams.
     pub ceiling_decode_aggregate: Option<(u32, f64)>,
+    /// The cell behind `ceiling_decode_aggregate` preempted inside the cell.
+    pub ceiling_decode_aggregate_bound: bool,
     /// (streams, decode aggregate tok/s) of the floor cell with the most streams.
     pub floor_decode_aggregate: Option<(u32, f64)>,
+    /// The cell behind `floor_decode_aggregate` preempted inside the cell.
+    pub floor_decode_aggregate_bound: bool,
     /// Fastest cold prefill cell, input tok/s.
     pub cold_prefill: Option<f64>,
+    /// The cell behind `cold_prefill` preempted inside the cell.
+    pub cold_prefill_bound: bool,
     /// Worst status over the gate summaries; absent when no gate ran.
     pub gate: Option<Status>,
 }
@@ -135,8 +146,8 @@ pub(crate) struct Selection<'a> {
     pub floor_widest: Option<&'a Cell>,
     /// (the ceiling cell with the most streams, its streams, decode aggregate).
     pub ceiling_widest_aggregate: Option<(&'a Cell, u32, f64)>,
-    /// The fastest prefill cell measured cold: a ramp step that appends to a cached prefix is not one.
-    pub cold_prefill: Option<f64>,
+    /// The fastest prefill cell measured cold and its rate: a ramp step that appends to a cached prefix is not one.
+    pub cold_prefill: Option<(&'a Cell, f64)>,
 }
 
 impl<'a> Selection<'a> {
@@ -155,8 +166,8 @@ impl<'a> Selection<'a> {
             cold_prefill: cells
                 .iter()
                 .filter(|c| c.kind == CellKind::Prefill && c.cached_tokens_p50.unwrap_or(0.0) == 0.0)
-                .filter_map(|c| c.prefill_tok_s)
-                .max_by(f64::total_cmp),
+                .filter_map(|c| Some((*c, c.prefill_tok_s?)))
+                .max_by(|a, b| a.1.total_cmp(&b.1)),
         }
     }
 }
@@ -166,9 +177,13 @@ impl Headline {
         let sel = Selection::of(r);
         Headline {
             ceiling_decode_c1: sel.ceiling_one.and_then(|c| c.decode_tok_s_p50),
+            ceiling_decode_c1_bound: sel.ceiling_one.is_some_and(Cell::capacity_bound),
             ceiling_decode_aggregate: sel.ceiling_widest_aggregate.map(|(_, n, v)| (n, v)),
+            ceiling_decode_aggregate_bound: sel.ceiling_widest_aggregate.is_some_and(|(c, _, _)| c.capacity_bound()),
             floor_decode_aggregate: sel.floor_widest.and_then(|c| Some((c.concurrency, c.decode_aggregate_tok_s?))),
-            cold_prefill: sel.cold_prefill,
+            floor_decode_aggregate_bound: sel.floor_widest.is_some_and(Cell::capacity_bound),
+            cold_prefill: sel.cold_prefill.map(|(_, v)| v),
+            cold_prefill_bound: sel.cold_prefill.is_some_and(|(c, _)| c.capacity_bound()),
             gate: r.gates.iter().map(|g| g.status).max(),
         }
     }
@@ -217,7 +232,7 @@ pub(crate) fn streams(n: u32) -> String {
 /// Human name of a cell; prefill cells are told apart by their depth (the rung target, not the measured prompt
 /// median), which the numbers table prints beside the full-digit prompt tokens.
 pub(crate) fn cell_label(c: &Cell) -> String {
-    match c.kind {
+    let mut label = match c.kind {
         CellKind::Prefill => {
             let append = c.cached_tokens_p50.is_some_and(|v| v > 0.0);
             let kind = if append { "Append prefill" } else { "Cold prefill" };
@@ -227,7 +242,11 @@ pub(crate) fn cell_label(c: &Cell) -> String {
             }
         }
         kind => format!("{} · {}", kind_label(kind), streams(c.concurrency)),
+    };
+    if c.capacity_bound() {
+        label.push_str(CAPACITY_BOUND);
     }
+    label
 }
 
 /// `<n> failed in <cell>` for every cell with failed requests, in reading order; empty when there are none.

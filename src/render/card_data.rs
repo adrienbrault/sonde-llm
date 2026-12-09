@@ -40,6 +40,8 @@ pub struct Bar {
     pub rate: f64,
     /// Prompt and answer tokens, compact, e.g. `2K + 1,024`.
     pub note: Option<String>,
+    /// The cell preempted inside the cell: its rate carries the capacity-bound label.
+    pub bound: bool,
 }
 
 /// One concurrency level of the chart.
@@ -50,6 +52,8 @@ pub struct Point {
     pub sum: f64,
     /// Per-stream decode p50.
     pub each: f64,
+    /// The cell preempted inside the cell: its rate carries the capacity-bound label.
+    pub bound: bool,
 }
 
 /// The card's numbers, rounded as it displays them.
@@ -131,9 +135,12 @@ pub fn data(r: &Receipt, receipt_bytes: &[u8]) -> Result<Option<Value>, String> 
     let kinds: Vec<Value> = n
         .one
         .iter()
-        .map(|b| match &b.note {
-            Some(note) => json!([b.label, b.rate, note]),
-            None => json!([b.label, b.rate]),
+        .map(|b| {
+            let label = if b.bound { format!("{}{}", b.label, super::CAPACITY_BOUND) } else { b.label.to_string() };
+            match &b.note {
+                Some(note) => json!([label, b.rate, note]),
+                None => json!([label, b.rate]),
+            }
         })
         .collect();
     // One-stream decode measured on the prefill ramp, so the card's Decode-at-depth chart has data instead of a note.
@@ -298,13 +305,13 @@ fn artefact(file_name: &str, v: &Value) -> Artefact {
 
 fn bar(label: &'static str, c: &Cell) -> Result<Bar, String> {
     let rate = c.decode_tok_s_p50.ok_or_else(|| format!("{} has no decode p50", c.id))?;
-    Ok(Bar { label, rate: round(rate), note: tokens_in_out(c) })
+    Ok(Bar { label, rate: round(rate), note: tokens_in_out(c), bound: c.capacity_bound() })
 }
 
 fn point(c: &Cell) -> Result<Point, String> {
     let sum = c.decode_aggregate_tok_s.ok_or_else(|| format!("{} has no decode aggregate", c.id))?;
     let each = c.decode_tok_s_p50.ok_or_else(|| format!("{} has no decode p50", c.id))?;
-    Ok(Point { agents: c.concurrency, sum: round(sum), each: round(each) })
+    Ok(Point { agents: c.concurrency, sum: round(sum), each: round(each), bound: c.capacity_bound() })
 }
 
 fn ttft(c: &Cell) -> Result<String, String> {
@@ -333,6 +340,10 @@ fn method(r: &Receipt, n: &Numbers) -> String {
         .collect();
     let levels: Vec<String> = n.conc.iter().map(|p| p.agents.to_string()).collect();
     parts.push(format!("{} agent{}", levels.join(", "), if levels == ["1"] { "" } else { "s" }));
+    let bound: Vec<String> = n.conc.iter().filter(|p| p.bound).map(|p| p.agents.to_string()).collect();
+    if !bound.is_empty() {
+        parts.push(format!("capacity-bound at {} agent{}", bound.join(", "), if bound == ["1"] { "" } else { "s" }));
+    }
     // One compact range rather than a cell per rung: `prefill 4K→256K` keeps the footer on one line.
     let depths: Vec<u64> =
         cells.iter().filter(|c| c.kind == CellKind::Prefill).filter_map(|c| c.depth_tokens()).collect();

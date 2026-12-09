@@ -69,6 +69,9 @@ pub struct MetricDelta {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CellDiff {
     pub id: String,
+    /// The cell preempted on either side: its rate drops are reported as notes, not regressions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub capacity_bound: bool,
     pub metrics: Vec<MetricDelta>,
 }
 
@@ -119,6 +122,10 @@ pub struct Diff {
     pub sweep: Option<SweepDiff>,
     /// Whether both receipts asked the server for the same work.
     pub workload: WorkloadChange,
+    /// Moves explained by the server itself, such as a drop on a cell that preempted: shown, never counted as a
+    /// regression.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     /// The builds that wrote the receipts, when recorded.
     pub base_build: Option<String>,
     pub new_build: Option<String>,
@@ -240,13 +247,38 @@ pub fn comparable(base: &Receipt, new: &Receipt) -> Result<(), String> {
 /// may fall before it counts as a regression.
 pub fn diff(base: &Receipt, new: &Receipt, threshold_pct: f64) -> Diff {
     let threshold_pct = threshold_pct.abs();
+    let mut notes = Vec::new();
     let cells = new
         .cells
         .iter()
         .filter_map(|n| base.cell(&n.id).map(|b| (b, n)))
-        .map(|(b, n)| CellDiff {
-            id: n.id.clone(),
-            metrics: METRICS.iter().map(|m| delta(m.name, m.rule, (m.get)(b), (m.get)(n), threshold_pct)).collect(),
+        .map(|(b, n)| {
+            let capacity_bound = b.capacity_bound() || n.capacity_bound();
+            let metrics: Vec<MetricDelta> = METRICS
+                .iter()
+                .map(|m| {
+                    let mut d = delta(m.name, m.rule, (m.get)(b), (m.get)(n), threshold_pct);
+                    // A measured preemption explains a slower rate: report it, but never count it as a regression.
+                    if capacity_bound && d.regression && matches!(m.rule, Rule::Drop | Rule::Grow) {
+                        d.regression = false;
+                        let side = match (b.capacity_bound(), n.capacity_bound()) {
+                            (true, true) => "both sides",
+                            (true, false) => "the base side",
+                            _ => "the new side",
+                        };
+                        notes.push(format!(
+                            "{} {}: {} -> {}{} — capacity-bound on {side} (measured preemptions), not a regression",
+                            n.id,
+                            m.name,
+                            num(d.base),
+                            num(d.new),
+                            pct_note(d.pct)
+                        ));
+                    }
+                    d
+                })
+                .collect();
+            CellDiff { id: n.id.clone(), capacity_bound, metrics }
         })
         .collect();
     Diff {
@@ -268,6 +300,7 @@ pub fn diff(base: &Receipt, new: &Receipt, threshold_pct: f64) -> Diff {
         determinism: determinism_change(base.determinism.as_ref(), new.determinism.as_ref()),
         sweep: sweep_diff(base.sweep.as_ref(), new.sweep.as_ref(), threshold_pct),
         workload: workload_change(base.workload.as_ref(), new.workload.as_ref()),
+        notes,
         base_build: base.tool_build.clone(),
         new_build: new.tool_build.clone(),
     }
@@ -641,6 +674,9 @@ impl Diff {
             let label = if label.starts_with("Workload") { label.to_uppercase() } else { label.to_lowercase() };
             let _ = writeln!(out, "  {label}: {text}");
         }
+        for note in &self.notes {
+            let _ = writeln!(out, "  note: {note}");
+        }
         for c in &self.cells {
             for m in c.metrics.iter().filter(|m| m.base != m.new) {
                 let flag = if m.regression { "  REGRESSION" } else { "" };
@@ -699,6 +735,9 @@ pub fn to_markdown(d: &Diff) -> String {
         let _ = write!(out, "{quote}**{label}:** {text}\n\n");
     }
     let _ = write!(out, "Regression threshold: −{} %.\n\n", d.threshold_pct);
+    for note in &d.notes {
+        let _ = write!(out, "> **Note:** {note}\n\n");
+    }
     out.push_str("| Cell | Metric | Base | New | Δ | Δ % | |\n|---|---|---:|---:|---:|---:|---|\n");
     for c in &d.cells {
         for m in c.metrics.iter().filter(|m| m.base.is_some() || m.new.is_some()) {
@@ -767,7 +806,7 @@ pub fn to_markdown(d: &Diff) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::receipt::{CellKind, GateSummary, Hardware, RECEIPT_SCHEMA, Recipe, RowSummary};
+    use crate::bench::receipt::{CellKind, GateSummary, Hardware, Pressure, RECEIPT_SCHEMA, Recipe, RowSummary};
     use crate::schema::Counts;
 
     fn cell(id: &str, decode: f64, aggregate: f64) -> Cell {
@@ -888,6 +927,37 @@ mod tests {
         assert_eq!(d.regressions(), ["added cell ceiling@c4: 3 failed request(s)"]);
         assert!(d.has_regressions());
         assert!(d.terminal().contains("added cell ceiling@c4: 3 failed request(s)  REGRESSION"));
+    }
+
+    #[test]
+    fn a_preempted_cells_drop_is_a_note_not_a_regression() {
+        let base = receipt(vec![cell("floor@c8", 100.0, 300.0)]);
+        let mut bound = cell("floor@c8", 80.0, 240.0);
+        bound.pressure = Some(Pressure { samples: 3, kv_peak_pct: Some(96.0), preemptions: Some(2.0) });
+        assert!(bound.capacity_bound());
+        let d = diff(&base, &receipt(vec![bound.clone()]), DEFAULT_THRESHOLD_PCT);
+        // The drop is real and shown, but the server's own preemptions explain it.
+        assert!(!d.has_regressions(), "{:?}", d.regressions());
+        assert!(d.cells[0].capacity_bound);
+        let note = d.notes.first().unwrap_or_else(|| panic!("no note in {d:?}"));
+        assert!(note.contains("decode_tok_s_p50") && note.contains("capacity-bound on the new side"), "{note}");
+        assert!(d.terminal().contains("note:") && d.terminal().contains("not a regression"), "{}", d.terminal());
+        assert!(to_markdown(&d).contains("capacity-bound on the new side"), "{}", to_markdown(&d));
+        // The base side being bound explains a new drop too.
+        let mut bound_base = cell("floor@c8", 100.0, 300.0);
+        bound_base.pressure = Some(Pressure { samples: 3, kv_peak_pct: Some(96.0), preemptions: Some(2.0) });
+        let d = diff(&receipt(vec![bound_base]), &receipt(vec![cell("floor@c8", 80.0, 240.0)]), DEFAULT_THRESHOLD_PCT);
+        assert!(!d.has_regressions() && d.notes.iter().any(|n| n.contains("the base side")), "{:?}", d.notes);
+        // Failed requests are not a rate drop: still a regression on a bound cell.
+        let mut failing = bound;
+        failing.errors = 1;
+        let d = diff(&base, &receipt(vec![failing]), DEFAULT_THRESHOLD_PCT);
+        assert_eq!(d.regressions(), ["floor@c8 errors: 0 -> 1"]);
+        // Pressure without the preemption counter claims nothing.
+        let mut unmeasured = cell("floor@c8", 80.0, 240.0);
+        unmeasured.pressure = Some(Pressure { samples: 1, kv_peak_pct: Some(96.0), preemptions: None });
+        let d = diff(&base, &receipt(vec![unmeasured]), DEFAULT_THRESHOLD_PCT);
+        assert!(d.has_regressions() && d.notes.is_empty(), "{:?}", d.regressions());
     }
 
     #[test]

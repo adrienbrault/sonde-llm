@@ -511,12 +511,15 @@ async fn each_cell_carries_its_kv_peak_and_the_preemptions_it_took() {
     let back: Receipt = serde_json::from_str(&serde_json::to_string(r).unwrap()).unwrap();
     assert_eq!(&back, r);
 
+    assert!(r.cell("floor@c4").unwrap().capacity_bound() && !r.cell("floor@c1").unwrap().capacity_bound());
+
     #[cfg(feature = "render")]
     {
         let md = sonde_llm::render::markdown::render(r, &[]);
         assert!(md.contains("| Peak KV (%) | Preemptions |"), "{md}");
         let n = c4.preemptions.unwrap();
         assert!(md.contains(&format!("{n} preemptions: throughput includes recompute")), "{md}");
+        assert!(md.contains("Floor · 4 streams · capacity-bound"), "{md}");
     }
 }
 

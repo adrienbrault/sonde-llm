@@ -825,6 +825,12 @@ impl Cell {
     pub fn depth_label(&self) -> Option<String> {
         self.depth_tokens().map(fmt_depth)
     }
+
+    /// The server preempted work inside this cell (and recomputed it): a measured fact, not a declaration. A cell
+    /// without pressure data, or without the preemption counter, claims nothing.
+    pub fn capacity_bound(&self) -> bool {
+        self.pressure.as_ref().and_then(|p| p.preemptions).is_some_and(|n| n > 0.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

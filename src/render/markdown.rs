@@ -4,7 +4,8 @@
 
 use super::card_data::{FLOOR_LABEL, Numbers};
 use super::{
-    Headline, cell_label, failed_cells, fmt_num, fmt_rate, fmt_secs, hardware_line, measured_on, sorted_cells, streams,
+    CAPACITY_BOUND, Headline, cell_label, failed_cells, fmt_num, fmt_rate, fmt_secs, hardware_line, measured_on,
+    sorted_cells, streams,
 };
 use crate::bench::receipt::{Cell, CellKind, Determinism, Receipt, Sweep, fmt_depth};
 use crate::release::waiver::{self, Waiver};
@@ -191,10 +192,12 @@ fn headline(n: &Numbers, r: &Receipt) -> Vec<String> {
     let agents = |k: u32| if k == 1 { "1 agent".to_string() } else { format!("{k} agents") };
     let tok_s = |v: f64| format!("{} tok/s", fmt_rate(v));
     let many = n.many();
-    let mut rows: Vec<[String; 2]> = n.one.iter().map(|b| [format!("1 agent · {}", b.label), tok_s(b.rate)]).collect();
+    let bound = |b: bool| if b { CAPACITY_BOUND } else { "" };
+    let mut rows: Vec<[String; 2]> =
+        n.one.iter().map(|b| [format!("1 agent · {}{}", b.label, bound(b.bound)), tok_s(b.rate)]).collect();
     rows.push(["1 agent · first token".into(), n.one_ttft.clone()]);
-    rows.push([format!("{} · {FLOOR_LABEL}, summed", agents(many.agents)), tok_s(many.sum)]);
-    rows.push([format!("{} · {FLOOR_LABEL}, each", agents(many.agents)), tok_s(many.each)]);
+    rows.push([format!("{} · {FLOOR_LABEL}, summed{}", agents(many.agents), bound(many.bound)), tok_s(many.sum)]);
+    rows.push([format!("{} · {FLOOR_LABEL}, each{}", agents(many.agents), bound(many.bound)), tok_s(many.each)]);
     rows.push([format!("{} · first token", agents(many.agents)), n.many_ttft.clone()]);
     let prefill_cell = |t: u64| r.cells.iter().find(|c| c.kind == CellKind::Prefill && c.depth_tokens() == Some(t));
     rows.extend(n.prefill.iter().map(|(t, v)| {
@@ -445,6 +448,7 @@ fn progression(r: &Receipt, history: &[Receipt]) -> Vec<String> {
         ),
         table_row(&["---", "---", "---:", "---:", "---:", "---:", "---", "---"].map(String::from)),
     ];
+    let bound = |b: bool| if b { " (capacity-bound)" } else { "" };
     let rate = |v: Option<f64>| v.map_or_else(|| ABSENT.to_string(), fmt_rate);
     let widest = |v: Option<(u32, f64)>| {
         v.map_or_else(|| ABSENT.to_string(), |(n, v)| format!("{} ({})", fmt_rate(v), streams(n)))
@@ -456,10 +460,10 @@ fn progression(r: &Receipt, history: &[Receipt]) -> Vec<String> {
         out.push(table_row(&[
             date,
             md(&run.mode),
-            rate(h.ceiling_decode_c1),
-            widest(h.ceiling_decode_aggregate),
-            widest(h.floor_decode_aggregate),
-            rate(h.cold_prefill),
+            format!("{}{}", rate(h.ceiling_decode_c1), bound(h.ceiling_decode_c1_bound)),
+            format!("{}{}", widest(h.ceiling_decode_aggregate), bound(h.ceiling_decode_aggregate_bound)),
+            format!("{}{}", widest(h.floor_decode_aggregate), bound(h.floor_decode_aggregate_bound)),
+            format!("{}{}", rate(h.cold_prefill), bound(h.cold_prefill_bound)),
             if failed.is_empty() { "none".into() } else { md(&failed.join("; ")) },
             h.gate.map_or_else(|| ABSENT.to_string(), |s| s.to_string()),
         ]));
