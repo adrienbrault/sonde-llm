@@ -691,6 +691,232 @@ fn charts(root: &Path, readme: &str, sha: &str) -> (Vec<Finding>, String) {
     (out, summary)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Unit {
+    Rate,
+    Seconds,
+    Depth,
+}
+
+impl Unit {
+    fn name(self) -> &'static str {
+        match self {
+            Unit::Rate => "tok/s rates",
+            Unit::Seconds => "TTFT values",
+            Unit::Depth => "context depths",
+        }
+    }
+}
+
+/// A value the declared receipt renders, in its base unit (tok/s, seconds, tokens).
+struct Candidate {
+    value: f64,
+    unit: Unit,
+    label: String,
+}
+
+fn push_candidate(out: &mut Vec<Candidate>, value: Option<f64>, unit: Unit) {
+    if let Some(v) = value.filter(|v| v.is_finite()) {
+        out.push(Candidate { value: v, unit, label: candidate_label(v, unit) });
+    }
+}
+
+fn candidate_label(value: f64, unit: Unit) -> String {
+    match unit {
+        Unit::Rate => format!("{value:.1} tok/s"),
+        Unit::Seconds => format!("{value:.2} s"),
+        Unit::Depth => format!("{}K", (value / 1024.0).round() as u64),
+    }
+}
+
+/// The depth a prefill cell ID names (`prefill@4k` → 4096 tokens), so the lint works on receipts older than
+/// `Cell.target_tokens` and on new ones alike.
+fn depth_target(id: &str) -> Option<f64> {
+    let tail = id.strip_prefix("prefill@")?;
+    let tokens = match tail.strip_suffix('k').or_else(|| tail.strip_suffix('K')) {
+        Some(k) => k.parse::<u64>().ok()?.checked_mul(1024)?,
+        None => tail.parse::<u64>().ok()?,
+    };
+    Some(tokens as f64)
+}
+
+/// Every rate, TTFT and depth label the receipt renders.
+fn number_candidates(receipt: &crate::bench::receipt::Receipt) -> Vec<Candidate> {
+    let mut out = Vec::new();
+    for c in &receipt.cells {
+        push_candidate(&mut out, c.decode_aggregate_tok_s, Unit::Rate);
+        push_candidate(&mut out, c.decode_tok_s_p50, Unit::Rate);
+        push_candidate(&mut out, c.prefill_tok_s, Unit::Rate);
+        push_candidate(&mut out, c.ttft_s_p50, Unit::Seconds);
+        if c.kind == crate::bench::receipt::CellKind::Prefill
+            && let Some(tokens) = depth_target(&c.id)
+        {
+            out.push(Candidate { value: tokens, unit: Unit::Depth, label: candidate_label(tokens, Unit::Depth) });
+        }
+    }
+    if let Some(sweep) = &receipt.sweep {
+        for l in &sweep.levels {
+            push_candidate(&mut out, l.throughput_tok_s, Unit::Rate);
+            push_candidate(&mut out, l.decode_aggregate_tok_s, Unit::Rate);
+            push_candidate(&mut out, l.decode_tok_s_p50, Unit::Rate);
+            push_candidate(&mut out, l.ttft_s_p50, Unit::Seconds);
+        }
+    }
+    out
+}
+
+fn parsed_number(s: &str) -> Option<(f64, u32)> {
+    let decimals = s.split_once('.').map_or(0, |(_, d)| d.len() as u32);
+    s.replace(',', "").parse::<f64>().ok().map(|v| (v, decimals))
+}
+
+/// Whether `value` rounded at the bullet's precision reads as the printed number in its unit.
+fn at_precision(value: f64, scale: f64, decimals: u32, printed: f64) -> bool {
+    let f = 10f64.powi(decimals as i32);
+    (value / scale * f).round() == (printed * f).round()
+}
+
+fn nearest_values(candidates: &[Candidate], unit: Unit, printed_base: f64) -> Vec<String> {
+    let mut near: Vec<(f64, &Candidate)> =
+        (candidates.iter()).filter(|c| c.unit == unit).map(|c| ((c.value - printed_base).abs(), c)).collect();
+    near.sort_by(|a, b| a.0.total_cmp(&b.0));
+    near.into_iter().take(2).map(|(_, c)| c.label.clone()).collect()
+}
+
+fn overlaps(taken: &[std::ops::Range<usize>], r: std::ops::Range<usize>) -> bool {
+    taken.iter().any(|t| t.start < r.end && r.start < t.end)
+}
+
+fn is_bullet(line: &str) -> bool {
+    ["- ", "* ", "+ "].iter().any(|m| line.starts_with(m))
+}
+
+/// Whether the line links a `.json`/`.json.gz` file inside the repository: such a bullet cites its evidence instead
+/// of repeating a traced value.
+fn links_evidence(root: &Path, line: &str) -> bool {
+    links(line).iter().any(|l| {
+        let raw = l.dest.split(['#', '?']).next().unwrap_or("");
+        let target = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
+        !target.contains("://")
+            && !target.starts_with("//")
+            && (target.ends_with(".json") || target.ends_with(".json.gz"))
+            && in_repo(root, root, &target).is_ok()
+    })
+}
+
+/// A number as the bullet prints it, with the unit and the scale that takes it to its base unit.
+struct Printed<'a> {
+    text: &'a str,
+    unit: Unit,
+    n: f64,
+    scale: f64,
+    decimals: u32,
+}
+
+fn number_finding(line_no: usize, line: &str, printed: &Printed, candidates: &[Candidate]) -> Option<Finding> {
+    if candidates
+        .iter()
+        .filter(|c| c.unit == printed.unit)
+        .any(|c| at_precision(c.value, printed.scale, printed.decimals, printed.n))
+    {
+        return None;
+    }
+    let nearest = nearest_values(candidates, printed.unit, printed.n * printed.scale);
+    let detail = if nearest.is_empty() {
+        format!("{} is not a value the declared receipt renders (it renders no {})", printed.text, printed.unit.name())
+    } else {
+        format!("{} is not a value the declared receipt renders (nearest: {})", printed.text, nearest.join(", "))
+    };
+    Some(Finding { file: "README.md".into(), line: line_no, rule: "number", detail, text: line.into() })
+}
+
+static RATE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r"(?i)([0-9][0-9,]*(?:\.[0-9]+)?)\s*([kKmM])?\s*(?:tok/s|t/s)\b").expect("pattern")
+});
+static SECONDS: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"(?i)([0-9][0-9,]*(?:\.[0-9]+)?)\s*(ms|s)\b").expect("pattern"));
+static DEPTH: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"([0-9][0-9,]*(?:\.[0-9]+)?)\s*[kK]\b").expect("pattern"));
+
+/// Trace the serving numbers in the README's top-level bullets above the numbers block to the declared receipt: each
+/// `tok/s`/`t/s`, TTFT `s`/`ms` or context `K` value must match one of its rates, TTFTs or depth labels at the printed
+/// precision. A bullet linking in-repo JSON evidence, or carrying `prose-ok:`, is exempt.
+fn trace_numbers(
+    root: &Path,
+    readme: &str,
+    receipt: &crate::bench::receipt::Receipt,
+    start: usize,
+) -> (Vec<Finding>, String) {
+    let candidates = number_candidates(receipt);
+    let (mut traced, mut untraced) = (0usize, 0usize);
+    let mut out = Vec::new();
+    let mut fence = false;
+    for (i, line) in readme.lines().enumerate() {
+        if i >= start {
+            break;
+        }
+        if line.trim_start().starts_with("```") {
+            fence = !fence;
+            continue;
+        }
+        if fence || !is_bullet(line) || line.contains(PROSE_OK) || links_evidence(root, line) {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let mentions_ttft = lower.contains("ttft") || lower.contains("first token") || lower.contains("first-token");
+        let mentions_depth = lower.contains("token") || lower.contains("context");
+        let mut taken: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut record = |m: regex::Captures<'_>, unit: Unit, scale: f64, out: &mut Vec<Finding>| {
+            let whole = m.get(0).expect("match");
+            if overlaps(&taken, whole.range()) {
+                return;
+            }
+            taken.push(whole.range());
+            let Some((n, decimals)) = parsed_number(&m[1]) else { return };
+            let printed = Printed { text: whole.as_str().trim(), unit, n, scale, decimals };
+            match number_finding(i + 1, line, &printed, &candidates) {
+                Some(f) => {
+                    untraced += 1;
+                    out.push(f);
+                }
+                None => traced += 1,
+            }
+        };
+        for m in RATE.captures_iter(line) {
+            let scale = match m.get(2).map(|g| g.as_str().to_ascii_lowercase()) {
+                Some(k) if k == "k" => 1000.0,
+                Some(k) if k == "m" => 1_000_000.0,
+                _ => 1.0,
+            };
+            record(m, Unit::Rate, scale, &mut out);
+        }
+        if mentions_ttft {
+            for m in SECONDS.captures_iter(line) {
+                let scale = if m[2].eq_ignore_ascii_case("ms") { 0.001 } else { 1.0 };
+                record(m, Unit::Seconds, scale, &mut out);
+            }
+        }
+        if mentions_depth {
+            for m in DEPTH.captures_iter(line) {
+                let whole = m.get(0).expect("match");
+                let tail = line[whole.end()..].trim_start();
+                if tail.starts_with("tok/s") || tail.starts_with("t/s") {
+                    continue;
+                }
+                record(m, Unit::Depth, 1024.0, &mut out);
+            }
+        }
+    }
+    let summary = if traced + untraced == 0 {
+        "numbers: none to trace".into()
+    } else if untraced == 0 {
+        format!("numbers: {traced} traced")
+    } else {
+        format!("numbers: {traced} traced, {untraced} untraced")
+    };
+    (out, summary)
+}
+
 /// Evidence findings for the repository at `root` and a summary of what was checked. Declared on the README's
 /// `numbers` block: `receipt=` names the receipt file its numbers were rendered from (the block's quoted sha256 must
 /// match it) and `kl=` the named KL reports that receipt must carry. In every prose file, a link to a JSON file in the
@@ -699,7 +925,7 @@ fn charts(root: &Path, readme: &str, sha: &str) -> (Vec<Finding>, String) {
 pub fn evidence(root: &Path, readme: &str, files: &[PathBuf]) -> (Vec<Finding>, String) {
     let mut out = Vec::new();
     let mut summary = Vec::new();
-    let mut charts_checked = false;
+    let (mut charts_checked, mut numbers_traced) = (false, false);
     let numbers = blocks::parse(readme).ok().and_then(|b| b.into_iter().find(|b| b.name == "numbers"));
     let declared = |key| numbers.as_ref().and_then(|b| b.attr(key).map(str::to_string));
     let (receipt_attr, kl_attr) = (declared(blocks::RECEIPT_ATTR), declared(blocks::KL_ATTR));
@@ -761,6 +987,11 @@ pub fn evidence(root: &Path, readme: &str, files: &[PathBuf]) -> (Vec<Finding>, 
                                 format!("KL reports {}", kl_names.join(", "))
                             };
                             summary.push(format!("receipt {rel} (sha256 {}), {kl}", &sha[..8]));
+                            let start = numbers.as_ref().map_or(0, |b| b.start);
+                            let (number_findings, number_summary) = trace_numbers(root, readme, &r, start);
+                            out.extend(number_findings);
+                            summary.push(number_summary);
+                            numbers_traced = true;
                         }
                         Ok(r) => out.push(finding(format!("{at}: {rel} is not a receipt (schema {:?})", r.schema))),
                         Err(e) => out.push(finding(format!("{at}: {rel} is not a receipt ({e})"))),
@@ -807,6 +1038,9 @@ pub fn evidence(root: &Path, readme: &str, files: &[PathBuf]) -> (Vec<Finding>, 
     }
     if !charts_checked {
         summary.push("charts were not checked".into());
+    }
+    if !numbers_traced {
+        summary.push("numbers were not traced".into());
     }
     summary.push(format!("{checked} evidence link(s)"));
     (out, summary.join("; "))

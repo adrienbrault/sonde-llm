@@ -1,6 +1,7 @@
 //! `sonde-llm history`: every receipt under a results directory as one Markdown table, newest first (the progression
-//! a recipe README keeps), and a JSON index of the same fields with each file's path and sha256. A pure function of
-//! the files: no clock, and rows sort by measurement time then path, so two scans of one tree give the same bytes.
+//! a recipe README keeps), and a JSON index of the same fields with each file's path and sha256; declared legacy
+//! summaries of pre-qualification measurements follow in a second table, never as receipts. A pure function of the
+//! files: no clock, and rows sort by measurement time then path, so two scans of one tree give the same bytes.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -44,14 +45,14 @@ const RELEASE_LEGEND: &str = "Release and Description are the receipt's release 
 /// Components named in a table cell before the rest are counted.
 const SHOWN_CHANGES: usize = 3;
 
-/// Every receipt under a directory, and what was left out.
+/// Every receipt and declared legacy summary under a directory, and what was left out.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct History {
     /// The floor cells' concurrencies over every listed receipt, ascending: one column each.
     pub floor_concurrency: Vec<u32>,
     /// Newest first; ties by path.
     pub receipts: Vec<Entry>,
-    /// JSON files whose top-level `schema` is not the receipt schema.
+    /// JSON files whose top-level `schema` is neither the receipt nor the legacy-summary schema.
     pub skipped: usize,
     /// Measure blocks, which `verdict` reads.
     pub measure_blocks: usize,

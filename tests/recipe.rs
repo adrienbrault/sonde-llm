@@ -639,6 +639,60 @@ fn lint_checks_chart_stamps_against_the_declared_receipt() {
 }
 
 #[test]
+fn lint_traces_serving_numbers_in_readme_bullets_to_the_declared_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let bytes = serde_json::to_vec_pretty(&sample()).unwrap();
+    std::fs::create_dir_all(dir.join("bench")).unwrap();
+    std::fs::write(dir.join("bench/receipt.json"), &bytes).unwrap();
+    let sha = hex::encode(Sha256::digest(&bytes));
+    let readme = format!(
+        "# T\n\n\
+         - **Decode** 84.9 tok/s at one stream and 228.6 tok/s at four.\n\
+         - **Prefill** 9.09k tok/s with 0.41 s TTFT.\n\
+         - **Linked** 999 tok/s ([receipt](bench/receipt.json)).\n\
+         - **Escaped** 999 tok/s prose-ok: copied from elsewhere.\n\
+         - **Untraced** 123 tok/s.\n\
+         - **Window** 128K tokens.\n\n\
+         <!-- sonde-llm:numbers:start receipt=bench/receipt.json -->\nreceipt sha256 `{}`\n\
+         <!-- sonde-llm:numbers:end -->\n",
+        &sha[..8]
+    );
+    std::fs::write(dir.join("README.md"), &readme).unwrap();
+    let lint = || sonde_llm(&["recipe", "lint", s(dir)]);
+
+    let (code, out, _) = lint();
+    assert_eq!(code, Some(1), "{out}");
+    // Values at the printed precision are traced; a JSON link and prose-ok exempt their lines.
+    assert!(out.contains("numbers: 4 traced, 2 untraced"), "{out}");
+    assert!(
+        out.contains("README.md:7: number: 123 tok/s is not a value the declared receipt renders (nearest: "),
+        "{out}"
+    );
+    assert!(
+        out.contains(
+            "README.md:8: number: 128K is not a value the declared receipt renders (it renders no context depths)"
+        ),
+        "{out}"
+    );
+    assert_eq!(out.lines().filter(|l| l.contains(": number:")).count(), 2, "{out}");
+
+    // Fixed, every number traces; without receipt= the numbers were not traced (and nothing is found).
+    std::fs::write(
+        dir.join("README.md"),
+        readme.replace("123 tok/s", "84.9 tok/s").replace("128K tokens.", "128K tokens. prose-ok: not a receipt value"),
+    )
+    .unwrap();
+    let (code, out, _) = lint();
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("numbers: 5 traced"), "{out}");
+    std::fs::write(dir.join("README.md"), readme.replace(" receipt=bench/receipt.json", "")).unwrap();
+    let (code, out, _) = lint();
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("numbers were not traced"), "{out}");
+}
+
+#[test]
 fn another_variant_or_an_unpublishable_receipt_is_refused_without_writing() {
     let (tmp, dir, results) = repo();
     let readme = dir.join("README.md");
