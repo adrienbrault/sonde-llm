@@ -358,8 +358,9 @@ enum Command {
     },
     /// Decide a paired sequential A/B speed comparison offline from `measure` blocks.
     ///
-    /// Pairs blocks of two arms by block index, shape by shape. Reads receipts only. Exits 0 PASS, 1 FAIL or VOID,
-    /// 2 not comparable, 3 MORE (measure the printed block in the printed arm order, then run verdict again).
+    /// Pairs blocks of two arms by block index, shape by shape. Reads receipts only. A pair whose cell either arm's
+    /// `measure` voided is dropped for that shape; a candidate-heavy void refuses a PASS. Exits 0 PASS, 1 FAIL or
+    /// VOID, 2 not comparable, 3 MORE (measure the printed block in the printed arm order, then run verdict again).
     Verdict {
         /// Block receipts of both arms, in any order.
         #[arg(required_unless_present_any = ["seed", "run_dir"], conflicts_with = "run_dir")]

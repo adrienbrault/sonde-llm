@@ -67,6 +67,10 @@ Run `sonde-llm verdict out/*.json` offline (exit codes: `0` PASS, `1` FAIL/VOID,
 - Overlapping wall-clock measurement times, duplicate/relabelled blocks, or unmeasured shapes.
 - Missing GPU state (unless `--waive-gpu-state`), mid-block power-limit or GPU-count changes, mismatched driver/card set/post-pass PCIe link width, or active hardware/thermal/power-brake throttling.
 
+### Void cells and dropped pairs
+
+`measure` marks a shape `void` when bunched frames or a stall cost past its margin survive the one retry (see above). `verdict` drops that pair for that shape alone: the look, stalls, frames flags, tokens-per-step check and same-arm controls read the remaining pairs. Every dropped pair is printed in the terminal and Markdown, and `ShapeVerdict.void` lists the block indices per arm in JSON. Because looks count the remaining pairs, a shape left short of `min_pairs` says `MORE`, never `PASS`. A `PASS` is refused when the candidate arm voided more pairs than the base on any shape: a disturbance the change causes cannot be dropped without the change being blamed, and the stall blockers keep reading the pairs that remain.
+
 ### Experimental design (inferred from `boot_id`)
 
 - **Same-boot design** (runtime switch): both arms share one `boot_id`, so boot-to-boot variance cancels within every pair.

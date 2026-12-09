@@ -1380,7 +1380,7 @@ mod tests {
         let back: Receipt = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
         type Spoil = fn(&mut Receipt);
-        let broken: [(&str, Spoil); 6] = [
+        let broken: [(&str, Spoil); 7] = [
             ("without a measure section", |r| r.measure = None),
             ("a measure section in a qualify receipt", |r| r.mode = "qualify".into()),
             ("carries no cells", |r| r.cells = sample().cells),
@@ -1390,6 +1390,10 @@ mod tests {
             }),
             ("exactly one of a summary", |r| {
                 r.measure.as_mut().unwrap().shapes[0].unmeasured = Some("pass 0: reset".into())
+            }),
+            ("is void without its summary", |r| {
+                let m = &mut r.measure.as_mut().unwrap().shapes[0];
+                (m.summary, m.unmeasured, m.void) = (None, Some("pass 0: reset".into()), Some("bunched".into()));
             }),
             ("negative or non-finite", |r| {
                 r.measure.as_mut().unwrap().shapes[0].passes[0].stats.as_mut().unwrap().step_ms = f64::NAN
@@ -1401,6 +1405,21 @@ mod tests {
             let e = r.validate().unwrap_err();
             assert!(e.contains(needle), "{needle}: {e}");
         }
+    }
+
+    #[test]
+    fn a_block_without_the_retry_fields_reads_as_never_retried_and_never_void() {
+        let r = block();
+        let mut v = serde_json::to_value(&r).unwrap();
+        for shape in v["measure"]["shapes"].as_array_mut().unwrap() {
+            let o = shape.as_object_mut().unwrap();
+            o.remove("retried");
+            o.remove("void");
+        }
+        let back: Receipt = serde_json::from_value(v).unwrap();
+        back.validate().unwrap();
+        let m = &back.measure.as_ref().unwrap().shapes[0];
+        assert!(!m.retried && m.void.is_none());
     }
 
     #[test]

@@ -573,6 +573,41 @@ async fn a_retimed_copy_of_a_block_is_still_the_same_measurement() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_void_cell_is_dropped_and_a_candidate_heavy_one_refuses_a_pass() {
+    // Four flat pairs; the shape's block 0 is marked void in one arm, then both.
+    let (base, cand) = (mock(steady(STEP_MS, 1.0)).await, mock(steady(STEP_MS, 1.01)).await);
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(64, json!({}));
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("switch") },
+        Arm { label: "candidate", server: &cand, boot: Some("switch") },
+    );
+    let paths = pairs(dir.path(), &p, &b, &c, 0, 4).await;
+    let mark_void = |arm: &str, why: &str| {
+        let path = dir.path().join(format!("{arm}-0.json"));
+        rewrite_measure(path.to_str().unwrap(), |m| {
+            m["shapes"][0]["void"] = json!(why);
+        });
+    };
+    // A candidate-only void is dropped (three live pairs, still flat), and its excess refuses the PASS.
+    mark_void("candidate", "after a retry the better attempt still shows bunched_frames");
+    let js = dir.path().join("void.json");
+    let r = verdict(&paths, &["--json-out", js.to_str().unwrap()]).await;
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("dropped: decode@c2 block 0 (candidate void)"), "{r}");
+    assert!(r.out.contains("the candidate voided 1 pair(s), the base 0"), "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
+    assert_eq!(saved["shapes"][0]["void"]["candidate"], json!([0]));
+    assert_eq!(saved["shapes"][0]["void"]["base"], json!([]));
+    // The same pair void in both arms: equal counts, no refusal, and the comparison passes on the other three.
+    mark_void("base", "after a retry the better attempt still shows bunched_frames");
+    let r = verdict(&paths, &[]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("dropped: decode@c2 block 0 (base, candidate void)"), "{r}");
+    assert!(!r.out.contains("the candidate voided"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receipt_notes_are_carried_into_the_verdict() {
     let (_dir, paths, _, _base, _cand) = same_boot(1.0).await;
     for path in &paths {

@@ -284,7 +284,11 @@ pub struct ShapeVerdict {
     pub stalls: ByArm<u64>,
     /// ln(decode time / its stall-free time) over the paired blocks: what the stalls cost.
     pub stall_cost: ByArm<f64>,
-    /// Frames flags over every block of the arm.
+    /// Pairs dropped for this shape because a cell is void: the block indices per arm, omitted when none. Looks,
+    /// stalls and the same-arm controls read the remaining pairs.
+    #[serde(default, skip_serializing_if = "no_voids")]
+    pub void: ByArm<Vec<u32>>,
+    /// Frames flags over every non-void block of the arm.
     pub flags: ByArm<Vec<String>>,
     /// Flags read as chance, which neither switch the statistic nor refuse a PASS: `skipped_frames` when the flagged
     /// arm's share of double gaps does not credibly exceed the other arm's, block pair by block pair.
@@ -999,6 +1003,28 @@ fn summary<'a>(b: &'a Block, id: &str) -> &'a ShapeSummary {
     measured(b, id).summary.as_ref().expect("comparable() checked every shape has a summary")
 }
 
+/// Why this block's cell for the shape is void, when it is: a disturbance measure retried and could not better.
+fn void_reason<'a>(b: &'a Block, id: &str) -> Option<&'a str> {
+    b.shape(id).and_then(|m| m.void.as_deref())
+}
+
+/// The block indices whose cells for this shape are not void in either arm: the pairs a look may read.
+fn live_pairs(a: &Arms, id: &str) -> Vec<usize> {
+    (0..a.pairs).filter(|&k| void_reason(a.base[k], id).is_none() && void_reason(a.cand[k], id).is_none()).collect()
+}
+
+/// The block indices whose cell for this shape is void, per arm, among the paired blocks.
+fn void_blocks(a: &Arms, id: &str) -> ByArm<Vec<u32>> {
+    let pick = |arm: &[&Block]| -> Vec<u32> {
+        (0..a.pairs).filter(|&k| void_reason(arm[k], id).is_some()).map(|k| k as u32).collect()
+    };
+    ByArm { base: pick(&a.base), candidate: pick(&a.cand) }
+}
+
+fn no_voids(v: &ByArm<Vec<u32>>) -> bool {
+    v.base.is_empty() && v.candidate.is_empty()
+}
+
 /// ln(decode time / its stall-free time) over these blocks: each pass's gaps at their mean, against the same gaps at
 /// the mean without stalls.
 fn stall_cost(blocks: &[&Block], id: &str) -> f64 {
@@ -1011,7 +1037,13 @@ fn stall_cost(blocks: &[&Block], id: &str) -> f64 {
 }
 
 fn flags(blocks: &[&Block], id: &str) -> Vec<String> {
-    blocks.iter().flat_map(|b| measured(b, id).flags.iter().cloned()).collect::<BTreeSet<_>>().into_iter().collect()
+    blocks
+        .iter()
+        .filter(|b| void_reason(b, id).is_none())
+        .flat_map(|b| measured(b, id).flags.iter().cloned())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect()
 }
 
 /// Per-pair log ratios of one summary field.
@@ -1033,7 +1065,7 @@ fn first_flagged(a: &Arms, id: &str, chance: &[String]) -> Option<Switch> {
     a.base
         .iter()
         .chain(&a.cand)
-        .filter(|b| !real(b).is_empty())
+        .filter(|b| void_reason(b, id).is_none() && !real(b).is_empty())
         .min_by(|x, y| x.block.cmp(&y.block).then(x.started_unix_s.total_cmp(&y.started_unix_s)))
         .map(|b| Switch { arm: b.arm.clone(), block: b.block, flags: real(b) })
 }
@@ -1062,15 +1094,22 @@ fn shape_verdict(
     a: &Arms,
 ) -> Result<ShapeVerdict, String> {
     let fl = ByArm { base: flags(&a.base, id), candidate: flags(&a.cand, id) };
+    // Void cells are not evidence: the looks, stalls, flags and controls read the pairs and blocks that remain.
+    let live = live_pairs(a, id);
+    let p = Arms {
+        base: live.iter().map(|&k| a.base[k]).collect(),
+        cand: live.iter().map(|&k| a.cand[k]).collect(),
+        pairs: live.len(),
+    };
     // A skipped-frames flag is real only where the flagged arm skips more than the other beyond chance: a loaded host
     // scatters a few double gaps over every arm.
     let skipped = |f: &Vec<String>| f.iter().any(|x| x == FLAG_SKIPPED);
     let (sb, sc) = (skipped(&fl.base), skipped(&fl.candidate));
-    let real = (sc && skips_more(&a.cand, &a.base, a.pairs, id)) || (sb && skips_more(&a.base, &a.cand, a.pairs, id));
+    let real = (sc && skips_more(&p.cand, &p.base, p.pairs, id)) || (sb && skips_more(&p.base, &p.cand, p.pairs, id));
     let chance_flags: Vec<String> = if (sb || sc) && !real { vec![FLAG_SKIPPED.into()] } else { Vec::new() };
-    let mean_share = |x: &[&Block]| mean(&x[..a.pairs].iter().map(|b| skipped_share(b, id)).collect::<Vec<_>>());
+    let mean_share = |x: &[&Block]| mean(&x.iter().map(|b| skipped_share(b, id)).collect::<Vec<_>>());
     let shares = (sb || sc)
-        .then(|| mean_share(&a.base).zip(mean_share(&a.cand)).map(|(base, candidate)| ByArm { base, candidate }))
+        .then(|| mean_share(&p.base).zip(mean_share(&p.cand)).map(|(base, candidate)| ByArm { base, candidate }))
         .flatten();
     let any: Vec<&String> = fl
         .base
@@ -1095,14 +1134,14 @@ fn shape_verdict(
     let reads_step = class == ChangeClass::Identical;
     // Step time is read until a flag appears; one that appears after block 0 changes every look.
     let switched = reads_step.then(|| first_flagged(a, id, &chance_flags)).flatten().filter(|f| f.block > 0);
-    let d = ratios(a, id, |s| statistic.of(s), statistic.faster())?;
+    let d = ratios(&p, id, |s| statistic.of(s), statistic.faster())?;
     let gain_shape = cfg.gain_shapes.iter().any(|g| g == id);
     let decision = if gain_shape { rule.seeking_gain(&d) } else { rule.sequential(&d) };
     let cap = |x: &[f64]| x[..x.len().min(rule.max_pairs())].to_vec();
     let capped = &cap(&d);
-    let tps_all = ratios(a, id, |s| s.tokens_per_step, Faster::Higher)?;
+    let tps_all = ratios(&p, id, |s| s.tokens_per_step, Faster::Higher)?;
     let tps = cap(&tps_all);
-    let step = mean(&ratios(a, id, |s| s.step_ms_ex_stalls, Faster::Lower)?);
+    let step = mean(&ratios(&p, id, |s| s.step_ms_ex_stalls, Faster::Lower)?);
     let tokens_per_step = mean(&tps_all);
     let pct = |x: Option<f64>| x.map(|v| (v.exp() - 1.0) * 100.0);
     // An estimate only while the deciding statistic is still undecided (a frozen decision is not reopened).
@@ -1110,11 +1149,11 @@ fn shape_verdict(
         None | Some(Decision::Undecided) => paired_summary(capped).and_then(|s| rule.pairs_to_decide(&s)),
         _ => None,
     };
-    let (pb, pc) = (&a.base[..a.pairs], &a.cand[..a.pairs]);
+    let (pb, pc) = (&p.base, &p.cand);
     let stalls = |x: &[&Block]| x.iter().map(|b| u64::from(summary(b, id).stalls)).sum::<u64>();
     let floor = cfg.boot_floors.get(id).filter(|_| rule.boot_floor() > 0.0);
     let decode_rate = match cfg.guard && statistic == Statistic::StepMsExStalls {
-        true => rule.look(&cap(&ratios(a, id, |s| s.decode_tok_s, Faster::Higher)?)).map(LookRecord::from),
+        true => rule.look(&cap(&ratios(&p, id, |s| s.decode_tok_s, Faster::Higher)?)).map(LookRecord::from),
         false => None,
     };
     Ok(ShapeVerdict {
@@ -1134,11 +1173,12 @@ fn shape_verdict(
         step_pct: pct(step),
         tokens_per_step_pct: pct(tokens_per_step),
         pairs_to_decide,
-        step_with_stalls: mean(&cap(&ratios(a, id, |s| s.step_ms, Faster::Lower)?)),
+        step_with_stalls: mean(&cap(&ratios(&p, id, |s| s.step_ms, Faster::Lower)?)),
         acceptance: reads_step.then(|| same.look(&tps).map(LookRecord::from)).flatten(),
         decode_rate,
         stalls: ByArm { base: stalls(pb), candidate: stalls(pc) },
         stall_cost: ByArm { base: stall_cost(pb, id), candidate: stall_cost(pc, id) },
+        void: void_blocks(a, id),
         flags: fl,
         chance_flags,
         skipped_share: shares,
@@ -1154,8 +1194,9 @@ fn pct(x: f64) -> String {
 /// final, and the next pair while it is not.
 fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String> {
     let n = v.pairs;
-    let at_cap = n >= cfg.max_pairs;
     let decision = |s: &ShapeVerdict| s.decision.map(|l| l.decision);
+    // A look can still help a shape while its live pairs are under the cap: voids shorten a shape's looks.
+    let can_look = |s: &ShapeVerdict| s.d.len() < cfg.max_pairs;
     let mut void = Vec::new();
     let mut blockers = Vec::new();
     for s in &v.shapes {
@@ -1174,7 +1215,16 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String> 
                 all.half_width * 100.0
             ));
         }
-        blockers.extend(pass_blockers(s, n, cfg.guard));
+        blockers.extend(pass_blockers(s, s.d.len(), cfg.guard));
+        // A disturbance the candidate causes cannot be dropped without the change being blamed.
+        let (bv, cv) = (s.void.base.len(), s.void.candidate.len());
+        if cv > bv {
+            blockers.push(format!(
+                "{}: the candidate voided {cv} pair(s), the base {bv}: a disturbance the change causes cannot be \
+                 dropped without the change being blamed (re-measure the candidate's block or narrow the shape)",
+                s.id
+            ));
+        }
         // Decode rate already decides a flagged shape, so under the guard a flag only the candidate carries is said,
         // not refused; its tokens per step are a guard check, not a test of identity.
         if cfg.guard {
@@ -1195,24 +1245,30 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String> 
         v.shapes.iter().filter(|s| pick(s)).map(|s| s.id.clone()).collect::<Vec<_>>()
     };
     let regressions = ids(&|s| decision(s) == Some(Decision::Regression));
-    let pending = ids(&|s| matches!(decision(s), None | Some(Decision::Undecided)));
+    let pending: Vec<&ShapeVerdict> =
+        v.shapes.iter().filter(|s| matches!(decision(s), None | Some(Decision::Undecided))).collect();
     // Class identical decides on step time, so tokens per step must show no loss before a PASS: more pairs can settle
     // an undecided look. The guard asks only for no credible loss.
-    let unsettled = ids(&|s| {
-        matches!(decision(s), Some(Decision::Flat | Decision::Gain))
-            && v.class == ChangeClass::Identical
-            && !cfg.guard
-            && s.acceptance.is_none_or(|l| l.decision == Decision::Undecided)
-    });
+    let unsettled: Vec<&ShapeVerdict> = v
+        .shapes
+        .iter()
+        .filter(|s| {
+            matches!(decision(s), Some(Decision::Flat | Decision::Gain))
+                && v.class == ChangeClass::Identical
+                && !cfg.guard
+                && s.acceptance.is_none_or(|l| l.decision == Decision::Undecided)
+        })
+        .collect();
     let acceptance_note = |s: &ShapeVerdict| {
         s.acceptance.map_or_else(String::new, |l| format!(" ({} ±{:.2} %)", pct(l.mean), l.half_width * 100.0))
     };
+    let acceptance_pairs = |s: &ShapeVerdict| s.acceptance.map_or(s.d.len(), |l| l.pairs);
     let gained = v.shapes.iter().any(|s| s.gain_shape && decision(s) == Some(Decision::Gain));
     // Gain shapes keep looking past flat until one gains, while looks remain.
     let seeking = !cfg.gain_shapes.is_empty()
         && !gained
-        && !at_cap
-        && v.shapes.iter().any(|s| s.gain_shape && decision(s) == Some(Decision::Flat));
+        && v.shapes.iter().any(|s| s.gain_shape && decision(s) == Some(Decision::Flat) && can_look(s));
+    let more = pending.iter().any(|s| can_look(s)) || unsettled.iter().any(|s| can_look(s)) || seeking;
     let (outcome, reasons) = if !void.is_empty() {
         (Outcome::Void, void)
     } else if !regressions.is_empty() {
@@ -1228,23 +1284,28 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String> 
             )
         });
         (Outcome::Fail, r.collect())
-    } else if !at_cap && (!pending.is_empty() || !unsettled.is_empty() || seeking) {
-        let mut r: Vec<String> = v
-            .shapes
+    } else if more {
+        let mut r: Vec<String> = pending
             .iter()
-            .filter(|s| pending.contains(&s.id))
             .map(|s| match s.decision {
-                None => format!("{}: {n} pairs, the first look comes at {}", s.id, cfg.min_pairs),
+                None => format!("{}: {} pairs, the first look comes at {}", s.id, s.d.len(), cfg.min_pairs),
                 Some(l) => {
-                    format!("{}: undecided after {n} pairs ({} ±{:.2} %)", s.id, pct(l.mean), l.half_width * 100.0)
+                    format!(
+                        "{}: undecided after {} pairs ({} ±{:.2} %)",
+                        s.id,
+                        l.pairs,
+                        pct(l.mean),
+                        l.half_width * 100.0
+                    )
                 }
             })
             .collect();
-        r.extend(v.shapes.iter().filter(|s| unsettled.contains(&s.id)).map(|s| {
+        r.extend(unsettled.iter().map(|s| {
             format!(
-                "{}: tokens per step undecided after {n} pairs{}: class identical decides on step time, so a PASS \
+                "{}: tokens per step undecided after {} pairs{}: class identical decides on step time, so a PASS \
                  needs them flat",
                 s.id,
+                acceptance_pairs(s),
                 acceptance_note(s)
             )
         }));
@@ -1257,11 +1318,11 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String> 
         if !pending.is_empty() {
             r.push(format!(
                 "{}: still undecided at the cap of {} pairs: the owner's call",
-                pending.join(", "),
+                pending.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", "),
                 cfg.max_pairs
             ));
         }
-        r.extend(v.shapes.iter().filter(|s| unsettled.contains(&s.id)).map(|s| {
+        r.extend(unsettled.iter().map(|s| {
             format!(
                 "{}: tokens per step still undecided at the cap of {} pairs{}: under class identical a PASS needs \
                  them flat; the owner's call",
@@ -1446,21 +1507,34 @@ fn controls(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String
     let mut drift = Vec::new();
     let mut undecided = Vec::new();
     let arms = [(v.base.label.clone(), &a.base), (v.candidate.label.clone(), &a.cand)];
-    let controlled = arms.iter().filter(|(_, b)| b.len() / 2 >= cfg.min_pairs).count();
+    // Per shape and arm, a void cell is not evidence: the halves read the remaining blocks. The per-look level is
+    // shared among the controls that run for that shape.
+    let tests_for: Vec<usize> = v
+        .shapes
+        .iter()
+        .map(|s| {
+            arms.iter()
+                .filter(|(_, blocks)| {
+                    blocks.iter().filter(|b| void_reason(b, &s.id).is_none()).count() / 2 >= cfg.min_pairs
+                })
+                .count()
+        })
+        .collect();
     let rules = v
         .shapes
         .iter()
-        .map(|s| cfg.rule(&s.id, false)?.shared_among(v.shapes.len() * controlled))
+        .zip(&tests_for)
+        .map(|(s, tests)| cfg.rule(&s.id, false)?.shared_among(v.shapes.len() * tests))
         .collect::<Result<Vec<_>, _>>()?;
     for (label, blocks) in &arms {
-        let mut sorted = (*blocks).clone();
-        sorted.sort_by(|x, y| x.started_unix_s.total_cmp(&y.started_unix_s));
-        let half = sorted.len() / 2;
-        if half < cfg.min_pairs {
-            continue;
-        }
-        let (early, late) = (&sorted[..half], &sorted[sorted.len() - half..]);
         for (s, rule) in v.shapes.iter().zip(&rules) {
+            let mut sorted: Vec<&Block> = blocks.iter().copied().filter(|b| void_reason(b, &s.id).is_none()).collect();
+            sorted.sort_by(|x, y| x.started_unix_s.total_cmp(&y.started_unix_s));
+            let half = sorted.len() / 2;
+            if half < cfg.min_pairs {
+                continue;
+            }
+            let (early, late) = (&sorted[..half], &sorted[sorted.len() - half..]);
             let d = early
                 .iter()
                 .zip(late)
@@ -1537,7 +1611,8 @@ fn notes(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) {
             v.warnings.push(format!("{label} {which} a partner: unpaired blocks enter only the same-arm control"));
         }
     }
-    if n > cfg.max_pairs {
+    // Voids shorten a shape's live looks; only a shape with more live pairs than the cap loses them to it.
+    if v.shapes.iter().any(|s| s.d.len() > cfg.max_pairs) {
         v.warnings.push(format!("pairs past max_pairs ({}) are ignored by the rule", cfg.max_pairs));
     }
     if v.design == Design::OneBootPerArm {
@@ -1598,6 +1673,25 @@ fn duration(seconds: f64) -> String {
     }
 }
 
+/// One line per pair dropped for a void cell: the shape, the block index and which arm's cell is void.
+fn dropped_lines(v: &Verdict) -> Vec<String> {
+    let mut out = Vec::new();
+    for s in &v.shapes {
+        let ks: BTreeSet<u32> = s.void.base.iter().chain(&s.void.candidate).copied().collect();
+        for k in ks {
+            let mut arms = Vec::new();
+            if s.void.base.contains(&k) {
+                arms.push("base");
+            }
+            if s.void.candidate.contains(&k) {
+                arms.push("candidate");
+            }
+            out.push(format!("{} block {k} ({} void)", s.id, arms.join(", ")));
+        }
+    }
+    out
+}
+
 /// The MORE estimate as one line: how many further pairs at this variance would decide, or that no look within the cap
 /// would. None when no undecided shape can look further (MORE for another reason, such as unsettled acceptance).
 fn pairs_note(v: &Verdict) -> Option<String> {
@@ -1635,6 +1729,9 @@ pub fn terminal(v: &Verdict) -> String {
             "{:<16} {:<10} {:<10} {:>8} {:>7} {:>6}  {:<17} {:>8} {:>9} {:>6} {:>10}  {}\n",
             r.id, r.decision, r.all, r.d, r.h, r.pairs, r.statistic, r.step, r.tps, r.lag1, r.stalls, r.flags
         ));
+    }
+    for line in dropped_lines(v) {
+        out.push_str(&format!("dropped: {line}\n"));
     }
     for c in &v.controls {
         out.push_str(&format!(
@@ -1790,6 +1887,13 @@ pub fn to_markdown(v: &Verdict) -> String {
             r.stalls,
             esc(&r.flags)
         ));
+    }
+    let dropped = dropped_lines(v);
+    if !dropped.is_empty() {
+        out.push_str("\nDropped pairs (a void cell is not evidence):\n\n");
+        for line in dropped {
+            out.push_str(&format!("- {line}\n"));
+        }
     }
     if !v.controls.is_empty() {
         out.push_str("\nSame-arm controls (later half against earlier):\n\n");
@@ -3011,6 +3115,69 @@ mod tests {
         candidate_acceptance(&mut reg, "decode@c4", &[1.05, 1.05, 1.05]);
         let vr = run(&reg).unwrap();
         assert_eq!(vr.outcome, Outcome::Fail, "{}", terminal(&vr));
+    }
+
+    /// Makes one arm's cell void for a shape (its summary and numbers stay, as `measure` writes them).
+    fn void_cell(x: &mut [Input], arm: &str, k: usize, id: &str, why: &str) {
+        let b = by_name(x, &format!("{arm}-{k}.json"));
+        b.shapes.iter_mut().find(|m| m.shape.id == id).unwrap().void = Some(why.into());
+    }
+
+    #[test]
+    fn a_void_cell_drops_its_pair_and_is_visible_everywhere() {
+        let cfg = VerdictConfig::default();
+        // One base cell void at block 1 of three: two live pairs, short of the first look, so MORE.
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        void_cell(&mut x, "base", 1, "decode@c1", "after a retry the better attempt still shows bunched_frames");
+        let v = run(&x).unwrap();
+        assert_eq!(v.outcome, Outcome::More, "{}", terminal(&v));
+        let s = v.shapes.iter().find(|s| s.id == "decode@c1").unwrap();
+        assert_eq!((s.d.len(), s.void.base.clone()), (2, vec![1]), "{s:?}");
+        assert!(s.void.candidate.is_empty(), "{s:?}");
+        let t = terminal(&v);
+        assert!(t.contains("dropped: decode@c1 block 1 (base void)"), "{t}");
+        assert!(to_markdown(&v).contains("- decode@c1 block 1 (base void)"), "{}", to_markdown(&v));
+        let j = serde_json::to_value(&v).unwrap();
+        let s = j["shapes"].as_array().unwrap().iter().find(|s| s["id"] == "decode@c1").unwrap();
+        assert_eq!((&s["void"]["base"], &s["void"]["candidate"]), (&json!([1]), &json!([])), "{s}");
+        // The look counts the remaining pairs, so the first-look message says two.
+        assert!(
+            v.reasons.iter().any(|r| r.starts_with("decode@c1: 2 pairs, the first look comes at 3")),
+            "{:?}",
+            v.reasons
+        );
+    }
+
+    #[test]
+    fn a_candidate_heavy_void_refuses_a_pass_and_equal_counts_do_not() {
+        let cfg = VerdictConfig::default();
+        let mut x = arms(&cfg, &steps(12, 1.0), &steps(12, 1.0));
+        void_cell(&mut x, "candidate", 0, "decode@c1", "stall cost 4.20 % above the 1.00 % margin");
+        let v = run(&x).unwrap();
+        assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
+        let s = v.shapes.iter().find(|s| s.id == "decode@c1").unwrap();
+        assert_eq!(s.void.candidate, vec![0], "{s:?}");
+        assert!(
+            v.reasons.iter().any(|r| r.starts_with("decode@c1: the candidate voided 1 pair(s), the base 0")),
+            "{:?}",
+            v.reasons
+        );
+        // The same pair void in both arms: no candidate-heavy refusal; the comparison passes on the other looks.
+        void_cell(&mut x, "base", 0, "decode@c1", "stall cost 4.20 % above the 1.00 % margin");
+        let v = run(&x).unwrap();
+        assert_eq!(v.outcome, Outcome::Pass, "{}", terminal(&v));
+        assert!(terminal(&v).contains("dropped: decode@c1 block 0 (base, candidate void)"), "{}", terminal(&v));
+    }
+
+    #[test]
+    fn dropping_pairs_never_turns_a_fail_into_a_pass() {
+        let cfg = VerdictConfig::default();
+        // Every candidate pair 3 % slower; a void on one of them leaves five, still a regression.
+        let mut x = arms(&cfg, &steps(6, 1.0), &steps(6, 1.03));
+        void_cell(&mut x, "candidate", 2, "decode@c1", "bunched_frames");
+        let v = run(&x).unwrap();
+        assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
+        assert!(v.reasons.iter().any(|r| r.starts_with("decode@c1: regression")), "{:?}", v.reasons);
     }
 
     #[test]
