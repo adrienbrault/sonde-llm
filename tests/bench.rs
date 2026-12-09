@@ -452,7 +452,12 @@ async fn one_profile_runs_one_workload_and_a_floor_change_is_named_by_history_an
         assert_eq!((by("a.json").workload_changed.len(), by("b.json").workload_changed.len()), (0, 0));
         assert_eq!(by("c.json").workload_changed, changed);
         let md = history::to_markdown(&h);
-        assert!(md.contains("| Build | Workload |") && md.contains("| 0000000 |"), "{md}");
+        assert!(md.contains("| Build | Workload |") && md.contains("| 0000000 (changed) |"), "{md}");
+        // The build marker never becomes a workload boundary: each newer build of one workload is marked, not split.
+        assert_eq!(
+            (by("a.json").build_changed, by("b.json").build_changed, by("c.json").build_changed),
+            (false, true, true)
+        );
         assert!(
             md.contains(&format!(
                 "{} changed: prompts.categories, prompts.count, prompts.sha256",

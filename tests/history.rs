@@ -496,6 +496,47 @@ fn a_waived_fail_stays_a_fail_with_its_reason_while_the_receipt_is_unchanged() {
 }
 
 #[test]
+fn a_build_change_inside_a_progression_marks_the_newer_row_and_its_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let receipt = |day: u32, build: Option<&str>, model: &str| {
+        let mut r = fixture("sample_receipt.json");
+        r["created_utc"] = json!(format!("2026-12-{day:02}T10:00:00Z"));
+        r["recipe"]["model"] = json!(model);
+        if let Some(b) = build {
+            r["tool_build"] = json!(b);
+        }
+        r
+    };
+    // One progression changes build at r3; another model starts at r2's build, which is no change for it.
+    put_json(root, "r1/receipt.json", &receipt(1, Some("0.1.0-aaa"), "example/Model-27B"));
+    put_json(root, "r2/receipt.json", &receipt(2, Some("0.1.0-aaa"), "example/Model-27B"));
+    put_json(root, "r3/receipt.json", &receipt(3, Some("0.1.0-bbb"), "example/Model-27B"));
+    put_json(root, "other/receipt.json", &receipt(2, Some("0.1.0-bbb"), "example/Other"));
+
+    let h = history::scan(root).unwrap();
+    let md = history::to_markdown(&h);
+    assert!(md.lines().next().unwrap().contains("| Build |"), "{md}");
+    assert!(md.contains("| 0.1.0-bbb (changed) |"), "{md}");
+    let marked = md.lines().filter(|l| l.starts_with('|')).filter(|l| l.contains("(changed)")).count();
+    assert_eq!(marked, 1, "only the newer receipt of that progression: {md}");
+    assert!(md.contains("| 0.1.0-aaa |") && md.contains("| 0.1.0-bbb |"), "{md}");
+
+    let index = serde_json::to_value(&h).unwrap();
+    let by = |path: &str| index["receipts"].as_array().unwrap().iter().find(|e| e["path"] == path).unwrap().clone();
+    assert_eq!(by("r3/receipt.json")["build_changed"], json!(true));
+    assert!(by("r2/receipt.json").get("build_changed").is_none(), "false is not serialized");
+    assert!(by("other/receipt.json").get("build_changed").is_none());
+
+    // A missing build on either side claims no change.
+    let dir = tempfile::tempdir().unwrap();
+    put_json(dir.path(), "a/receipt.json", &receipt(1, None, "example/Model-27B"));
+    put_json(dir.path(), "b/receipt.json", &receipt(2, Some("0.1.0-bbb"), "example/Model-27B"));
+    let h = history::scan(dir.path()).unwrap();
+    assert!(!h.receipts.iter().any(|e| e.build_changed), "{:?}", h.receipts);
+}
+
+#[test]
 fn a_waived_fail_of_another_attached_report_never_reads_as_pass() {
     // The full gate report passes; a second attached check report fails the waived row.
     let dir = tempfile::tempdir().unwrap();

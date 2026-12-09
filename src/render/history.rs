@@ -25,7 +25,8 @@ const LEGEND: &str = "Floor columns hold the floor cell's decode aggregate with 
                       not.";
 
 /// The Build and Workload columns (no digits, as above).
-const WORKLOAD_LEGEND: &str = "Build is the sonde-llm build that wrote the receipt; a new build alone is no workload \
+const WORKLOAD_LEGEND: &str = "Build is the sonde-llm build that wrote the receipt, marked (changed) when it differs \
+                               from the previous receipt of the same progression; a new build alone is no workload \
                                change. Workload is the first eight hex digits of the receipt's workload sha256, or \
                                unknown when it records none; changed names the components that differ from the \
                                previous receipt of the same mode, model and variant, whose numbers it does not compare \
@@ -102,6 +103,10 @@ pub struct Entry {
     /// The sonde-llm build that wrote the receipt, when recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_build: Option<String>,
+    /// The build differs from the previous receipt of its progression (same mode, model and variant): a marker, never
+    /// a workload boundary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub build_changed: bool,
     /// The receipt's workload hash; absent: workload unknown.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workload_sha256: Option<String>,
@@ -211,6 +216,7 @@ pub fn scan(dir: &Path) -> Result<History, String> {
                 unpublishable: why.into_iter().next(),
                 kv_pool_tokens: r.kv_pool_tokens,
                 tool_build: r.tool_build.clone(),
+                build_changed: false,
                 workload_sha256: r.workload.as_ref().map(|w| w.sha256.clone()),
                 workload_changed: Vec::new(),
                 workload: r.workload.clone(),
@@ -223,6 +229,7 @@ pub fn scan(dir: &Path) -> Result<History, String> {
         .collect();
     receipts.sort_by(|a, b| b.measured.cmp(&a.measured).then_with(|| a.path.cmp(&b.path)));
     mark_workload_changes(&mut receipts);
+    mark_build_changes(&mut receipts);
     unreadable.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(History { floor_concurrency, receipts, skipped, measure_blocks, unreadable })
 }
@@ -240,6 +247,22 @@ fn mark_workload_changes(newest_first: &mut [Entry]) {
             e.workload_changed = before.differences(now);
         }
         previous.insert(key, e.workload.clone());
+    }
+}
+
+/// Each receipt's build against the one before it in its progression (oldest first): a receipt without a build on
+/// either side claims no change.
+fn mark_build_changes(newest_first: &mut [Entry]) {
+    let mut previous: std::collections::BTreeMap<(String, String, String), Option<String>> = Default::default();
+    for e in newest_first.iter_mut().rev() {
+        let key = (e.mode.clone(), e.model.clone(), e.variant.clone());
+        if let Some(Some(before)) = previous.get(&key)
+            && let Some(now) = &e.tool_build
+            && before != now
+        {
+            e.build_changed = true;
+        }
+        previous.insert(key, e.tool_build.clone());
     }
 }
 
@@ -367,7 +390,11 @@ pub fn to_markdown(h: &History) -> String {
             cells.push(e.kv_pool_tokens.map_or_else(|| ABSENT.to_string(), fmt_int));
         }
         if has_build {
-            cells.push(e.tool_build.as_deref().map_or_else(|| ABSENT.to_string(), md));
+            cells.push(match (&e.tool_build, e.build_changed) {
+                (None, _) => ABSENT.to_string(),
+                (Some(b), true) => format!("{} (changed)", md(b)),
+                (Some(b), false) => md(b),
+            });
         }
         if has_workload {
             cells.push(workload_cell(e));
