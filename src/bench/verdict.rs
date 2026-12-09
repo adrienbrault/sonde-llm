@@ -589,6 +589,14 @@ fn fidelity_blocker(ev: Option<&FidelityEvidence>, paired_candidate: &[Option<St
             ev.path, c.mean_kl, c.top1_agreement
         ));
     }
+    // `kl compare` WARNs on these; a hand-edited PASS label must not turn incomplete coverage into evidence.
+    if c.positions == 0 || c.uncovered > 0 {
+        return Some(format!(
+            "the KL report {} covers {} positions with {} uncovered: judged evidence needs at least one compared \
+             position and none uncovered",
+            ev.path, c.positions, c.uncovered
+        ));
+    }
     // The evidence, recomputed from the numbers: a stale or edited status label cannot turn a breach into a PASS.
     let mut breaches = c.breaches.clone();
     let mut breach = |s: String| {
@@ -1208,10 +1216,12 @@ fn stall_cost(blocks: &[&Block], id: &str) -> f64 {
     if total > 0.0 && steady > 0.0 { (total / steady).ln() } else { 0.0 }
 }
 
-fn flags(blocks: &[&Block], id: &str, include_void: bool) -> Vec<String> {
+fn flags(blocks: &[&Block], id: &str) -> Vec<String> {
+    // A void cell's frames are not evidence for the statistic, in either read: only the kept summaries of the void
+    // pairs enter the shadow.
     blocks
         .iter()
-        .filter(|b| include_void || void_reason(b, id).is_none())
+        .filter(|b| void_reason(b, id).is_none())
         .flat_map(|b| measured(b, id).flags.iter().cloned())
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -1231,13 +1241,13 @@ fn ratios(a: &Arms, id: &str, field: impl Fn(&ShapeSummary) -> f64, faster: Fast
 }
 
 /// The first block (by index, then start time) whose frames carry a flag for this shape, other than `chance` ones.
-fn first_flagged(a: &Arms, id: &str, chance: &[String], include_void: bool) -> Option<Switch> {
+fn first_flagged(a: &Arms, id: &str, chance: &[String]) -> Option<Switch> {
     let real =
         |b: &Block| -> Vec<String> { measured(b, id).flags.iter().filter(|f| !chance.contains(f)).cloned().collect() };
     a.base
         .iter()
         .chain(&a.cand)
-        .filter(|b| (include_void || void_reason(b, id).is_none()) && !real(b).is_empty())
+        .filter(|b| void_reason(b, id).is_none() && !real(b).is_empty())
         .min_by(|x, y| x.block.cmp(&y.block).then(x.started_unix_s.total_cmp(&y.started_unix_s)))
         .map(|b| Switch { arm: b.arm.clone(), block: b.block, flags: real(b) })
 }
@@ -1266,10 +1276,11 @@ fn shape_verdict(
     a: &Arms,
     include_void: bool,
 ) -> Result<ShapeVerdict, String> {
-    let fl = ByArm { base: flags(&a.base, id, include_void), candidate: flags(&a.cand, id, include_void) };
-    // Void cells are not evidence: the reported read uses the pairs and blocks that remain. The shadow read
-    // (`include_void`) keeps them: their summaries are kept, so a dropped pair can only ever refuse a PASS, never add
-    // one.
+    // Frames flags come from non-void blocks in both reads: a cell voided for a disturbance cannot switch the
+    // statistic, and its kept summary is the only evidence the shadow takes from it.
+    let fl = ByArm { base: flags(&a.base, id), candidate: flags(&a.cand, id) };
+    // Void cells are not evidence for the statistic: the reported read uses the pairs and blocks that remain. The
+    // shadow read (`include_void`) keeps their summaries, so a dropped pair can only ever refuse a PASS, never add one.
     let reads = if include_void { (0..a.pairs).collect::<Vec<_>>() } else { live_pairs(a, id) };
     let p = Arms {
         base: reads.iter().map(|&k| a.base[k]).collect(),
@@ -1311,8 +1322,7 @@ fn shape_verdict(
     };
     let reads_step = matches!(class, ChangeClass::Identical | ChangeClass::Kernel);
     // Step time is read until a flag appears; one that appears after block 0 changes every look.
-    let switched =
-        reads_step.then(|| first_flagged(a, id, &chance_flags, include_void)).flatten().filter(|f| f.block > 0);
+    let switched = reads_step.then(|| first_flagged(a, id, &chance_flags)).flatten().filter(|f| f.block > 0);
     let d = ratios(&p, id, |s| statistic.of(s), statistic.faster())?;
     let gain_shape = cfg.gain_shapes.iter().any(|g| g == id);
     let decision = if gain_shape { rule.seeking_gain(&d) } else { rule.sequential(&d) };
@@ -2084,6 +2094,10 @@ fn dropped_lines(v: &Verdict) -> Vec<String> {
 /// variance would decide, or that no look within the cap would for a named shape. None when no undecided shape can
 /// look further (MORE for another reason, such as unsettled acceptance).
 fn pairs_note(v: &Verdict) -> Option<String> {
+    // Only MORE has a next pair to estimate; a FAIL at the physical cap already names its own next step.
+    if v.outcome != Outcome::More {
+        return None;
+    }
     let lookable = |s: &ShapeVerdict| {
         matches!(s.decision.map(|l| l.decision), None | Some(Decision::Undecided)) && s.d.len() < v.max_pairs
     };
@@ -3685,6 +3699,28 @@ mod tests {
     }
 
     #[test]
+    fn a_void_frames_flag_does_not_switch_the_shadow_to_decode_rate() {
+        // A kernel comparison; the candidate's dropped pair trades 30 % slower steps for 30 % more tokens per step,
+        // net decode flat. The base cell that voids is also the one whose frames carry bunched_frames; that void flag
+        // is not evidence, so the shadow must stay on step time and refuse the PASS.
+        let mut x = arms(&VerdictConfig::default(), &steps(4, 1.0), &steps(4, 1.0));
+        kernel_blocks(&mut x);
+        set_image(&mut x, "candidate", "sha256:b");
+        let s = summary_mut(by_name(&mut x, "candidate-3.json"), "decode@c1");
+        (s.step_ms, s.step_ms_ex_stalls) = (s.step_ms * 1.30, s.step_ms_ex_stalls * 1.30);
+        s.tokens_per_step *= 1.30;
+        by_name(&mut x, "base-3.json").shapes[0].flags = vec!["bunched_frames".into()];
+        void_cell(&mut x, "base", 3, "decode@c1", "bunched_frames");
+        let opts = Options {
+            fidelity: Some(kl_evidence(crate::schema::Status::Pass, judged(), Some("sha256:b"))),
+            ..Default::default()
+        };
+        let v = verdict(&x, &opts).unwrap();
+        assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
+        assert!(v.reasons.iter().any(|r| r.contains("dropped as void")), "{:?}", v.reasons);
+    }
+
+    #[test]
     fn a_void_reduced_control_is_warned_on_a_pass() {
         let cfg = VerdictConfig::default();
         // Six blocks per arm; two of the base's are void for one shape, leaving four and halves of two, below the
@@ -3717,6 +3753,9 @@ mod tests {
             "{:?}",
             v.reasons
         );
+        // The cap FAIL carries its own next step; a second `pairs:` note would contradict it (the legend also says
+        // "all pairs:", so look at line starts).
+        assert!(!terminal(&v).lines().any(|l| l.starts_with("pairs:")), "{}", terminal(&v));
     }
 
     /// Sets one arm's image digest on every block (the same-boot `one_image` check only refuses two known, differing
@@ -3827,7 +3866,7 @@ mod tests {
         assert_eq!((good.outcome, good.speed), (Outcome::Pass, Some(Outcome::Pass)), "{}", terminal(&good));
         // Missing, unjudged, another image, no digest on either side, a failing status, a declaration whose numbers
         // breach its thresholds, and invalid thresholds: FAIL, speed still PASS.
-        let cases: [(&str, Option<FidelityEvidence>); 8] = [
+        let cases: [(&str, Option<FidelityEvidence>); 10] = [
             ("needs a judged KL report", None),
             (
                 "measured without thresholds",
@@ -3857,6 +3896,16 @@ mod tests {
             ("outside their ranges", {
                 let mut ev = kl_evidence(crate::schema::Status::Pass, judged(), Some("sha256:b"));
                 ev.comparison.mean_kl = f64::NAN;
+                Some(ev)
+            }),
+            ("covers 0 positions", {
+                let mut ev = kl_evidence(crate::schema::Status::Pass, judged(), Some("sha256:b"));
+                ev.comparison.positions = 0;
+                Some(ev)
+            }),
+            ("2 uncovered", {
+                let mut ev = kl_evidence(crate::schema::Status::Pass, judged(), Some("sha256:b"));
+                ev.comparison.uncovered = 2;
                 Some(ev)
             }),
         ];
