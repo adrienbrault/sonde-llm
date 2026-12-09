@@ -201,9 +201,11 @@ At depth: once N14's long stream has ended, `deep-prefix-reuse` sends its prompt
 
 The live pair's answer is one record copied from the document; its row also compares the warm output with the cold one, as detail only unless the profile opts into N19. A proven hit whose TTFT is not under `cache_ttft_ratio` × cold is sent once more and timed on that second hit: an engine can compile its cached-prefill kernels on the first prefix hit after boot (a Triton JIT of about a second, then a tenth of that). The detail and `metrics.warm_again` keep the first hit's TTFT; a second hit that is no faster still fails.
 
-Checks: preflight: `prefix-caching`, `fallback`; live: `prefix-cache`; replay: `session-metrics`; cliff: `telemetry`, `deep-prefix-reuse`.
+`prefix-append` sends a nonce-unique document cold for one token, then the same document plus one short new user turn for one token. The row reports the appended turn's TTFT against the cold prefill's, its `cached_tokens` against the document's prompt tokens, and the tokens the new turn appended. A hit is proven only when `cached_tokens` reaches at least 0.9 × the prefix; unproven or unreported, the row is SKIP in discovery mode and FAIL against a profile, and no TTFT ratio is claimed. A proven hit slower than `cache_append_ttft_ratio` × cold (default `cache_ttft_ratio`) warns in discovery mode and fails against a profile; a first hit that is not faster is timed once more, as the pair is, and `metrics.append_again` keeps that second hit.
 
-Profile fields: `cache_ttft_ratio`, `cache_records`, `cache_request` (the pair's request fields; it may ask for token IDs), `cache_identity_gate` (N19), `fallback_patterns`, `telemetry.cache_hit_floor`, `cliff.deep_warm_ttft_ratio`, `cliff.deep_warm_ttft_max_s`.
+Checks: preflight: `prefix-caching`, `fallback`; live: `prefix-cache`, `prefix-append`; replay: `session-metrics`; cliff: `telemetry`, `deep-prefix-reuse`.
+
+Profile fields: `cache_ttft_ratio`, `cache_append_ttft_ratio`, `cache_records`, `cache_request` (the pair's request fields; it may ask for token IDs), `cache_identity_gate` (N19), `fallback_patterns`, `telemetry.cache_hit_floor`, `cliff.deep_warm_ttft_ratio`, `cliff.deep_warm_ttft_max_s`.
 
 ### N15 — A cold prefill arriving during active decode does not stall the running streams.
 

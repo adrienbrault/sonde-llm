@@ -39,9 +39,10 @@ enum Row {
 }
 
 /// The rows besides the known answers. Each is one row from requests that depend on nothing an earlier row or repeat
-/// left behind. Left out: rows that need a cold cache (`prefix-cache`; `image-ingest`, whose cold request a repeat
-/// would find cached), the multi-request comparisons (`effort-and-reasoning`, `reasoning-history`), `thinking-budget`
-/// (can add a row), the Messages API, replay and cliff rows.
+/// left behind. Left out: rows that need a cold cache (`prefix-cache`; `prefix-append`, whose document a repeat would
+/// find cached; `image-ingest`, whose cold request a repeat would find cached), the multi-request comparisons
+/// (`effort-and-reasoning`, `reasoning-history`), `thinking-budget` (can add a row), the Messages API, replay and
+/// cliff rows.
 const ROWS: [(&str, Row); 7] = [
     ("stop-sequence", Row::Stop),
     ("image-read", Row::ImageRead),

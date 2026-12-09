@@ -496,6 +496,47 @@ async fn the_pair_reports_its_logprob_gap_and_cache_max_drift_enforces_it() {
     assert!(n19.detail.contains("no logprob values"), "{}", n19.detail);
 }
 
+/// The append probe alone on a mock of exactly this mode.
+async fn append(faults: &[&'static str], p: serde_json::Value, auto: bool) -> Vec<sonde_llm::schema::Finding> {
+    let server = start(mode(faults)).await;
+    let ctx = Ctx::new(common::client(&server, 60.0), profile(p), auto, None);
+    let mut f = Findings::new("live");
+    cache_usage::run_prefix_append(&ctx, &mut f).await;
+    f.items
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_short_new_turn_over_a_cached_prefix_is_timed_against_the_cold_prefill() {
+    let fs = append(&[], healthy_profile(), false).await;
+    let row = &fs[0];
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    assert!(row.detail.contains("appended turn TTFT") && row.detail.contains("prefix tokens"), "{}", row.detail);
+    let m = row.metrics.as_ref().unwrap();
+    assert!(m["prefix_tokens"].as_u64().unwrap() > 0, "{m}");
+    assert!(m["appended_tokens"].as_u64().unwrap() > 0, "{m}");
+    assert!(m["ttft_ratio"].as_f64().unwrap() < 0.7, "{m}");
+    // append_cold: the appended turn reads nothing; SKIP in discovery mode, FAIL against a profile, no ratio claimed.
+    for (auto, p, status) in [(true, json!({}), Status::Skip), (false, healthy_profile(), Status::Fail)] {
+        let fs = append(&["append_cold"], p, auto).await;
+        assert_eq!(fs[0].status, status, "{}", fs[0].detail);
+        assert!(fs[0].detail.contains("cache hit not proven"), "{}", fs[0].detail);
+    }
+    // A proven hit that still pays the whole prefill: soft in discovery mode, FAIL against a profile.
+    for (auto, p, status) in [(true, json!({}), Status::Warn), (false, healthy_profile(), Status::Fail)] {
+        let fs = append(&["append_slow"], p, auto).await;
+        assert_eq!(fs[0].status, status, "{}", fs[0].detail);
+        assert!(fs[0].detail.contains("not under"), "{}", fs[0].detail);
+        assert!(fs[0].metrics.as_ref().unwrap()["ttft_ratio"].as_f64().unwrap() > 0.7, "{}", fs[0].detail);
+    }
+    // The first hit after boot pays a one-time compile: a second hit decides the timing, the first is reported.
+    let fs = append(&["cache_jit"], healthy_profile(), false).await;
+    let row = &fs[0];
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    assert!(row.detail.contains("first hit TTFT") && row.detail.contains("second hit's"), "{}", row.detail);
+    let m = row.metrics.as_ref().unwrap();
+    assert!(m["append_again"]["ttft_s"].as_f64().unwrap() < m["append"]["ttft_s"].as_f64().unwrap(), "{m}");
+}
+
 /// Server features every behaviour probe's evidence needs from the mock: token IDs, logprobs, and blocks decode wrote
 /// kept in the prefix cache.
 const BEHAVIOUR: &[&str] = &["gen_token_ids", "gen_logprobs", "decode_cache"];

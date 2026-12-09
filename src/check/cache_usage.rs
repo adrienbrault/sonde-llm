@@ -18,6 +18,11 @@ const ID: &str = "prefix-cache";
 const IDENTITY_ID: &str = "prefix-cache-identity";
 const IDENTITY_FIX: &str = "Find why a cache hit restores a state other than the one the cold prefill computes; ask \
                             for token IDs in cache_request so the comparison covers every generated token.";
+const APPEND_ID: &str = "prefix-append";
+const APPEND_FIX: &str = "Keep prefix caching on for a growing agent history: a short new turn over a cached prefix \
+                           must read it back and reach its first token faster than the cold prefill.";
+/// The short new user turn `prefix-append` adds to the cached document. The mock recognises it to inject its faults.
+const APPEND_TURN: &str = "In one word, name the sensor on record 3.";
 
 pub async fn run_prefix_cache(ctx: &Ctx, f: &mut Findings) {
     let c = ctx.clone();
@@ -149,6 +154,124 @@ pub async fn run_prefix_cache(ctx: &Ctx, f: &mut Findings) {
         f.add(IDENTITY_ID, "N19", Status::Fail, format!("not proven: the cold and warm pair did not complete ({why})"))
             .fix(IDENTITY_FIX);
     }
+}
+
+/// N04: a short new turn over a cached prefix. The document is sent cold for the prefill baseline, then the same
+/// document plus one short user turn; the appended turn must read the prefix back and reach its first token faster.
+pub async fn run_prefix_append(ctx: &Ctx, f: &mut Findings) {
+    let c = ctx.clone();
+    let fut = Box::pin(async move {
+        let p = &c.profile;
+        let ratio = p.cache_append_ttft_ratio.unwrap_or(p.cache_ttft_ratio);
+        let n = nonce();
+        let doc: Vec<String> = (0..p.cache_records)
+            .map(|i| format!("Record {i}, batch {n}append: sensor {} read {}.", i % 17, (i as u64 * 7919) % 1000))
+            .collect();
+        let mut messages = user(&format!("{}\nCopy record 10 exactly as written, and nothing else.", doc.join("\n")));
+        let mut kw = p.cache_request.clone();
+        kw.insert("stream".into(), json!(true));
+        // One token asked: the row measures the first token over the cached prefix, not a decode.
+        kw.insert("max_tokens".into(), json!(1));
+        let cold = c.client.chat(messages.clone(), kw.clone()).await?;
+        if let Some(a) = messages.as_array_mut() {
+            a.push(json!({"role": "user", "content": APPEND_TURN}));
+        }
+        let append = c.client.chat(messages.clone(), kw.clone()).await?;
+        let prefix = cold.prompt_tokens();
+        let cached = append.cached_tokens();
+        let appended = match (append.prompt_tokens(), prefix) {
+            (Some(a), Some(p)) => Some(a.saturating_sub(p)),
+            _ => None,
+        };
+        let hit = |r: &Completion| match (r.cached_tokens(), prefix) {
+            (Some(cached), Some(prompt)) => cached as f64 >= 0.9 * prompt as f64,
+            _ => false,
+        };
+        let quicker = |r: &Completion| match (cold.ttft_s, r.ttft_s) {
+            (Some(a), Some(b)) => b < ratio * a,
+            _ => false,
+        };
+        let proven = hit(&append);
+        let timed = append.ttft_s.is_some();
+        // The engine's first prefix hit after boot can pay a one-time compile, as in the pair: a proven but slower
+        // append is timed once more on a second hit, and the first hit is reported.
+        let again = if proven && timed && !quicker(&append) { Some(c.client.chat(messages, kw).await) } else { None };
+        let faster = match &again {
+            None => quicker(&append),
+            Some(Ok(r)) => hit(r) && r.ttft_s.is_some() && quicker(r),
+            Some(Err(_)) => false,
+        };
+        let show = |v: Option<u64>| v.map_or_else(|| "?".to_string(), |v| v.to_string());
+        let secs = |v: Option<f64>| v.map_or_else(|| "?".to_string(), |v| format!("{v:.3} s"));
+        // An unproven hit is never a TTFT ratio: the row reports the evidence it had instead.
+        let ttft_ratio = if proven {
+            match (cold.ttft_s, append.ttft_s) {
+                (Some(a), Some(b)) if a > 0.0 => Some(b / a),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut output = format!(
+            "appended turn TTFT {} against cold {} ({}); cached {} of {} prefix tokens; {} appended tokens",
+            secs(append.ttft_s),
+            secs(cold.ttft_s),
+            ttft_ratio.map_or_else(|| "?".to_string(), |r| format!("{r:.3} x")),
+            show(cached),
+            show(prefix),
+            show(appended)
+        );
+        if let Some(again) = &again {
+            output.push_str(&match again {
+                Ok(r) => format!(
+                    "; first hit TTFT {} (a one-time compile?), so the timing is a second hit's: TTFT {}, cached {}",
+                    secs(append.ttft_s),
+                    secs(r.ttft_s),
+                    show(r.cached_tokens())
+                ),
+                Err(e) => format!("; second hit failed ({e})"),
+            });
+        }
+        let mut metrics = json!({
+            "cold": cold.metrics(), "append": append.metrics(), "prefix_tokens": prefix,
+            "appended_tokens": appended, "cache_append_ttft_ratio": ratio, "ttft_ratio": ttft_ratio,
+        });
+        if let Some(Ok(r)) = &again {
+            metrics["append_again"] = r.metrics();
+        }
+        let probe = if cached.is_none() || prefix.is_none() {
+            Probe::new(
+                c.absent(),
+                format!(
+                    "cache hit not proven: the appended turn's cached_tokens or the prefix size is unreported (cache \
+                     unverifiable); {output}"
+                ),
+                metrics,
+            )
+        } else if !proven {
+            Probe::new(
+                c.absent(),
+                format!(
+                    "cache hit not proven: the appended turn read {} of {} prefix tokens (< 0.9 x prefix); {output}",
+                    show(cached),
+                    show(prefix)
+                ),
+                metrics,
+            )
+        } else if !timed {
+            Probe::new(Status::Fail, format!("no first token on the appended turn; {output}"), metrics)
+        } else if faster {
+            Probe::ok(
+                true,
+                format!("appended TTFT < {ratio} x cold; cached_tokens >= 0.9 x the prefix; {output}"),
+                metrics,
+            )
+        } else {
+            Probe::new(c.soft(), format!("appended TTFT not under {ratio} x cold on a proven hit; {output}"), metrics)
+        };
+        Ok(probe)
+    });
+    run_probe(f, &ctx.client, APPEND_ID, "N04", APPEND_FIX, fut).await;
 }
 
 /// Where the warm output first differs from the cold one, or the evidence it is identical on.

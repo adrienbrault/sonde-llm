@@ -1012,7 +1012,11 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
     }
     let echo = rendered.as_ref().is_some_and(|r| r.has_reasoning_field);
     let usage_prompt = if mode.has("gateway_count_only") { raw_ids.len() } else { prompt_ids.len() } as u64;
+    // The appended turn of prefix-append carries this text as its last user message.
+    let appended = chat && prompt_text(&req, chat).contains("In one word, name the sensor on record 3");
     let cached = cached_prefix(&st, &prompt_ids, salt);
+    // append_cold: the appended request reads nothing from the cache, as a server that rebuilt the prompt.
+    let cached = if appended && mode.has("append_cold") { 0 } else { cached };
     let mut plan_src = generate(&st, &req, chat);
     // count_slip_concurrent: a count that starts while another is decoding writes one wrong line halfway.
     let counting = (chat && count_to(&prompt_text(&req, chat)).is_some()).then(|| Gauge::up(&st.counting));
@@ -1145,6 +1149,9 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
     let prefill = Duration::from_micros(uncached * mode.prefill_us_per_token)
         .max(if stalls && !mode.has("late_stall") { Duration::from_millis(1500) } else { Duration::ZERO })
         + if compile { Duration::from_millis(400) } else { Duration::ZERO };
+    // append_slow: the appended turn reports its cache read but still pays a slow prefill, as a server that restored
+    // the pages and then recomputed them.
+    let prefill = if appended && mode.has("append_slow") { Duration::from_millis(400) } else { prefill };
     // late_stall: the prefill itself returns at once but decode stays frozen for 3 s after it.
     let freeze = if mode.has("late_stall") { Duration::from_secs(3) } else { prefill };
     // one_frozen: a cold prefill (not the long-context one) freezes exactly one decode stream, forever.

@@ -1286,6 +1286,10 @@ pub struct TargetProfile {
     pub cache_records: u32,
     #[serde(default = "d_cache_ratio")]
     pub cache_ttft_ratio: f64,
+    /// N04: a short turn appended over a cached prefix must reach its first token within this fraction of the cold
+    /// prefill's TTFT. Absent, `cache_ttft_ratio` applies.
+    #[serde(default)]
+    pub cache_append_ttft_ratio: Option<f64>,
     #[serde(default = "d_effort_max")]
     pub effort_max_tokens: u64,
     #[serde(default = "d_long_max")]
@@ -1525,6 +1529,9 @@ impl TargetProfile {
         }
         if self.cache_max_drift.is_some_and(|v| !(v.is_finite() && v >= 0.0)) {
             return bad("cache_max_drift must be a finite number of nats, zero or more");
+        }
+        if self.cache_append_ttft_ratio.is_some_and(|v| !(v.is_finite() && v > 0.0)) {
+            return bad("cache_append_ttft_ratio must be a positive finite number");
         }
         if !(2..=64).contains(&self.concurrency) {
             return bad("concurrency must be 2..64");

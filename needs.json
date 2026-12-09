@@ -80,11 +80,11 @@
       "layers": ["preflight", "live", "replay", "cliff"],
       "checks": {
         "preflight": ["prefix-caching", "fallback"],
-        "live": ["prefix-cache"],
+        "live": ["prefix-cache", "prefix-append"],
         "replay": ["session-metrics"],
         "cliff": ["telemetry", "deep-prefix-reuse"]
       },
-      "profile_fields": ["cache_ttft_ratio", "cache_records", "cache_request", "cache_identity_gate", "fallback_patterns", "telemetry.cache_hit_floor", "cliff.deep_warm_ttft_ratio", "cliff.deep_warm_ttft_max_s"]
+      "profile_fields": ["cache_ttft_ratio", "cache_append_ttft_ratio", "cache_records", "cache_request", "cache_identity_gate", "fallback_patterns", "telemetry.cache_hit_floor", "cliff.deep_warm_ttft_ratio", "cliff.deep_warm_ttft_max_s"]
     },
     {
       "id": "N05",

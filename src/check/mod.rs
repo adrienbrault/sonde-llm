@@ -199,6 +199,7 @@ pub async fn run_live(ctx: &Ctx) -> Vec<Finding> {
     quality::run_stop(ctx, &mut f).await;
     vision::run(ctx, &mut f).await;
     cache_usage::run_prefix_cache(ctx, &mut f).await;
+    cache_usage::run_prefix_append(ctx, &mut f).await;
     reasoning::run_efforts(ctx, &mut f).await;
     tools::run(ctx, &mut f).await;
     reasoning_history::run(ctx, &mut f).await;
