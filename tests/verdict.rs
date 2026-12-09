@@ -11,7 +11,7 @@
 
 mod common;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use common::{Load, MODEL, Mock, Mode, profile, start};
@@ -191,7 +191,9 @@ async fn a_candidate_inside_the_margin_is_flat_after_three_pairs_and_two_ask_for
     assert_eq!(decision(&r, "decode@c2"), "flat", "{r}");
     assert!(r.out.contains("same boot (switch)") && r.out.contains("outcome: PASS"), "{r}");
     // Three blocks per arm leave no same-arm control, which is the only warning.
-    let warnings: Vec<&str> = r.out.lines().filter(|l| l.starts_with("warning:")).collect();
+    // A test build is dirty, so the build-equality note is always there; the control is the only other warning.
+    let warnings: Vec<&str> =
+        r.out.lines().filter(|l| l.starts_with("warning:") && !l.contains("not a committed revision")).collect();
     assert_eq!(warnings.len(), 1, "{r}");
     assert!(warnings[0].starts_with("warning: no same-arm control: blocks base 3, candidate 3 against the 6"), "{r}");
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
@@ -578,4 +580,68 @@ async fn receipt_notes_are_carried_into_the_verdict() {
     }
     let r = verdict(&paths, &[]).await;
     assert!(r.out.contains("short steady window") && r.out.contains("measured little"), "{r}");
+}
+
+/// Copies `paths` into `<dir>/run-a/<arm>-b<N>.json`, setting every block's run id when given.
+fn as_run(dir: &Path, paths: &[String], run: Option<&str>) -> PathBuf {
+    let out = dir.join("run-a");
+    std::fs::create_dir_all(&out).unwrap();
+    for path in paths {
+        let stem = Path::new(path).file_stem().unwrap().to_str().unwrap();
+        let (arm, k) = stem.rsplit_once('-').unwrap();
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        if let Some(run) = run {
+            v["measure"]["run"] = json!(run);
+        }
+        std::fs::write(out.join(format!("{arm}-b{k}.json")), serde_json::to_string_pretty(&v).unwrap()).unwrap();
+    }
+    out
+}
+
+fn edit_block(dir: &Path, name: &str, edit: impl FnOnce(&mut Value)) {
+    let path = dir.join(name);
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    edit(&mut v);
+    std::fs::write(&path, serde_json::to_string_pretty(&v).unwrap()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_directory_selects_blocks_by_arm_and_refuses_two_runs_or_two_builds() {
+    let (dir, paths, _p, _base, _cand) = same_boot(1.01).await;
+    let run = as_run(dir.path(), &paths, Some("r1"));
+    let at = run.to_str().unwrap();
+    // The run directory gives the file list's outcome, with the same decision.
+    let from_files = verdict(&paths, &[]).await;
+    let r = verdict(&[], &["--run-dir", at]).await;
+    assert_eq!((r.code, decision(&r, "decode@c2")), (3, "pending".to_string()), "{r}");
+    assert_eq!(from_files.code, 3, "{from_files}");
+
+    // One block of another run.
+    edit_block(&run, "candidate-b1.json", |v| v["measure"]["run"] = json!("r2"));
+    let r = verdict(&[], &["--run-dir", at]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("the run differs") && r.err.contains("r2") && r.err.contains("r1"), "{r}");
+
+    // One block of another tool build.
+    as_run(dir.path(), &paths, Some("r1"));
+    edit_block(&run, "candidate-b1.json", |v| v["tool_build"] = json!("another-build"));
+    let r = verdict(&[], &["--run-dir", at]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("tool_build differs"), "{r}");
+
+    // Older blocks without a build still read, with the builds warned as unknown.
+    as_run(dir.path(), &paths, Some("r1"));
+    for name in ["base-b0.json", "base-b1.json", "candidate-b0.json", "candidate-b1.json"] {
+        edit_block(&run, name, |v| {
+            v.as_object_mut().unwrap().remove("tool_build");
+        });
+    }
+    let r = verdict(&[], &["--run-dir", at]).await;
+    assert_eq!(r.code, 3, "{r}");
+    assert!(r.out.contains("warning: the tool build is unknown"), "{r}");
+
+    // An arm label that could not name a file.
+    let r = verdict(&[], &["--run-dir", at, "--base", "b d"]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("must be letters"), "{r}");
 }

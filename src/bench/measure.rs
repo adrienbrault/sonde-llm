@@ -226,7 +226,7 @@ fn dir_run_id(dir: &Path) -> anyhow::Result<String> {
 }
 
 /// A build string that is a committed revision proves equality; a dirty or unknown one only repeats itself.
-fn build_unproven(build: &str) -> bool {
+pub(crate) fn build_unproven(build: &str) -> bool {
     build.ends_with("-dirty") || build.eq_ignore_ascii_case("unknown") || build.trim().is_empty()
 }
 

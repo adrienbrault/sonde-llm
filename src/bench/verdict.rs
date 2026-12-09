@@ -14,6 +14,7 @@
 //! guard margin; and a frames flag only the candidate carries is a warning.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::json;
@@ -21,6 +22,7 @@ use serde_json::json;
 use super::measure::sha256_json;
 use super::receipt::{
     Block, ChangeClass, FLAG_SKIPPED, GpuInfo, GpuState, MeasuredShape, ShapeSummary, pooled_double_share,
+    valid_variant,
 };
 use crate::schema::{GUARD_MARGIN, VerdictConfig};
 use crate::stats::rule::{ArmOrder, Decision, Faster, Look, Rule, pair_order, speed_log_ratio};
@@ -85,6 +87,8 @@ pub struct Input {
     /// What `measure` recorded beside the numbers (a short steady window, prompt eviction): the verdict shows them,
     /// so a PASS is read with the same caveats the block carries.
     pub notes: Vec<String>,
+    /// The receipt's build string; absent in blocks written before it was recorded, so no equality is assumed.
+    pub tool_build: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -348,6 +352,39 @@ pub fn first_pair(seed: &str, base: &str, candidate: &str) -> Next {
     Next { block: 0, arms: arms.map(str::to_string).to_vec() }
 }
 
+/// A run directory's block files for `arms`, `<arm>-b<N>.json`, sorted by arm and then block index. Refuses labels
+/// outside the variant alphabet, a matching name whose index is not a number, and a directory with no block for any
+/// arm; other files (explicit `--receipt-out` names, other arms) are left alone.
+pub fn run_dir_blocks(dir: &Path, arms: &[&str]) -> Result<Vec<PathBuf>, String> {
+    for arm in arms {
+        if !valid_variant(arm) {
+            return Err(format!("arm label {arm:?} must be letters, digits, `.`, `_`, `+` or `-` with --run-dir"));
+        }
+    }
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("--run-dir {}: {e}", dir.display()))?;
+    let mut found: Vec<(usize, u32, PathBuf)> = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| format!("--run-dir {}: {e}", dir.display()))?.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(std::ffi::OsStr::to_str) else { continue };
+        for (k, arm) in arms.iter().enumerate() {
+            let Some(rest) = name.strip_prefix(&format!("{arm}-b")).and_then(|r| r.strip_suffix(".json")) else {
+                continue;
+            };
+            let block: u32 =
+                rest.parse().map_err(|_| format!("{}: not a block name <arm>-b<N>.json", path.display()))?;
+            found.push((k, block, path.clone()));
+        }
+    }
+    if found.is_empty() {
+        return Err(format!("{}: no <arm>-b<N>.json block for {}", dir.display(), arms.join(" or ")));
+    }
+    found.sort_by_key(|(k, block, _)| (*k, *block));
+    Ok(found.into_iter().map(|(_, _, path)| path).collect())
+}
+
 /// The comparison, or why these blocks cannot be compared.
 pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
     let first = &inputs.first().ok_or("no block receipts given")?.block;
@@ -521,6 +558,20 @@ fn comparable(inputs: &[Input], opts: &Options) -> Result<Vec<String>, String> {
     let powered = inputs.iter().find(|i| known(&i.block));
     for i in inputs {
         let b = &i.block;
+        // Two runs' blocks were measured against different directories' blocks, so nothing pairs them.
+        if let (Some(a), Some(other)) = (&f.run, &b.run)
+            && a != other
+        {
+            return Err(format!(
+                "the run differs: {a:?} in {}, {other:?} in {} (blocks of two runs are not one comparison)",
+                first.name, i.name
+            ));
+        }
+        if let (Some(a), Some(other)) = (&first.tool_build, &i.tool_build)
+            && a != other
+        {
+            return Err(differ("tool_build", first, a, i, other));
+        }
         if b.seed != f.seed {
             return Err(differ("the seed", first, &f.seed, i, &b.seed));
         }
@@ -597,6 +648,26 @@ fn comparable(inputs: &[Input], opts: &Options) -> Result<Vec<String>, String> {
             return Err(differ(what, p, &p.block.key.power_limits_w, i, &b.key.power_limits_w));
         }
     }
+    // A build string unknown in any block, or a shared dirty/unknown one, proves less than a committed revision.
+    let unknown: Vec<&str> = inputs.iter().filter(|i| i.tool_build.is_none()).map(|i| i.name.as_str()).collect();
+    let builds: BTreeSet<&str> = inputs.iter().filter_map(|i| i.tool_build.as_deref()).collect();
+    let mut build_warnings = Vec::new();
+    if unknown.is_empty() && builds.len() == 1 {
+        let build = *builds.first().expect("one build string");
+        if super::measure::build_unproven(build) {
+            build_warnings.push(format!(
+                "tool build {build:?} is not a committed revision: equal strings across blocks prove no more than \
+                 that"
+            ));
+        }
+    }
+    if !unknown.is_empty() {
+        build_warnings.push(format!(
+            "the tool build is unknown in {} (written before receipts recorded one): a build change could pass for \
+             the arms' difference",
+            unknown.join(", ")
+        ));
+    }
     // Under the waiver, limits known for some blocks and not others leave the arms' caps uncompared.
     let mut by_arm: BTreeMap<&str, (usize, usize)> = BTreeMap::new();
     for i in inputs {
@@ -614,6 +685,7 @@ fn comparable(inputs: &[Input], opts: &Options) -> Result<Vec<String>, String> {
         )],
         None => Vec::new(),
     };
+    warnings.extend(build_warnings);
     warnings.extend(hardware(inputs)?);
     Ok(warnings)
 }
@@ -1837,7 +1909,13 @@ mod tests {
                 let wobble = if label == "candidate" { 1.0 + [-0.0002, 0.0003, -0.0001][k % 3] } else { 1.0 };
                 if let Some(steps) = steps.map(|s| s.map(|x| x * wobble)) {
                     let (name, gpus) = (format!("{label}-{k}.json"), vec![card("GPU-0a", "00000000:01:00.0")]);
-                    out.push(Input { name, block: block(label, k, t, cfg, steps), gpus, notes: Vec::new() });
+                    out.push(Input {
+                        name,
+                        block: block(label, k, t, cfg, steps),
+                        gpus,
+                        notes: Vec::new(),
+                        tool_build: Some("test-build".into()),
+                    });
                     t += 10.0;
                 }
             }
@@ -1951,7 +2029,13 @@ mod tests {
         let mut copy = by_name(&mut x, "base-2.json").clone();
         copy.arm = "candidate".into();
         x.retain(|i| i.name != "candidate-2.json");
-        x.push(Input { name: "copy.json".into(), block: copy, gpus: x[0].gpus.clone(), notes: Vec::new() });
+        x.push(Input {
+            name: "copy.json".into(),
+            block: copy,
+            gpus: x[0].gpus.clone(),
+            notes: Vec::new(),
+            tool_build: None,
+        });
         assert!(run(&x).unwrap_err().contains("hold the same measurement"), "{:?}", run(&x).err());
     }
 

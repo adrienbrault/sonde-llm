@@ -54,13 +54,14 @@ A flagged shape automatically falls back from step time to decode rate (except `
 
 ## How `verdict` decides
 
-Run `sonde-llm verdict out/*.json` offline (exit codes: `0` PASS, `1` FAIL/VOID, `2` not comparable, `3` MORE). Before measuring block 0, `sonde-llm verdict --seed <S>` prints the randomized first-pair arm order.
+Run `sonde-llm verdict out/*.json` offline (exit codes: `0` PASS, `1` FAIL/VOID, `2` not comparable, `3` MORE). Before measuring block 0, `sonde-llm verdict --seed <S>` prints the randomized first-pair arm order. `verdict --run-dir DIR [--base A] [--candidate B]` reads `DIR/A-b<N>.json` and `DIR/B-b<N>.json` instead of naming files (labels default `base` and `candidate`); naming files still works.
 
 ### Comparability checks (exit 2)
 
 `verdict` refuses to compare blocks when any of the following fail:
 
 - Mismatched `seed`, `class`, shape definitions, `skip_steps`, verdict rule, GPU power limits, or `prompts_sha256` within a pair.
+- Two runs (blocks whose `run` ids are both known and differ), or two tool builds (both known and differ). A block without `run` or `tool_build` (an older build) is still read; a missing build warns that the builds are unknown, and equal `-dirty` or `unknown` builds warn that equality is not proven.
 - Differing shared request extras (unless `--allow-request-diff` is passed for a request-level switch).
 - Overlapping wall-clock measurement times, duplicate/relabelled blocks, or unmeasured shapes.
 - Missing GPU state (unless `--waive-gpu-state`), mid-block power-limit or GPU-count changes, mismatched driver/card set/post-pass PCIe link width, or active hardware/thermal/power-brake throttling.

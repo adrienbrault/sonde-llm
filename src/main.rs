@@ -340,11 +340,15 @@ enum Command {
     /// 2 not comparable, 3 MORE (measure the printed block in the printed arm order, then run verdict again).
     Verdict {
         /// Block receipts of both arms, in any order.
-        #[arg(required_unless_present = "seed")]
+        #[arg(required_unless_present_any = ["seed", "run_dir"], conflicts_with = "run_dir")]
         blocks: Vec<PathBuf>,
         /// Before any block: print the first pair's arm order for this seed (exit 3).
         #[arg(long, conflicts_with = "blocks")]
         seed: Option<String>,
+        /// Read DIR/<base>-b<N>.json and DIR/<candidate>-b<N>.json instead of naming files (labels from --base and
+        /// --candidate; default base and candidate).
+        #[arg(long, value_name = "DIR", conflicts_with_all = ["blocks", "seed"], required_unless_present_any = ["blocks", "seed"])]
+        run_dir: Option<PathBuf>,
         /// The base arm's label; the blocks' other label is the candidate.
         #[arg(long, default_value = "base")]
         base: String,
@@ -1792,6 +1796,7 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
 
 fn run_verdict(
     paths: Vec<PathBuf>,
+    run_dir: Option<PathBuf>,
     seed: Option<String>,
     opts: sonde_llm::bench::verdict::Options,
     markdown_out: Option<PathBuf>,
@@ -1810,6 +1815,14 @@ next: block 0: measure {}",
         }
         return Ok(verdict::Outcome::More.exit_code());
     }
+    let paths = match run_dir {
+        Some(dir) => {
+            let candidate = opts.candidate.clone().unwrap_or_else(|| "candidate".into());
+            verdict::run_dir_blocks(&dir, &[opts.base.as_str(), candidate.as_str()])
+                .map_err(sonde_llm::schema::config_err)?
+        }
+        None => paths,
+    };
     let mut inputs = Vec::new();
     for path in &paths {
         let r = read_receipt(path)?;
@@ -1817,7 +1830,8 @@ next: block 0: measure {}",
         let block = r.measure.ok_or_else(|| {
             sonde_llm::schema::config_err(format!("{name}: a {} receipt, not a measure block", r.mode))
         })?;
-        inputs.push(verdict::Input { name, block, gpus: r.hardware.gpus, notes: r.notes });
+        let tool_build = r.tool_build;
+        inputs.push(verdict::Input { name, block, gpus: r.hardware.gpus, notes: r.notes, tool_build });
     }
     let v = verdict::verdict(&inputs, &opts).map_err(sonde_llm::schema::config_err)?;
     print!("{}", verdict::terminal(&v));
@@ -2676,6 +2690,7 @@ fn main() -> ExitCode {
             Command::Verdict {
                 blocks,
                 seed,
+                run_dir,
                 base,
                 candidate,
                 allow_request_diff,
@@ -2693,7 +2708,7 @@ fn main() -> ExitCode {
                     _ => None,
                 };
                 let opts = Options { base, candidate, allow_request_diff, waive_gpu_state, assume, guard };
-                run_verdict(blocks, seed, opts, markdown_out, json_out)
+                run_verdict(blocks, run_dir, seed, opts, markdown_out, json_out)
             }
             Command::Diff { base, new, threshold_pct, markdown_out } => {
                 run_diff(base, new, threshold_pct, markdown_out)
