@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 
 use super::charts::fmt_depth_tick;
 use super::{Artefact, Selection, fmt_num, fmt_secs, measured_on, sorted_cells, streams};
-use crate::bench::receipt::{Cell, CellKind, Receipt};
+use crate::bench::receipt::{Cell, CellKind, Receipt, fmt_depth};
 
 pub const FILE: &str = "card-data.json";
 /// Decimals of every rate in the card data.
@@ -65,7 +65,7 @@ pub struct Numbers {
     pub many_ttft: String,
     /// The ceiling at every floor level, else None.
     pub peak: Option<Vec<Point>>,
-    /// (prompt tokens p50, input tok/s) of every prefill cell, by prompt size; a ramp step's rate is over its appended tokens.
+    /// (depth tokens, input tok/s) of every prefill cell, by depth; a ramp step's rate is over its appended tokens.
     pub prefill: Vec<(u64, f64)>,
 }
 
@@ -99,7 +99,7 @@ impl Numbers {
         let mut prefill: Vec<(u64, f64)> = cells
             .iter()
             .filter(|c| c.kind == CellKind::Prefill)
-            .filter_map(|c| Some((c.prompt_tokens_p50?.round() as u64, round(c.prefill_tok_s?))))
+            .filter_map(|c| Some((c.depth_tokens()?, round(c.prefill_tok_s?))))
             .collect();
         prefill.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
         Ok(Some(Numbers { one, one_ttft: ttft(floor1)?, conc, many_ttft: ttft(last)?, peak, prefill }))
@@ -140,8 +140,8 @@ pub fn data(r: &Receipt, receipt_bytes: &[u8]) -> Result<Option<Value>, String> 
     let decode: Vec<Value> = sorted_cells(r)
         .into_iter()
         .filter(|c| c.kind == CellKind::Prefill)
-        .filter_map(|c| Some((c.prompt_tokens_p50?, round(c.decode_tok_s_p50?))))
-        .map(|(tokens, rate)| json!([tokens.round() as u64, rate]))
+        .filter_map(|c| Some((c.depth_tokens()?, round(c.decode_tok_s_p50?))))
+        .map(|(tokens, rate)| json!([tokens, rate]))
         .collect();
     let depth_src = match sorted_cells(r).into_iter().find(|c| c.kind == CellKind::Prefill) {
         Some(c) => format!("{} · cold prefill, {}", measured_on(r), streams(c.concurrency)),
@@ -311,12 +311,13 @@ fn ttft(c: &Cell) -> Result<String, String> {
     c.ttft_s_p50.map(fmt_ttft).ok_or_else(|| format!("{} has no TTFT p50", c.id))
 }
 
-/// `2K + 1,024` from a cell's prompt tokens p50 and max tokens; None when it has neither. The depth axis is already
-/// compact in the charts, so the bars use the same tick (`65K`, not `64,676`) and the answer length stays exact.
+/// `2K + 1,024` from a cell's depth and max tokens; None when it has neither. The depth axis is already compact in
+/// the charts, so the bars use the same depth label (`64K`, not `65,540`) and the answer length stays exact.
 fn tokens_in_out(c: &Cell) -> Option<String> {
-    match (c.prompt_tokens_p50, c.max_tokens) {
-        (Some(prompt), Some(max)) => Some(format!("{} + {}", fmt_depth_tick(prompt), fmt_num(max as f64, 0))),
-        (Some(prompt), None) => Some(fmt_depth_tick(prompt)),
+    let depth = c.depth_label();
+    match (depth.or_else(|| c.prompt_tokens_p50.map(fmt_depth_tick)), c.max_tokens) {
+        (Some(depth), Some(max)) => Some(format!("{depth} + {}", fmt_num(max as f64, 0))),
+        (Some(depth), None) => Some(depth),
         (None, Some(max)) => Some(format!("+ {}", fmt_num(max as f64, 0))),
         (None, None) => None,
     }
@@ -333,14 +334,11 @@ fn method(r: &Receipt, n: &Numbers) -> String {
     let levels: Vec<String> = n.conc.iter().map(|p| p.agents.to_string()).collect();
     parts.push(format!("{} agent{}", levels.join(", "), if levels == ["1"] { "" } else { "s" }));
     // One compact range rather than a cell per rung: `prefill 4K→256K` keeps the footer on one line.
-    let depths: Vec<f64> =
-        cells.iter().filter(|c| c.kind == CellKind::Prefill).filter_map(|c| c.prompt_tokens_p50).collect();
+    let depths: Vec<u64> =
+        cells.iter().filter(|c| c.kind == CellKind::Prefill).filter_map(|c| c.depth_tokens()).collect();
     if let (Some(first), Some(last)) = (depths.first(), depths.last()) {
-        let span = if first == last {
-            fmt_depth_tick(*first)
-        } else {
-            format!("{}→{}", fmt_depth_tick(*first), fmt_depth_tick(*last))
-        };
+        let span =
+            if first == last { fmt_depth(*first) } else { format!("{}→{}", fmt_depth(*first), fmt_depth(*last)) };
         parts.push(format!("prefill {span}"));
     }
     parts.join(" · ")

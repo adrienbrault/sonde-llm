@@ -241,6 +241,7 @@ pub(crate) fn finish(id: &str, kind: CellKind, concurrency: u32, run: &Run, note
         gen_tokens_p50: median(&generated),
         early_stops: early as u32,
         prompt_tokens_p50: median(&prompt),
+        target_tokens: None,
         cached_tokens_p50: None,
         decode_tok_s_p50: None,
         decode_tok_s_p10: None,

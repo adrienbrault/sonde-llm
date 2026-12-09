@@ -6,7 +6,7 @@ use super::card_data::{FLOOR_LABEL, Numbers};
 use super::{
     Headline, cell_label, failed_cells, fmt_num, fmt_rate, fmt_secs, hardware_line, measured_on, sorted_cells, streams,
 };
-use crate::bench::receipt::{Cell, CellKind, Determinism, Receipt, Sweep};
+use crate::bench::receipt::{Cell, CellKind, Determinism, Receipt, Sweep, fmt_depth};
 use crate::release::waiver::{self, Waiver};
 use crate::schema::Status;
 
@@ -61,6 +61,7 @@ struct Column {
 
 /// Every numeric field of a cell, in reading order; a column nobody measured is left out.
 const COLUMNS: &[Column] = &[
+    Column { header: "Depth", value: |c| c.depth_label() },
     Column { header: "Requests", value: |c| Some(c.requests.to_string()) },
     Column { header: "Errors", value: |c| Some(c.errors.to_string()) },
     Column { header: "Prompt tokens p50", value: |c| c.prompt_tokens_p50.map(|v| fmt_num(v, 0)) },
@@ -194,12 +195,9 @@ fn headline(n: &Numbers, r: &Receipt) -> Vec<String> {
     rows.push([format!("{} · {FLOOR_LABEL}, summed", agents(many.agents)), tok_s(many.sum)]);
     rows.push([format!("{} · {FLOOR_LABEL}, each", agents(many.agents)), tok_s(many.each)]);
     rows.push([format!("{} · first token", agents(many.agents)), n.many_ttft.clone()]);
-    let prefill_cell = |t: u64| {
-        r.cells.iter().find(|c| c.kind == CellKind::Prefill && c.prompt_tokens_p50.map(f64::round) == Some(t as f64))
-    };
+    let prefill_cell = |t: u64| r.cells.iter().find(|c| c.kind == CellKind::Prefill && c.depth_tokens() == Some(t));
     rows.extend(n.prefill.iter().map(|(t, v)| {
-        let label =
-            prefill_cell(*t).map_or_else(|| format!("Cold prefill · {} tokens", fmt_num(*t as f64, 0)), cell_label);
+        let label = prefill_cell(*t).map_or_else(|| format!("Cold prefill · {}", fmt_depth(*t)), cell_label);
         [label, tok_s(*v)]
     }));
     let mut out =

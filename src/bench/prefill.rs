@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 
 use serde_json::{Value, json};
 
-use super::receipt::{Cell, CellKind};
+use super::receipt::{Cell, CellKind, fmt_depth};
 use super::runner::{self, prefill_s, stream, unmeasured};
 use super::{PREFILL_REPS, Plan, bench_request, patient};
 use crate::check::Ctx;
@@ -67,14 +67,9 @@ pub(crate) fn ramp_targets(window: Option<u64>, prefill_tokens: u64, configured:
 }
 
 /// Stable cell ID for a prefill rung (`prefill@4k`, `prefill@64k`, ...), avoiding collisions if two rungs round to
-/// the same kilotoken count.
+/// the same kilotoken count. The ID is the depth label in lower case, so `diff`/`history` join on what readers see.
 pub(crate) fn rung_id(target: u64, seen: &mut BTreeSet<String>) -> String {
-    let candidate = if target >= 1024 {
-        let k = if target.is_multiple_of(1024) { target / 1024 } else { (target as f64 / 1024.0).round() as u64 };
-        format!("prefill@{k}k")
-    } else {
-        format!("prefill@{target}")
-    };
+    let candidate = format!("prefill@{}", fmt_depth(target).to_ascii_lowercase());
     if seen.insert(candidate.clone()) {
         candidate
     } else {
@@ -107,12 +102,15 @@ pub(crate) fn cold_tokens(ctx: &Ctx) -> u64 {
 
 /// Legacy single-length cold prefill cell (`bench.prefill_tokens`, `PREFILL_REPS` fresh prompts).
 async fn legacy_cold_prefill(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Cell {
-    let words = cliff::words_for(cold_tokens(ctx), plan.tokens_per_word);
+    let target = cold_tokens(ctx);
+    let words = cliff::words_for(target, plan.tokens_per_word);
     let jobs = (0..PREFILL_REPS).map(|i| cliff::prompt(words, &format!("{}-prefill-{i}", plan.seed))).collect();
     let watch = plan.pressure.start(ctx, notes).await;
     let run = runner::closed_loop(ctx, 1, jobs, 1, None).await;
     let pressure = watch.stop(ctx, "prefill", notes).await;
-    Cell { pressure, ..runner::finish("prefill", CellKind::Prefill, 1, &run, notes) }
+    let mut cell = Cell { pressure, ..runner::finish("prefill", CellKind::Prefill, 1, &run, notes) };
+    cell.target_tokens = Some(target);
+    cell
 }
 
 async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>) -> Vec<Cell> {
@@ -130,7 +128,7 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
         let id = rung_id(target, &mut seen_ids);
         if ctx.client.deadline.left().is_err() {
             notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: time budget exhausted (x1)"));
-            cells.push(failed_cell(&id, max_tokens, 0.0));
+            cells.push(failed_cell(&id, target, max_tokens, 0.0));
             break;
         }
         let words = cliff::words_for(target, plan.tokens_per_word).max(prev_words.saturating_add(1));
@@ -167,7 +165,7 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
         match resp {
             Ok(c) => {
                 let (cell, measured_prompt) =
-                    finish_rung(&id, &c, max_tokens, wall_s, prev_prompt, cold_fallback, idx, notes);
+                    finish_rung(&id, target, &c, max_tokens, wall_s, prev_prompt, cold_fallback, idx, notes);
                 let cell = Cell { pressure, ..cell };
                 let had_error = cell.errors > 0;
                 cells.push(cell);
@@ -180,7 +178,7 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
             }
             Err(e) => {
                 notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: {e} (x1)"));
-                cells.push(Cell { pressure, ..failed_cell(&id, max_tokens, wall_s) });
+                cells.push(Cell { pressure, ..failed_cell(&id, target, max_tokens, wall_s) });
                 break;
             }
         }
@@ -188,7 +186,7 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
     cells
 }
 
-fn failed_cell(id: &str, max_tokens: u64, wall_s: f64) -> Cell {
+fn failed_cell(id: &str, target: u64, max_tokens: u64, wall_s: f64) -> Cell {
     Cell {
         id: id.into(),
         kind: CellKind::Prefill,
@@ -200,6 +198,7 @@ fn failed_cell(id: &str, max_tokens: u64, wall_s: f64) -> Cell {
         gen_tokens_p50: None,
         early_stops: 0,
         prompt_tokens_p50: None,
+        target_tokens: Some(target),
         cached_tokens_p50: None,
         decode_tok_s_p50: None,
         decode_tok_s_p10: None,
@@ -220,6 +219,7 @@ fn failed_cell(id: &str, max_tokens: u64, wall_s: f64) -> Cell {
 #[allow(clippy::too_many_arguments)]
 fn finish_rung(
     id: &str,
+    target: u64,
     c: &Completion,
     max_tokens: u64,
     wall_s: f64,
@@ -233,15 +233,15 @@ fn finish_rung(
             "{id}: 1 of 1 request(s) failed or could not be measured: ended without a terminal finish ({:?}) (x1)",
             c.finish
         ));
-        return (failed_cell(id, max_tokens, wall_s), None);
+        return (failed_cell(id, target, max_tokens, wall_s), None);
     }
     if let Some(why) = unmeasured(c, true) {
         notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: {why} (x1)"));
-        return (failed_cell(id, max_tokens, wall_s), None);
+        return (failed_cell(id, target, max_tokens, wall_s), None);
     }
     let Some(t_prefill) = prefill_s(c).filter(|t| *t > 0.0) else {
         notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: non-positive TTFT (x1)"));
-        return (failed_cell(id, max_tokens, wall_s), None);
+        return (failed_cell(id, target, max_tokens, wall_s), None);
     };
     let prompt_toks = c.prompt_tokens().unwrap();
     let gen_toks = c.gen_tokens().unwrap();
@@ -258,7 +258,7 @@ fn finish_rung(
     let new_tokens = prompt_toks.saturating_sub(cached_for_rate);
     if new_tokens == 0 {
         notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: zero new prompt tokens (x1)"));
-        return (failed_cell(id, max_tokens, wall_s), None);
+        return (failed_cell(id, target, max_tokens, wall_s), None);
     }
     let rate = round3(new_tokens as f64 / t_prefill);
     let ttft = round3(t_prefill);
@@ -283,6 +283,7 @@ fn finish_rung(
         gen_tokens_p50: Some(gen_toks as f64),
         early_stops: early,
         prompt_tokens_p50: Some(prompt_toks as f64),
+        target_tokens: Some(target),
         cached_tokens_p50: cached.filter(|&ct| ct > 0).map(|ct| ct as f64),
         decode_tok_s_p50: decode_rate,
         decode_tok_s_p10: None,
@@ -367,7 +368,7 @@ mod tests {
 
         // Rung 0: cold 4096 tokens in 0.2s -> 20480 tok/s, no cached_tokens_p50
         let mut notes = Vec::new();
-        let (c0, p0) = finish_rung("prefill@4k", &mk(4096, Some(0), 0.2), 1, 0.21, None, false, 0, &mut notes);
+        let (c0, p0) = finish_rung("prefill@4k", 4096, &mk(4096, Some(0), 0.2), 1, 0.21, None, false, 0, &mut notes);
         assert_eq!(p0, Some(4096));
         assert_eq!(c0.prefill_tok_s, Some(20480.0));
         assert_eq!(c0.cached_tokens_p50, None);
@@ -375,14 +376,14 @@ mod tests {
         assert!(notes.is_empty());
 
         // Rung 1: 8192 total with 4096 cached -> 4096 new in 0.25s -> 16384 tok/s
-        let (c1, p1) = finish_rung("prefill@8k", &mk(8192, Some(4096), 0.25), 1, 0.26, p0, false, 1, &mut notes);
+        let (c1, p1) = finish_rung("prefill@8k", 8192, &mk(8192, Some(4096), 0.25), 1, 0.26, p0, false, 1, &mut notes);
         assert_eq!(p1, Some(8192));
         assert_eq!(c1.prefill_tok_s, Some(16384.0));
         assert_eq!(c1.cached_tokens_p50, Some(4096.0));
         assert!(notes.is_empty());
 
         // Rung 2: cache miss (0 cached) -> 16384 new in 1.0s -> 16384 tok/s + note
-        let (c2, _) = finish_rung("prefill@16k", &mk(16384, Some(0), 1.0), 1, 1.01, p1, false, 2, &mut notes);
+        let (c2, _) = finish_rung("prefill@16k", 16384, &mk(16384, Some(0), 1.0), 1, 1.01, p1, false, 2, &mut notes);
         assert_eq!(c2.prefill_tok_s, Some(16384.0));
         assert_eq!(c2.cached_tokens_p50, None);
         assert_eq!(notes.len(), 1);
@@ -404,7 +405,7 @@ mod tests {
             ..Default::default()
         };
         let mut notes2 = Vec::new();
-        let (cd, _) = finish_rung("prefill@32k", &dec_comp, 4, 0.54, Some(16384), false, 3, &mut notes2);
+        let (cd, _) = finish_rung("prefill@32k", 32768, &dec_comp, 4, 0.54, Some(16384), false, 3, &mut notes2);
         assert_eq!(cd.prefill_tok_s, Some(32768.0));
         assert_eq!(cd.decode_tok_s_p50, Some(100.0));
         assert_eq!(cd.step_ms_p50, Some(10.0));

@@ -14,7 +14,7 @@ use super::{
     DARK, LIGHT, Set, Theme, ThemeChoice, cell_label, ellipsize, failed_cells, fit_size, fmt_num, fmt_rate, fmt_secs,
     kind_label, measured_on, px, sorted_cells, streams, text, text_width,
 };
-use crate::bench::receipt::{Cell, CellKind, Receipt, SweepLevel};
+use crate::bench::receipt::{Cell, CellKind, Receipt, SweepLevel, fmt_depth};
 
 /// Decode series in colour-slot order (see [`Theme::series`]).
 pub const DECODE_KINDS: [CellKind; 3] = [CellKind::Floor, CellKind::Ceiling, CellKind::FloorLong];
@@ -696,13 +696,7 @@ pub fn prefill_svg(r: &Receipt, t: &Theme) -> Option<String> {
 }
 
 pub(crate) fn fmt_depth_tick(tokens: f64) -> String {
-    if tokens >= 1_048_576.0 {
-        format!("{}M", fmt_num(tokens / 1_048_576.0, 1))
-    } else if tokens >= 1024.0 {
-        format!("{}K", (tokens / 1024.0).round() as u64)
-    } else {
-        fmt_num(tokens, 0)
-    }
+    fmt_depth(tokens.max(0.0).round() as u64)
 }
 
 fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
@@ -727,6 +721,11 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
     let plot_w = right - left;
 
     let prompts: Vec<f64> = cells.iter().map(|(c, _)| c.prompt_tokens_p50.unwrap()).collect();
+    // Ticks name the rung's depth, not the measured prompt median; x positions stay on the measured value.
+    let depth_labels: Vec<String> = cells
+        .iter()
+        .map(|(c, _)| c.depth_label().unwrap_or_else(|| fmt_depth_tick(c.prompt_tokens_p50.unwrap_or(0.0))))
+        .collect();
     let min_log = prompts.first().copied().unwrap_or(1.0).log2();
     let max_log = prompts.last().copied().unwrap_or(2.0).log2();
     let x_of = |i: usize, p: f64| {
@@ -765,11 +764,11 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
             );
             tick += y_step;
         }
-        for (i, &p) in prompts.iter().enumerate() {
+        for (i, (&p, label)) in prompts.iter().zip(&depth_labels).enumerate() {
             let x = x_of(i, p);
             d = d.add(line(x, panel_top, x, panel_bottom, t.grid, 1.0).set("stroke-opacity", 0.06));
             if show_x_labels {
-                d = d.add(text(x, panel_bottom + 18.0, SMALL, t.ink2, fmt_depth_tick(p)).set("text-anchor", "middle"));
+                d = d.add(text(x, panel_bottom + 18.0, SMALL, t.ink2, label.clone()).set("text-anchor", "middle"));
             }
         }
         let mut area = path(coords);

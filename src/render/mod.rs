@@ -214,15 +214,19 @@ pub(crate) fn streams(n: u32) -> String {
     if n == 1 { "1 stream".into() } else { format!("{n} streams") }
 }
 
-/// Human name of a cell; prefill cells are told apart by prompt size rather than streams.
+/// Human name of a cell; prefill cells are told apart by their depth (the rung target, not the measured prompt
+/// median), which the numbers table prints beside the full-digit prompt tokens.
 pub(crate) fn cell_label(c: &Cell) -> String {
-    match (c.kind, c.prompt_tokens_p50, c.cached_tokens_p50.filter(|v| *v > 0.0)) {
-        (CellKind::Prefill, Some(tokens), Some(cached)) => {
-            format!("Append prefill · {} tokens ({} cached)", fmt_num(tokens, 0), fmt_num(cached, 0))
+    match c.kind {
+        CellKind::Prefill => {
+            let append = c.cached_tokens_p50.is_some_and(|v| v > 0.0);
+            let kind = if append { "Append prefill" } else { "Cold prefill" };
+            match c.depth_label() {
+                Some(depth) => format!("{kind} · {depth}"),
+                None => kind.into(),
+            }
         }
-        (CellKind::Prefill, Some(tokens), None) => format!("Cold prefill · {} tokens", fmt_num(tokens, 0)),
-        (CellKind::Prefill, None, _) => "Cold prefill".into(),
-        (kind, _, _) => format!("{} · {}", kind_label(kind), streams(c.concurrency)),
+        kind => format!("{} · {}", kind_label(kind), streams(c.concurrency)),
     }
 }
 

@@ -5,7 +5,7 @@
 <text fill="#b3bfcc" font-size="12.5" x="24" y="54">Input tok/s to first token, no cached prefix</text>
 <text fill="#b3bfcc" font-size="11" x="24" y="609">Example 27B on two GPUs · example/Model-27B · qualify mode · measured 2026-12-03</text>
 <g>
-<title>Cold prefill · 65,540 tokens: 9,090.2 tok/s input · TTFT p50 7.21 s</title>
+<title>Cold prefill · 64K: 9,090.2 tok/s input · TTFT p50 7.21 s</title>
 <rect fill="#0d1117" height="104" rx="8" ry="8" width="280.5" x="172.3" y="272.5"/>
 <text fill="#b3bfcc" font-size="12" x="188.3" y="298.5">65,540-token prompt</text>
 <text fill="#f0f3f6" font-size="30" x="188.3" y="338.5">9,090.2</text>

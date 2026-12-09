@@ -788,6 +788,45 @@ pub enum CellKind {
     Prefill,
 }
 
+/// A context depth in 1,024-token units, upper-case `K` (`4K`, `501K`), one decimal `M` from 1,048,576; full digits
+/// below 1,024. The one depth formatter: cell IDs keep their lower-case spelling for `diff`/`history` joins.
+pub fn fmt_depth(tokens: u64) -> String {
+    if tokens >= 1_048_576 {
+        format!("{:.1}M", tokens as f64 / 1_048_576.0)
+    } else if tokens >= 1024 {
+        format!("{}K", (tokens as f64 / 1024.0).round() as u64)
+    } else {
+        tokens.to_string()
+    }
+}
+
+impl Cell {
+    /// The token depth a cell measures: a prefill rung's target, else the target its ID records (`prefill@501k`), else
+    /// the legacy single-length cell's measured prompt. None for a cell without a depth.
+    pub fn depth_tokens(&self) -> Option<u64> {
+        if self.kind != CellKind::Prefill {
+            return None;
+        }
+        self.target_tokens
+            .or_else(|| {
+                let rest = self.id.strip_prefix("prefill@")?;
+                Some(match rest.strip_suffix('k').and_then(|n| n.parse::<u64>().ok()) {
+                    Some(k) => k.saturating_mul(1024),
+                    None => match rest.strip_suffix('m').and_then(|n| n.parse::<f64>().ok()) {
+                        Some(m) => (m * 1_048_576.0).round() as u64,
+                        None => rest.parse::<u64>().ok()?,
+                    },
+                })
+            })
+            .or_else(|| self.prompt_tokens_p50.map(|v| v.round().max(0.0) as u64))
+    }
+
+    /// [`Cell::depth_tokens`] as the one depth label.
+    pub fn depth_label(&self) -> Option<String> {
+        self.depth_tokens().map(fmt_depth)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Cell {
     /// Stable key, e.g. `floor@c4`, `ceiling@c1`, `prefill`.
@@ -811,6 +850,10 @@ pub struct Cell {
     pub early_stops: u32,
     #[serde(default)]
     pub prompt_tokens_p50: Option<f64>,
+    /// A prefill rung's intended prompt tokens (the ramp target), recorded by newer receipts. [`Cell::depth_tokens`]
+    /// reads it, else the cell's ID, else the measured prompt, so one depth has one label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_tokens: Option<u64>,
     /// Cached prefix tokens (`usage.prompt_tokens_details.cached_tokens`), median, when a prefill ramp rung reused a
     /// prior prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1390,6 +1433,28 @@ mod tests {
         read.validate().unwrap();
         assert_eq!(read.workload.as_ref().unwrap().sha256, r.workload.as_ref().unwrap().sha256);
         assert_eq!(read.workload.unwrap().components["request"]["top_p"], 0.14561174866199742);
+    }
+
+    #[test]
+    fn one_depth_formatter_reads_the_target_then_the_id_then_the_legacy_prompt() {
+        assert_eq!(
+            [fmt_depth(512), fmt_depth(4096), fmt_depth(255_878), fmt_depth(513_024)],
+            ["512", "4K", "250K", "501K"]
+        );
+        assert_eq!(fmt_depth(1_048_576), "1.0M");
+        let mut r = sample();
+        let c = r.cells.iter_mut().find(|c| c.kind == CellKind::Prefill).unwrap();
+        c.id = "prefill@501k".into();
+        c.target_tokens = None;
+        c.prompt_tokens_p50 = Some(500_120.0);
+        assert_eq!(c.depth_label().as_deref(), Some("501K"));
+        c.target_tokens = Some(496_722);
+        assert_eq!(c.depth_label().as_deref(), Some("485K"));
+        c.id = "prefill".into();
+        c.target_tokens = None;
+        assert_eq!(c.depth_label().as_deref(), Some("488K"), "the legacy cell falls back to its measured prompt");
+        c.kind = CellKind::Floor;
+        assert_eq!(c.depth_label(), None);
     }
 
     #[test]

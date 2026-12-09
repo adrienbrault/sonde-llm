@@ -344,6 +344,13 @@ fn numbers_from_receipts<'a>(md: &str, receipts: impl Iterator<Item = &'a Receip
     let mut allowed = BTreeSet::new();
     for receipt in receipts {
         printable(&serde_json::to_value(receipt).unwrap(), &number, &mut allowed);
+        // Depth labels round a receipt's target or ID to 1,024-token units (`485K`), so their digits are derived from
+        // a receipt value and belong to the allowed set.
+        for c in &receipt.cells {
+            if let Some(label) = c.depth_label() {
+                allowed.extend(number.find_iter(&label).map(|m| m.unwrap().as_str().to_string()));
+            }
+        }
     }
     let shown: Vec<String> = number.find_iter(md).map(|m| m.unwrap().as_str().to_string()).collect();
     for n in &shown {
@@ -491,7 +498,7 @@ fn card_data_matches_its_golden_file_and_the_headline_table_prints_its_numbers()
         (format!("{many} · first token"), text(&card["many"]["ttft"])),
     ]);
     for p in card["depth"]["prefill"].as_array().unwrap() {
-        rows.push((format!("Cold prefill · {} tokens", grouped(&p[0].to_string())), rate(&p[1])));
+        rows.push((format!("Cold prefill · {}K", p[0].as_u64().unwrap() / 1024), rate(&p[1])));
     }
     for (label, value) in rows {
         let row = format!("| {label} | {value} |");
@@ -508,12 +515,56 @@ fn the_headline_labels_a_ramp_step_on_a_cached_prefix_as_an_append_prefill() {
         ("prefill@128k".into(), Some(131_072.0), Some(65_536.0), Some(5_000.0));
     r.cells.push(step);
     let md = markdown::render(&r, &[]);
-    for row in [
-        "| Cold prefill · 65,540 tokens | 9,090.2 tok/s |",
-        "| Append prefill · 131,072 tokens (65,536 cached) | 5,000.0 tok/s |",
-    ] {
+    for row in ["| Cold prefill · 64K | 9,090.2 tok/s |", "| Append prefill · 128K | 5,000.0 tok/s |"] {
         assert!(md.contains(row), "{row} missing from\n{md}");
     }
+}
+
+#[test]
+fn one_depth_label_names_the_id_the_chart_tick_and_the_numbers_table() {
+    let mut r = sample();
+    {
+        let step = r.cells.iter_mut().find(|c| c.kind == CellKind::Prefill).unwrap();
+        // A ramp rung: the target is the depth, the measured prompt is beside it in full digits.
+        step.id = "prefill@485k".into();
+        step.target_tokens = Some(496_722);
+        step.prompt_tokens_p50 = Some(490_000.0);
+        step.prefill_tok_s = Some(4_000.0);
+        // The ID says the same depth in its lower-case spelling, so `diff`/`history` still join on it.
+        assert!(step.id.strip_prefix("prefill@").unwrap().eq_ignore_ascii_case("485k"));
+    }
+    // A second rung makes the chart a curve with depth ticks.
+    let mut second = r.cells.iter().find(|c| c.kind == CellKind::Prefill).unwrap().clone();
+    second.id = "prefill@128k".into();
+    second.target_tokens = Some(131_072);
+    second.prompt_tokens_p50 = Some(130_000.0);
+    second.prefill_tok_s = Some(5_000.0);
+    r.cells.push(second);
+    let artefacts = render::artefacts(&r, &[]).unwrap();
+    let svg = find(&artefacts, "prefill.svg");
+    assert!(svg.contains(">485K<"), "no 485K tick in\n{svg}");
+    assert!(svg.contains(">128K<"), "no 128K tick in\n{svg}");
+    assert!(!svg.contains(">490K<"), "a measured prompt leaked into the depth tick");
+    let md = find(&artefacts, "recipe.md");
+    for row in ["| Cold prefill · 485K |", "| 485K |", "| 490,000 |"] {
+        assert!(md.contains(row), "{row} missing from\n{md}");
+    }
+    // An older receipt with no target reads the depth from its ID, and a legacy single-length cell from its prompt.
+    let mut old = sample();
+    {
+        let step = old.cells.iter_mut().find(|c| c.kind == CellKind::Prefill).unwrap();
+        step.id = "prefill@501k".into();
+        step.target_tokens = None;
+        step.prompt_tokens_p50 = Some(500_120.0);
+    }
+    assert!(find(&render::artefacts(&old, &[]).unwrap(), "recipe.md").contains("| Cold prefill · 501K |"));
+    let legacy = old.cells.iter().find(|c| c.kind == CellKind::Prefill).unwrap().clone();
+    assert_eq!(legacy.depth_label().as_deref(), Some("501K"));
+    let mut legacy = sample();
+    let step = legacy.cells.iter_mut().find(|c| c.kind == CellKind::Prefill).unwrap();
+    step.id = "prefill".into();
+    step.target_tokens = None;
+    assert_eq!(step.depth_label().as_deref(), Some("64K"));
 }
 
 #[test]
