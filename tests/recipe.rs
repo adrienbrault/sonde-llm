@@ -564,6 +564,80 @@ fn a_legacy_summary_never_satisfies_the_declared_receipt() {
     assert!(out.contains("evidence: receipt=bench/old.json: bench/old.json is not a receipt"), "{out}");
 }
 
+/// An SVG with the stamp attributes slice E writes on its root element.
+fn stamped_svg(receipt: Option<&str>, build: Option<&str>) -> String {
+    let mut attrs = String::new();
+    if let Some(r) = receipt {
+        attrs.push_str(&format!(" data-sonde-llm-receipt=\"{r}\""));
+    }
+    if let Some(b) = build {
+        attrs.push_str(&format!(" data-sonde-llm-build=\"{b}\""));
+    }
+    format!(r#"<svg xmlns="http://www.w3.org/2000/svg"{attrs}><title>chart</title><rect width="1" height="1"/></svg>"#)
+}
+
+#[test]
+fn lint_checks_chart_stamps_against_the_declared_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("docs/img")).unwrap();
+    let bytes = serde_json::to_vec_pretty(&sample()).unwrap();
+    std::fs::create_dir_all(dir.join("bench")).unwrap();
+    std::fs::write(dir.join("bench/receipt.json"), &bytes).unwrap();
+    let hex_sha = hex::encode(Sha256::digest(&bytes));
+    let correct = format!("sha256:{hex_sha}");
+    std::fs::write(dir.join("docs/img/decode.svg"), stamped_svg(Some(&correct), Some("0.1.0-abc"))).unwrap();
+    let stale = format!("sha256:{}", "ab".repeat(32));
+    std::fs::write(dir.join("docs/img/prefill.svg"), stamped_svg(Some(&stale), Some("0.1.0-abc"))).unwrap();
+    std::fs::write(dir.join("docs/img/ttft.svg"), stamped_svg(None, Some("0.1.0-abc"))).unwrap();
+    let readme = format!(
+        "# T\n\n![decode](docs/img/decode.svg)\n<img src=\"docs/img/prefill.svg\" alt=\"prefill\">\n\
+         ![ttft](docs/img/ttft.svg)\n![gone](docs/img/gone.svg)\n\n\
+         <!-- sonde-llm:numbers:start receipt=bench/receipt.json -->\nreceipt sha256 `{}`\n\
+         <!-- sonde-llm:numbers:end -->\n",
+        &hex_sha[..8]
+    );
+    std::fs::write(dir.join("README.md"), &readme).unwrap();
+    let lint = || sonde_llm(&["recipe", "lint", s(dir)]);
+
+    let (code, out, _) = lint();
+    assert_eq!(code, Some(1), "{out}");
+    // The correctly stamped chart is no finding.
+    assert!(!out.lines().any(|l| l.contains("chart:") && l.contains("decode.svg")), "{out}");
+    assert!(
+        out.lines().any(|l| l.starts_with("README.md:4: chart: docs/img/prefill.svg: data-sonde-llm-receipt is")),
+        "{out}"
+    );
+    assert!(
+        out.lines().any(|l| l.starts_with("README.md:5: chart: docs/img/ttft.svg: no data-sonde-llm-receipt stamp")),
+        "{out}"
+    );
+    assert!(out.lines().any(|l| l.starts_with("README.md:6: chart: docs/img/gone.svg: ")), "{out}");
+    // The build is provenance, printed and not compared.
+    assert!(
+        out.contains(
+            "charts: 4 shown, 1 stamped for the declared receipt, 1 stamped with another receipt, 1 unstamped, \
+             1 unreadable; renderer build(s) 0.1.0-abc"
+        ),
+        "{out}"
+    );
+
+    // Regenerated from the declared receipt, every chart passes.
+    std::fs::write(dir.join("docs/img/prefill.svg"), stamped_svg(Some(&correct), Some("0.1.0-abc"))).unwrap();
+    std::fs::write(dir.join("docs/img/ttft.svg"), stamped_svg(Some(&correct), Some("0.1.0-abc"))).unwrap();
+    std::fs::write(dir.join("docs/img/gone.svg"), stamped_svg(Some(&correct), Some("0.1.0-abc"))).unwrap();
+    let (code, out, _) = lint();
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("charts: 4 shown, 4 stamped for the declared receipt"), "{out}");
+
+    // Without receipt=, charts are not checked: a stale stamp is no finding and the summary says so.
+    std::fs::write(dir.join("docs/img/decode.svg"), stamped_svg(Some(&stale), Some("0.1.0-abc"))).unwrap();
+    std::fs::write(dir.join("README.md"), readme.replace(" receipt=bench/receipt.json", "")).unwrap();
+    let (code, out, _) = lint();
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("charts were not checked"), "{out}");
+}
+
 #[test]
 fn another_variant_or_an_unpublishable_receipt_is_refused_without_writing() {
     let (tmp, dir, results) = repo();
@@ -658,13 +732,14 @@ fn lint_checks_card_names_stale_cards_and_prose() {
     std::fs::write(dir.join("README.md"), readme.replace("![old](docs/img/recipe-card-00000000.png)\n", "")).unwrap();
     std::fs::write(dir.join("docs/NOTES.md"), "A measured result.\n").unwrap();
     let (code, out, _) = sonde_llm(&["recipe", "lint", s(dir)]);
-    assert_eq!(
-        (code, out.trim()),
-        (
-            Some(0),
-            "RECIPE_LINT_OK (2 prose file(s); evidence: no receipt= on the numbers block (its receipt hash is not \
-             verified); 0 evidence link(s))"
-        )
+    assert_eq!(code, Some(0));
+    let out = out.trim();
+    assert!(
+        out.starts_with(
+            "RECIPE_LINT_OK (2 prose file(s); evidence: no receipt= on the numbers block (its receipt \
+                         hash is not verified)"
+        ) && out.ends_with("0 evidence link(s))"),
+        "{out}"
     );
 }
 
@@ -743,11 +818,13 @@ fn lint_checks_the_declared_evidence_and_the_evidence_links() {
     let (code, out, _) = sonde_llm(&["recipe", "lint", s(&dir)]);
     assert_eq!(code, Some(0), "{out}");
     let sha = hex::encode(Sha256::digest(std::fs::read(dir.join("bench/receipt.json")).unwrap()));
-    let summary = format!(
-        "evidence: receipt bench/receipt.json (sha256 {}), KL reports bf16, bf16-kv; 2 evidence link(s))",
-        &sha[..8]
+    let receipts = format!("receipt bench/receipt.json (sha256 {}), KL reports bf16, bf16-kv", &sha[..8]);
+    assert!(
+        out.starts_with("RECIPE_LINT_OK (")
+            && out.contains(&receipts)
+            && out.trim_end().ends_with("2 evidence link(s))"),
+        "{out}"
     );
-    assert!(out.starts_with("RECIPE_LINT_OK (") && out.trim_end().ends_with(&summary), "{out}");
     let lint = || sonde_llm(&["recipe", "lint", s(&dir)]);
     let edit = |from: &str, to: &str| std::fs::write(dir.join("README.md"), readme.replace(from, to)).unwrap();
 

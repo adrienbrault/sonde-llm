@@ -166,7 +166,7 @@ Creates a public recipe repo: a README in the fixed section order (Goal bullets,
 | `init` | No | Generates a Day-0 `serve.sh` and `profile.json` starter for vLLM or TabbyAPI with digest-pinned images and caches |
 | `render` | No | Deterministically renders SVG charts (decode concurrency, prefill + decode-at-depth), 1600×900 PNG cards, Markdown tables, and README blocks (progression: five newest releases, older ones folded; declared legacy summaries fold separately; `--only` re-renders the named blocks) |
 | `history` | No | Turns a results directory into a newest-first Markdown progression table (plus JSON index) with release labels, descriptions, build and workload boundary tracking, and declared pre-qualification summaries in a second table |
-| `recipe` | No | `init` scaffolds a public recipe repo; `lint` enforces editorial budgets, plain link text (no code in a README link), prose hygiene, `--deny-file` patterns, SHA-named cards, managed blocks, SPDX headers, and declared evidence (`receipt=`/`kl=` on the numbers block, in-repo links, quoted hashes) |
+| `recipe` | No | `init` scaffolds a public recipe repo; `lint` enforces editorial budgets, plain link text (no code in a README link), prose hygiene, `--deny-file` patterns, SHA-named cards, managed blocks, SPDX headers, and declared evidence (`receipt=`/`kl=` on the numbers block, in-repo links, quoted hashes, chart stamps) |
 | `release` | Unit | Digest-pinned Docker workflow: `bake` image, `manifest` bind (image + checkpoint + flags), `promote` with rollback, `publish`, and scoped `--waive` |
 | `hygiene` | No | Scans a working tree (and optional git history) for credentials and private deny-list patterns |
 

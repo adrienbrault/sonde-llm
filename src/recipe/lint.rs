@@ -416,6 +416,20 @@ static QUOTED_SHA: std::sync::LazyLock<Regex> =
 /// What `render --readme` writes into the numbers block: `receipt sha256 `<8 hex>``.
 static NUMBERS_SHA: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"receipt sha256 `([0-9a-f]{8,64})`").expect("pattern"));
+/// An inline Markdown image: the destination bare or in `<…>`.
+static MD_IMAGE: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"!\[[^\]]*\]\(\s*(<[^>]*>|[^)\s]+)").expect("pattern"));
+/// An HTML image: the `src` in double quotes, single quotes or bare.
+static HTML_IMAGE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r#"(?i)<img\b[^>]*?\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).expect("pattern")
+});
+/// The chart stamp contract slice E writes on the root `<svg>` element: `data-sonde-llm-receipt="sha256:<hex>"`.
+const RECEIPT_STAMP: &str = "data-sonde-llm-receipt";
+const BUILD_STAMP: &str = "data-sonde-llm-build";
+static SVG_RECEIPT_ATTR: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(&format!(r#"{RECEIPT_STAMP}\s*=\s*["']([^"']*)["']"#)).expect("pattern"));
+static SVG_BUILD_ATTR: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(&format!(r#"{BUILD_STAMP}\s*=\s*["']([^"']*)["']"#)).expect("pattern"));
 
 /// `rel` as the published repository resolves it: from `root` when it starts with `/` (as GitHub does), else from
 /// `base`; canonicalized, so `..` and symlinks resolve, and refused when the result leaves `root`.
@@ -578,6 +592,105 @@ pub fn links(text: &str) -> Vec<Link> {
     out
 }
 
+/// A chart destination in `docs/img/` ending `.svg`: percent-decoded, query and fragment removed.
+fn chart_rel(dest: &str) -> Option<String> {
+    let decoded = percent_encoding::percent_decode_str(dest).decode_utf8_lossy().into_owned();
+    let raw = decoded.split(['#', '?']).next().unwrap_or("");
+    let rel = raw.strip_prefix("./").unwrap_or(raw);
+    (rel.trim_start_matches('/').starts_with(&format!("{CARD_DIR}/")) && rel.ends_with(".svg")).then(|| raw.to_string())
+}
+
+/// Every SVG a README shows from `docs/img/`, by 1-based line: Markdown images and `<img src>`.
+fn shown_charts(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    for (n, line) in text_lines(text) {
+        for c in MD_IMAGE.captures_iter(line) {
+            let dest = c[1].trim_start_matches('<').trim_end_matches('>');
+            if let Some(rel) = chart_rel(dest) {
+                out.push((n, rel));
+            }
+        }
+        for c in HTML_IMAGE.captures_iter(line) {
+            let dest = c.get(1).or(c.get(2)).or(c.get(3)).map(|m| m.as_str()).unwrap_or("");
+            if let Some(rel) = chart_rel(dest) {
+                out.push((n, rel));
+            }
+        }
+    }
+    out
+}
+
+/// The root `<svg …>` tag of an SVG document.
+fn svg_root(text: &str) -> &str {
+    let Some(i) = text.find("<svg") else { return "" };
+    let rest = &text[i..];
+    &rest[..rest.find('>').unwrap_or(rest.len())]
+}
+
+/// Chart findings and a summary: every SVG the README shows must carry `data-sonde-llm-receipt` equal to the declared
+/// receipt file's sha256. The `data-sonde-llm-build` stamp is reported, never compared: a tool update changes no data.
+fn charts(root: &Path, readme: &str, sha: &str) -> (Vec<Finding>, String) {
+    let charts = shown_charts(readme);
+    if charts.is_empty() {
+        return (Vec::new(), "charts: none shown".into());
+    }
+    let (mut ok, mut stale, mut unstamped, mut unreadable) = (0usize, 0usize, 0usize, 0usize);
+    let mut builds = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for (line, rel) in &charts {
+        let text = readme.lines().nth(line - 1).unwrap_or("").to_string();
+        let finding = |detail: String| Finding {
+            file: "README.md".into(),
+            line: *line,
+            rule: "chart",
+            detail,
+            text: text.clone(),
+        };
+        match in_repo(root, root, rel).and_then(|p| std::fs::read(p).map_err(|e| e.to_string())) {
+            Err(e) => {
+                unreadable += 1;
+                out.push(finding(format!("{rel}: {e}")));
+            }
+            Ok(bytes) => {
+                let doc = String::from_utf8_lossy(&bytes);
+                let tag = svg_root(&doc);
+                if let Some(b) = SVG_BUILD_ATTR.captures(tag).map(|c| c[1].to_string()) {
+                    builds.insert(b);
+                }
+                match SVG_RECEIPT_ATTR.captures(tag).map(|c| c[1].to_string()) {
+                    None => {
+                        unstamped += 1;
+                        out.push(finding(format!(
+                            "{rel}: no {RECEIPT_STAMP} stamp: re-render it from {CARD_DIR} with `render --out {CARD_DIR}`"
+                        )));
+                    }
+                    Some(stamp) if stamp.eq_ignore_ascii_case(&format!("sha256:{sha}")) => ok += 1,
+                    Some(stamp) => {
+                        stale += 1;
+                        out.push(finding(format!(
+                            "{rel}: {RECEIPT_STAMP} is {stamp}, the declared receipt is sha256:{sha}: re-render it"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    let mut summary = format!("charts: {} shown, {ok} stamped for the declared receipt", charts.len());
+    if stale > 0 {
+        summary.push_str(&format!(", {stale} stamped with another receipt"));
+    }
+    if unstamped > 0 {
+        summary.push_str(&format!(", {unstamped} unstamped"));
+    }
+    if unreadable > 0 {
+        summary.push_str(&format!(", {unreadable} unreadable"));
+    }
+    if !builds.is_empty() {
+        summary.push_str(&format!("; renderer build(s) {}", builds.into_iter().collect::<Vec<_>>().join(", ")));
+    }
+    (out, summary)
+}
+
 /// Evidence findings for the repository at `root` and a summary of what was checked. Declared on the README's
 /// `numbers` block: `receipt=` names the receipt file its numbers were rendered from (the block's quoted sha256 must
 /// match it) and `kl=` the named KL reports that receipt must carry. In every prose file, a link to a JSON file in the
@@ -586,6 +699,7 @@ pub fn links(text: &str) -> Vec<Link> {
 pub fn evidence(root: &Path, readme: &str, files: &[PathBuf]) -> (Vec<Finding>, String) {
     let mut out = Vec::new();
     let mut summary = Vec::new();
+    let mut charts_checked = false;
     let numbers = blocks::parse(readme).ok().and_then(|b| b.into_iter().find(|b| b.name == "numbers"));
     let declared = |key| numbers.as_ref().and_then(|b| b.attr(key).map(str::to_string));
     let (receipt_attr, kl_attr) = (declared(blocks::RECEIPT_ATTR), declared(blocks::KL_ATTR));
@@ -612,6 +726,10 @@ pub fn evidence(root: &Path, readme: &str, files: &[PathBuf]) -> (Vec<Finding>, 
                 Err(e) => out.push(finding(format!("{at}: {rel}: {e}"))),
                 Ok(bytes) => {
                     let sha = hex::encode(Sha256::digest(&bytes));
+                    let (chart_findings, chart_summary) = charts(root, readme, &sha);
+                    out.extend(chart_findings);
+                    summary.push(chart_summary);
+                    charts_checked = true;
                     let quoted = numbers
                         .as_ref()
                         .map(|b| blocks::body(readme, b).join("\n"))
@@ -686,6 +804,9 @@ pub fn evidence(root: &Path, readme: &str, files: &[PathBuf]) -> (Vec<Finding>, 
                 }
             }
         }
+    }
+    if !charts_checked {
+        summary.push("charts were not checked".into());
     }
     summary.push(format!("{checked} evidence link(s)"));
     (out, summary.join("; "))
@@ -848,7 +969,11 @@ mod tests {
             "{found:?}"
         );
         assert!(found[5].detail.ends_with("resolves outside the repository") && found[0].file == "docs/CARD.md");
-        assert_eq!(summary, "no receipt= on the numbers block (its receipt hash is not verified); 12 evidence link(s)");
+        assert!(
+            summary.starts_with("no receipt= on the numbers block (its receipt hash is not verified)")
+                && summary.ends_with("12 evidence link(s)"),
+            "{summary}"
+        );
     }
 
     #[test]
