@@ -1026,4 +1026,97 @@ async fn a_greedy_row_without_token_ids_is_never_passed() {
         assert_eq!(row.metrics.as_ref().unwrap()["evidence"], json!("text"), "{thresholds:?}");
         assert!(row.detail.contains("token-level identity is unproven"), "{}", row.detail);
     }
+/// A seed written by `run_seed` against `faults`, and the same mock kept for a verify run.
+async fn seeded(
+    dir: &tempfile::TempDir,
+    faults: &[&'static str],
+) -> (std::path::PathBuf, sonde_llm::check::tier::Seed, common::Mock) {
+    let path = dir.path().join("tier.json");
+    let server = start(mode(faults)).await;
+    let ctx = Ctx::new(common::client(&server, 60.0), profile(healthy_profile()), false, None);
+    let fs = sonde_llm::check::tier::run_seed(&ctx, &path).await;
+    assert_eq!(fs[0].status, Status::Pass, "{}", fs[0].detail);
+    let seed = sonde_llm::check::tier::Seed::read(&path).unwrap();
+    (path, seed, server)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tier_persist_proves_a_cached_prefix_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, seed, server) = seeded(&dir, &["tier_restart"]).await;
+    assert_eq!(
+        (seed.schema.as_str(), seed.prefixes.len()),
+        (sonde_llm::check::tier::SCHEMA, sonde_llm::check::tier::PREFIXES)
+    );
+    assert!(seed.server_started_unix_s.is_some(), "{seed:?}");
+    assert!(
+        seed.prefixes
+            .iter()
+            .all(|p| p.digest.starts_with("sha256:") && p.prompt_tokens.is_some() && p.cold_ttft_s.is_some()),
+        "{seed:?}"
+    );
+    // The same mock after its restart: the tier kept the cache and the reported start time moved.
+    let ctx = Ctx::new(common::client(&server, 60.0), profile(healthy_profile()), false, None);
+    let fs = sonde_llm::check::tier::run_verify(&ctx, &seed).await;
+    let row = &fs[0];
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    assert!(row.detail.contains("restart shown"), "{}", row.detail);
+    let m = row.metrics.as_ref().unwrap();
+    assert_eq!(
+        (m["restart_shown"].as_bool(), m["hits"].as_u64()),
+        (Some(true), Some(sonde_llm::check::tier::PREFIXES as u64)),
+        "{m}"
+    );
+    assert!(
+        m["prefixes"].as_array().unwrap().iter().all(|p| p["hit"] == json!(true) && p["ttft_ratio"].as_f64().is_some()),
+        "{m}"
+    );
+    // An edited prompt is refused rather than verified against another prefix.
+    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    v["prefixes"][0]["messages"][0]["content"] = json!("tampered");
+    std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+    assert!(sonde_llm::check::tier::Seed::read(&path).is_err());
+    v["schema"] = json!("not-the-schema");
+    std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+    assert!(sonde_llm::check::tier::Seed::read(&path).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tier_verify_reports_an_unshown_restart_and_prefixes_the_tier_did_not_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    // Two instances that report one fixed start time: the restart cannot be shown, so the row warns.
+    let (_, seed, _server) = seeded(&dir, &["tier_same_boot"]).await;
+    let other = start(mode(&["tier_same_boot"])).await;
+    let ctx = Ctx::new(common::client(&other, 60.0), profile(healthy_profile()), false, None);
+    let fs = sonde_llm::check::tier::run_verify(&ctx, &seed).await;
+    assert_eq!(fs[0].status, Status::Warn, "{}", fs[0].detail);
+    assert!(fs[0].detail.contains("restart not shown") && fs[0].detail.contains("unchanged"), "{}", fs[0].detail);
+    // A restart that lost the tier: declared persistence fails, an undeclared one warns.
+    let (_, seed, _server) = seeded(&dir, &[]).await;
+    let lost = start(mode(&["tier_lost"])).await;
+    let mut declared = healthy_profile();
+    declared["kv_tier"] = json!({"persist": true});
+    let ctx = Ctx::new(common::client(&lost, 60.0), profile(declared.clone()), false, None);
+    let fs = sonde_llm::check::tier::run_verify(&ctx, &seed).await;
+    assert_eq!(fs[0].status, Status::Fail, "{}", fs[0].detail);
+    assert!(fs[0].detail.contains("did not keep every prefix"), "{}", fs[0].detail);
+    let ctx = Ctx::new(common::client(&lost, 60.0), profile(healthy_profile()), false, None);
+    let fs = sonde_llm::check::tier::run_verify(&ctx, &seed).await;
+    assert_eq!(fs[0].status, Status::Warn, "{}", fs[0].detail);
+    // No cached_tokens at all: SKIP in discovery mode, FAIL only when persistence is declared.
+    let blind = start(mode(&["tier_lost", "no_cached_tokens"])).await;
+    let ctx = Ctx::new(common::client(&blind, 60.0), profile(json!({})), true, None);
+    let fs = sonde_llm::check::tier::run_verify(&ctx, &seed).await;
+    assert_eq!(fs[0].status, Status::Skip, "{}", fs[0].detail);
+    assert!(fs[0].detail.contains("persistence unverifiable"), "{}", fs[0].detail);
+    let ctx = Ctx::new(common::client(&blind, 60.0), profile(declared), false, None);
+    let fs = sonde_llm::check::tier::run_verify(&ctx, &seed).await;
+    assert_eq!(fs[0].status, Status::Fail, "{}", fs[0].detail);
+    // No start time on either side is an unshown restart too.
+    let (_, seed, _server) = seeded(&dir, &["no_metrics"]).await;
+    let dark = start(mode(&["no_metrics"])).await;
+    let ctx = Ctx::new(common::client(&dark, 60.0), profile(healthy_profile()), false, None);
+    let fs = sonde_llm::check::tier::run_verify(&ctx, &seed).await;
+    assert_eq!(fs[0].status, Status::Warn, "{}", fs[0].detail);
+    assert!(fs[0].detail.contains("neither run reports a server start time"), "{}", fs[0].detail);
 }

@@ -68,6 +68,17 @@ Benchmark prompts are the built-in `builtin/v1` set unless `bench.dataset` names
 - `prefix-append` sends the same kind of document cold, then the document plus one short new user turn. A proven hit must reach its first token within `cache_append_ttft_ratio` × the cold TTFT (default `cache_ttft_ratio`); in discovery mode an unproven hit is SKIP and a slow one WARN, against a profile each is FAIL.
 - `--replay`'s `session-metrics` reports every follow-up turn's cache class (`full`, `partial`, `miss`, `unreported`) against the previous prompt size. `replay_cache_full_floor` (a fraction in (0,1]) fails when fewer follow-ups are `full`; without it the classes are reported only.
 
+## KV-tier persistence (N04)
+
+A recipe whose KV tier keeps prefixes across a restart (a persistent cache tier) declares it:
+
+```yaml
+kv_tier:
+  persist: true
+```
+
+`check --tier-seed FILE` caches four nonce-unique prefixes, proves each is a hit on a resend, and writes their prompts, digests, prompt sizes, cold TTFTs and the server's `process_start_time_seconds`. Restart the server, then `check --tier-verify FILE` resends each once for one token: the row passes only when the start time changed and every prefix read at least 0.9 × its prompt from the cache; without `kv_tier.persist` a lost prefix warns, with it, fails. The same start time or none on either side warns "restart not shown"; no `cached_tokens` is SKIP in discovery mode and FAIL under the declaration. Each kept prefix's first-send TTFT is reported against the seed's cold prefill. A wrong-schema or edited seed file is refused with exit 2.
+
 ## Concurrent behaviour probes (N20–N23)
 
 `check --behaviour` and `gate --behaviour` add the opt-in behaviour layer. Each probe runs at its concurrency and again one request at a time (its control), and the row reports both, so a server that disagrees with itself without concurrency is not blamed on concurrency. Both runs send the same fixed prompts, so a reference and a candidate see the same prompts too, each run under its own `cache_salt` once a three-request check shows that the salt isolates. Where it does not (the salt is refused, ignored, or unverified because the server reports no cached tokens), the detail says that the control may have read what the concurrent run cached, and no disagreement is placed on either run. `greedy-repeat` (N23) is the exception: it uses the bench request settings and no cache salt, so its rounds always read fresh prompts. Every field is optional; the defaults keep the layer to a few minutes.

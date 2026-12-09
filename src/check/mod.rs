@@ -17,6 +17,7 @@ pub mod quality;
 pub mod reasoning;
 pub mod reasoning_history;
 pub mod row_replay;
+pub mod tier;
 pub mod tools;
 pub mod vision;
 

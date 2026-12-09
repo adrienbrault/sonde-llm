@@ -707,6 +707,15 @@ impl Default for TelemetryConfig {
     }
 }
 
+/// A KV tier that keeps cached prefixes across a server restart (a persistent cache tier). `check --tier-seed` and
+/// `check --tier-verify` probe it around the restart the operator performs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct KvTierConfig {
+    /// Declared: a seeded prefix the tier did not keep across the restart fails `tier-persist`; absent, it warns.
+    pub persist: bool,
+}
+
 /// Benchmark workload sizes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -1367,6 +1376,9 @@ pub struct TargetProfile {
     pub telemetry: TelemetryConfig,
     #[serde(default)]
     pub bench: BenchConfig,
+    /// The KV tier's persistence across a restart (N04's `tier-persist`).
+    #[serde(default)]
+    pub kv_tier: KvTierConfig,
     /// Directory relative paths resolve against (the profile's own directory).
     #[serde(skip)]
     pub base_dir: PathBuf,

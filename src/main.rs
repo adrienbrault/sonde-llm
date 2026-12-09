@@ -102,9 +102,26 @@ struct RowReplayArgs {
     margin: bool,
 }
 
+/// `check --tier-seed` / `--tier-verify`: the KV-tier restart row only, around a restart the operator performs.
+#[derive(Args)]
+struct TierArgs {
+    /// Write a KV-tier persistence seed: K nonce-unique prefixes, each proven a hit on a resend, with their digests,
+    /// prompt sizes, cold TTFTs and the server's start time. Runs only the `tier-persist` row.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["tier_verify", "replay", "behaviour"])]
+    tier_seed: Option<PathBuf>,
+    /// Resend a seed's prefixes once after a restart, for one token, and report whether the KV tier kept them and
+    /// whether the restart is shown by the server's start time. Runs only the `tier-persist` row.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["tier_seed", "replay", "behaviour"])]
+    tier_verify: Option<PathBuf>,
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Capability and contract checklist (N01–N13) against a running server.
+    ///
+    /// `--tier-seed FILE` and `--tier-verify FILE` run only the KV-tier restart row (N04): the first caches a set of
+    /// nonce-unique prefixes and writes their evidence and the server's start time, the second resends them after the
+    /// restart.
     Check {
         #[command(flatten)]
         target: Target,
@@ -119,6 +136,8 @@ enum Command {
         /// the profile's `behaviour` section.
         #[arg(long)]
         behaviour: bool,
+        #[command(flatten)]
+        tier: TierArgs,
         /// Hard wall-clock seconds for the whole command.
         #[arg(long)]
         budget: Option<f64>,
@@ -1235,11 +1254,19 @@ async fn run_check(
     replay: bool,
     recorded: Option<PathBuf>,
     behaviour: bool,
+    tier: TierArgs,
     budget: Option<f64>,
     out: Output,
 ) -> anyhow::Result<i32> {
     let started = Instant::now();
     let profile = load_profile(&target.profile, target.model.as_deref())?;
+    // A wrong or edited seed file is invalid input: refuse it (exit 2) before contacting the server.
+    let seed = tier
+        .tier_verify
+        .as_deref()
+        .map(sonde_llm::check::tier::Seed::read)
+        .transpose()
+        .map_err(sonde_llm::schema::config_err)?;
     let budget = budget.unwrap_or_else(|| {
         let p = profile.clone().unwrap_or_default();
         p.live_budget_s
@@ -1251,9 +1278,21 @@ async fn run_check(
     let mut findings = vec![discovery];
     let model = ctx.as_ref().map(|c| c.client.model.clone());
     if let Some(ctx) = ctx {
-        findings.extend(check::run_check(&ctx, replay, recorded.as_deref(), deadline).await);
-        if behaviour {
-            findings.extend(check::run_behaviour(&ctx, deadline).await);
+        if let Some(path) = tier.tier_seed {
+            findings.extend(sonde_llm::check::tier::run_seed(&ctx, &path).await);
+        } else if let Some(seed) = seed {
+            if seed.model != ctx.client.model {
+                return Err(sonde_llm::schema::config_err(format!(
+                    "the tier seed was written for model {} and this server serves {}",
+                    seed.model, ctx.client.model
+                )));
+            }
+            findings.extend(sonde_llm::check::tier::run_verify(&ctx, &seed).await);
+        } else {
+            findings.extend(check::run_check(&ctx, replay, recorded.as_deref(), deadline).await);
+            if behaviour {
+                findings.extend(check::run_behaviour(&ctx, deadline).await);
+            }
         }
     }
     let report = GateReport::new("check", findings, started.elapsed().as_secs_f64(), out.strict, model);
@@ -2608,8 +2647,8 @@ fn main() -> ExitCode {
     };
     let result = rt.block_on(async move {
         match cli.command {
-            Command::Check { target, replay, recorded, behaviour, budget, out } => {
-                run_check(target, replay, recorded, behaviour, budget, out).await
+            Command::Check { target, replay, recorded, behaviour, tier, budget, out } => {
+                run_check(target, replay, recorded, behaviour, tier, budget, out).await
             }
             Command::Init(args) => run_init(args),
             Command::Preflight { launcher, profile, model, checkpoint, out } => {

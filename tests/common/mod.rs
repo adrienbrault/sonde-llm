@@ -709,6 +709,18 @@ async fn metrics(State(st): State<Arc<St>>) -> Response {
     if st.mode.has("two_replicas") && nth % 2 == 1 {
         (pre, start) = (pre + 30, start + 1000.0);
     }
+    // tier_same_boot: every instance reports one fixed start time, so two boots look alike.
+    if st.mode.has("tier_same_boot") {
+        start = 1_700_000_000.0;
+    }
+    // tier_lost: the restart lost the tier; its start time is fixed and distinct.
+    if st.mode.has("tier_lost") {
+        start = 1_700_000_001.0;
+    }
+    // tier_restart: the process restarted after the first scrape while its KV tier kept the cache.
+    if st.mode.has("tier_restart") && nth > 0 {
+        start += 1000.0;
+    }
     // A gateway that answers /metrics with another backend's exposition.
     let model = if st.mode.has("foreign_metrics") { "another-model" } else { MODEL };
     // stale_metrics: an exposition that never moves (a replica that saw none of the traffic).
@@ -774,7 +786,7 @@ fn block_hashes(ids: &[u64], salt: Option<&str>) -> Vec<u64> {
 
 /// Blocks of 16 tokens already seen: the cached prefix length; then remember every block.
 fn cached_prefix(st: &St, ids: &[u64], salt: Option<&str>) -> u64 {
-    if st.mode.has("no_prefix_cache") {
+    if st.mode.has("no_prefix_cache") || st.mode.has("tier_lost") {
         st.counters.lock().unwrap().1 += ids.len() as u64;
         return 0;
     }

@@ -21,7 +21,7 @@ When you tune several self-hosted models across remote machines with coding agen
 Every check maps to a documented serving failure mode in [NEEDS.md](NEEDS.md):
 
 - **Agent contract (`N01–N13`, `N18`)**
-  - Multi-turn screenshot history (`>32` images, cold and warm ingestion) and prefix-cache reuse (`cached_tokens`)
+  - Multi-turn screenshot history (`>32` images, cold and warm ingestion), prefix-cache reuse (`cached_tokens`), a short appended-turn TTFT over a cached prefix, and a KV tier that keeps prefixes across a restart (`--tier-seed`/`--tier-verify`)
   - `reasoning_effort` wiring, `reasoning_content` separation/round-trip, tool-call parsing (including literal `</think>` / `<tool_call>` delimiters), and Anthropic `/v1/messages` streaming
 - **Correctness at speed and depth (`N12`, `N19`–`N23`)**
   - Stop-sequence truncation under speculative decoding and deep-context needle recall over cached prefixes
@@ -143,7 +143,7 @@ Creates a public recipe repo: a README in the fixed section order (Goal bullets,
 | Command | Server | What it does |
 |---|---|---|
 | `preflight` | No | Statically parses launcher scripts or JSON argv (`brush-parser`, never executed) for flags, Day-0 settings (`N17`), parsers, and context margin; `--launcher -` reads it from stdin (a launcher's `--print-argv`) |
-| `check` | Yes | Agent contract probes (`N01–N13`, `N18` `/v1/messages`, `N19` cache identity, vision ingest); `--replay` adds multi-agent sessions; `--behaviour` adds concurrent behaviour probes (`N20`–`N23`) beside c1 controls |
+| `check` | Yes | Agent contract probes (`N01–N13`, `N18` `/v1/messages`, `N19` cache identity, vision ingest); `--replay` adds multi-agent sessions (`N04` per-turn cache classes); `--behaviour` adds concurrent behaviour probes (`N20`–`N23`) beside c1 controls; `--tier-seed`/`--tier-verify` prove a cached prefix survives a restart (`N04`) |
 | `cliff` | Load | Concurrent long-context throughput (`N14`), cold-prefill contention (`N15`), and GPU/host telemetry (`N16`) |
 | `gate` | Load | Runs `preflight → check (+ --replay, --behaviour) → cliff` under one budget; `--smoke` for fast boot checks, `--only <row>` for targeted repeats/margins |
 | `identity` | `record`/`repeat` | Records greedy token IDs on six frozen prompts (`record`), reports first-token divergence (`compare`), and checks greedy repeatability per concurrency before an A/A (`repeat`) |
