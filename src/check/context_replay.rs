@@ -222,8 +222,11 @@ async fn main_agent(s: Shared) -> Result<(), ApiError> {
     s.rendezvous(&s.deep, &s.deep_cancel, Duration::from_secs_f64(s.ctx.client.deadline.remaining_s())).await?;
     let opts = SendOpts { idle: Some(Duration::from_secs_f64(p.deep_context_timeout_s)), ..Default::default() };
     // The same tools as the agent's other turns: the deep prompt must extend the previous one, so the row can classify
-    // its cache read like every other follow-up.
-    let r = s.ask(&messages, true, Map::new(), opts).await?;
+    // its cache read like every other follow-up. `tool_choice: none` keeps a real model from calling one instead of
+    // answering 391, which would fail the row for the wrong reason.
+    let mut extra = Map::new();
+    extra.insert("tool_choice".into(), json!("none"));
+    let r = s.ask(&messages, true, extra, opts).await?;
     let actual = r.prompt_tokens();
     let text = &r.message.content;
     s.record_as(
