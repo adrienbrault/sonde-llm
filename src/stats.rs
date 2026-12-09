@@ -65,9 +65,28 @@ pub fn credibly_positive(d: &[f64]) -> Option<bool> {
     if s == 0.0 {
         return Some(m > 0.0);
     }
-    let df = (d.len() - 1) as f64;
+    let (t, se) = (t95(d.len())?, s / (d.len() as f64).sqrt());
+    Some(m / se > t)
+}
+
+/// The one-sided 95 % Student-t critical value for `n` samples; None under two.
+fn t95(n: usize) -> Option<f64> {
+    let df = n.checked_sub(1).filter(|df| *df > 0)? as f64;
     let t = statrs::distribution::StudentsT::new(0.0, 1.0, df).ok()?;
-    Some(m / (s / (d.len() as f64).sqrt()) > statrs::distribution::ContinuousCDF::inverse_cdf(&t, 0.95))
+    Some(statrs::distribution::ContinuousCDF::inverse_cdf(&t, 0.95))
+}
+
+/// The one-sided 95 % lower confidence bound of the mean: `mean − t·sd/√n`, the statistic
+/// [`credibly_positive`] tests against zero. None under two values; with no spread it is the mean.
+pub fn credible_lower(d: &[f64]) -> Option<f64> {
+    let (m, s) = (mean(d)?, stdev(d)?);
+    Some(if s == 0.0 { m } else { m - t95(d.len())? * s / (d.len() as f64).sqrt() })
+}
+
+/// The one-sided 95 % upper confidence bound of the mean: the same half-width as [`credible_lower`].
+pub fn credible_upper(d: &[f64]) -> Option<f64> {
+    let (m, s) = (mean(d)?, stdev(d)?);
+    Some(if s == 0.0 { m } else { m + t95(d.len())? * s / (d.len() as f64).sqrt() })
 }
 
 /// One-sided 95 % normal quantile.
@@ -116,6 +135,22 @@ mod tests {
         assert_eq!(credibly_positive(&[1.0; 4]), Some(true));
         assert_eq!(credibly_positive(&[0.0; 4]), Some(false));
         assert_eq!(credibly_positive(&[1.0]), None);
+    }
+
+    #[test]
+    fn credible_bounds_share_the_one_sided_t() {
+        // mean 2, sd 1 over 3 values: t(0.95, 2) = 2.92, so the half-width is 2.92/√3.
+        let lower = credible_lower(&[1.0, 2.0, 3.0]).unwrap();
+        let upper = credible_upper(&[1.0, 2.0, 3.0]).unwrap();
+        assert!((lower - (2.0 - 2.919_985_8 / 3.0f64.sqrt())).abs() < 1e-6, "{lower}");
+        assert!((upper - (2.0 + 2.919_985_8 / 3.0f64.sqrt())).abs() < 1e-6, "{upper}");
+        // The lower bound is exactly the boundary `credibly_positive` tests against zero.
+        assert_eq!(lower > 0.0, credibly_positive(&[1.0, 2.0, 3.0]).unwrap());
+        // No spread: both bounds are the mean; under two values there is no bound.
+        assert_eq!(credible_lower(&[1.0; 4]), Some(1.0));
+        assert_eq!(credible_upper(&[1.0; 4]), Some(1.0));
+        assert_eq!(credible_lower(&[1.0]), None);
+        assert_eq!(credible_upper(&[]), None);
     }
 
     #[test]
