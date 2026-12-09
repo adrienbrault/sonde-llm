@@ -16,6 +16,7 @@ mod prefill;
 mod pressure;
 pub mod receipt;
 mod runner;
+pub mod score;
 pub mod specbench;
 pub mod sweep;
 pub mod verdict;
