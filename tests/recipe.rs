@@ -693,6 +693,64 @@ fn lint_traces_serving_numbers_in_readme_bullets_to_the_declared_receipt() {
 }
 
 #[test]
+fn lint_traces_a_serving_depth_without_the_word_token_and_keeps_other_units_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("bench")).unwrap();
+    let mut receipt = sample();
+    // A prefill rung at 128K is the only depth the receipt renders.
+    receipt["cells"][6]["id"] = json!("prefill@128k");
+    let bytes = serde_json::to_vec_pretty(&receipt).unwrap();
+    std::fs::write(dir.join("bench/receipt.json"), &bytes).unwrap();
+    let sha = hex::encode(Sha256::digest(&bytes));
+    let readme = format!(
+        "# T\n\n\
+         1. **Window** 128K.\n\
+         2. **Bare depth** 256K served.\n\
+         - **Image set** 8K images.\n\n\
+         <!-- sonde-llm:numbers:start receipt=bench/receipt.json -->\nreceipt sha256 `{}`\n\
+         <!-- sonde-llm:numbers:end -->\n",
+        &sha[..8]
+    );
+    std::fs::write(dir.join("README.md"), &readme).unwrap();
+
+    let (code, out, _) = sonde_llm(&["recipe", "lint", s(dir)]);
+    assert_eq!(code, Some(1), "{out}");
+    // The window/depth nouns are serving vocabulary, so the K value is traced or found, never skipped.
+    assert!(out.contains("numbers: 1 traced, 1 untraced"), "{out}");
+    assert!(out.contains("README.md:4: number: 256K is not a value the declared receipt renders"), "{out}");
+    assert!(!out.contains("128K is not a value"), "the 128K rung is traced: {out}");
+    assert!(!out.contains("8K is not a value"), "a non-serving K value stays out: {out}");
+}
+
+#[test]
+fn lint_exempts_a_bullet_that_links_in_repo_evidence_reference_style() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("bench")).unwrap();
+    let bytes = serde_json::to_vec_pretty(&sample()).unwrap();
+    std::fs::write(dir.join("bench/receipt.json"), &bytes).unwrap();
+    let sha = hex::encode(Sha256::digest(&bytes));
+    let readme = format!(
+        "# T\n\n\
+         - **X** 888 tok/s ([receipt][r]).\n\
+         - **Bad** 888 tok/s.\n\n\
+         <!-- sonde-llm:numbers:start receipt=bench/receipt.json -->\nreceipt sha256 `{}`\n\
+         <!-- sonde-llm:numbers:end -->\n\n\
+         [r]: bench/receipt.json\n",
+        &sha[..8]
+    );
+    std::fs::write(dir.join("README.md"), &readme).unwrap();
+
+    let (code, out, _) = sonde_llm(&["recipe", "lint", s(dir)]);
+    assert_eq!(code, Some(1), "{out}");
+    // Only the line without evidence is traced.
+    assert!(out.contains("numbers: 0 traced, 1 untraced"), "{out}");
+    assert!(out.lines().any(|l| l.starts_with("README.md:4: number: 888 tok/s")), "{out}");
+    assert!(!out.lines().any(|l| l.starts_with("README.md:3: number:")), "{out}");
+}
+
+#[test]
 fn another_variant_or_an_unpublishable_receipt_is_refused_without_writing() {
     let (tmp, dir, results) = repo();
     let readme = dir.join("README.md");

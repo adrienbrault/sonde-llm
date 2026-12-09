@@ -130,6 +130,19 @@ impl LegacySummary {
     }
 }
 
+/// A legacy summary's floor row as the index holds it: only the fields a summary may carry, so no sweep marker
+/// leaks in and absent fields are omitted rather than serialized as nulls.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LegacyAtConcurrency {
+    pub concurrency: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_aggregate_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_tok_s_p50: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_s_p50: Option<f64>,
+}
+
 /// One legacy summary in the JSON index: its file, numbers and presentation, with nothing a receipt needs.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LegacyEntry {
@@ -147,7 +160,7 @@ pub struct LegacyEntry {
     pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
-    pub floor: Vec<AtConcurrency>,
+    pub floor: Vec<LegacyAtConcurrency>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefill_tok_s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -267,11 +280,10 @@ pub fn scan(dir: &Path) -> Result<History, String> {
                 let floor = s
                     .floor
                     .iter()
-                    .map(|f| AtConcurrency {
+                    .map(|f| LegacyAtConcurrency {
                         concurrency: f.concurrency,
                         decode_aggregate_tok_s: f.decode_aggregate_tok_s,
                         decode_tok_s_p50: f.decode_tok_s_p50,
-                        throughput_tok_s: None,
                         ttft_s_p50: f.ttft_s_p50,
                     })
                     .collect();
@@ -602,7 +614,7 @@ pub fn to_markdown(h: &History) -> String {
                 cells.push(e.release.as_deref().map_or_else(|| ABSENT.to_string(), md));
             }
             cells.extend(concurrency.iter().map(|&c| {
-                (e.floor.iter().find(|a| a.concurrency == c)).map_or_else(|| ABSENT.to_string(), floor_value)
+                (e.floor.iter().find(|a| a.concurrency == c)).map_or_else(|| ABSENT.to_string(), legacy_floor_value)
             }));
             cells.extend(ttft.iter().map(|&c| {
                 (e.floor.iter().find(|a| a.concurrency == c))
@@ -773,7 +785,7 @@ pub fn readme_table(h: &History, model: &str, variant: &str, allow_unpublishable
                 e.floor
                     .iter()
                     .find(|a| a.concurrency == h.floor_concurrency[i])
-                    .map_or_else(|| ABSENT.to_string(), floor_value)
+                    .map_or_else(|| ABSENT.to_string(), legacy_floor_value)
             }));
             if !ttft.is_empty() {
                 let at: Vec<String> = (ttft.iter())
@@ -884,5 +896,14 @@ fn floor_value(a: &AtConcurrency) -> String {
         (Some(t), _) => fmt_rate(t),
         (None, Some(p50)) => format!("{} ({})", rate(a.decode_aggregate_tok_s), fmt_rate(p50)),
         (None, None) => rate(a.decode_aggregate_tok_s),
+    }
+}
+
+/// A legacy floor row: never a sweep level, so the same aggregate-and-p50 formatting without throughput.
+fn legacy_floor_value(a: &LegacyAtConcurrency) -> String {
+    let rate = |v: Option<f64>| v.map_or_else(|| ABSENT.to_string(), fmt_rate);
+    match a.decode_tok_s_p50 {
+        Some(p50) => format!("{} ({})", rate(a.decode_aggregate_tok_s), fmt_rate(p50)),
+        None => rate(a.decode_aggregate_tok_s),
     }
 }

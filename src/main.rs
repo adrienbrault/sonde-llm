@@ -489,9 +489,11 @@ enum Command {
     },
     /// Every receipt under a results directory as one Markdown table, newest first: a recipe's progression table.
     ///
-    /// Each `*.json` under DIR whose top-level `schema` is the receipt schema is one row (ties by path); other JSON
-    /// files and measure blocks (read by `verdict`) are counted and skipped, and a receipt that fails to parse or
-    /// validate is listed as unreadable with its path. Columns: when it was measured (`created_utc`, UTC, to the
+    /// Each `*.json` under DIR whose top-level `schema` is the receipt schema is one row (ties by path); files of
+    /// `sonde-llm/legacy-summary/v1` (hand-written pre-qualification measurements) are listed in a second table, never
+    /// as progression rows; other JSON files and measure blocks (read by `verdict`) are counted and skipped, and a
+    /// receipt or summary that fails to parse or validate is listed as unreadable with its path. Columns: when it was
+    /// measured (`created_utc`, UTC, to the
     /// minute); its mode (`qualify`, `sweep` or the legacy `screen`); the model; the image (its tag, else the first 12
     /// hex digits of its digest); when any receipt has one, its release label (`bench --release`, overridden by the
     /// `release` of a `<stem>.release.json` beside it, schema `sonde-llm/release-note/v1`); one column per floor
@@ -503,13 +505,16 @@ enum Command {
     /// row's FAIL stays, whichever attached report holds it); publishable (yes, `with waiver` when the waived rows were
     /// all that withheld it, or the first reason it is not); when any receipt has one, its description (`bench
     /// --description` or the release note's, as written); and the file's path relative to DIR. When any receipt
-    /// records them: the sonde-llm build that wrote it (Build), and its workload (the first 8 hex digits of its sha256,
-    /// `unknown` without one, and at a boundary the components that changed since the previous receipt of the same
-    /// mode, model and variant; a receipt without a workload claims no boundary, and a new build alone is none). —
+    /// records them: the sonde-llm build that wrote it (Build, marked `(changed)` when it differs from the previous
+    /// receipt of the same progression), and its workload (the first 8 hex digits of its sha256, `unknown` without one,
+    /// and at a boundary the components that changed since the previous receipt of the same mode, model and variant; a
+    /// receipt without a workload claims no boundary, and a new build alone is none). —
     /// marks a value the receipt does not hold. A release note that cannot be read is listed as unreadable and its
     /// receipt keeps its own label. The JSON index holds the same fields per receipt, unrounded, with the image
-    /// reference and digest in full, the sha256 of the file, `workload_sha256`, `workload_changed`, `release`,
-    /// `description`, and `prefill_tok_s` (the mean appended-prefill rate, else the mean cold one with `prefill_cold`).
+    /// reference and digest in full, the sha256 of the file, `build_changed`, `workload_sha256`, `workload_changed`,
+    /// `release`, `description`, and `prefill_tok_s` (the mean appended-prefill rate, else the mean cold one with
+    /// `prefill_cold`); `legacy_summaries` lists the declared legacy summaries with their file hash, numbers and
+    /// labels.
     #[cfg(feature = "render")]
     History {
         /// The results directory, scanned recursively.
@@ -1016,7 +1021,14 @@ enum RecipeCmd {
     /// .json.gz file (inline or reference-style, percent-decoded, from its file or, starting with `/`, from the
     /// repository root; code spans and code blocks are not read) must resolve inside the repository (rule link), and
     /// such a link whose text quotes a hash (`sha256 <hex>`, `sha256:<hex>`, `SHA-256 <hex>`, 8 to 64 hex digits, any
-    /// case) must point at a file with that hash (rule hash); links to other files are not checked. Not caught: a code
+    /// case) must point at a file with that hash (rule hash); links to other files are not checked. An SVG the README
+    /// shows from docs/img/ (Markdown image or `<img src>`) must carry `data-sonde-llm-receipt` equal to the declared
+    /// receipt's sha256, and its `data-sonde-llm-build` is reported and never compared (rule chart); without
+    /// `receipt=` charts are not checked. When `receipt=` is declared, every serving number in a top-level (unordered
+    /// or ordered) bullet above the numbers block (`tok/s`, `t/s`, TTFT `s`/`ms`, or a `K` depth on a line naming
+    /// tokens, context, window, length or depth) must be a value the declared receipt renders at the printed
+    /// precision, unless the bullet links an in-repo `.json`/`.json.gz` file (inline or reference-style) or carries
+    /// `prose-ok:` (rule number); without `receipt=` numbers are not traced. Not caught: a code
     /// fence inside a blockquote or indented four spaces or more in a list item is read as text, and a git-ignored
     /// evidence file passes. With --file only prose, scaffold text and code in link text are checked in the named
     /// files, and the last line says the evidence was not.

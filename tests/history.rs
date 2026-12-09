@@ -539,6 +539,8 @@ fn legacy_summaries_are_a_second_table_never_a_receipt_or_a_progression_row() {
         (json!("other.json"), json!("example/Other"), json!("r0"))
     );
     assert_eq!(oldest["floor"][0]["decode_aggregate_tok_s"], json!(70.0));
+    // No sweep marker leaks into a legacy floor.
+    assert!(oldest["floor"][0].get("throughput_tok_s").is_none(), "{oldest}");
 
     // The README progression gets the same columns and a dash for Receipt; another model is left out.
     let (readme, rows) = history::readme_table(&h, "example/Model-27B", "base", false).unwrap();
@@ -556,6 +558,25 @@ fn legacy_summaries_are_a_second_table_never_a_receipt_or_a_progression_row() {
     let h = history::scan(only.path()).unwrap();
     assert!(h.receipts.is_empty() && h.legacy_summaries.len() == 1);
     assert!(history::readme_table(&h, "example/Model-27B", "base", false).is_none());
+}
+
+#[test]
+fn a_legacy_floor_omits_fields_it_does_not_carry() {
+    let dir = tempfile::tempdir().unwrap();
+    put_json(
+        dir.path(),
+        "bare.json",
+        &json!({"schema": "sonde-llm/legacy-summary/v1", "model": "example/Model-27B",
+                "measured_utc": "2026-11-01T10:00:00Z", "floor": [{"concurrency": 1, "decode_aggregate_tok_s": 60.0}]}),
+    );
+    let h = history::scan(dir.path()).unwrap();
+    let index = serde_json::to_value(&h).unwrap();
+    let floor = &index["legacy_summaries"][0]["floor"][0];
+    assert_eq!(floor["concurrency"], json!(1));
+    assert_eq!(floor["decode_aggregate_tok_s"], json!(60.0));
+    for absent in ["decode_tok_s_p50", "ttft_s_p50", "throughput_tok_s"] {
+        assert!(floor.get(absent).is_none(), "{absent} was serialized: {floor}");
+    }
 }
 
 #[test]

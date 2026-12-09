@@ -788,20 +788,27 @@ fn overlaps(taken: &[std::ops::Range<usize>], r: std::ops::Range<usize>) -> bool
 }
 
 fn is_bullet(line: &str) -> bool {
-    ["- ", "* ", "+ "].iter().any(|m| line.starts_with(m))
+    if ["- ", "* ", "+ "].iter().any(|m| line.starts_with(m)) {
+        return true;
+    }
+    let digits = line.bytes().take_while(u8::is_ascii_digit).count();
+    digits > 0 && (line[digits..].starts_with(". ") || line[digits..].starts_with(") "))
 }
 
-/// Whether the line links a `.json`/`.json.gz` file inside the repository: such a bullet cites its evidence instead
-/// of repeating a traced value.
-fn links_evidence(root: &Path, line: &str) -> bool {
-    links(line).iter().any(|l| {
-        let raw = l.dest.split(['#', '?']).next().unwrap_or("");
-        let target = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
-        !target.contains("://")
-            && !target.starts_with("//")
-            && (target.ends_with(".json") || target.ends_with(".json.gz"))
-            && in_repo(root, root, &target).is_ok()
-    })
+/// The 1-based lines that link a `.json`/`.json.gz` file inside the repository, resolving reference links against
+/// definitions anywhere in the README: such a bullet cites its evidence instead of repeating a traced value.
+fn evidence_lines(root: &Path, text: &str) -> std::collections::BTreeSet<usize> {
+    (links(text).into_iter())
+        .filter(|l| {
+            let raw = l.dest.split(['#', '?']).next().unwrap_or("");
+            let target = percent_encoding::percent_decode_str(raw).decode_utf8_lossy().into_owned();
+            !target.contains("://")
+                && !target.starts_with("//")
+                && (target.ends_with(".json") || target.ends_with(".json.gz"))
+                && in_repo(root, root, &target).is_ok()
+        })
+        .map(|l| l.line)
+        .collect()
 }
 
 /// A number as the bullet prints it, with the unit and the scale that takes it to its base unit.
@@ -848,6 +855,7 @@ fn trace_numbers(
     start: usize,
 ) -> (Vec<Finding>, String) {
     let candidates = number_candidates(receipt);
+    let evidence = evidence_lines(root, readme);
     let (mut traced, mut untraced) = (0usize, 0usize);
     let mut out = Vec::new();
     let mut fence = false;
@@ -859,12 +867,13 @@ fn trace_numbers(
             fence = !fence;
             continue;
         }
-        if fence || !is_bullet(line) || line.contains(PROSE_OK) || links_evidence(root, line) {
+        if fence || !is_bullet(line) || line.contains(PROSE_OK) || evidence.contains(&(i + 1)) {
             continue;
         }
         let lower = line.to_ascii_lowercase();
         let mentions_ttft = lower.contains("ttft") || lower.contains("first token") || lower.contains("first-token");
-        let mentions_depth = lower.contains("token") || lower.contains("context");
+        // A `K` value is a context depth only on a serving line; "8K images" stays out.
+        let mentions_depth = ["token", "context", "window", "length", "depth"].iter().any(|n| lower.contains(n));
         let mut taken: Vec<std::ops::Range<usize>> = Vec::new();
         let mut record = |m: regex::Captures<'_>, unit: Unit, scale: f64, out: &mut Vec<Finding>| {
             let whole = m.get(0).expect("match");
