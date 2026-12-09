@@ -478,9 +478,9 @@ async fn measure_shape(
     };
     m.context_units = units;
     let c = shape.concurrency as usize;
-    // `identical` reuses one prompt set, so nothing prefills again; `numerics` draws a set per pass.
+    // `identical` and `kernel` reuse one prompt set, so nothing prefills again; `numerics` draws a set per pass.
     let set_of = |p: usize| match opts.class {
-        ChangeClass::Identical => 0,
+        ChangeClass::Identical | ChangeClass::Kernel => 0,
         ChangeClass::Numerics => p,
     };
     let strata = Strata::new(job.dataset);
@@ -603,7 +603,7 @@ async fn timed_attempt(
     let (shape, opts) = (job.shape, job.opts);
     let c = shape.concurrency as usize;
     let set_of = |p: usize| match opts.class {
-        ChangeClass::Identical => 0,
+        ChangeClass::Identical | ChangeClass::Kernel => 0,
         ChangeClass::Numerics => p,
     };
     let mut passes: Vec<PassRecord> = Vec::new();

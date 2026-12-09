@@ -131,7 +131,7 @@ Creates a public recipe repo: a README in the fixed section order (Goal bullets,
 | Re-checking one failed row | `gate --only <row> --repeats 20 --margin ...` | seconds–min |
 | Finding the concurrency knee | `bench --mode sweep --profile p.yaml --base-url ...` | ~3–5 min |
 | Before a long A/A | `identity repeat --profile p.yaml --base-url ...` (picks `--class` or `--guard`) | 1–3 min |
-| A/B comparing builds or flags | `measure ...` → `verdict out/*.json --guard` | ~2 min / block |
+| A/B comparing builds, flags or kernels | `measure ...` → `verdict out/*.json --guard [--kl-report kl.json]` | ~2 min / block |
 | Checking quant or kernel KL | `kl record` (once) → `kl score --ref ref.json` | ~1–2 min |
 | Joining KL across runs | `kl table results/ --markdown-out kl-table.md` | seconds |
 | Full promotion and charts | `gate --replay --strict` → `bench --mode qualify` → `render` | ~8 min |
@@ -155,8 +155,8 @@ Creates a public recipe repo: a README in the fixed section order (Goal bullets,
 | Command | Server | What it does |
 |---|---|---|
 | `bench` | Load | Fixed-work floor/ceiling qualification (`--mode qualify`, with peak KV use and preemptions) or concurrency sweep (`--mode sweep`); `--kl-report [NAME=]PATH` (repeatable) attaches named KL comparisons; `--release`/`--description` label the README progression row |
-| `measure` | Load | Collects one synchronized steady-state block for paired A/B testing (`--seed`, `--block`, `--arm`, `--class identical\|numerics`); `--run-dir DIR` writes `<arm>-b<N>.json` and refuses, before any load, a block that could not be compared with the run's others; re-measures once a shape whose frames bunch or whose stalls pass its margin, and marks it void if the retry is still disturbed |
-| `verdict` | No | Offline paired sequential test over `measure` blocks (files, or `--run-dir DIR` by arm and block): `PASS`, `FAIL`, `VOID`, or `MORE` (`--guard` for 4% regression guard); refuses two runs or two tool builds; drops a pair whose cell is void and refuses a `PASS` when the candidate voided more |
+| `measure` | Load | Collects one synchronized steady-state block for paired A/B testing (`--seed`, `--block`, `--arm`, `--class identical\|numerics\|kernel`); `--run-dir DIR` writes `<arm>-b<N>.json` and refuses, before any load, a block that could not be compared with the run's others; re-measures once a shape whose frames bunch or whose stalls pass its margin, and marks it void if the retry is still disturbed |
+| `verdict` | No | Offline paired sequential test over `measure` blocks (files, or `--run-dir DIR` by arm and block): `PASS`, `FAIL`, `VOID`, or `MORE` (`--guard` for 4% regression guard); refuses two runs or two tool builds; drops a pair whose cell is void and refuses a `PASS` when the candidate voided more; `--kl-report PATH` shows a judged KL report and gates a kernel `PASS` on it |
 | `diff` | No | Cell-by-cell receipt diff (or sweep knee/peak diff) failing past `--threshold-pct`; flags workload-fingerprint changes |
 
 ### Publish and maintain

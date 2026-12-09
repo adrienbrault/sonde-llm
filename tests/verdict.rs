@@ -97,6 +97,40 @@ async fn block(dir: &Path, p: &Value, arm: &Arm<'_>, k: u32) -> String {
     path.to_str().unwrap().to_string()
 }
 
+/// Measures one kernel-class block of one image (`--class kernel`, `--image-digest`) and writes its receipt.
+async fn kernel_block(dir: &Path, p: &Value, arm: &Arm<'_>, k: u32) -> String {
+    let ctx = Ctx::new(common::client(arm.server, 120.0), profile(p.clone()), false, Some(300_000));
+    let opts = MeasureOptions {
+        seed: SEED.into(),
+        block: k,
+        arm: arm.label.into(),
+        class: ChangeClass::Kernel,
+        recipe: sonde_llm::bench::receipt::Recipe { image_digest: Some("sha256:b".into()), ..Default::default() },
+        boot_id: arm.boot.map(str::to_string),
+        ..Default::default()
+    };
+    let measured = run(&ctx, &opts).await.unwrap();
+    let b = measured.block();
+    assert!(b.shapes.iter().all(|s| s.summary.is_some() && s.void.is_none()), "{:#?}", b.shapes);
+    let path = dir.join(format!("{}-{k}.json", arm.label));
+    std::fs::write(&path, serde_json::to_string_pretty(&measured.receipt).unwrap()).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+/// Kernel-class pairs `from..to`, in the arm order the seed gives each.
+async fn kernel_pairs(dir: &Path, p: &Value, base: &Arm<'_>, cand: &Arm<'_>, from: u32, to: u32) -> Vec<String> {
+    let mut out = Vec::new();
+    for k in from..to {
+        let (first, second) = match pair_order(SEED, k as usize) {
+            ArmOrder::BaseFirst => (base, cand),
+            ArmOrder::CandidateFirst => (cand, base),
+        };
+        out.push(kernel_block(dir, p, first, k).await);
+        out.push(kernel_block(dir, p, second, k).await);
+    }
+    out
+}
+
 /// Pairs `from..to`, each in the arm order the seed gives it.
 async fn pairs(dir: &Path, p: &Value, base: &Arm<'_>, cand: &Arm<'_>, from: u32, to: u32) -> Vec<String> {
     let mut out = Vec::new();
@@ -399,8 +433,10 @@ async fn drift_in_one_arm_makes_the_comparison_void() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn candidate_only_stalls_refuse_a_pass() {
-    // A 40 ms hiccup every 10th engine step of the candidate's: its stall-free step time is inside the margin.
+async fn candidate_only_stalls_become_candidate_heavy_voids_that_refuse_a_pass() {
+    // A 40 ms hiccup every 10th engine step of the candidate's, on every attempt: `measure` retries the shape, the
+    // retry still carries the stall cost, and it is void (`verdict`'s unit tests cover the stall blocker on blocks
+    // measured before the retry existed).
     let base = mock(steady(STEP_MS, 1.0)).await;
     let cand = mock(Load { stall_every: Some(10), stall_ms: 40.0, ..steady(STEP_MS, 1.01) }).await;
     let dir = tempfile::tempdir().unwrap();
@@ -410,11 +446,23 @@ async fn candidate_only_stalls_refuse_a_pass() {
         Arm { label: "candidate", server: &cand, boot: Some("one") },
     );
     let paths = pairs(dir.path(), &p, &b, &c, 0, 3).await;
+    for path in paths.iter().filter(|p| Path::new(p).file_name().unwrap().to_str().unwrap().starts_with("candidate")) {
+        let receipt: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let shape = &receipt["measure"]["shapes"][0];
+        assert_eq!(shape["retried"], true, "{receipt:#}");
+        let why = shape["void"].as_str().unwrap_or_else(|| panic!("no void: {receipt:#}"));
+        assert!(why.contains("stall cost"), "{why}");
+    }
     let r = verdict(&paths, &[]).await;
-    // The stall-free steps decide flat, or on a busy host may still want pairs (exit 3); either way no PASS.
-    assert!(matches!(r.code, 1 | 3), "{r}");
-    assert!(r.out.contains("decode@c2: the candidate stalled "), "{r}");
-    assert!(r.out.contains("decode@c2: stalls cost the candidate "), "{r}");
+    // Every pair is dropped, so the shape is short of its first look: MORE, never PASS; the candidate-heavy void is
+    // itself a PASS refusal.
+    assert_eq!(r.code, 3, "{r}");
+    for k in 0..3 {
+        assert!(r.out.contains(&format!("dropped: decode@c2 block {k} (candidate void)")), "{r}");
+    }
+    assert!(r.out.contains("outcome: MORE") && !r.out.contains("outcome: PASS"), "{r}");
+    assert!(r.out.contains("the candidate voided 3 pair(s), the base 0"), "{r}");
+    assert!(r.out.contains("warning: refuses a PASS: decode@c2: the candidate voided"), "{r}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -724,4 +772,68 @@ async fn equal_dirty_builds_note_that_equality_is_not_proven() {
     }
     let r = verdict(&[], &["--run-dir", run.to_str().unwrap()]).await;
     assert!(!r.out.contains("not a committed revision"), "{r}");
+}
+
+/// A KL record whose positions compare cleanly; the image digest is the image the report says was scored.
+fn kl_record(image: Option<&str>) -> sonde_llm::kl::Record {
+    use sonde_llm::kl::{Alt, Item, PROMPT_LOGPROBS, Position, SCHEMA};
+    let position = |id: u64, text: &str| Position {
+        id: Some(id),
+        text: Some(text.into()),
+        logprob: Some(-0.1),
+        top: vec![Alt { id: Some(id), text: Some(text.into()), logprob: 0.0 }],
+    };
+    sonde_llm::kl::Record {
+        schema: SCHEMA.into(),
+        image_digest: image.map(str::to_string),
+        method: PROMPT_LOGPROBS.into(),
+        corpus_sha256: "sha256:00".into(),
+        top_logprobs: 5,
+        items: vec![Item {
+            id: "a".into(),
+            category: "code".into(),
+            positions: vec![position(1, "x"), position(2, "y")],
+        }],
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn verdict_reads_a_kl_report_and_binds_a_kernel_pass_to_it() {
+    let (base, cand) = (mock(steady(STEP_MS, 1.0)).await, mock(steady(STEP_MS, 1.0)).await);
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(64, json!({}));
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("switch") },
+        Arm { label: "candidate", server: &cand, boot: Some("switch") },
+    );
+    let paths = kernel_pairs(dir.path(), &p, &b, &c, 0, 3).await;
+    // Without a report a kernel PASS is withheld, with the speed answer still printed.
+    let r = verdict(&paths, &[]).await;
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("class kernel needs a judged KL report"), "{r}");
+    assert!(r.out.contains("speed: PASS"), "{r}");
+    // A judged report of the candidate's image: PASS, speed apart, the report's image and thresholds in JSON.
+    let thresholds = sonde_llm::kl::Thresholds { max_kl: Some(0.05), min_top1: Some(0.90) };
+    let report = sonde_llm::kl::compare(&kl_record(None), &kl_record(Some("sha256:b")), thresholds).unwrap();
+    assert_eq!(report.status, sonde_llm::schema::Status::Pass);
+    let kl = dir.path().join("kl.json");
+    std::fs::write(&kl, serde_json::to_string(&report).unwrap()).unwrap();
+    let js = dir.path().join("verdict.json");
+    let r = verdict(&paths, &["--kl-report", kl.to_str().unwrap(), "--json-out", js.to_str().unwrap()]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("class kernel") && r.out.contains("speed: PASS"), "{r}");
+    assert!(r.out.contains(&format!("fidelity: {}: PASS", kl.to_str().unwrap())), "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
+    assert_eq!((saved["speed"].as_str(), saved["fidelity"]["status"].as_str()), (Some("pass"), Some("PASS")));
+    assert_eq!(saved["fidelity"]["thresholds"]["max_kl"], json!(0.05));
+    assert_eq!(saved["fidelity"]["candidate_image_digest"], json!("sha256:b"));
+    // A report of another image withholds the PASS; the speed answer stays.
+    let other = dir.path().join("other.json");
+    let wrong = sonde_llm::kl::compare(&kl_record(None), &kl_record(Some("sha256:c")), thresholds).unwrap();
+    std::fs::write(&other, serde_json::to_string(&wrong).unwrap()).unwrap();
+    let r = verdict(&paths, &["--kl-report", other.to_str().unwrap()]).await;
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("scored image sha256:c, but the candidate arm ran sha256:b"), "{r}");
+    assert!(r.out.contains("speed: PASS"), "{r}");
 }

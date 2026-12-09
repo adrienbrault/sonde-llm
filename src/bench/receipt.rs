@@ -186,13 +186,16 @@ impl Block {
 }
 
 /// What a change may move, named before the data: `identical` reuses one prompt set across a block's passes (output
-/// bitwise unchanged, so speed is step time); `numerics` draws new prompts per pass (acceptance may move).
+/// bitwise unchanged, so speed is step time); `numerics` draws new prompts per pass (acceptance may move); `kernel`
+/// keeps one prompt set (a kernel or graph change) but decides on step time with acceptance reported apart and a
+/// judged KL report gating a PASS.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeClass {
     #[default]
     Identical,
     Numerics,
+    Kernel,
 }
 
 impl ChangeClass {
@@ -200,6 +203,7 @@ impl ChangeClass {
         match self {
             ChangeClass::Identical => "identical",
             ChangeClass::Numerics => "numerics",
+            ChangeClass::Kernel => "kernel",
         }
     }
 }
@@ -210,7 +214,8 @@ impl std::str::FromStr for ChangeClass {
         match s {
             "identical" => Ok(ChangeClass::Identical),
             "numerics" => Ok(ChangeClass::Numerics),
-            other => Err(format!("change class {other:?} is neither identical nor numerics")),
+            "kernel" => Ok(ChangeClass::Kernel),
+            other => Err(format!("change class {other:?} is none of identical, numerics or kernel")),
         }
     }
 }
@@ -1494,6 +1499,22 @@ mod tests {
         assert_eq!(c.depth_label().as_deref(), Some("488K"), "the legacy cell falls back to its measured prompt");
         c.kind = CellKind::Floor;
         assert_eq!(c.depth_label(), None);
+    }
+
+    #[test]
+    fn change_classes_parse_and_serialize() {
+        let cases = [
+            ("identical", ChangeClass::Identical),
+            ("numerics", ChangeClass::Numerics),
+            ("kernel", ChangeClass::Kernel),
+        ];
+        for (s, c) in cases {
+            assert_eq!(s.parse::<ChangeClass>().unwrap(), c);
+            assert_eq!(c.as_str(), s);
+            assert_eq!(serde_json::to_value(c).unwrap(), serde_json::json!(s));
+        }
+        assert!("other".parse::<ChangeClass>().is_err());
+        assert_eq!(ChangeClass::default(), ChangeClass::Identical);
     }
 
     #[test]

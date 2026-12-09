@@ -38,6 +38,7 @@ Declare what the candidate is allowed to change **before** measuring:
 
 - **`--class identical`** — for bitwise-unchanged changes (e.g. scheduler, launcher, or identical-math kernel tweaks). Reuses one prompt set across a block's passes and decides on **stall-free step time** (while still verifying tokens per step did not regress).
 - **`--class numerics`** — for changes that can shift token acceptance or numerics. Draws a fresh prompt set per pass and decides on **per-stream decode rate**.
+- **`--class kernel`** — for kernel or graph changes that keep one prompt set per block (like `identical`): **stall-free step time** decides at the rule's margin; **tokens per step** is reported (`acceptance`) and never blocks; **per-stream decode rate** refuses a `PASS` only on a credible regression past the margin; a frames flag still switches to decode rate. A kernel `PASS` additionally needs a judged KL report (`verdict --kl-report`) bound to the candidate's image.
 
 ### Step clock, frames, and hardware checks
 
@@ -100,6 +101,12 @@ Even when shapes pass, `verdict` refuses `PASS` (or marks `VOID`) if:
 - On a single boot, a pair ran in the opposite arm order from the seed's balanced schedule.
 - Same-arm split-half controls (early vs late blocks within each arm, when `>= 2 * min_pairs` blocks exist) show a credible `gain` or `regression`, indicating drift or contamination (`VOID`).
 
+## Fidelity from a KL report (`--kl-report`)
+
+`sonde-llm verdict ... --kl-report kl.json` reads a `kl compare` / `kl score --json-out` report through the same reader as `bench --kl-report` and shows it beside the outcome: status, its own thresholds, mean KL and top-1 agreement, and the candidate image it names, in the terminal, Markdown and JSON (`fidelity`). It never changes the outcome for `identical` or `numerics`.
+
+Under `--class kernel`, a speed `PASS` additionally needs the report's status `PASS` under declared thresholds and its `candidate_image_digest` equal to the candidate arm's. A missing report, no thresholds, another image, no digest on either side, or a FAIL/WARN status withholds the `PASS` (`FAIL`) with that reason quoted; `speed` still prints what speed alone decided. A speed `FAIL`, `VOID` or `MORE` is not rewritten by the fidelity gate: the sequential loop runs `verdict` after every pair before any KL exists and must keep printing its speed answer and `next`.
+
 ## Regression guard mode (`--guard`)
 
 On servers with adaptive speculative decoding or greedy near-tie forks, tokens per step naturally fluctuate by a few percent between runs. Attempting a 1% flatness proof there is noisy.
@@ -109,7 +116,8 @@ Enable **regression guard** mode either in the profile (`bench.verdict.guard: tr
 - Default `margin` becomes **4%** (explicit margins above 4% still apply).
 - Under **`--class identical`**, **stall-free step time** decides (falling back to decode rate on flagged frames); tokens per step and decode rate refuse a `PASS` only on a credible `regression` past the margin, and an undecided tokens-per-step look is noted rather than demanding more pairs.
 - Under **`--class numerics`** (drafter, draft-width, or numerics changes), **per-stream decode rate (`tok/s`)** decides directly at the guard margin so changes that trade slower steps for higher acceptance pass when net decode speeds up.
-- Kernel or graph changes smaller than ~4% belong to an op microbenchmark or a fixed-draft step-time benchmark outside `sonde-llm`.
+- Under **`--class kernel`**, step time decides like `identical`; tokens per step is reported and never blocks, decode rate refuses a `PASS` only on a credible regression past the margin, and `verdict --kl-report` gates the `PASS`.
+- Kernel or graph changes smaller than ~4% still belong to an op microbenchmark or a fixed-draft step-time benchmark outside `sonde-llm`.
 
 ## Profile settings (`bench.verdict`)
 

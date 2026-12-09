@@ -24,7 +24,7 @@ use super::receipt::{
     Block, ChangeClass, FLAG_SKIPPED, GpuInfo, GpuState, MeasuredShape, ShapeSummary, pooled_double_share,
     valid_variant,
 };
-use crate::schema::{GUARD_MARGIN, VerdictConfig};
+use crate::schema::{GUARD_MARGIN, Status, VerdictConfig};
 use crate::stats::rule::{ArmOrder, Decision, Faster, Look, Rule, pair_order, paired_summary, speed_log_ratio};
 use crate::stats::{count_excess, credibly_positive, lag1_autocorrelation, mean};
 
@@ -63,6 +63,9 @@ pub struct Options {
     pub assume: Option<BootAssumption>,
     /// Read the blocks as a regression guard whatever their rule: every margin at least `GUARD_MARGIN`.
     pub guard: bool,
+    /// A judged KL comparison (`verdict --kl-report`): shown beside the outcome for every class, and a PASS's
+    /// condition under class `kernel`.
+    pub fidelity: Option<FidelityEvidence>,
 }
 
 impl Default for Options {
@@ -74,8 +77,16 @@ impl Default for Options {
             waive_gpu_state: false,
             assume: None,
             guard: false,
+            fidelity: None,
         }
     }
+}
+
+/// A KL comparison read from `verdict --kl-report PATH`, kept with its path so a reason names the evidence.
+#[derive(Debug, Clone)]
+pub struct FidelityEvidence {
+    pub path: String,
+    pub comparison: crate::kl::Comparison,
 }
 
 /// One block receipt and the name messages use for it (its path).
@@ -330,6 +341,18 @@ pub struct Next {
     pub pairs_estimate: Option<usize>,
 }
 
+/// The KL comparison a verdict was given, as reported: its path, status, metrics and own thresholds.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Fidelity {
+    pub path: String,
+    pub status: Status,
+    pub mean_kl: f64,
+    pub top1_agreement: f64,
+    pub thresholds: crate::kl::Thresholds,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_image_digest: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Verdict {
     pub outcome: Outcome,
@@ -343,6 +366,14 @@ pub struct Verdict {
     pub design: Design,
     /// The regression guard the blocks were read under; null for the flatness rule.
     pub guard: Option<Guard>,
+    /// `verdict --kl-report`: shown beside the outcome for every class; under class `kernel` a PASS needs it judged
+    /// and bound to the candidate's image.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fidelity: Option<Fidelity>,
+    /// Class `kernel`: what speed alone decided, before the fidelity gate (a PASS withheld by fidelity shows PASS
+    /// here and FAIL above).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speed: Option<Outcome>,
     /// One boot per arm: the largest time between a pair's two blocks, in seconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arm_gap_s: Option<f64>,
@@ -452,6 +483,8 @@ pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
         class: first.class,
         design,
         guard,
+        fidelity: None,
+        speed: None,
         arm_gap_s,
         base: info(&opts.base, &arms.base, &boots.base),
         candidate: info(&candidate, &arms.cand, &boots.candidate),
@@ -469,7 +502,103 @@ pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
         }
     }
     decide(&mut v, &cfg, &arms)?;
+    v.speed = (v.class == ChangeClass::Kernel).then_some(v.outcome);
+    if let Some(ev) = &opts.fidelity {
+        v.fidelity = Some(Fidelity {
+            path: ev.path.clone(),
+            status: ev.comparison.status,
+            mean_kl: ev.comparison.mean_kl,
+            top1_agreement: ev.comparison.top1_agreement,
+            thresholds: ev.comparison.thresholds,
+            candidate_image_digest: ev.comparison.candidate_image_digest.clone(),
+        });
+    }
+    // A kernel PASS additionally needs the judged report; a speed FAIL/VOID/MORE is not rewritten (the sequential
+    // loop runs verdict before KL exists and must keep printing its speed answer and next).
+    if v.class == ChangeClass::Kernel
+        && v.outcome == Outcome::Pass
+        && let Some(why) = fidelity_blocker(opts.fidelity.as_ref(), &v)
+    {
+        v.outcome = Outcome::Fail;
+        v.reasons = vec![why];
+    }
     Ok(v)
+}
+
+/// The thresholds a comparison was judged against, as a reason quotes them.
+fn thresholds_label(t: &crate::kl::Thresholds) -> String {
+    let mut parts = Vec::new();
+    if let Some(m) = t.max_kl {
+        parts.push(format!("mean KL <= {m} nats"));
+    }
+    if let Some(m) = t.min_top1 {
+        parts.push(format!("top-1 >= {:.2} %", m * 100.0));
+    }
+    parts.join(", ")
+}
+
+/// The fidelity line beside the outcome: judged or not, the metrics and the report's candidate image.
+fn fidelity_line(f: &Fidelity) -> String {
+    let judged = if f.thresholds.max_kl.is_none() && f.thresholds.min_top1.is_none() {
+        "measured, not judged".to_string()
+    } else {
+        format!("thresholds {}", thresholds_label(&f.thresholds))
+    };
+    let image = f.candidate_image_digest.as_deref().unwrap_or("no image digest");
+    format!("{judged}; mean KL {:.4} nats, top-1 {:.2} %; candidate image {image}", f.mean_kl, f.top1_agreement * 100.0)
+}
+
+/// Why a kernel PASS is withheld for its KL evidence, or None when the report is judged, passing and bound to the
+/// candidate arm's image.
+fn fidelity_blocker(ev: Option<&FidelityEvidence>, v: &Verdict) -> Option<String> {
+    let Some(ev) = ev else {
+        return Some(
+            "class kernel needs a judged KL report bound to the candidate's image: pass verdict --kl-report PATH \
+             (kl compare/kl score --json-out)"
+                .into(),
+        );
+    };
+    let c = &ev.comparison;
+    let judged = c.thresholds.max_kl.is_some() || c.thresholds.min_top1.is_some();
+    if !judged {
+        return Some(format!(
+            "the KL report {} was measured without thresholds: judge it (kl compare --max-kl / --min-top1) before a \
+             kernel PASS",
+            ev.path
+        ));
+    }
+    if c.status != Status::Pass {
+        let breaches = if c.breaches.is_empty() { String::new() } else { format!(" ({}).", c.breaches.join("; ")) };
+        return Some(format!(
+            "the KL report {} is {} under its thresholds ({}){breaches} mean KL {:.4} nats, top-1 {:.2} %",
+            ev.path,
+            c.status,
+            thresholds_label(&c.thresholds),
+            c.mean_kl,
+            c.top1_agreement * 100.0
+        ));
+    }
+    match (c.candidate_image_digest.as_deref(), v.candidate.image_digests.as_slice()) {
+        (Some(d), [arm]) if d == arm.as_str() => None,
+        (Some(d), [arm]) => Some(format!(
+            "the KL report {} scored image {d}, but the candidate arm ran {arm}: a report of another image is not \
+             this change's fidelity",
+            ev.path
+        )),
+        (Some(_), []) => Some(format!(
+            "the KL report {} names a candidate image, but the candidate blocks name none (measure --image-digest): \
+             the report cannot be bound to what was measured",
+            ev.path
+        )),
+        (None, _) => Some(format!(
+            "the KL report {} names no candidate image digest: it cannot be bound to the candidate arm",
+            ev.path
+        )),
+        (Some(_), _) => Some(format!(
+            "the candidate blocks name {} image digests, so none can be the report's one",
+            v.candidate.image_digests.len()
+        )),
+    }
 }
 
 fn blocks<'a>(a: &[&'a Input]) -> Vec<&'a Block> {
@@ -1129,9 +1258,12 @@ fn shape_verdict(
         match class {
             ChangeClass::Identical => (Statistic::StepMsExStalls, "class identical".to_string()),
             ChangeClass::Numerics => (Statistic::DecodeTokS, "class numerics".to_string()),
+            // A kernel or graph change: step time decides, with acceptance reported apart and a judged KL report
+            // gating a PASS.
+            ChangeClass::Kernel => (Statistic::StepMsExStalls, "class kernel".to_string()),
         }
     };
-    let reads_step = class == ChangeClass::Identical;
+    let reads_step = matches!(class, ChangeClass::Identical | ChangeClass::Kernel);
     // Step time is read until a flag appears; one that appears after block 0 changes every look.
     let switched = reads_step.then(|| first_flagged(a, id, &chance_flags)).flatten().filter(|f| f.block > 0);
     let d = ratios(&p, id, |s| statistic.of(s), statistic.faster())?;
@@ -1152,7 +1284,9 @@ fn shape_verdict(
     let (pb, pc) = (&p.base, &p.cand);
     let stalls = |x: &[&Block]| x.iter().map(|b| u64::from(summary(b, id).stalls)).sum::<u64>();
     let floor = cfg.boot_floors.get(id).filter(|_| rule.boot_floor() > 0.0);
-    let decode_rate = match cfg.guard && statistic == Statistic::StepMsExStalls {
+    // Under the guard, or for a kernel change, stepped time decides while interpolation cannot see a net decode loss;
+    // the decode-rate look refuses a PASS on a credible regression past the margin.
+    let decode_rate = match (cfg.guard || class == ChangeClass::Kernel) && statistic == Statistic::StepMsExStalls {
         true => rule.look(&cap(&ratios(&p, id, |s| s.decode_tok_s, Faster::Higher)?)).map(LookRecord::from),
         false => None,
     };
@@ -1215,7 +1349,7 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String> 
                 all.half_width * 100.0
             ));
         }
-        blockers.extend(pass_blockers(s, s.d.len(), cfg.guard));
+        blockers.extend(pass_blockers(s, s.d.len(), cfg.guard, v.class));
         // A disturbance the candidate causes cannot be dropped without the change being blamed.
         let (bv, cv) = (s.void.base.len(), s.void.candidate.len());
         if cv > bv {
@@ -1229,7 +1363,9 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String> 
         // not refused; its tokens per step are a guard check, not a test of identity.
         if cfg.guard {
             v.warnings.extend(candidate_only_flags(s));
-        } else if let Some(acc) = s.acceptance.filter(|l| matches!(l.decision, Decision::Gain | Decision::Regression)) {
+        } else if v.class == ChangeClass::Identical
+            && let Some(acc) = s.acceptance.filter(|l| matches!(l.decision, Decision::Gain | Decision::Regression))
+        {
             v.warnings.push(format!(
                 "{}: tokens per step moved under class identical ({} ±{:.2} %, {}): the change may not be identical; \
                  a numerics comparison decides on decode rate",
@@ -1381,7 +1517,7 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String> 
 /// margin, later pairs whose mean fell past the margin after the decision froze, frames flags only the candidate
 /// shows (outside the guard), and under class identical or the guard a credible loss of tokens per step; under the
 /// guard, a credible loss of decode rate.
-fn pass_blockers(s: &ShapeVerdict, pairs: usize, guard: bool) -> Vec<String> {
+fn pass_blockers(s: &ShapeVerdict, pairs: usize, guard: bool, class: ChangeClass) -> Vec<String> {
     let mut out = Vec::new();
     let c = s.concurrency;
     // One engine stall is one stall per step clock, and streams on separate clocks have one each: at most c.
@@ -1436,21 +1572,25 @@ fn pass_blockers(s: &ShapeVerdict, pairs: usize, guard: bool) -> Vec<String> {
     if !guard {
         out.extend(candidate_only_flags(s));
     }
-    match s.acceptance.filter(|l| l.decision == Decision::Regression) {
-        Some(acc) if guard => out.push(format!(
-            "{}: tokens per step fell {} ±{:.2} %, past the {:.2} % margin: step time, which decides, cannot see an \
-             acceptance loss",
-            s.id,
-            pct(acc.mean),
-            acc.half_width * 100.0,
-            s.margin * 100.0
-        )),
-        Some(acc) => out.push(format!(
-            "{}: tokens per step fell {} under class identical, which decides on step time alone",
-            s.id,
-            pct(acc.mean)
-        )),
-        None => {}
+    // Under class kernel the tokens-per-step look is reported and never blocks: a kernel change may trade acceptance
+    // for step time, and the decode-rate look below sees the net effect.
+    if class != ChangeClass::Kernel {
+        match s.acceptance.filter(|l| l.decision == Decision::Regression) {
+            Some(acc) if guard => out.push(format!(
+                "{}: tokens per step fell {} ±{:.2} %, past the {:.2} % margin: step time, which decides, cannot see \
+                 an acceptance loss",
+                s.id,
+                pct(acc.mean),
+                acc.half_width * 100.0,
+                s.margin * 100.0
+            )),
+            Some(acc) => out.push(format!(
+                "{}: tokens per step fell {} under class identical, which decides on step time alone",
+                s.id,
+                pct(acc.mean)
+            )),
+            None => {}
+        }
     }
     if let Some(l) = s.decode_rate.filter(|l| l.decision == Decision::Regression) {
         out.push(format!(
@@ -1652,7 +1792,9 @@ fn notes(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) {
                 sw.flags.join(", ")
             ));
         }
-        if let Some(acc) = s.acceptance.filter(|l| cfg.guard && l.decision == Decision::Undecided) {
+        if v.class == ChangeClass::Identical
+            && let Some(acc) = s.acceptance.filter(|l| cfg.guard && l.decision == Decision::Undecided)
+        {
             v.notes.push(format!(
                 "{}: tokens per step undecided ({} ±{:.2} %): acceptance unresolved at this noise; the guard refuses a \
                  PASS only on a credible loss past its {:.2} % margin",
@@ -1747,6 +1889,12 @@ pub fn terminal(v: &Verdict) -> String {
     out.push_str(&format!("outcome: {}\n", v.outcome.as_str()));
     for r in &v.reasons {
         out.push_str(&format!("  - {r}\n"));
+    }
+    if let Some(speed) = v.speed {
+        out.push_str(&format!("speed: {}\n", speed.as_str()));
+    }
+    if let Some(f) = &v.fidelity {
+        out.push_str(&format!("fidelity: {}: {} ({})\n", f.path, f.status, fidelity_line(f)));
     }
     if let Some(next) = &v.next {
         out.push_str(&format!("next: block {}: measure {}\n", next.block, next.arms.join(", then ")));
@@ -1914,6 +2062,12 @@ pub fn to_markdown(v: &Verdict) -> String {
         for r in &v.reasons {
             out.push_str(&format!("- {}\n", esc(r)));
         }
+    }
+    if let Some(speed) = v.speed {
+        out.push_str(&format!("\nSpeed: {}.\n", speed.as_str()));
+    }
+    if let Some(f) = &v.fidelity {
+        out.push_str(&format!("\nFidelity: {} — {} ({}).\n", esc(&f.path), f.status, esc(&fidelity_line(f))));
     }
     if let Some(next) = &v.next {
         out.push_str(&format!("\nNext: block {}: measure {}.\n", next.block, esc(&next.arms.join(", then "))));
@@ -3178,6 +3332,160 @@ mod tests {
         let v = run(&x).unwrap();
         assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
         assert!(v.reasons.iter().any(|r| r.starts_with("decode@c1: regression")), "{:?}", v.reasons);
+    }
+
+    /// Sets one arm's image digest on every block (the same-boot `one_image` check only refuses two known, differing
+    /// digests).
+    fn set_image(x: &mut [Input], arm: &str, digest: &str) {
+        for i in x.iter_mut().filter(|i| i.block.arm == arm) {
+            i.block.key.image_digest = Some(digest.into());
+        }
+    }
+
+    /// A judged KL comparison of two identical records: one position at KL 0 and top-1 agreement 1, then override the
+    /// status and the candidate image the report names as the case needs.
+    fn kl_evidence(
+        status: crate::schema::Status,
+        thresholds: crate::kl::Thresholds,
+        report_image: Option<&str>,
+    ) -> FidelityEvidence {
+        use crate::kl::{Alt, Item, PROMPT_LOGPROBS, Position, Record, SCHEMA, compare};
+        let rec = |image: Option<&str>| Record {
+            schema: SCHEMA.into(),
+            image_digest: image.map(str::to_string),
+            method: PROMPT_LOGPROBS.into(),
+            corpus_sha256: "sha256:00".into(),
+            top_logprobs: 5,
+            items: vec![Item {
+                id: "a".into(),
+                category: "code".into(),
+                positions: vec![Position {
+                    id: Some(1),
+                    text: Some("x".into()),
+                    logprob: Some(-0.1),
+                    top: vec![Alt { id: Some(1), text: Some("x".into()), logprob: 0.0 }],
+                }],
+            }],
+            ..Default::default()
+        };
+        let mut c = compare(&rec(None), &rec(report_image), thresholds).unwrap();
+        c.status = status;
+        FidelityEvidence { path: "kl.json".into(), comparison: c }
+    }
+
+    fn kernel_blocks(x: &mut [Input]) {
+        for i in x {
+            i.block.class = ChangeClass::Kernel;
+        }
+    }
+
+    fn judged() -> crate::kl::Thresholds {
+        crate::kl::Thresholds { max_kl: Some(0.05), min_top1: Some(0.90) }
+    }
+
+    #[test]
+    fn class_kernel_decides_on_step_time_and_reports_acceptance_apart() {
+        // Flat steps; tokens per step swing ±15 % between the arms, as a forking kernel or a draft change can move it.
+        let mut x = arms(&guard_rule(), &steps(3, 1.0), &steps(3, 1.0));
+        kernel_blocks(&mut x);
+        candidate_acceptance(&mut x, "decode@c4", &[1.10, 0.85, 1.05]);
+        set_image(&mut x, "candidate", "sha256:b");
+        let opts = Options {
+            fidelity: Some(kl_evidence(crate::schema::Status::Pass, judged(), Some("sha256:b"))),
+            ..Default::default()
+        };
+        let v = verdict(&x, &opts).unwrap();
+        assert_eq!((v.class, v.outcome, v.speed), (ChangeClass::Kernel, Outcome::Pass, Some(Outcome::Pass)));
+        let s = &v.shapes[1];
+        assert_eq!(s.statistic, Statistic::StepMsExStalls);
+        // Reported, never a blocker: the look is undecided and the outcome is still PASS.
+        assert_eq!(s.acceptance.unwrap().decision, Decision::Undecided);
+        assert!(s.decode_rate.is_some());
+        assert!(v.notes.iter().all(|n| !n.contains("acceptance unresolved")), "{:?}", v.notes);
+        let t = terminal(&v);
+        assert!(t.contains("speed: PASS") && t.contains("fidelity: kl.json: PASS"), "{t}");
+        let j = serde_json::to_value(&v).unwrap();
+        assert_eq!((j["speed"].as_str(), j["fidelity"]["path"].as_str()), (Some("pass"), Some("kl.json")));
+    }
+
+    #[test]
+    fn class_kernel_decode_rate_still_refuses_a_pass() {
+        // Steps 2.5 % slower (flat at the 4 % guard margin), 2.5 % fewer tokens per step: decode rate 5 % down.
+        let mut x = arms(&guard_rule(), &steps(3, 1.0), &steps(3, 1.025));
+        kernel_blocks(&mut x);
+        candidate_acceptance(&mut x, "decode@c4", &[0.975, 0.9752, 0.9748]);
+        set_image(&mut x, "candidate", "sha256:b");
+        let opts = Options {
+            fidelity: Some(kl_evidence(crate::schema::Status::Pass, judged(), Some("sha256:b"))),
+            ..Default::default()
+        };
+        let v = verdict(&x, &opts).unwrap();
+        assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
+        assert!(v.reasons.iter().any(|r| r.starts_with("decode@c4: decode rate")), "{:?}", v.reasons);
+        assert!(v.reasons.iter().all(|r| !r.contains("tokens per step fell")), "{:?}", v.reasons);
+    }
+
+    #[test]
+    fn a_kernel_pass_needs_a_judged_report_bound_to_the_candidate_image() {
+        let cfg = guard_rule();
+        let three = || {
+            let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+            kernel_blocks(&mut x);
+            set_image(&mut x, "candidate", "sha256:b");
+            x
+        };
+        let gate = |x: &[Input], ev: Option<FidelityEvidence>| -> Verdict {
+            verdict(x, &Options { fidelity: ev, ..Default::default() }).unwrap()
+        };
+        // A judged, passing report of the candidate's image: PASS, with speed apart.
+        let good = gate(&three(), Some(kl_evidence(crate::schema::Status::Pass, judged(), Some("sha256:b"))));
+        assert_eq!((good.outcome, good.speed), (Outcome::Pass, Some(Outcome::Pass)), "{}", terminal(&good));
+        // Missing, unjudged, another image, no digest on either side, or a failing status: FAIL, speed still PASS.
+        let cases: [(&str, Option<FidelityEvidence>); 5] = [
+            ("needs a judged KL report", None),
+            (
+                "measured without thresholds",
+                Some(kl_evidence(crate::schema::Status::Pass, Default::default(), Some("sha256:b"))),
+            ),
+            (
+                "scored image sha256:c, but the candidate arm ran sha256:b",
+                Some(kl_evidence(crate::schema::Status::Pass, judged(), Some("sha256:c"))),
+            ),
+            ("names no candidate image digest", Some(kl_evidence(crate::schema::Status::Pass, judged(), None))),
+            ("is FAIL under its thresholds", {
+                let mut ev = kl_evidence(crate::schema::Status::Fail, judged(), Some("sha256:b"));
+                ev.comparison.breaches = vec!["mean KL 0.2 nats above --max-kl 0.05".into()];
+                Some(ev)
+            }),
+        ];
+        for (needle, ev) in cases {
+            let v = gate(&three(), ev);
+            assert_eq!((v.outcome, v.speed), (Outcome::Fail, Some(Outcome::Pass)), "{needle}: {}", terminal(&v));
+            assert!(v.reasons.iter().any(|r| r.contains(needle)), "{needle}: {:?}", v.reasons);
+        }
+        // A candidate arm with no image digest cannot bind the report either.
+        let mut x = three();
+        for i in x.iter_mut().filter(|i| i.block.arm == "candidate") {
+            i.block.key.image_digest = None;
+        }
+        let v = gate(&x, Some(kl_evidence(crate::schema::Status::Pass, judged(), Some("sha256:b"))));
+        assert_eq!(v.outcome, Outcome::Fail);
+        assert!(v.reasons.iter().any(|r| r.contains("candidate blocks name none")), "{:?}", v.reasons);
+        // A speed MORE is never rewritten by a missing report: the loop still has a next pair.
+        let mut x = arms(&cfg, &steps(2, 1.0), &steps(2, 1.0));
+        kernel_blocks(&mut x);
+        let v = verdict(&x, &Options::default()).unwrap();
+        assert_eq!((v.outcome, v.speed), (Outcome::More, Some(Outcome::More)), "{}", terminal(&v));
+        assert!(v.next.is_some());
+        // For another class the report is shown and never changes the outcome.
+        let x = arms(&VerdictConfig::default(), &steps(3, 1.0), &steps(3, 1.0));
+        let opts = Options {
+            fidelity: Some(kl_evidence(crate::schema::Status::Fail, Default::default(), None)),
+            ..Default::default()
+        };
+        let v = verdict(&x, &opts).unwrap();
+        assert_eq!((v.class, v.outcome, v.speed), (ChangeClass::Identical, Outcome::Pass, None));
+        assert!(v.fidelity.is_some() && terminal(&v).contains("fidelity: kl.json: FAIL"), "{}", terminal(&v));
     }
 
     #[test]

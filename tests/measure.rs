@@ -272,6 +272,18 @@ async fn frames_that_are_not_steps_raise_a_flag() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn class_kernel_reuses_one_prompt_set_like_identical() {
+    let server = load_mock(Load { token_ms: STEP_MS, slowdown: 0.0, ..Default::default() }).await;
+    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 64, 2)]), json!({}));
+    let kernel = measure(&server, p.clone(), "s", 5, ChangeClass::Kernel).await;
+    let identical = measure(&server, p, "s", 5, ChangeClass::Identical).await;
+    // The same prompts in both classes (one set per block); the class is part of the workload hash.
+    assert_eq!(only(&kernel).prompts_sha256, only(&identical).prompts_sha256);
+    assert_ne!(kernel.receipt.workload, identical.receipt.workload);
+    assert_eq!(kernel.block().class, ChangeClass::Kernel);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transient_disturbance_is_retried_and_the_clean_attempt_is_kept() {
     // The first attempt's requests are buffered in pairs (frames bunch); the retry's frames arrive singly.
     let bunched = load_mock(Load {

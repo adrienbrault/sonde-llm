@@ -237,5 +237,7 @@ mod tests {
         let m = |class| measure(&c, &kept(&c), class);
         assert_eq!(m(ChangeClass::Identical), m(ChangeClass::Identical));
         assert_eq!(m(ChangeClass::Identical).differences(&m(ChangeClass::Numerics)), ["class"]);
+        // A kernel block sends identical's prompts but is its own class.
+        assert_eq!(m(ChangeClass::Kernel).differences(&m(ChangeClass::Identical)), ["class"]);
     }
 }

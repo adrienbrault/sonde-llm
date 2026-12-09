@@ -317,7 +317,8 @@ enum Command {
         #[arg(long)]
         arm: String,
         /// What the change may move, named before the data: `identical` (one prompt set per block; decided on step
-        /// time) or `numerics` (new prompts per pass; decided on decode rate).
+        /// time), `numerics` (new prompts per pass; decided on decode rate), or `kernel` (a kernel or graph change: one
+        /// prompt set per block, step time decides, tokens per step reported apart, and verdict --kl-report gates PASS).
         #[arg(long)]
         class: sonde_llm::bench::receipt::ChangeClass,
         /// The serving boot's identity; default the server's process_start_time_seconds when it exports one.
@@ -393,9 +394,14 @@ enum Command {
         assume_different_boots: bool,
         /// Read the blocks as a regression guard even under a flatness rule: every margin at least 4 %; under `class
         /// identical`, step time decides and tokens per step / decode rate refuse a PASS only on a credible loss; under
-        /// `class numerics`, per-stream decode rate decides directly.
+        /// `class numerics`, per-stream decode rate decides directly; under `class kernel`, step time decides, tokens
+        /// per step is reported apart, and decode rate refuses a PASS only on a credible loss.
         #[arg(long, conflicts_with = "seed")]
         guard: bool,
+        /// A judged KL comparison (`kl compare` / `kl score --json-out`) to show beside the outcome; class `kernel`
+        /// needs one whose status is PASS under declared thresholds and whose candidate image digest is the arm's.
+        #[arg(long, conflicts_with = "seed")]
+        kl_report: Option<PathBuf>,
         /// Also write the verdict as Markdown.
         #[arg(long)]
         markdown_out: Option<PathBuf>,
@@ -1874,7 +1880,8 @@ fn run_verdict(
     paths: Vec<PathBuf>,
     run_dir: Option<PathBuf>,
     seed: Option<String>,
-    opts: sonde_llm::bench::verdict::Options,
+    mut opts: sonde_llm::bench::verdict::Options,
+    kl_report: Option<PathBuf>,
     markdown_out: Option<PathBuf>,
     json_out: Option<PathBuf>,
 ) -> anyhow::Result<i32> {
@@ -1890,6 +1897,10 @@ next: block 0: measure {}",
             write_json(&path, &json!({"outcome": "more", "seed": seed, "pairs": 0, "next": next}))?;
         }
         return Ok(verdict::Outcome::More.exit_code());
+    }
+    if let Some(path) = kl_report {
+        let comparison = sonde_llm::kl::io::read_comparison(&path).map_err(sonde_llm::schema::config_err)?;
+        opts.fidelity = Some(verdict::FidelityEvidence { path: path.display().to_string(), comparison });
     }
     let paths = match run_dir {
         Some(dir) => {
@@ -2777,6 +2788,7 @@ fn main() -> ExitCode {
                 assume_same_boot,
                 assume_different_boots,
                 guard,
+                kl_report,
                 markdown_out,
                 json_out,
             } => {
@@ -2786,8 +2798,9 @@ fn main() -> ExitCode {
                     (_, true) => Some(BootAssumption::DifferentBoots),
                     _ => None,
                 };
-                let opts = Options { base, candidate, allow_request_diff, waive_gpu_state, assume, guard };
-                run_verdict(blocks, run_dir, seed, opts, markdown_out, json_out)
+                let opts =
+                    Options { base, candidate, allow_request_diff, waive_gpu_state, assume, guard, fidelity: None };
+                run_verdict(blocks, run_dir, seed, opts, kl_report, markdown_out, json_out)
             }
             Command::Diff { base, new, threshold_pct, markdown_out } => {
                 run_diff(base, new, threshold_pct, markdown_out)

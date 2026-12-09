@@ -111,8 +111,10 @@ fn fork_classes() -> Vec<String> {
 const FORK_ADVICE: &str = "tokens per step then follows the text, so under `--class identical` without `--guard` \
                            verdict says MORE until tokens per step settles and FAIL if it is still undecided at \
                            max_pairs (it settles flat only when the fork noise is small); measure `--class numerics` \
-                           (decode rate decides, fresh prompts per pass) or read the blocks with `verdict --guard` \
-                           (4 % margin; tokens per step refuses a PASS only on a credible regression)";
+                           (decode rate decides, fresh prompts per pass), `--class kernel` (step time decides, tokens \
+                           per step reported apart, a judged `verdict --kl-report` needed), or read the blocks with \
+                           `verdict --guard` (4 % margin; tokens per step refuses a PASS only on a credible \
+                           regression)";
 
 fn unit(evidence: &str) -> &'static str {
     if evidence == "text" || evidence.ends_with("+text") { "char" } else { "token" }
@@ -352,8 +354,8 @@ fn overall(levels: &[Level], unchecked: &[String]) -> (Vec<String>, String) {
             found.push(format!("{} sample without a fixed seed", sampled.join(", ")));
         }
         let why = format!(
-            "{}: a block's class covers every shape, so measure `--class numerics` or read the comparison with \
-             `verdict --guard`{unmeasured}",
+            "{}: a block's class covers every shape, so measure `--class numerics` or `--class kernel`, or read the \
+             comparison with `verdict --guard`{unmeasured}",
             found.join("; ")
         );
         (fork_classes(), why)
