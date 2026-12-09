@@ -36,6 +36,8 @@ pub struct Options<'a> {
     pub allow_unpublishable: bool,
     /// The waivers that apply to the receipt, shown on sonde-llm's own card.
     pub waivers: &'a [crate::release::waiver::Waiver],
+    /// Re-render only these managed blocks (`blocks::NAMES`); an empty slice re-renders every block it finds.
+    pub only: &'a [String],
 }
 
 /// What an update writes, removes and reports, computed before anything is touched.
@@ -62,6 +64,27 @@ pub fn plan(path: &Path, current: &str, o: &Options) -> Result<Plan, String> {
             blocks::end_marker("numbers")
         ));
     }
+    // `--only` narrows the rewrite; a name the README lacks is a typo, not a no-op.
+    let only: Option<std::collections::BTreeSet<&str>> = if o.only.is_empty() {
+        None
+    } else {
+        let mut names = std::collections::BTreeSet::new();
+        for name in o.only {
+            if !blocks::NAMES.contains(&name.as_str()) {
+                return Err(format!(
+                    "{}: --only names `{name}`, which is not one of {:?}",
+                    path.display(),
+                    blocks::NAMES
+                ));
+            }
+            if !found.iter().any(|b| b.name == *name) {
+                return Err(format!("{}: --only names `{name}`, which the README does not have", path.display()));
+            }
+            names.insert(name.as_str());
+        }
+        Some(names)
+    };
+    let re_renders = |name: &str| only.as_ref().is_none_or(|names| names.contains(name));
     if r.mode != "qualify" && !(o.allow_unpublishable && r.mode == "screen") {
         return Err(format!(
             "a {} receipt does not go into a README: publishable numbers come from `bench --mode qualify`",
@@ -85,6 +108,12 @@ pub fn plan(path: &Path, current: &str, o: &Options) -> Result<Plan, String> {
             "{} holds variant `{was}` and this receipt measured variant `{variant}` (profile `variant`): numbers of \
              different configurations do not replace each other; render into that variant's README, or pass --force \
              to switch this one",
+            path.display()
+        ));
+    }
+    if recorded.first().is_some_and(|was| *was != variant) && only.is_some() {
+        return Err(format!(
+            "{}: switching the variant re-renders every block, so it cannot take --only",
             path.display()
         ));
     }
@@ -126,6 +155,10 @@ pub fn plan(path: &Path, current: &str, o: &Options) -> Result<Plan, String> {
     let mut updates: Vec<blocks::Update> = Vec::new();
     let attrs = vec![("variant", variant)];
     for b in &found {
+        if !re_renders(&b.name) {
+            out.report.push(format!("{}: kept (--only)", b.name));
+            continue;
+        }
         match b.name.as_str() {
             "card" => {
                 let png = match &o.card {
@@ -166,6 +199,13 @@ pub fn plan(path: &Path, current: &str, o: &Options) -> Result<Plan, String> {
                 out.report.push(format!("numbers: receipt {} measured {}", &sha[..8], measured_on(r)));
             }
             "progression" => match o.history {
+                // Named in --only but impossible to render: say so instead of keeping it silently.
+                None if only.is_some() => {
+                    return Err(format!(
+                        "{}: --only names `progression`, which needs --history-dir to re-render",
+                        path.display()
+                    ));
+                }
                 None => out.report.push("progression: kept (no --history-dir)".into()),
                 Some(h) => match history::readme_table(h, &r.recipe.model, variant, o.allow_unpublishable) {
                     Some((table, rows)) => {

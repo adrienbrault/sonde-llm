@@ -477,6 +477,11 @@ enum Command {
         /// With --readme: render an unpublishable receipt; its numbers block says why it is not publishable.
         #[arg(long, requires = "readme")]
         allow_unpublishable: bool,
+        /// With --readme: re-render only these managed blocks (`card`, `numbers`, `progression`; repeatable or
+        /// comma-separated) and keep every other block and every line outside them byte for byte. A named block the
+        /// README lacks, a variant switch, or `progression` without --history-dir is refused.
+        #[arg(long, requires = "readme", value_delimiter = ',')]
+        only: Vec<String>,
         /// Theme of the canonical chart files (decode.svg, prefill.svg, ...): dark (the slate recipe-card palette) or
         /// light. The other set is still written with a -dark/-light suffix.
         #[arg(long, value_enum, default_value = "dark")]
@@ -2211,6 +2216,7 @@ struct RenderArgs {
     card: Option<PathBuf>,
     force: bool,
     allow_unpublishable: bool,
+    only: Vec<String>,
     theme: RenderTheme,
 }
 
@@ -2256,6 +2262,7 @@ fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
                 force: a.force,
                 allow_unpublishable: a.allow_unpublishable,
                 waivers: &waivers,
+                only: &a.only,
             };
             Some((path, readme::plan(path, &current, &opts).map_err(config_err)?))
         }
@@ -2741,6 +2748,7 @@ fn main() -> ExitCode {
                 card,
                 force,
                 allow_unpublishable,
+                only,
                 theme,
             } => run_render(RenderArgs {
                 receipt,
@@ -2752,6 +2760,7 @@ fn main() -> ExitCode {
                 card,
                 force,
                 allow_unpublishable,
+                only,
                 theme,
             }),
             Command::Recipe(cmd) => run_recipe(cmd),

@@ -394,6 +394,117 @@ fn readme_blocks_are_rewritten_in_place_and_nothing_else_changes() {
     drop(tmp);
 }
 
+/// Rewrites one managed block's body in `text`, keeping its marker attributes, for a sentinel check.
+fn set_block(text: &str, name: &str, body: &str) -> String {
+    use sonde_llm::recipe::blocks;
+    let found = blocks::parse(text).unwrap();
+    let b = found.iter().find(|b| b.name == name).unwrap();
+    let attrs: Vec<(&str, &str)> = b.attrs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+    blocks::replace(text, &found, &[blocks::Update { name, attrs, body: body.into() }])
+}
+
+fn block_body(text: &str, name: &str) -> String {
+    use sonde_llm::recipe::blocks;
+    let found = blocks::parse(text).unwrap();
+    let b = found.iter().find(|b| b.name == name).unwrap();
+    blocks::body(text, b).join("\n").trim_matches('\n').to_string()
+}
+
+#[test]
+fn only_rerenders_the_named_blocks_and_keeps_the_others_byte_for_byte() {
+    let (tmp, dir, results) = repo();
+    let readme = dir.join("README.md");
+    let receipt = results.join("b/receipt.json");
+    let full = ["render", "--receipt", s(&receipt), "--readme", s(&readme), "--history-dir", s(&results)];
+    assert_eq!(sonde_llm(&full).0, Some(0));
+    let rendered = std::fs::read_to_string(&readme).unwrap();
+    let numbers = block_body(&rendered, "numbers");
+    let progression = block_body(&rendered, "progression");
+    let card = block_body(&rendered, "card");
+    let sentinel = set_block(
+        &set_block(&set_block(&rendered, "card", "OLD CARD"), "numbers", "OLD NUMBERS"),
+        "progression",
+        "OLD PROGRESSION",
+    );
+    std::fs::write(&readme, &sentinel).unwrap();
+
+    // Only the card is rewritten; the other two blocks and every line outside stay as written.
+    let (code, out, err) = sonde_llm(&["render", "--receipt", s(&receipt), "--readme", s(&readme), "--only", "card"]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    assert!(out.contains("card: docs/img/") && out.contains("numbers: kept (--only)"), "{out}");
+    assert!(out.contains("progression: kept (--only)"), "{out}");
+    let after = std::fs::read_to_string(&readme).unwrap();
+    assert_eq!(block_body(&after, "card"), card);
+    assert_eq!(block_body(&after, "numbers"), "OLD NUMBERS");
+    assert_eq!(block_body(&after, "progression"), "OLD PROGRESSION");
+    let outside = |t: &str| {
+        let mut keep = Vec::new();
+        let mut inside = false;
+        for l in t.lines() {
+            if l.starts_with("<!-- sonde-llm:") {
+                inside = l.contains(":start");
+                continue;
+            }
+            if !inside {
+                keep.push(l.to_string());
+            }
+        }
+        keep
+    };
+    assert_eq!(outside(&sentinel), outside(&after));
+
+    // Comma-separated names: the numbers/progression come back; the card sentinel does not.
+    std::fs::write(&readme, &sentinel).unwrap();
+    let (code, out, err) = sonde_llm(&[
+        "render",
+        "--receipt",
+        s(&receipt),
+        "--readme",
+        s(&readme),
+        "--history-dir",
+        s(&results),
+        "--only",
+        "numbers,progression",
+    ]);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let after = std::fs::read_to_string(&readme).unwrap();
+    assert_eq!(block_body(&after, "card"), "OLD CARD");
+    assert_eq!(block_body(&after, "numbers"), numbers);
+    assert_eq!(block_body(&after, "progression"), progression);
+
+    // Refusals write nothing.
+    let before = std::fs::read_to_string(&readme).unwrap();
+    let refused = |args: &[&str], why: &str| {
+        let (code, _, err) = sonde_llm(args);
+        assert_eq!(code, Some(2), "{err}");
+        assert!(err.contains(why), "{err}");
+        assert_eq!(std::fs::read_to_string(&readme).unwrap(), before);
+    };
+    let base = ["render", "--receipt", s(&receipt), "--readme", s(&readme)];
+    let with = |flag: &'static str, value: &'static str| {
+        let mut args = base.to_vec();
+        args.extend([flag, value]);
+        args
+    };
+    refused(&with("--only", "bogus"), "is not one of");
+    refused(&with("--only", "progression"), "needs --history-dir");
+    // A README without the named block is refused, not silently left alone.
+    let cardless = before.lines().filter(|l| !l.contains("sonde-llm:card:")).collect::<Vec<_>>().join("\n") + "\n";
+    std::fs::write(&readme, &cardless).unwrap();
+    let (code, _, err) = sonde_llm(&with("--only", "card"));
+    assert_eq!(code, Some(2));
+    assert!(err.contains("which the README does not have"), "{err}");
+    std::fs::write(&readme, &before).unwrap();
+
+    // A variant switch needs every block, so --only cannot carry it.
+    let mut lora = sample();
+    lora["recipe"]["variant"] = json!("lora");
+    let lora_path = tmp.path().join("lora.json");
+    put_json(&lora_path, &lora);
+    let switch = ["render", "--receipt", s(&lora_path), "--readme", s(&readme), "--force", "--only", "card"];
+    refused(&switch, "cannot take --only");
+}
+
 #[test]
 fn another_variant_or_an_unpublishable_receipt_is_refused_without_writing() {
     let (tmp, dir, results) = repo();
