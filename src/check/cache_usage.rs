@@ -1,7 +1,8 @@
 //! N03–N04: streamed usage reaches the client, cached prompt tokens are reported, and a repeated prefix is
 //! actually reused with a materially lower TTFT (a first hit that is not faster is timed once more: an engine may
-//! compile its cached-prefill kernels on the first hit after boot). N19 (profile opt-in): the cache hit gives the cold
-//! output.
+//! compile its cached-prefill kernels on the first hit after boot). A short turn appended over a cached prefix is
+//! timed the same way. N19 (profile opt-in): the cache hit gives the cold output and, when logprobs are returned,
+//! the same token positions' logprobs.
 
 use serde_json::{Value, json};
 
@@ -63,11 +64,17 @@ pub async fn run_prefix_cache(ctx: &Ctx, f: &mut Findings) {
         };
         // Cold against warm on the strongest evidence both carry, as `identity compare` ranks and compares it.
         let same = compare_entry(&Entry::of(ID, &cold), &Entry::of(ID, &warm));
+        // The logprob gap over the positions the two sends share: a restored state that is close but not exact
+        // shows here while the sampled tokens still match.
+        let gap = logprob_gap(&cold, &warm);
         let pages = warm.prompt_tokens().map(|t| t.div_ceil(CACHE_PAGE_TOKENS));
         let show = |v: Option<u64>| v.map_or_else(|| "?".to_string(), |v| v.to_string());
         let secs = |v: Option<f64>| v.map_or_else(|| "?".to_string(), |v| format!("{v:.3} s"));
         let mut output =
             format!("{}; prompt {} tokens ({} cache pages)", outcome(&same), show(warm.prompt_tokens()), show(pages));
+        if let Some((max, at)) = gap {
+            output.push_str(&format!("; max |Δ logprob| {max:.4} over {at} shared positions"));
+        }
         if let Some(again) = &again {
             let second = match again {
                 Ok(r) => format!(
@@ -87,12 +94,19 @@ pub async fn run_prefix_cache(ctx: &Ctx, f: &mut Findings) {
             ));
         }
         let detail = format!("Warm TTFT < {ratio} x cold; cached_tokens >= 0.9 x prompt_tokens; both produced output");
+        let mut comparison = json!(same);
+        if let Some((max, at)) = gap {
+            comparison["max_abs_delta_logprob"] = json!(max);
+            comparison["drift_positions"] = json!(at);
+        }
         let mut metrics =
-            json!({"cold": cold.metrics(), "warm": warm.metrics(), "warm_vs_cold": same, "prompt_pages": pages});
+            json!({"cold": cold.metrics(), "warm": warm.metrics(), "warm_vs_cold": comparison, "prompt_pages": pages});
         if let Some(Ok(r)) = &again {
             metrics["warm_again"] = r.metrics();
         }
-        let gate = p.cache_identity_gate.then(|| identity_row(reported, (&cold, &warm), &same, &output, &metrics));
+        // A declared drift threshold needs the row that enforces it, so it opts N19 in on its own.
+        let gate = (p.cache_identity_gate || p.cache_max_drift.is_some())
+            .then(|| identity_row(reported, (&cold, &warm), &same, gap, p.cache_max_drift, &output, &metrics));
         let probe = if c.auto && warm.cached_tokens().is_none() {
             Probe::new(
                 Status::Warn,
@@ -128,7 +142,9 @@ pub async fn run_prefix_cache(ctx: &Ctx, f: &mut Findings) {
     )
     .await;
     // The pair never completed (timeout, HTTP error, panic): an opted-in N19 still gets its row, never an absence.
-    if ctx.profile.cache_identity_gate && !f.items[before..].iter().any(|r| r.id == IDENTITY_ID) {
+    if (ctx.profile.cache_identity_gate || ctx.profile.cache_max_drift.is_some())
+        && !f.items[before..].iter().any(|r| r.id == IDENTITY_ID)
+    {
         let why = f.items.get(before).map_or_else(String::new, |r| r.detail.clone());
         f.add(IDENTITY_ID, "N19", Status::Fail, format!("not proven: the cold and warm pair did not complete ({why})"))
             .fix(IDENTITY_FIX);
@@ -151,11 +167,26 @@ fn outcome(r: &PromptResult) -> String {
     }
 }
 
+/// The largest |Δ logprob| over the token positions two sends share, and how many they share: the token-equal
+/// prefix when both carry token IDs (as N21's drift reads it), else the shorter list by position. None without
+/// logprobs on both, or when the sends part at their first token.
+fn logprob_gap(a: &Completion, b: &Completion) -> Option<(f64, usize)> {
+    let (x, y) = (a.logprob_values()?, b.logprob_values()?);
+    let shared = match (&a.token_ids, &b.token_ids) {
+        (Some(i), Some(j)) => i.iter().zip(j).take_while(|(p, q)| p == q).count(),
+        _ => x.len().min(y.len()),
+    };
+    let common = shared.min(x.len()).min(y.len());
+    (common > 0).then(|| (x[..common].iter().zip(&y[..common]).map(|(p, q)| (p - q).abs()).fold(0.0, f64::max), common))
+}
+
 /// N19: PASS only on a proven hit, two terminal completions and identical token IDs covering every generated token.
 fn identity_row(
     hit: bool,
     (cold, warm): (&Completion, &Completion),
     same: &PromptResult,
+    gap: Option<(f64, usize)>,
+    max_drift: Option<f64>,
     output: &str,
     metrics: &Value,
 ) -> Finding {
@@ -171,6 +202,18 @@ fn identity_row(
     }
     if same.evidence != "token_ids" {
         failed.push(format!("{} evidence does not cover every generated token by ID", same.evidence));
+    }
+    // A declared drift threshold is enforced only on measured positions: missing logprobs is a gap of evidence.
+    if let Some(max_drift) = max_drift {
+        match gap {
+            None => failed.push(format!(
+                "no logprob values on both sends to hold to cache_max_drift {max_drift} (ask for logprobs)"
+            )),
+            Some((max, at)) if max > max_drift => {
+                failed.push(format!("max |Δ logprob| {max:.4} over {at} positions exceeds cache_max_drift {max_drift}"))
+            }
+            Some(_) => {}
+        }
     }
     let head = "Proven cache hit; both completions terminal; identical token IDs over every generated token";
     let why = if failed.is_empty() { String::new() } else { format!("; failed: {}", failed.join("; ")) };

@@ -62,8 +62,9 @@ Benchmark prompts are the built-in `builtin/v1` set unless `bench.dataset` names
 
 - The prompt asks the model to copy back one record from a long document and compares the warm (cache-hit) output to the cold output using the strongest evidence returned (token IDs, else logprob tokens, else text).
 - If a proven cache hit is not faster on the first warm call (some engines pay a one-time kernel compile on the first prefix hit after boot), `sonde-llm` times a second warm hit and records both TTFTs in the detail.
-- Set `cache_request` to request token IDs (e.g. `{"return_token_ids": true}`) when the server supports it.
+- Set `cache_request` to request token IDs (e.g. `{"return_token_ids": true}`) and logprobs (`{"logprobs": true}`) when the server supports them. When both sends return logprobs, the pair also reports `max_abs_delta_logprob` over the positions they share.
 - Set `cache_identity_gate: true` to enable the **N19** (`prefix-cache-identity`) hard gate: it passes only on a proven hit, two terminal completions, and identical token IDs over every generated token. It fails on any divergence, partial/text-only evidence, or incomplete response.
+- Set `cache_max_drift` (nats) to hold the pair's logprobs to a declared gap. It opts the N19 row in on its own and fails a larger `max_abs_delta_logprob`, or a pair without logprobs to measure; without it the gap is reported only.
 
 ## Concurrent behaviour probes (N20–N23)
 

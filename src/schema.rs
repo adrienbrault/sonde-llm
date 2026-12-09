@@ -1297,6 +1297,10 @@ pub struct TargetProfile {
     /// N19: the prefix-cache probe's warm output must equal its cold output on token IDs (a row of its own).
     #[serde(default)]
     pub cache_identity_gate: bool,
+    /// N19: the largest accepted |Δ logprob| over the positions the cold and warm sends share, in nats. Declaring
+    /// it opts the identity row in and fails a larger gap or a pair without logprobs; absent, the gap is reported.
+    #[serde(default)]
+    pub cache_max_drift: Option<f64>,
     #[serde(default)]
     pub effort_request: Map<String, Value>,
     #[serde(default)]
@@ -1518,6 +1522,9 @@ impl TargetProfile {
         }
         if self.cache_request.contains_key("temperature") {
             return bad("cache_request must preserve greedy temperature=0");
+        }
+        if self.cache_max_drift.is_some_and(|v| !(v.is_finite() && v >= 0.0)) {
+            return bad("cache_max_drift must be a finite number of nats, zero or more");
         }
         if !(2..=64).contains(&self.concurrency) {
             return bad("concurrency must be 2..64");

@@ -317,12 +317,9 @@ async fn pair(
         eprintln!("--- {faults:?}\n{}\n", show(&f.items));
     }
     let n19 = f.items.iter().filter(|r| r.id == N19).count();
-    assert_eq!(
-        n19,
-        usize::from(ctx.profile.cache_identity_gate),
-        "one N19 row exactly when opted in\n{}",
-        show(&f.items)
-    );
+    // A declared cache_max_drift needs the row that enforces it, so it opts N19 in too.
+    let opted = ctx.profile.cache_identity_gate || ctx.profile.cache_max_drift.is_some();
+    assert_eq!(n19, usize::from(opted), "one N19 row exactly when opted in\n{}", show(&f.items));
     assert_eq!(f.items[0].id, "prefix-cache", "{}", show(&f.items));
     f.items
 }
@@ -458,6 +455,45 @@ async fn an_opted_in_n19_fails_when_the_pair_never_completes() {
     // Without the opt-in the same failures leave N04's row alone.
     let fs = pair(&["hold_headers"], healthy_profile(), false, 2.0).await;
     assert_eq!((fs[0].status, fs.len()), (Status::Warn, 1), "{}", show(&fs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pair_reports_its_logprob_gap_and_cache_max_drift_enforces_it() {
+    let both = json!({"return_token_ids": true, "logprobs": true});
+    // Logprobs on both sends at the same positions: the warm gap is zero.
+    let fs = pair(&["gen_token_ids", "gen_logprobs"], gate(false, both.clone()), false, 60.0).await;
+    assert_eq!((fs[0].status, fs.len()), (Status::Pass, 1), "{}", show(&fs));
+    let m = fs[0].metrics.as_ref().unwrap();
+    assert_eq!(m["warm_vs_cold"]["max_abs_delta_logprob"].as_f64(), Some(0.0), "{m}");
+    assert!(m["warm_vs_cold"]["drift_positions"].as_u64().is_some(), "{m}");
+    assert!(fs[0].detail.contains("max |Δ logprob| 0.0000 over"), "{}", fs[0].detail);
+    // A warm hit that shifts every logprob by 0.3 nats while the tokens stay equal: reported, and a smaller declared
+    // threshold fails the identity row that the declaration opts in on its own.
+    let mut drifting = gate(false, both.clone());
+    drifting["cache_max_drift"] = json!(0.1);
+    let fs = pair(&["gen_token_ids", "gen_logprobs", "cache_lp_gap"], drifting, false, 60.0).await;
+    assert_eq!(fs[0].status, Status::Pass, "{}", show(&fs));
+    let n19 = status_of(&fs, N19).unwrap();
+    assert_eq!(n19.status, Status::Fail, "{}", n19.detail);
+    assert!(
+        n19.detail.contains("max |Δ logprob| 0.3000") && n19.detail.contains("cache_max_drift 0.1"),
+        "{}",
+        n19.detail
+    );
+    let drift = fs[0].metrics.as_ref().unwrap()["warm_vs_cold"]["max_abs_delta_logprob"].as_f64().unwrap();
+    assert!((drift - 0.3).abs() < 1e-9, "{drift}");
+    // The same gap under a larger declared threshold passes.
+    let mut tolerant = gate(false, both);
+    tolerant["cache_max_drift"] = json!(1.0);
+    let fs = pair(&["gen_token_ids", "gen_logprobs", "cache_lp_gap"], tolerant, false, 60.0).await;
+    assert_eq!(status_of(&fs, N19).unwrap().status, Status::Pass, "{}", show(&fs));
+    // A declared threshold without the logprobs is missing evidence, never a PASS.
+    let mut no_lp = gate(false, ids());
+    no_lp["cache_max_drift"] = json!(0.1);
+    let fs = pair(&["gen_token_ids"], no_lp, false, 60.0).await;
+    let n19 = status_of(&fs, N19).unwrap();
+    assert_eq!(n19.status, Status::Fail, "{}", n19.detail);
+    assert!(n19.detail.contains("no logprob values"), "{}", n19.detail);
 }
 
 /// Server features every behaviour probe's evidence needs from the mock: token IDs, logprobs, and blocks decode wrote

@@ -268,7 +268,7 @@
       "checks": {
         "live": ["prefix-cache-identity"]
       },
-      "profile_fields": ["cache_identity_gate", "cache_request", "cache_records"]
+      "profile_fields": ["cache_identity_gate", "cache_max_drift", "cache_request", "cache_records"]
     },
     {
       "id": "N20",

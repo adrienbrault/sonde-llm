@@ -1202,13 +1202,15 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
                 json!({"tokens": words, "token_logprobs": vec![lp; words.len()], "top_logprobs": tops});
         }
         // gen_logprobs: OpenAI chat logprobs, one entry per generated piece (logprobs_content_only: answer pieces only,
-        // none for the reasoning, as one server does).
+        // none for the reasoning, as one server does). cache_lp_gap: a cache hit keeps the tokens but shifts every
+        // logprob by 0.3 nats (a restored state that is close but not exact).
         if want_logprobs {
+            let shift = if hit && mode.has("cache_lp_gap") { 0.3 } else { 0.0 };
             let content: Vec<Value> = plan
                 .iter()
                 .enumerate()
                 .filter(|(_, (k, _))| *k == "content" || !mode.has("logprobs_content_only"))
-                .map(|(j, (_, w))| lp_entry(w, gen_logprob(&mode, prompt_ids.len() + j, w)))
+                .map(|(j, (_, w))| lp_entry(w, gen_logprob(&mode, prompt_ids.len() + j, w) - shift))
                 .collect();
             choice["logprobs"] = json!({"content": content});
         }
@@ -1396,7 +1398,8 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
                 chunk["choices"][0]["token_ids"] = json!(w.split_whitespace().map(|x| tok(x, 0)).collect::<Vec<_>>());
             }
             if want_logprobs && (*kind == "content" || !mode.has("logprobs_content_only")) {
-                let lp = gen_logprob(&mode, prompt_len as usize + i, w);
+                let shift = if hit && mode.has("cache_lp_gap") { 0.3 } else { 0.0 };
+                let lp = gen_logprob(&mode, prompt_len as usize + i, w) - shift;
                 chunk["choices"][0]["logprobs"] = json!({"content": [lp_entry(w, lp)]});
             }
             if continuous {
