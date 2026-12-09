@@ -1055,6 +1055,8 @@ async fn a_greedy_row_without_token_ids_is_never_passed() {
         assert_eq!(row.metrics.as_ref().unwrap()["evidence"], json!("text"), "{thresholds:?}");
         assert!(row.detail.contains("token-level identity is unproven"), "{}", row.detail);
     }
+}
+
 /// A seed written by `run_seed` against `faults`, and the same mock kept for a verify run.
 async fn seeded(
     dir: &tempfile::TempDir,
