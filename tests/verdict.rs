@@ -645,3 +645,46 @@ async fn a_run_directory_selects_blocks_by_arm_and_refuses_two_runs_or_two_build
     assert_eq!(r.code, 2, "{r}");
     assert!(r.err.contains("must be letters"), "{r}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_field_less_first_block_does_not_mask_two_runs_or_two_builds() {
+    let (dir, paths, _p, _base, _cand) = same_boot(1.0).await;
+    // The 3c45a4 shape: base-b0 records no run; two later blocks do, and disagree.
+    let run = as_run(dir.path(), &paths, None);
+    edit_block(&run, "base-b1.json", |v| v["measure"]["run"] = json!("r1"));
+    edit_block(&run, "candidate-b0.json", |v| v["measure"]["run"] = json!("r2"));
+    edit_block(&run, "candidate-b1.json", |v| v["measure"]["run"] = json!("r1"));
+    let r = verdict(&[], &["--run-dir", run.to_str().unwrap()]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("the run differs") && r.err.contains("r1") && r.err.contains("r2"), "{r}");
+
+    // A block older than tool_build came first; two later blocks carry two different builds.
+    let run = as_run(dir.path(), &paths, Some("r1"));
+    edit_block(&run, "base-b0.json", |v| {
+        v.as_object_mut().unwrap().remove("tool_build");
+    });
+    edit_block(&run, "base-b1.json", |v| v["tool_build"] = json!("build-a"));
+    edit_block(&run, "candidate-b0.json", |v| v["tool_build"] = json!("build-b"));
+    let r = verdict(&[], &["--run-dir", run.to_str().unwrap()]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("tool_build differs") && r.err.contains("build-a") && r.err.contains("build-b"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn equal_dirty_builds_note_that_equality_is_not_proven() {
+    let (dir, paths, _p, _base, _cand) = same_boot(1.01).await;
+    let run = as_run(dir.path(), &paths, Some("r1"));
+    let names = ["base-b0.json", "base-b1.json", "candidate-b0.json", "candidate-b1.json"];
+    for name in names {
+        edit_block(&run, name, |v| v["tool_build"] = json!("abc1234-dirty"));
+    }
+    let r = verdict(&[], &["--run-dir", run.to_str().unwrap()]).await;
+    assert_eq!(r.code, 3, "{r}");
+    assert!(r.out.contains("warning: tool build \"abc1234-dirty\" is not a committed revision"), "{r}");
+    // The same blocks at one clean build: no such warning.
+    for name in names {
+        edit_block(&run, name, |v| v["tool_build"] = json!("abc1234"));
+    }
+    let r = verdict(&[], &["--run-dir", run.to_str().unwrap()]).await;
+    assert!(!r.out.contains("not a committed revision"), "{r}");
+}

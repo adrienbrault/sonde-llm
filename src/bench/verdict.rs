@@ -554,23 +554,29 @@ fn comparable(inputs: &[Input], opts: &Options) -> Result<Vec<String>, String> {
     };
     let first = &inputs[0];
     let f = &first.block;
+    // Anchored to the first block that carries each field, never to inputs[0]: a field-less first block (a block of
+    // the shape written before the field existed) must not hide two later, different runs or builds.
+    let run_ref = inputs.iter().find(|i| i.block.run.is_some());
+    let build_ref = inputs.iter().find(|i| i.tool_build.is_some());
     let known = |x: &Block| !x.key.power_limits_w.is_empty() && x.key.power_limits_w.iter().all(Option::is_some);
     let powered = inputs.iter().find(|i| known(&i.block));
     for i in inputs {
         let b = &i.block;
         // Two runs' blocks were measured against different directories' blocks, so nothing pairs them.
-        if let (Some(a), Some(other)) = (&f.run, &b.run)
+        if let Some(r) = run_ref
+            && let (Some(a), Some(other)) = (&r.block.run, &b.run)
             && a != other
         {
             return Err(format!(
                 "the run differs: {a:?} in {}, {other:?} in {} (blocks of two runs are not one comparison)",
-                first.name, i.name
+                r.name, i.name
             ));
         }
-        if let (Some(a), Some(other)) = (&first.tool_build, &i.tool_build)
+        if let Some(r) = build_ref
+            && let (Some(a), Some(other)) = (&r.tool_build, &i.tool_build)
             && a != other
         {
-            return Err(differ("tool_build", first, a, i, other));
+            return Err(differ("tool_build", r, a, i, other));
         }
         if b.seed != f.seed {
             return Err(differ("the seed", first, &f.seed, i, &b.seed));

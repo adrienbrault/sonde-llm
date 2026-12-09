@@ -293,9 +293,22 @@ async fn a_cache_that_keeps_whole_pages_is_not_an_eviction() {
     assert!(cold[0].starts_with("decode@c1: 2 of 2 timed request(s) left over 10 % of the prompt and more than 256"));
 }
 
-fn seed_block(dir: &Path, receipt: &Value) {
+fn write_block(dir: &Path, receipt: &Value) {
     let path = block_path(dir, "base", 0);
     std::fs::write(path, serde_json::to_string_pretty(receipt).unwrap()).unwrap();
+}
+
+/// A block whose run id is its directory's name, so the next block there is comparable.
+fn seed_block(dir: &Path, receipt: &Value) {
+    let mut v = receipt.clone();
+    v["measure"]["run"] = json!(dir.file_name().unwrap().to_str().unwrap());
+    write_block(dir, &v);
+}
+
+/// `measure::build_unproven` for the build this test binary carries (the crate predicate is not public).
+fn tool_build_unproven() -> bool {
+    let build = sonde_llm::schema::TOOL_BUILD;
+    build.ends_with("-dirty") || build.eq_ignore_ascii_case("unknown") || build.trim().is_empty()
 }
 
 fn run_opts(dir: &Path, seed: &str, class: ChangeClass) -> MeasureOptions {
@@ -339,8 +352,10 @@ async fn a_run_directory_refuses_a_block_it_could_not_compare_and_notes_an_older
     };
     let (d, prof) = each();
     let ok = precheck(&prof, &run_opts(d.path(), "s", ChangeClass::Identical)).unwrap();
-    // A test build is dirty, so equality is noted as unproven; nothing else warns.
-    assert!(ok.notes.iter().all(|n| n.contains("not a committed revision")), "{:?}", ok.notes);
+    // Only an uncommitted test build adds the equality note; nothing else warns.
+    let dirty = usize::from(tool_build_unproven());
+    assert_eq!(ok.notes.iter().filter(|n| n.contains("not a committed revision")).count(), dirty, "{:?}", ok.notes);
+    assert_eq!(ok.notes.len(), dirty, "{:?}", ok.notes);
     assert_eq!(ok.run.as_deref(), d.path().file_name().and_then(|n| n.to_str()));
 
     let cases: Vec<(&str, Value, MeasureOptions)> = vec![
@@ -374,7 +389,7 @@ async fn a_run_directory_refuses_a_block_it_could_not_compare_and_notes_an_older
             run_opts(Path::new("unused"), "s", ChangeClass::Identical),
         ),
         (
-            "prompt set (prompt_set.sha256) differs",
+            "prompt-set digest differs",
             {
                 let mut q = p.clone();
                 q["bench"]["floor_categories"] = json!(["qa"]);
@@ -400,6 +415,13 @@ async fn a_run_directory_refuses_a_block_it_could_not_compare_and_notes_an_older
         assert!(e.contains(field) && e.contains("base-b0.json"), "{field}: {e}");
     }
 
+    // A --run that differs from the block's recorded run is refused before load; a block without one still passes.
+    let (d, prof) = each();
+    let mut other = run_opts(d.path(), "s", ChangeClass::Identical);
+    other.run = Some("another-run".into());
+    let e = precheck(&prof, &other).unwrap_err().to_string();
+    assert!(e.contains("run differs") && e.contains("another-run"), "{e}");
+
     // A block of another tool build or prompt set, and a corrupt file, are refused.
     let mut bad = good.clone();
     bad["tool_build"] = json!("another-build");
@@ -412,24 +434,59 @@ async fn a_run_directory_refuses_a_block_it_could_not_compare_and_notes_an_older
     let dir = tempfile::tempdir().unwrap();
     seed_block(dir.path(), &bad);
     let e = precheck(&profile(p.clone()), &run_opts(dir.path(), "s", ChangeClass::Identical)).unwrap_err().to_string();
-    assert!(e.contains("prompt set (prompt_set.sha256) differs"), "{e}");
+    assert!(e.contains("prompt-set digest differs"), "{e}");
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(block_path(dir.path(), "base", 0), "{ not json").unwrap();
     assert!(precheck(&profile(p.clone()), &run_opts(dir.path(), "s", ChangeClass::Identical)).is_err());
 
-    // Blocks written before prompt sets and builds were recorded still pass, with a note that equality is unproven.
+    // An older block's prompt digest is its workload component: a different one is refused before load.
+    let mut old = good.clone();
+    old.as_object_mut().unwrap().remove("prompt_set");
+    old["measure"].as_object_mut().unwrap().remove("run");
+    let mut components: serde_json::Map<String, Value> =
+        serde_json::from_value(old["workload"]["components"].clone()).unwrap();
+    components["prompts"]["sha256"] = json!("sha256:other");
+    old["workload"] = serde_json::to_value(sonde_llm::bench::receipt::Workload::new(components)).unwrap();
     let dir = tempfile::tempdir().unwrap();
+    write_block(dir.path(), &old);
+    let e = precheck(&profile(p.clone()), &run_opts(dir.path(), "s", ChangeClass::Identical)).unwrap_err().to_string();
+    assert!(e.contains("prompt-set digest differs") && e.contains("sha256:other"), "{e}");
+
+    // An older block that still carries the workload digest matches, and does not claim the prompt set unknown; the
+    // missing build is noted, and an uncommitted test build adds its own equality note.
     let mut old = good.clone();
     old.as_object_mut().unwrap().remove("tool_build");
     old.as_object_mut().unwrap().remove("prompt_set");
     old["measure"].as_object_mut().unwrap().remove("run");
-    seed_block(dir.path(), &old);
+    let dir = tempfile::tempdir().unwrap();
+    write_block(dir.path(), &old);
     let ok = precheck(&profile(p.clone()), &run_opts(dir.path(), "s", ChangeClass::Identical)).unwrap();
-    // The dirty test build is noted first, then each unknown.
-    assert_eq!(ok.notes.len(), 3, "{:?}", ok.notes);
-    assert!(ok.notes[0].contains("not a committed revision"), "{:?}", ok.notes);
-    assert!(ok.notes[1].contains("tool build is unknown"), "{:?}", ok.notes);
-    assert!(ok.notes[2].contains("prompt set is unknown"), "{:?}", ok.notes);
+    assert!(ok.notes.iter().any(|n| n.contains("tool build is unknown")), "{:?}", ok.notes);
+    assert!(!ok.notes.iter().any(|n| n.contains("prompt set is unknown")), "{:?}", ok.notes);
+    assert_eq!(
+        ok.notes.iter().filter(|n| n.contains("not a committed revision")).count(),
+        usize::from(tool_build_unproven()),
+        "{:?}",
+        ok.notes
+    );
+
+    // Neither a prompt_set nor a workload prompt digest: the prompt set is unknown, with the tool build.
+    let mut bare = good.clone();
+    bare.as_object_mut().unwrap().remove("prompt_set");
+    bare.as_object_mut().unwrap().remove("tool_build");
+    bare.as_object_mut().unwrap().remove("workload");
+    bare["measure"].as_object_mut().unwrap().remove("run");
+    let dir = tempfile::tempdir().unwrap();
+    write_block(dir.path(), &bare);
+    let ok = precheck(&profile(p.clone()), &run_opts(dir.path(), "s", ChangeClass::Identical)).unwrap();
+    assert!(ok.notes.iter().any(|n| n.contains("tool build is unknown")), "{:?}", ok.notes);
+    assert!(ok.notes.iter().any(|n| n.contains("prompt set is unknown")), "{:?}", ok.notes);
+
+    // Every *.json in the directory must carry the block name verdict reads, so a stray copy is refused before load.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("base-b0 copy.json"), serde_json::to_string_pretty(&good).unwrap()).unwrap();
+    let e = precheck(&profile(p.clone()), &run_opts(dir.path(), "s", ChangeClass::Identical)).unwrap_err().to_string();
+    assert!(e.contains("not a run block named <arm>-b<N>.json"), "{e}");
 
     // The block being written is refused when it exists, unless --force replaces it.
     let dir = tempfile::tempdir().unwrap();

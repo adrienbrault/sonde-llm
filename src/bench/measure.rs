@@ -164,6 +164,11 @@ fn precheck_kept(kept: &[BenchPrompt], profile: &TargetProfile, opts: &MeasureOp
             Some(build) => return Err(differ("tool_build", build, &TOOL_BUILD)),
             None => unknown_build.push(path.display().to_string()),
         }
+        if let Some(old) = &block.run
+            && old != &run
+        {
+            return Err(differ("run", old, &run));
+        }
         if block.seed != opts.seed {
             return Err(differ("seed", &block.seed, &opts.seed));
         }
@@ -182,9 +187,14 @@ fn precheck_kept(kept: &[BenchPrompt], profile: &TargetProfile, opts: &MeasureOp
         if block.arm == opts.arm && block.key.request_sha256 != request_sha256 {
             return Err(differ("request_sha256", &block.key.request_sha256, &request_sha256));
         }
-        match &receipt.prompt_set {
-            Some(set) if set.sha256 == prompt_set.sha256 => {}
-            Some(set) => return Err(differ("the prompt set (prompt_set.sha256)", &set.sha256, &prompt_set.sha256)),
+        // Blocks written before `prompt_set` existed still carry the same digest under their workload.
+        let old_digest = match &receipt.prompt_set {
+            Some(set) => Some(set.sha256.as_str()),
+            None => receipt.workload.as_ref().and_then(|w| w.get("prompts.sha256")).and_then(Value::as_str),
+        };
+        match old_digest {
+            Some(sha) if sha == prompt_set.sha256 => {}
+            Some(sha) => return Err(differ("the prompt-set digest", &sha, &prompt_set.sha256)),
             None => unknown_prompt.push(path.display().to_string()),
         }
     }
@@ -197,7 +207,8 @@ fn precheck_kept(kept: &[BenchPrompt], profile: &TargetProfile, opts: &MeasureOp
     }
     if !unknown_prompt.is_empty() {
         notes.push(format!(
-            "the prompt set is unknown in {} (written before receipts recorded one), so equality is not proven",
+            "the prompt set is unknown in {} (neither the receipt's prompt_set nor its workload records one), so \
+             equality is not proven",
             unknown_prompt.join(", ")
         ));
     }
@@ -230,7 +241,9 @@ pub(crate) fn build_unproven(build: &str) -> bool {
     build.ends_with("-dirty") || build.eq_ignore_ascii_case("unknown") || build.trim().is_empty()
 }
 
-/// Every block file already in the run directory (top-level `*.json`), sorted; a missing directory holds none.
+/// Every block file already in the run directory (top-level `*.json`), sorted; a missing directory holds none. Each
+/// must be named `<arm>-b<N>.json`, the name `verdict --run-dir` reads, so a stray copy or report there is refused
+/// before any load instead of after the slot.
 fn existing_blocks(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -240,9 +253,20 @@ fn existing_blocks(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     let mut out = Vec::new();
     for entry in entries {
         let path = entry.map_err(|e| config_err(format!("--run-dir {}: {e}", dir.display())))?.path();
-        if path.is_file() && path.extension().is_some_and(|x| x == "json") {
-            out.push(path);
+        if !(path.is_file() && path.extension().is_some_and(|x| x == "json")) {
+            continue;
         }
+        let name = path.file_name().and_then(std::ffi::OsStr::to_str).unwrap_or_default();
+        let block_name = name.strip_suffix(".json").and_then(|stem| stem.rsplit_once("-b"));
+        let named = block_name
+            .is_some_and(|(arm, block)| valid_variant(arm) && !arm.is_empty() && block.parse::<u32>().is_ok());
+        if !named {
+            return Err(config_err(format!(
+                "{}: not a run block named <arm>-b<N>.json: move it out of the run directory",
+                path.display()
+            )));
+        }
+        out.push(path);
     }
     out.sort();
     Ok(out)
