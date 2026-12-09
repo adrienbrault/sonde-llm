@@ -399,7 +399,8 @@ enum Command {
         #[arg(long, conflicts_with = "seed")]
         guard: bool,
         /// A judged KL comparison (`kl compare` / `kl score --json-out`) to show beside the outcome; class `kernel`
-        /// needs one whose status is PASS under declared thresholds and whose candidate image digest is the arm's.
+        /// needs one re-judged from its metrics against declared thresholds (status labels are not evidence) and whose
+        /// candidate image digest is on every paired candidate block.
         #[arg(long, conflicts_with = "seed")]
         kl_report: Option<PathBuf>,
         /// Also write the verdict as Markdown.

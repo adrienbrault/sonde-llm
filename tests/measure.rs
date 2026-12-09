@@ -349,6 +349,25 @@ async fn a_disturbance_the_retry_does_not_fix_is_void_with_its_numbers_kept() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stall_cost_the_guard_would_accept_is_not_retried_or_voided() {
+    // 35 ms every 100th 10 ms step is ln(1035 / 1000) ≈ 3.4 % of decode time and a 45 ms gap (over 3× the median, so
+    // a stall): past the profile's 1 % flatness margin, under the 4 % regression guard a verdict may later read the
+    // block with. `measure` cannot see that flag, so it must not void the cell for a guard reader that would accept it.
+    let server = load_mock(Load {
+        token_ms: STEP_MS,
+        slowdown: 0.0,
+        stall_every: Some(100),
+        stall_ms: 35.0,
+        ..Default::default()
+    })
+    .await;
+    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 64, 2)]), json!({}));
+    let run = measure(&server, p, "s", 5, ChangeClass::Identical).await;
+    let m = only(&run);
+    assert!(!m.retried && m.void.is_none(), "{m:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cache_that_keeps_whole_pages_is_not_an_eviction() {
     // A warmed prompt of about 300 tokens reports only its first 256-token page cached (under 90 %), as ExLlamaV3 does;
     // without a prefix cache every prompt is uncached, a real eviction.

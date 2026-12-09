@@ -24,7 +24,7 @@ use super::{bench_request, code_ctx, now_utc, prompt_set_id, prompts, receipt_fo
 use crate::check::Ctx;
 use crate::cliff::{self, telemetry};
 use crate::http::round3;
-use crate::schema::{ContentKind, ShapeConfig, TOOL_BUILD, TargetProfile, config_err};
+use crate::schema::{ContentKind, GUARD_MARGIN, ShapeConfig, TOOL_BUILD, TargetProfile, config_err};
 use crate::stats::{cv, mean, median};
 use crate::workload::{code_text, filler};
 
@@ -520,14 +520,17 @@ async fn measure_shape(
         return m;
     }
     let extra = request(ctx, shape, shape.answer_tokens);
-    // The margin verdict's stall blocker reads for this shape: the retry threshold costs no new profile field.
+    // The larger of the profile's rule margin and the 4 % regression guard a later `verdict --guard` may read the
+    // block with: measure cannot see that flag, and a cell the guard would accept must not be voided. Verdict still
+    // refuses a loss between the two from the live pair (no effect on disk; costs no new profile field).
     let margin = ctx
         .profile
         .bench
         .verdict
         .rule(&shape.id, false)
         .map(|r| r.margin())
-        .unwrap_or(ctx.profile.bench.verdict.margin);
+        .unwrap_or(ctx.profile.bench.verdict.margin)
+        .max(GUARD_MARGIN);
     let mut kept = timed_attempt(ctx, job, &sets, &extra).await;
     let mut retried = false;
     let mut void = None;
@@ -699,8 +702,8 @@ async fn timed_attempt(
     Attempt { passes, raw, prompt_tokens, evicted, timed, counters: check, summary, flags, notes, unmeasured }
 }
 
-/// Why an attempt must be retried: bunched frames, or a stall cost `ln(step_ms / step_ms_ex_stalls)` past the shape's
-/// verdict margin (the threshold verdict's stall blocker reads).
+/// Why an attempt must be retried: bunched frames, or a stall cost `ln(step_ms / step_ms_ex_stalls)` past `margin` (the
+/// larger of the shape's rule margin and the guard's 4 %, so a cell a `--guard` verdict accepts is not voided).
 fn disturbance(a: &Attempt, margin: f64) -> Vec<String> {
     if a.unmeasured.is_some() {
         return Vec::new();

@@ -213,7 +213,7 @@ async fn a_candidate_inside_the_margin_is_flat_after_three_pairs_and_two_ask_for
         ArmOrder::CandidateFirst => "candidate, then base",
     };
     assert!(r.out.contains(&format!("next: block 2: measure {order}")), "{r}");
-    assert!(r.out.contains("pairs: ≈") && r.out.contains("more pair(s) to decide at this variance"), "{r}");
+    assert!(r.out.contains("pairs: ≈1 more pair(s) to reach the first look at 3 pairs"), "{r}");
     assert_eq!(decision(&r, "decode@c2"), "pending");
     let (b, c) = (
         Arm { label: "base", server: &base, boot: Some("switch") },
@@ -230,7 +230,13 @@ async fn a_candidate_inside_the_margin_is_flat_after_three_pairs_and_two_ask_for
     let warnings: Vec<&str> =
         r.out.lines().filter(|l| l.starts_with("warning:") && !l.contains("not a committed revision")).collect();
     assert_eq!(warnings.len(), 1, "{r}");
-    assert!(warnings[0].starts_with("warning: no same-arm control: blocks base 3, candidate 3 against the 6"), "{r}");
+    assert!(
+        warnings[0].starts_with(
+            "warning: no same-arm control: base 3 non-void blocks (decode@c2), candidate 3 non-void blocks (decode@c2) \
+             against the 6 non-void blocks per arm"
+        ),
+        "{r}"
+    );
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
     assert_eq!((saved["outcome"].as_str(), saved["pairs"].as_u64()), (Some("pass"), Some(3)));
     assert_eq!(saved["shapes"][0]["statistic"], "step_ms_ex_stalls");
@@ -656,6 +662,60 @@ async fn a_void_cell_is_dropped_and_a_candidate_heavy_one_refuses_a_pass() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_base_only_void_cannot_hide_the_candidates_regression() {
+    // Four flat pairs; the candidate's fourth block is 30 % slower, and only the base's fourth cell is void.
+    let (base, cand) = (mock(steady(STEP_MS, 1.0)).await, mock(steady(STEP_MS, 1.0)).await);
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(64, json!({}));
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("switch") },
+        Arm { label: "candidate", server: &cand, boot: Some("switch") },
+    );
+    let paths = pairs(dir.path(), &p, &b, &c, 0, 4).await;
+    rewrite_measure(dir.path().join("candidate-3.json").to_str().unwrap(), |m| {
+        let s = &mut m["shapes"][0]["summary"];
+        let slow = s["step_ms_ex_stalls"].as_f64().unwrap() * 1.30;
+        s["step_ms"] = json!(slow);
+        s["step_ms_ex_stalls"] = json!(slow);
+    });
+    rewrite_measure(dir.path().join("base-3.json").to_str().unwrap(), |m| {
+        m["shapes"][0]["void"] = json!("bunched_frames");
+    });
+    let r = verdict(&paths, &[]).await;
+    // The three live pairs are flat; the dropped pair's slower numbers still refuse a PASS.
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("dropped: decode@c2 block 3 (base void)"), "{r}");
+    assert!(r.out.contains("dropped as void"), "{r}");
+    assert!(!r.out.contains("outcome: PASS"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_equal_count_both_void_cannot_hide_the_candidates_stalls() {
+    // Four flat pairs; the candidate's first cell carries 20 stalls, and both arms' first cells are void.
+    let (base, cand) = (mock(steady(STEP_MS, 1.0)).await, mock(steady(STEP_MS, 1.0)).await);
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(64, json!({}));
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("switch") },
+        Arm { label: "candidate", server: &cand, boot: Some("switch") },
+    );
+    let paths = pairs(dir.path(), &p, &b, &c, 0, 4).await;
+    rewrite_measure(dir.path().join("candidate-0.json").to_str().unwrap(), |m| {
+        m["shapes"][0]["summary"]["stalls"] = json!(20);
+    });
+    for arm in ["base", "candidate"] {
+        rewrite_measure(dir.path().join(format!("{arm}-0.json")).to_str().unwrap(), |m| {
+            m["shapes"][0]["void"] = json!("bunched_frames");
+        });
+    }
+    let r = verdict(&paths, &[]).await;
+    // The counts tie, but the 20 stalls in the dropped cell still refuse a PASS.
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("stalled 20") && r.out.contains("dropped as void"), "{r}");
+    assert!(!r.out.contains("outcome: PASS"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receipt_notes_are_carried_into_the_verdict() {
     let (_dir, paths, _, _base, _cand) = same_boot(1.0).await;
     for path in &paths {
@@ -834,6 +894,14 @@ async fn verdict_reads_a_kl_report_and_binds_a_kernel_pass_to_it() {
     std::fs::write(&other, serde_json::to_string(&wrong).unwrap()).unwrap();
     let r = verdict(&paths, &["--kl-report", other.to_str().unwrap()]).await;
     assert_eq!(r.code, 1, "{r}");
-    assert!(r.out.contains("scored image sha256:c, but the candidate arm ran sha256:b"), "{r}");
+    assert!(r.out.contains("scored image sha256:c, but a paired candidate block ran sha256:b"), "{r}");
+    assert!(r.out.contains("speed: PASS"), "{r}");
+    // One paired candidate block without a digest cannot bind the report to everything that was measured.
+    rewrite_measure(dir.path().join("candidate-1.json").to_str().unwrap(), |m| {
+        m["key"]["image_digest"] = Value::Null;
+    });
+    let r = verdict(&paths, &["--kl-report", kl.to_str().unwrap()]).await;
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("paired candidate block") && r.out.contains("name no image digest"), "{r}");
     assert!(r.out.contains("speed: PASS"), "{r}");
 }

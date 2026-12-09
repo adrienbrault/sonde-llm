@@ -30,7 +30,7 @@ One `measure` run measures every shape in `bench.shapes` once and writes a `mode
   - The steady window runs from the latest stream's `bench.skip_steps`-th frame (default `16`) to the earliest stream's last frame, ensuring all `c` streams decode together with zero prefill overlap.
   - If the steady window covers less than half of a stream's decode steps, `measure` flags `short steady window` (raise `answer_tokens`).
   - Any early stop or request failure leaves the shape unmeasured and exits `1`.
-  - After a shape's timed passes, one carrying `bunched_frames` or a stall cost (`ln(step_ms / step_ms_ex_stalls)`) past its verdict margin is measured once more on the same prompt sets. The better attempt (no bunched frames first, then lower stall cost) is kept with `retried: true`; if it is still over the threshold, or the retry fails, the shape carries `void: "<why>"` with its numbers kept, and `measure` exits `1`. `verdict` drops that shape's pairs (see below).
+  - After a shape's timed passes, one carrying `bunched_frames` or a stall cost (`ln(step_ms / step_ms_ex_stalls)`) past **max(its rule margin, 4 %)** is measured once more on the same prompt sets. The 4 % floor is the regression guard a later `verdict --guard` may read the block with (`measure` cannot see that flag, and a cell the guard accepts must not be voided; a loss between the two is still refused from the live pair). The better attempt (no bunched frames first, then lower stall cost) is kept with `retried: true`; if it is still over the threshold, or the retry fails, the shape carries `void: "<why>"` with its numbers kept, and `measure` exits `1`. `verdict` drops that shape's pairs from the reported read (see below).
 
 ### Change classes (`--class`)
 
@@ -38,7 +38,7 @@ Declare what the candidate is allowed to change **before** measuring:
 
 - **`--class identical`** — for bitwise-unchanged changes (e.g. scheduler, launcher, or identical-math kernel tweaks). Reuses one prompt set across a block's passes and decides on **stall-free step time** (while still verifying tokens per step did not regress).
 - **`--class numerics`** — for changes that can shift token acceptance or numerics. Draws a fresh prompt set per pass and decides on **per-stream decode rate**.
-- **`--class kernel`** — for kernel or graph changes that keep one prompt set per block (like `identical`): **stall-free step time** decides at the rule's margin; **tokens per step** is reported (`acceptance`) and never blocks; **per-stream decode rate** refuses a `PASS` only on a credible regression past the margin; a frames flag still switches to decode rate. A kernel `PASS` additionally needs a judged KL report (`verdict --kl-report`) bound to the candidate's image.
+- **`--class kernel`** — for kernel or graph changes that keep one prompt set per block (like `identical`): **stall-free step time** decides at the rule's margin; **tokens per step** is reported (`acceptance`) and never blocks; **per-stream decode rate** refuses a `PASS` only on a credible regression past the margin; a frames flag still switches to decode rate. A kernel `PASS` additionally needs a judged KL report (`verdict --kl-report`) whose metrics pass its declared thresholds and whose `candidate_image_digest` is on **every paired candidate block**.
 
 ### Step clock, frames, and hardware checks
 
@@ -70,7 +70,9 @@ Run `sonde-llm verdict out/*.json` offline (exit codes: `0` PASS, `1` FAIL/VOID,
 
 ### Void cells and dropped pairs
 
-`measure` marks a shape `void` when bunched frames or a stall cost past its margin survive the one retry (see above). `verdict` drops that pair for that shape alone: the look, stalls, frames flags, tokens-per-step check and same-arm controls read the remaining pairs. Every dropped pair is printed in the terminal and Markdown, and `ShapeVerdict.void` lists the block indices per arm in JSON. Because looks count the remaining pairs, a shape left short of `min_pairs` says `MORE`, never `PASS`. A `PASS` is refused when the candidate arm voided more pairs than the base on any shape: a disturbance the change causes cannot be dropped without the change being blamed, and the stall blockers keep reading the pairs that remain.
+`measure` marks a shape `void` when bunched frames or a stall cost past its threshold survive the one retry (see above). `verdict` drops that pair for that shape alone from the **reported** read: the look, stalls, frames flags, tokens-per-step check and same-arm controls read the remaining pairs. Every dropped pair is printed in the terminal and Markdown, and `ShapeVerdict.void` lists the block indices per arm in JSON. Because looks count the remaining pairs, a shape left short of `min_pairs` says `MORE`, never `PASS` — until the physical pairs reach `max_pairs`, where an all-void arm ends `FAIL` ("N pairs measured, M dropped, still short of the first look: re-measure the voided blocks") instead of asking forever.
+
+A void may only remove evidence, never add a `PASS`: `verdict` also reads a **shadow** over every paired block that keeps the void cells' summaries, and a `PASS` must survive both reads. So a base-only void cannot discard the candidate's one slow or stalled pair, an equal-count both-void cannot discard a candidate stall, and a `PASS` is refused when the candidate arm voided more pairs than the base on any shape. The same-arm control warning also counts non-void blocks, so a PASS whose control a void reduced says so.
 
 ### Experimental design (inferred from `boot_id`)
 
@@ -87,7 +89,7 @@ For each paired block, `d = ln(candidate / base)` (positive = faster). From `min
 - **`flat`**: `d̄ - h > -margin`
 - **`undecided`**: otherwise (`MORE`, exit 3, printing the next block index and randomized arm order)
 
-While `MORE`, the terminal prints `≈N more pair(s) to decide at this variance` (the largest over shapes still undecided on their deciding statistic; JSON `next.pairs_estimate`, per shape `pairs_to_decide`), or `not decidable within the cap of M pairs at this variance`. It is an estimate at the observed variance and never changes an outcome. Each shape also carries `step_pct` and `tokens_per_step_pct`, the percent forms (`100·(exp(x) − 1)`) of the two log ratios.
+While `MORE`, the terminal prints `≈N more pair(s) to reach the first look at M pairs` for a shape still short of it, or `≈N more pair(s) to decide at this variance` for shapes undecided on their deciding statistic (the largest need; JSON `next.pairs_estimate`, per shape `pairs_to_decide`). A shape no look within the cap would decide is named (`not decidable ... for <shape>`) and sets `next.pairs_estimate` to null rather than hiding it behind another shape's number; a shape at the physical cap toward an all-void arm ends `FAIL`, not `MORE`. It is an estimate and never changes an outcome. Each shape also carries `step_pct` and `tokens_per_step_pct`, the percent forms (`100·(exp(x) − 1)`) of the two log ratios.
 
 Across boots, each shape's boot floor enters via its 95% upper confidence bound (`h = t·s/√n + z·bound`). If two paired blocks ran more than 24 hours apart, `verdict` warns about potential calendar drift.
 
@@ -105,7 +107,7 @@ Even when shapes pass, `verdict` refuses `PASS` (or marks `VOID`) if:
 
 `sonde-llm verdict ... --kl-report kl.json` reads a `kl compare` / `kl score --json-out` report through the same reader as `bench --kl-report` and shows it beside the outcome: status, its own thresholds, mean KL and top-1 agreement, and the candidate image it names, in the terminal, Markdown and JSON (`fidelity`). It never changes the outcome for `identical` or `numerics`.
 
-Under `--class kernel`, a speed `PASS` additionally needs the report's status `PASS` under declared thresholds and its `candidate_image_digest` equal to the candidate arm's. A missing report, no thresholds, another image, no digest on either side, or a FAIL/WARN status withholds the `PASS` (`FAIL`) with that reason quoted; `speed` still prints what speed alone decided. A speed `FAIL`, `VOID` or `MORE` is not rewritten by the fidelity gate: the sequential loop runs `verdict` after every pair before any KL exists and must keep printing its speed answer and `next`.
+Under `--class kernel`, a speed `PASS` additionally needs the report re-judged from its numbers: `thresholds.validate()`, `mean_kl <= max_kl`, `top1_agreement >= min_top1`, and no `breaches`, whatever its `status` label says (a stale or edited report that claims `PASS` while its metrics breach is not evidence), and its `candidate_image_digest` on **every paired candidate block** (not one digest found anywhere in the arm). A missing report, no thresholds, invalid thresholds, an image missing from any paired candidate block, another image, or a failing/contradicted report withholds the `PASS` (`FAIL`) with the recomputed breach quoted; `speed` still prints what speed alone decided. A speed `FAIL`, `VOID` or `MORE` is not rewritten by the fidelity gate: the sequential loop runs `verdict` after every pair before any KL exists and must keep printing its speed answer and `next`. The reference side of the report is not bound to the base arm (the plan binds the candidate only): a residual.
 
 ## Regression guard mode (`--guard`)
 
