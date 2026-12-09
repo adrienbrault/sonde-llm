@@ -96,6 +96,29 @@ fn artefacts_match_their_golden_files() {
 }
 
 #[test]
+fn decode_and_prefill_render_as_800_px_squares_with_whole_subtitles() {
+    // They sit side by side at half width in recipe READMEs: square, and drawn on a 625-unit canvas so their text and
+    // marks show 1.28 times larger than the wide charts'. Both prefill layouts: one stat tile, and a ramp curve.
+    let mut ramp = sample();
+    let mut step = ramp.cells.iter().find(|c| c.kind == CellKind::Prefill).unwrap().clone();
+    (step.id, step.prompt_tokens_p50, step.cached_tokens_p50, step.prefill_tok_s) =
+        ("prefill@128k".into(), Some(131_072.0), Some(65_536.0), Some(5_000.0));
+    ramp.cells.push(step);
+    for r in [sample(), ramp] {
+        let artefacts = render::artefacts(&r, &[]).unwrap();
+        for name in ["decode.svg", "decode-dark.svg", "prefill.svg", "prefill-dark.svg"] {
+            let svg = find(&artefacts, name);
+            let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
+            assert_eq!((tree.size().width(), tree.size().height()), (800.0, 800.0), "{name}");
+            assert!(svg.contains(r#"viewBox="0 0 625 625""#), "{name}");
+            assert!(!svg.contains('…'), "{name} cuts a line short:\n{svg}");
+        }
+    }
+    let sweep = receipt("sweep_receipt.json");
+    assert!(find(&render::artefacts(&sweep, &[]).unwrap(), "sweep.svg").contains(r#"viewBox="0 0 800 412""#));
+}
+
+#[test]
 fn card_png_is_1600_by_900_and_byte_identical_across_renders() {
     let r = sample();
     let first = card::png(&r).unwrap();

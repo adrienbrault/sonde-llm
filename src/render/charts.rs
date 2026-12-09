@@ -20,6 +20,11 @@ use crate::bench::receipt::{Cell, CellKind, Receipt, SweepLevel};
 pub const DECODE_KINDS: [CellKind; 3] = [CellKind::Floor, CellKind::Ceiling, CellKind::FloorLong];
 
 const W: f64 = 800.0;
+/// decode.svg and prefill.svg sit side by side at half width in recipe READMEs, as squares: drawn on a 625-unit
+/// canvas and sized 800 px, their text, strokes and marks show 1.28 times larger than the wide charts'.
+const PAIR_W: f64 = 625.0;
+const PAIR_H: f64 = 625.0;
+const PAIR_SCALE: f64 = 1.28;
 const PAD: f64 = 24.0;
 /// The reader's system sans first; DejaVu Sans, whose metrics drive the layout, as the fallback.
 const FONTS: &str = "system-ui, -apple-system, 'Segoe UI', 'DejaVu Sans', sans-serif";
@@ -45,14 +50,15 @@ pub fn all(r: &Receipt) -> Vec<(String, String)> {
 
 /// The card a chart sits on: rounded surface, title, subtitle, and a provenance caption at the foot naming the mode,
 /// with a line above it for cells with failed requests (the card grows to hold it).
-fn frame(r: &Receipt, t: &Theme, h: f64, title: &str, subtitle: &str) -> Document {
+/// `scale`: the rendered size over the drawing's units, so a smaller canvas shows everything larger.
+fn frame(r: &Receipt, t: &Theme, w: f64, h: f64, scale: f64, title: &str, subtitle: &str) -> Document {
     let caption = format!("{} · {} · {} mode · measured {}", r.recipe.name, r.recipe.model, r.mode, measured_on(r));
     let failed = failed_cells(r);
     let h = if failed.is_empty() { h } else { h + 18.0 };
     let doc = Document::new()
-        .set("width", W)
-        .set("height", h)
-        .set("viewBox", (0, 0, W, h))
+        .set("width", (w * scale).round())
+        .set("height", (h * scale).round())
+        .set("viewBox", (0, 0, w, h))
         .set("font-family", FONTS)
         .set("role", "img")
         .add(Title::new(format!("{title}: {}", r.recipe.name)))
@@ -60,7 +66,7 @@ fn frame(r: &Receipt, t: &Theme, h: f64, title: &str, subtitle: &str) -> Documen
             Rectangle::new()
                 .set("x", 0.5)
                 .set("y", 0.5)
-                .set("width", W - 1.0)
+                .set("width", w - 1.0)
                 .set("height", h - 1.0)
                 .set("rx", 10)
                 .set("ry", 10)
@@ -69,13 +75,13 @@ fn frame(r: &Receipt, t: &Theme, h: f64, title: &str, subtitle: &str) -> Documen
                 .set("stroke-opacity", 0.1),
         )
         .add(text(PAD, 34.0, 16.0, t.ink, title).set("font-weight", 600))
-        .add(text(PAD, 54.0, 12.5, t.ink2, subtitle))
-        .add(text(PAD, h - 16.0, SMALL, t.ink2, ellipsize(&caption, SMALL, W - 2.0 * PAD)));
+        .add(text(PAD, 54.0, 12.5, t.ink2, ellipsize(subtitle, 12.5, w - 2.0 * PAD)))
+        .add(text(PAD, h - 16.0, SMALL, t.ink2, ellipsize(&caption, SMALL, w - 2.0 * PAD)));
     if failed.is_empty() {
         return doc;
     }
     let line = format!("Failed requests: {}", failed.join("; "));
-    doc.add(text(PAD, h - 34.0, SMALL, t.ink, ellipsize(&line, SMALL, W - 2.0 * PAD)).set("font-weight", 600))
+    doc.add(text(PAD, h - 34.0, SMALL, t.ink, ellipsize(&line, SMALL, w - 2.0 * PAD)).set("font-weight", 600))
 }
 
 fn line(x1: f64, y1: f64, x2: f64, y2: f64, stroke: &str, width: f64) -> Line {
@@ -242,6 +248,8 @@ const PANEL_TITLE_Y: f64 = 110.0;
 const PLOT_TOP: f64 = 124.0;
 const PLOT_BOTTOM: f64 = 344.0;
 const DECODE_H: f64 = 412.0;
+/// The pair's plots end as far above the foot as the wide charts' do (axis ticks, axis title, caption).
+const PAIR_PLOT_BOTTOM: f64 = PAIR_H - (DECODE_H - PLOT_BOTTOM);
 
 /// Decode aggregate (sum of concurrent streams' rates) by concurrency: one full-width panel comparing Floor, Ceiling
 /// (coding), and Floor + long context.
@@ -273,15 +281,11 @@ pub fn decode_svg(r: &Receipt, t: &Theme) -> Option<String> {
     let xs: BTreeSet<u32> = aggregate.iter().flat_map(|tr| tr.points.iter().map(|p| p.n)).collect();
     let xs: Vec<u32> = xs.into_iter().collect();
 
-    let mut doc = frame(
-        r,
-        t,
-        DECODE_H,
-        "Decode throughput",
-        "Aggregate output tokens per second by concurrent streams (Floor vs Ceiling coding and long-context mix)",
-    );
+    let mut doc =
+        frame(r, t, PAIR_W, PAIR_H, PAIR_SCALE, "Decode throughput", "Aggregate output tok/s by concurrent streams");
     doc = legend(doc, t, 80.0, &keys);
-    doc = panel(doc, t, PAD, W - 2.0 * PAD, "Decode aggregate · tok/s", &aggregate, &xs, None, XScale::Discrete);
+    let (x0, w) = (PAD, PAIR_W - 2.0 * PAD);
+    doc = panel(doc, t, x0, w, PAIR_PLOT_BOTTOM, "Decode aggregate · tok/s", &aggregate, &xs, None, XScale::Discrete);
     Some(doc.to_string())
 }
 
@@ -332,7 +336,7 @@ pub fn sweep_svg(r: &Receipt, t: &Theme) -> Option<String> {
     }
     let unconfirmed = if s.stop_confirmed { "" } else { " (not confirmed)" };
     facts.push(format!("stopped: {}{unconfirmed}", s.stop_reason));
-    let mut doc = frame(r, t, DECODE_H, "Concurrency sweep", &facts.join(" · "));
+    let mut doc = frame(r, t, W, DECODE_H, 1.0, "Concurrency sweep", &facts.join(" · "));
     let mut keys = vec![
         (Key::Line(thr_colour), "Throughput".to_string()),
         (Key::Line(decode_colour), "Decode (aggregate, per stream)".to_string()),
@@ -350,12 +354,14 @@ pub fn sweep_svg(r: &Receipt, t: &Theme) -> Option<String> {
     let panel_w = (W - 2.0 * PAD - 40.0) / 2.0;
     let left: Vec<Trace> = [throughput, aggregate].into_iter().filter(|tr| !tr.points.is_empty()).collect();
     let right: Vec<Trace> = [per_stream].into_iter().filter(|tr| !tr.points.is_empty()).collect();
-    doc = panel(doc, t, PAD, panel_w, "Throughput and decode aggregate · tok/s", &left, &xs, s.knee, XScale::Log2);
+    let title = "Throughput and decode aggregate · tok/s";
+    doc = panel(doc, t, PAD, panel_w, PLOT_BOTTOM, title, &left, &xs, s.knee, XScale::Log2);
     doc = panel(
         doc,
         t,
         PAD + panel_w + 40.0,
         panel_w,
+        PLOT_BOTTOM,
         "Per-stream decode p50 · tok/s",
         &right,
         &xs,
@@ -379,6 +385,7 @@ fn panel(
     t: &Theme,
     x0: f64,
     w: f64,
+    bottom: f64,
     title: &str,
     traces: &[Trace],
     xs: &[u32],
@@ -387,7 +394,7 @@ fn panel(
 ) -> Document {
     doc = doc.add(text(x0, PANEL_TITLE_Y, 12.5, t.ink, title));
     if traces.is_empty() {
-        let mid = (PLOT_TOP + PLOT_BOTTOM) / 2.0;
+        let mid = (PLOT_TOP + bottom) / 2.0;
         return doc.add(text(x0 + w / 2.0, mid, 12.0, t.ink2, "Not measured").set("text-anchor", "middle"));
     }
     let max =
@@ -422,7 +429,7 @@ fn panel(
             }
         }
     };
-    let y = |v: f64| PLOT_BOTTOM - v / top * (PLOT_BOTTOM - PLOT_TOP);
+    let y = |v: f64| bottom - v / top * (bottom - PLOT_TOP);
 
     for v in &ticks {
         let stroke = if *v == 0.0 { t.axis } else { t.grid };
@@ -438,16 +445,15 @@ fn panel(
             continue;
         }
         drawn_to = x(*n) + half;
-        doc = doc.add(text(x(*n), PLOT_BOTTOM + 16.0, SMALL, t.ink2, n.to_string()).set("text-anchor", "middle"));
+        doc = doc.add(text(x(*n), bottom + 16.0, SMALL, t.ink2, n.to_string()).set("text-anchor", "middle"));
     }
-    doc = doc.add(
-        text((xa + xb) / 2.0, PLOT_BOTTOM + 32.0, SMALL, t.ink2, "Concurrent streams").set("text-anchor", "middle"),
-    );
+    doc =
+        doc.add(text((xa + xb) / 2.0, bottom + 32.0, SMALL, t.ink2, "Concurrent streams").set("text-anchor", "middle"));
     if let Some(k) = knee {
         let kx = x(k);
         // The label sits on the side of the rule with more room, so it never leaves the panel.
         let (lx, anchor) = if kx > (xa + xb) / 2.0 { (kx - 5.0, "end") } else { (kx + 5.0, "start") };
-        doc = doc.add(knee_rule(kx, PLOT_TOP, PLOT_BOTTOM, t)).add(value_label(
+        doc = doc.add(knee_rule(kx, PLOT_TOP, bottom, t)).add(value_label(
             lx,
             PLOT_TOP + 10.0,
             anchor,
@@ -507,7 +513,7 @@ fn panel(
     }
     for ((is_end, _), labels) in columns {
         let desired: Vec<f64> = labels.iter().map(|p| y(p.value)).collect();
-        let placed = spread(&desired, 14.0, PLOT_TOP, PLOT_BOTTOM + 4.0);
+        let placed = spread(&desired, 14.0, PLOT_TOP, bottom + 4.0);
         let (dir, anchor) = if is_end { (1.0, "start") } else { (-1.0, "end") };
         let moved = |ly: f64, cy: f64| (ly - cy).abs() > 1.5;
         let offset = if placed.iter().zip(&desired).any(|(ly, cy)| moved(*ly, *cy)) { 17.0 } else { 9.0 };
@@ -551,7 +557,9 @@ pub fn ttft_svg(r: &Receipt, t: &Theme) -> Option<String> {
     let mut doc = frame(
         r,
         t,
+        W,
         h,
+        1.0,
         "Time to first token",
         "Median (p50) and 99th percentile (p99) per cell, seconds on a log scale",
     );
@@ -606,10 +614,10 @@ fn secs_label(v: f64) -> String {
     format!("{} s", fmt_secs(v))
 }
 
-const TILE_W: f64 = 240.0;
+const TILE_W: f64 = (PAIR_W - 2.0 * PAD - (TILES_PER_ROW as f64 - 1.0) * TILE_GAP) / TILES_PER_ROW as f64;
 const TILE_H: f64 = 104.0;
 const TILE_GAP: f64 = 16.0;
-const TILES_PER_ROW: usize = 3;
+const TILES_PER_ROW: usize = 2;
 
 /// Prefill input rate: a line chart across context depths when multiple rungs were measured, or a single stat tile
 /// when only one prompt length was measured.
@@ -626,17 +634,23 @@ pub fn prefill_svg(r: &Receipt, t: &Theme) -> Option<String> {
         return Some(prefill_curve_svg(r, t, &cells));
     }
     let tile_rows = cells.len().div_ceil(TILES_PER_ROW);
-    let top = 76.0;
-    let h = top + tile_rows as f64 * (TILE_H + TILE_GAP) - TILE_GAP + 52.0;
+    let tiles_h = tile_rows as f64 * (TILE_H + TILE_GAP) - TILE_GAP;
+    // Square like decode.svg beside it, the tiles centred below the subtitle; more rows grow the card.
+    let h = (76.0 + tiles_h + 52.0).max(PAIR_H);
+    let top = 76.0 + ((h - 52.0 - 76.0 - tiles_h) / 2.0).max(0.0);
     let has_append = cells.iter().any(|(c, _)| c.cached_tokens_p50.is_some_and(|v| v > 0.0));
     let (title, subtitle) = if has_append {
-        ("Prefill curve", "New input tokens per second of time to first token across context depths")
+        ("Prefill curve", "New input tok/s to first token, by context depth")
     } else {
-        ("Cold prefill", "Input tokens per second of time to first token, on a prompt with no cached prefix")
+        ("Cold prefill", "Input tok/s to first token, no cached prefix")
     };
-    let mut doc = frame(r, t, h, title, subtitle);
+    let mut doc = frame(r, t, PAIR_W, h, PAIR_SCALE, title, subtitle);
+    let n = cells.len();
     for (i, (c, rate)) in cells.into_iter().enumerate() {
-        let tx = PAD + (i % TILES_PER_ROW) as f64 * (TILE_W + TILE_GAP);
+        // A row with fewer tiles than fit is centred, so a lone tile doesn't hug the left edge.
+        let in_row = (n - i / TILES_PER_ROW * TILES_PER_ROW).min(TILES_PER_ROW) as f64;
+        let indent = (PAIR_W - 2.0 * PAD - in_row * TILE_W - (in_row - 1.0) * TILE_GAP) / 2.0;
+        let tx = PAD + indent + (i % TILES_PER_ROW) as f64 * (TILE_W + TILE_GAP);
         let ty = top + (i / TILES_PER_ROW) as f64 * (TILE_H + TILE_GAP);
         let rate = fmt_rate(rate);
         let prompt = match (c.prompt_tokens_p50, c.cached_tokens_p50.filter(|v| *v > 0.0)) {
@@ -692,22 +706,18 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
     let has_decode = decode_pts.len() >= 2;
 
     let (title, subtitle) = match (has_append, has_decode) {
-        (true, true) => (
-            "Prefill & decode by context depth",
-            "Appended prefill tok/s (top) and single-stream decode tok/s (bottom) on shared log2 context axis",
-        ),
-        (false, true) => (
-            "Cold prefill & decode by context depth",
-            "Cold prefill tok/s (top) and single-stream decode tok/s (bottom) on shared log2 context axis",
-        ),
-        (true, false) => ("Prefill curve", "New input tokens per second across context depths (log2 context scale)"),
-        (false, false) => {
-            ("Cold prefill curve", "Cold input tokens per second across context depths (log2 context scale)")
+        (true, true) => {
+            ("Prefill & decode by context depth", "Appended prefill (top) and one-stream decode (bottom), tok/s")
         }
+        (false, true) => {
+            ("Cold prefill & decode by context depth", "Cold prefill (top) and one-stream decode (bottom), tok/s")
+        }
+        (true, false) => ("Prefill curve", "New input tok/s by context depth"),
+        (false, false) => ("Cold prefill curve", "Cold input tok/s by context depth"),
     };
-    let h = DECODE_H;
+    let h = PAIR_H;
     let left = 72.0;
-    let right = W - PAD - 24.0;
+    let right = PAIR_W - PAD - 24.0;
     let plot_w = right - left;
 
     let prompts: Vec<f64> = cells.iter().map(|(c, _)| c.prompt_tokens_p50.unwrap()).collect();
@@ -722,7 +732,7 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
         left + frac * plot_w
     };
 
-    let mut doc = frame(r, t, h, title, subtitle);
+    let mut doc = frame(r, t, PAIR_W, h, PAIR_SCALE, title, subtitle);
     let p_color = t.series[0];
     let d_color = t.series[1];
 
@@ -807,8 +817,9 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
         .collect();
 
     if has_decode {
-        let (top1, bot1) = (96.0, 200.0);
-        let (top2, bot2) = (238.0, PLOT_BOTTOM);
+        // Two equal sub-panels 38 px apart (room for the lower heading) between the legend and the axis.
+        let bot1 = (96.0 + PAIR_PLOT_BOTTOM - 38.0) / 2.0;
+        let (top1, top2, bot2) = (96.0, bot1 + 38.0, PAIR_PLOT_BOTTOM);
         let ph1 = bot1 - top1;
         let p_coords: Vec<(f64, f64)> = cells
             .iter()
@@ -858,7 +869,7 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
             true,
         );
     } else {
-        let (top1, bot1) = (PLOT_TOP, PLOT_BOTTOM);
+        let (top1, bot1) = (PLOT_TOP, PAIR_PLOT_BOTTOM);
         let ph1 = bot1 - top1;
         let p_coords: Vec<(f64, f64)> = cells
             .iter()
@@ -871,7 +882,7 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
     }
 
     doc = doc.add(
-        text((left + right) / 2.0, PLOT_BOTTOM + 38.0, SMALL, t.ink2, "Context depth (tokens)")
+        text((left + right) / 2.0, PAIR_PLOT_BOTTOM + 38.0, SMALL, t.ink2, "Context depth (tokens)")
             .set("text-anchor", "middle"),
     );
     doc.to_string()

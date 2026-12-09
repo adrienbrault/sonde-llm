@@ -1,14 +1,14 @@
-<svg font-family="system-ui, -apple-system, &apos;Segoe UI&apos;, &apos;DejaVu Sans&apos;, sans-serif" height="232" role="img" viewBox="0 0 800 232" width="800" xmlns="http://www.w3.org/2000/svg">
+<svg font-family="system-ui, -apple-system, &apos;Segoe UI&apos;, &apos;DejaVu Sans&apos;, sans-serif" height="800" role="img" viewBox="0 0 625 625" width="800" xmlns="http://www.w3.org/2000/svg">
 <title>Cold prefill: Example 27B on two GPUs</title>
-<rect fill="#191919" height="231" rx="10" ry="10" stroke="#ffffff" stroke-opacity="0.1" width="799" x="0.5" y="0.5"/>
+<rect fill="#191919" height="624" rx="10" ry="10" stroke="#ffffff" stroke-opacity="0.1" width="624" x="0.5" y="0.5"/>
 <text fill="#efefef" font-size="16" font-weight="600" x="24" y="34">Cold prefill</text>
-<text fill="#9c9c9c" font-size="12.5" x="24" y="54">Input tokens per second of time to first token, on a prompt with no cached prefix</text>
-<text fill="#9c9c9c" font-size="11" x="24" y="216">Example 27B on two GPUs · example/Model-27B · qualify mode · measured 2026-12-03</text>
+<text fill="#9c9c9c" font-size="12.5" x="24" y="54">Input tok/s to first token, no cached prefix</text>
+<text fill="#9c9c9c" font-size="11" x="24" y="609">Example 27B on two GPUs · example/Model-27B · qualify mode · measured 2026-12-03</text>
 <g>
 <title>Cold prefill · 65,540 tokens: 9,090.2 tok/s input · TTFT p50 7.21 s</title>
-<rect fill="#0b0b0b" height="104" rx="8" ry="8" width="240" x="24" y="76"/>
-<text fill="#9c9c9c" font-size="12" x="40" y="102">65,540-token prompt</text>
-<text fill="#efefef" font-size="30" x="40" y="142">9,090.2</text>
-<text fill="#9c9c9c" font-size="12" x="40" y="166">tok/s input · TTFT p50 7.21 s</text>
+<rect fill="#0b0b0b" height="104" rx="8" ry="8" width="280.5" x="172.3" y="272.5"/>
+<text fill="#9c9c9c" font-size="12" x="188.3" y="298.5">65,540-token prompt</text>
+<text fill="#efefef" font-size="30" x="188.3" y="338.5">9,090.2</text>
+<text fill="#9c9c9c" font-size="12" x="188.3" y="362.5">tok/s input · TTFT p50 7.21 s</text>
 </g>
 </svg>
