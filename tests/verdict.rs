@@ -507,3 +507,75 @@ async fn verdict_guard_reads_flatness_blocks_as_a_guard_and_says_so() {
     assert_eq!(saved["guard"], json!({"margin": 0.04, "source": "--guard", "blocks_margin": 0.01}));
     assert_eq!((saved["shapes"][0]["margin"].as_f64(), saved["outcome"].as_str()), (Some(0.04), Some("pass")));
 }
+
+/// Rewrite one receipt's `measure` block in place.
+fn rewrite_measure(path: &str, f: impl FnOnce(&mut Value)) {
+    let mut receipt: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    f(&mut receipt["measure"]);
+    std::fs::write(path, receipt.to_string()).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_shape_measured_is_never_a_pass() {
+    let (_dir, paths, _, _base, _cand) = same_boot(1.0).await;
+    for path in &paths {
+        rewrite_measure(path, |m| m["shapes"] = json!([]));
+    }
+    let r = verdict(&paths, &[]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("no shapes") || r.err.contains("measured no shapes"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_retimed_copy_of_a_block_is_still_the_same_measurement() {
+    let (dir, paths, _, _base, _cand) = same_boot(1.0).await;
+    let mut base = Vec::new();
+    for path in paths {
+        let receipt: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        if receipt["measure"]["arm"] == json!("base") {
+            base.push(path);
+        }
+    }
+    assert_eq!(base.len(), 2);
+    // A copy relabelled as the candidate arm, with both the block and every pass moved later so the intervals no
+    // longer overlap: the measured statistics are the base's, bit for bit.
+    let mut copies = Vec::new();
+    for (k, path) in base.iter().enumerate() {
+        let receipt: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let mut v = receipt;
+        v["measure"]["arm"] = json!("candidate");
+        let shift = 10_000.0 * (k as f64 + 1.0);
+        let move_field = |v: &mut Value| {
+            let t = v.as_f64().expect("a timestamp");
+            *v = json!(t + shift);
+        };
+        move_field(&mut v["measure"]["started_unix_s"]);
+        move_field(&mut v["measure"]["ended_unix_s"]);
+        for shape in v["measure"]["shapes"].as_array_mut().unwrap() {
+            for pass in shape["passes"].as_array_mut().unwrap() {
+                move_field(&mut pass["started_unix_s"]);
+                move_field(&mut pass["ended_unix_s"]);
+            }
+        }
+        let out = dir.path().join(format!("copy-{k}.json"));
+        std::fs::write(&out, v.to_string()).unwrap();
+        copies.push(out.to_str().unwrap().to_string());
+    }
+    let mut inputs = base;
+    inputs.extend(copies);
+    let r = verdict(&inputs, &[]).await;
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("same measurement"), "{r}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receipt_notes_are_carried_into_the_verdict() {
+    let (_dir, paths, _, _base, _cand) = same_boot(1.0).await;
+    for path in &paths {
+        let mut receipt: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        receipt["notes"] = json!(["decode@c2: short steady window: the window measured little of the shape's load"]);
+        std::fs::write(path, receipt.to_string()).unwrap();
+    }
+    let r = verdict(&paths, &[]).await;
+    assert!(r.out.contains("short steady window") && r.out.contains("measured little"), "{r}");
+}

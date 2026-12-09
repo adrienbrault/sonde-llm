@@ -108,6 +108,8 @@ pub struct Diff {
     /// Cells present in both receipts, in the new receipt's order.
     pub cells: Vec<CellDiff>,
     pub added: Vec<String>,
+    /// Cells the new receipt adds whose requests failed: coverage arrived already broken, never a clean addition.
+    pub added_failures: Vec<(String, u32)>,
     pub removed: Vec<String>,
     /// Gate rows whose status changed, appeared or vanished.
     pub gates: Vec<GateChange>,
@@ -254,7 +256,13 @@ pub fn diff(base: &Receipt, new: &Receipt, threshold_pct: f64) -> Diff {
         base_mode: base.mode.clone(),
         new_mode: new.mode.clone(),
         cells,
-        added: new.cells.iter().filter(|c| base.cell(&c.id).is_none()).map(|c| c.id.clone()).collect(),
+        added: new.cells.iter().filter(|c| base.cell(&c.id).is_none() && c.errors == 0).map(|c| c.id.clone()).collect(),
+        added_failures: new
+            .cells
+            .iter()
+            .filter(|c| base.cell(&c.id).is_none() && c.errors > 0)
+            .map(|c| (c.id.clone(), c.errors))
+            .collect(),
         removed: base.cells.iter().filter(|c| new.cell(&c.id).is_none()).map(|c| c.id.clone()).collect(),
         gates: gate_changes(base, new),
         determinism: determinism_change(base.determinism.as_ref(), new.determinism.as_ref()),
@@ -360,7 +368,9 @@ fn gate_changes(base: &Receipt, new: &Receipt) -> Vec<GateChange> {
             let regression = match (bs, ns) {
                 (Some(x), Some(y)) => y > x,
                 (Some(_), None) => true,
-                _ => false,
+                // A row that arrives already warning or failing is a regression the base did not have.
+                (None, Some(y)) => matches!(y, Status::Warn | Status::Fail),
+                (None, None) => false,
             };
             Some(GateChange {
                 command: k.0.clone(),
@@ -518,6 +528,7 @@ impl Diff {
                 out.push(format!("{} {}: {} -> {}{}", c.id, m.metric, num(m.base), num(m.new), pct_note(m.pct)));
             }
         }
+        out.extend(self.added_failures.iter().map(|(id, n)| format!("added cell {id}: {n} failed request(s)")));
         out.extend(self.removed.iter().map(|id| format!("cell {id} vanished")));
         for g in self.gates.iter().filter(|g| g.regression) {
             out.push(format!("gate {} {}/{}: {} -> {}", g.command, g.layer, g.id, status(g.base), status(g.new)));
@@ -648,6 +659,9 @@ impl Diff {
         for id in &self.added {
             let _ = writeln!(out, "  added cell {id}");
         }
+        for (id, n) in &self.added_failures {
+            let _ = writeln!(out, "  added cell {id}: {n} failed request(s)  REGRESSION");
+        }
         for id in &self.removed {
             let _ = writeln!(out, "  removed cell {id}  REGRESSION");
         }
@@ -701,10 +715,13 @@ pub fn to_markdown(d: &Diff) -> String {
             );
         }
     }
-    if !d.added.is_empty() || !d.removed.is_empty() {
+    if !d.added.is_empty() || !d.added_failures.is_empty() || !d.removed.is_empty() {
         out.push('\n');
         for id in &d.added {
             let _ = writeln!(out, "- Added cell `{id}`");
+        }
+        for (id, n) in &d.added_failures {
+            let _ = writeln!(out, "- Added cell `{id}` with {n} failed request(s) (**regression**)");
         }
         for id in &d.removed {
             let _ = writeln!(out, "- Removed cell `{id}` (**regression**: coverage lost)");
@@ -855,6 +872,19 @@ mod tests {
         let d = diff(&base, &receipt(vec![c]), DEFAULT_THRESHOLD_PCT);
         let flagged: Vec<&str> = d.cells[0].metrics.iter().filter(|m| m.regression).map(|m| m.metric).collect();
         assert_eq!(flagged, ["errors", "decode_aggregate_tok_s"]);
+    }
+
+    #[test]
+    fn an_added_cell_that_failed_requests_is_a_regression() {
+        let base = receipt(vec![cell("floor@c1", 90.0, 90.0)]);
+        let mut added = cell("ceiling@c4", 100.0, 400.0);
+        added.errors = 3;
+        let d = diff(&base, &receipt(vec![cell("floor@c1", 90.0, 90.0), added]), DEFAULT_THRESHOLD_PCT);
+        assert!(d.added.is_empty(), "{:?}", d.added);
+        assert_eq!(d.added_failures, [("ceiling@c4".to_string(), 3)]);
+        assert_eq!(d.regressions(), ["added cell ceiling@c4: 3 failed request(s)"]);
+        assert!(d.has_regressions());
+        assert!(d.terminal().contains("added cell ceiling@c4: 3 failed request(s)  REGRESSION"));
     }
 
     #[test]

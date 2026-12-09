@@ -592,3 +592,33 @@ fn sweep_receipts_get_no_card_data() {
     assert_eq!(card_data::files(&r, &bytes, None), Ok((Vec::new(), None)));
     assert!(!markdown::render(&r, &[]).contains("### Headline"));
 }
+
+#[test]
+fn the_card_tiles_and_the_readme_headline_select_the_same_cells() {
+    let mut r = sample();
+    // A ceiling at every floor level, so the peak series exists.
+    let mut c4 = r.cell("ceiling@c8").unwrap().clone();
+    (c4.id, c4.concurrency, c4.decode_aggregate_tok_s, c4.decode_tok_s_p50) =
+        ("ceiling@c4".into(), 4, Some(400.0), Some(100.0));
+    r.cells.push(c4);
+    let h = render::Headline::of(&r);
+    let n = card_data::Numbers::of(&r).unwrap().unwrap();
+    let close = |a: f64, b: f64| (a - b).abs() <= 0.06;
+    // Ceiling at one stream: the card's second bar.
+    let ceiling = n.one.iter().find(|b| b.label == card_data::CEILING_LABEL).unwrap();
+    assert!(close(h.ceiling_decode_c1.unwrap(), ceiling.rate));
+    // Floor aggregate: the README's many-agents row.
+    let (agents, rate) = h.floor_decode_aggregate.unwrap();
+    assert_eq!((agents, close(rate, n.many().sum)), (n.many().agents, true));
+    // Ceiling aggregate: the last point of the peak series.
+    let (agents, rate) = h.ceiling_decode_aggregate.unwrap();
+    let peak = n.peak.as_ref().unwrap().last().unwrap();
+    assert_eq!((agents, close(rate, peak.sum)), (peak.agents, true));
+    // A ramp step on a cached prefix is an append prefill, never the cold-prefill tile.
+    assert_eq!(h.cold_prefill, Some(9090.2));
+    let mut ramp = sample();
+    let mut step = ramp.cells.iter().find(|c| c.kind == CellKind::Prefill).unwrap().clone();
+    (step.id, step.cached_tokens_p50, step.prefill_tok_s) = ("prefill@128k".into(), Some(65_536.0), Some(99_999.0));
+    ramp.cells.push(step);
+    assert_eq!(render::Headline::of(&ramp).cold_prefill, Some(9090.2));
+}

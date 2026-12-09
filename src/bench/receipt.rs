@@ -1037,6 +1037,13 @@ impl Block {
                 nums.extend([s.step_ms_cv, s.decode_tok_s_cv, s.decode_aggregate_tok_s].into_iter().flatten());
             }
             for p in m.passes.iter() {
+                // A pass ran inside its block; a stamp outside it is a retimed or corrupted block, not evidence.
+                if p.ended_unix_s < p.started_unix_s
+                    || p.started_unix_s < self.started_unix_s - 1.0
+                    || p.ended_unix_s > self.ended_unix_s + 1.0
+                {
+                    return Err(format!("measure shape {id} has a pass outside its block"));
+                }
                 nums.extend([p.started_unix_s, p.ended_unix_s]);
                 if let Some(s) = &p.stats {
                     nums.extend([s.window_s, s.step_ms, s.step_ms_p50, s.step_ms_ex_stalls, s.bunched]);

@@ -431,6 +431,50 @@ fn diff_names_a_workload_change_and_still_exits_by_the_numbers() {
 }
 
 #[test]
+fn diff_flags_a_gate_row_that_only_the_new_receipt_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = write_json(dir.path(), "base.json", &sample_receipt());
+    let mut new = sample_receipt();
+    new["gates"][0]["rows"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"layer": "live", "id": "new-check", "need": "N10", "status": "FAIL"}));
+    let new = write_json(dir.path(), "new.json", &new);
+    let r = run(vec!["diff".into(), base, new]);
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("new-check") && r.out.contains("REGRESSION"), "{r}");
+}
+
+#[test]
+fn diff_flags_an_added_cell_whose_requests_failed() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = write_json(dir.path(), "base.json", &sample_receipt());
+    let mut new = sample_receipt();
+    let mut added = new["cells"][0].clone();
+    added["id"] = json!("ceiling@c16");
+    added["kind"] = json!("ceiling");
+    added["concurrency"] = json!(16);
+    added["errors"] = json!(3);
+    new["cells"].as_array_mut().unwrap().push(added);
+    let new = write_json(dir.path(), "new.json", &new);
+    let r = run(vec!["diff".into(), base, new]);
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("added cell ceiling@c16") && r.out.contains("failed request(s)"), "{r}");
+}
+
+#[test]
+fn diff_rejects_a_non_finite_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = write_json(dir.path(), "base.json", &sample_receipt());
+    let new = write_json(dir.path(), "new.json", &sample_receipt());
+    for threshold in ["NaN", "inf", "-inf"] {
+        let r = run(vec!["diff".into(), base.clone(), new.clone(), format!("--threshold-pct={threshold}")]);
+        assert_eq!(r.code, 2, "{threshold}: {r}");
+        assert!(r.err.contains("finite"), "{threshold}: {r}");
+    }
+}
+
+#[test]
 fn publish_and_promote_refuse_an_unqualified_image() {
     let dir = tempfile::tempdir().unwrap();
     let receipt = fixture("sample_receipt.json");

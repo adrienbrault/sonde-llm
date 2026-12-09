@@ -9,7 +9,7 @@
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::{Artefact, fmt_num, fmt_secs, measured_on, sorted_cells, streams};
+use super::{Artefact, Selection, fmt_num, fmt_secs, measured_on, sorted_cells, streams};
 use crate::bench::receipt::{Cell, CellKind, Receipt};
 
 pub const FILE: &str = "card-data.json";
@@ -76,18 +76,18 @@ impl Numbers {
             return Ok(None);
         }
         let cells = sorted_cells(r);
+        let sel = Selection::of(r);
         let floors: Vec<&Cell> = cells.iter().copied().filter(|c| c.kind == CellKind::Floor).collect();
         if let Some(w) = floors.windows(2).find(|w| w[0].concurrency == w[1].concurrency) {
             return Err(format!("two floor cells at {} ({} and {})", streams(w[0].concurrency), w[0].id, w[1].id));
         }
-        let one_cell = |kind: CellKind| cells.iter().copied().find(|c| c.kind == kind && c.concurrency == 1);
-        let floor1 = one_cell(CellKind::Floor)
-            .ok_or("no floor cell at one stream, which gives the card its one-agent rate and TTFT")?;
+        let floor1 =
+            sel.floor_one.ok_or("no floor cell at one stream, which gives the card its one-agent rate and TTFT")?;
         let mut one = vec![bar(FLOOR_LABEL, floor1)?];
         // The ceiling is the optional second bar and series: a ceiling cell without its rates is left out.
-        one.extend(one_cell(CellKind::Ceiling).and_then(|c| bar(CEILING_LABEL, c).ok()));
+        one.extend(sel.ceiling_one.and_then(|c| bar(CEILING_LABEL, c).ok()));
         let conc = floors.iter().map(|c| point(c)).collect::<Result<Vec<_>, _>>()?;
-        let last = floors.last().expect("the floor at one stream is a floor cell");
+        let last = sel.floor_widest.expect("the floor at one stream is a floor cell");
         let peak = conc
             .iter()
             .map(|p| {

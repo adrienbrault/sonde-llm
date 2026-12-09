@@ -82,6 +82,9 @@ pub struct Input {
     pub block: Block,
     /// The receipt's `hardware.gpus`, whose UUIDs and bus IDs name the cards that served the block.
     pub gpus: Vec<GpuInfo>,
+    /// What `measure` recorded beside the numbers (a short steady window, prompt eviction): the verdict shows them,
+    /// so a PASS is read with the same caveats the block carries.
+    pub notes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -348,6 +351,9 @@ pub fn first_pair(seed: &str, base: &str, candidate: &str) -> Next {
 /// The comparison, or why these blocks cannot be compared.
 pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
     let first = &inputs.first().ok_or("no block receipts given")?.block;
+    if first.shapes.is_empty() {
+        return Err("the blocks measured no shapes: nothing was compared".into());
+    }
     let candidate = candidate_label(inputs, &opts.base, opts.candidate.as_deref())?;
     no_block_twice(inputs)?;
     no_overlap(inputs)?;
@@ -403,6 +409,11 @@ pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
         controls: Vec::new(),
         next: None,
     };
+    for i in inputs {
+        for n in &i.notes {
+            v.notes.push(format!("{}: {n}", i.name));
+        }
+    }
     decide(&mut v, &cfg, &arms)?;
     Ok(v)
 }
@@ -431,12 +442,25 @@ fn candidate_label(inputs: &[Input], base: &str, want: Option<&str>) -> Result<S
 }
 
 /// The same measurement under two names (a file given twice, or a copy relabelled as the other arm) would pair a block
-/// with itself: zero spread, an instant decision.
+/// with itself: zero spread, an instant decision. The fingerprint is the measured statistics, never their timestamps:
+/// a copy retimed to dodge `no_overlap` still holds the same numbers.
 fn no_block_twice(inputs: &[Input]) -> Result<(), String> {
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     for i in inputs {
         let b = &i.block;
-        let print = sha256_json(&json!({"started": b.started_unix_s, "ended": b.ended_unix_s, "shapes": b.shapes}));
+        let measured = json!({
+            "seed": b.seed,
+            "skip_steps": b.skip_steps,
+            "shapes": b.shapes.iter().map(|m| json!({
+                "shape": &m.shape,
+                "prompts": &m.prompts_sha256,
+                "summary": &m.summary,
+                "unmeasured": &m.unmeasured,
+                "passes": m.passes.iter().map(|p| json!({"index": p.index, "stats": &p.stats}))
+                    .collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        });
+        let print = sha256_json(&measured);
         if let Some(prev) = seen.insert(print, &i.name) {
             return Err(format!("{prev} and {} hold the same measurement: a block counts once, in one arm", i.name));
         }
@@ -1812,7 +1836,7 @@ mod tests {
                 let wobble = if label == "candidate" { 1.0 + [-0.0002, 0.0003, -0.0001][k % 3] } else { 1.0 };
                 if let Some(steps) = steps.map(|s| s.map(|x| x * wobble)) {
                     let (name, gpus) = (format!("{label}-{k}.json"), vec![card("GPU-0a", "00000000:01:00.0")]);
-                    out.push(Input { name, block: block(label, k, t, cfg, steps), gpus });
+                    out.push(Input { name, block: block(label, k, t, cfg, steps), gpus, notes: Vec::new() });
                     t += 10.0;
                 }
             }
@@ -1926,7 +1950,7 @@ mod tests {
         let mut copy = by_name(&mut x, "base-2.json").clone();
         copy.arm = "candidate".into();
         x.retain(|i| i.name != "candidate-2.json");
-        x.push(Input { name: "copy.json".into(), block: copy, gpus: x[0].gpus.clone() });
+        x.push(Input { name: "copy.json".into(), block: copy, gpus: x[0].gpus.clone(), notes: Vec::new() });
         assert!(run(&x).unwrap_err().contains("hold the same measurement"), "{:?}", run(&x).err());
     }
 

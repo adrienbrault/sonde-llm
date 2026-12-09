@@ -1771,7 +1771,7 @@ next: block 0: measure {}",
         let block = r.measure.ok_or_else(|| {
             sonde_llm::schema::config_err(format!("{name}: a {} receipt, not a measure block", r.mode))
         })?;
-        inputs.push(verdict::Input { name, block, gpus: r.hardware.gpus });
+        inputs.push(verdict::Input { name, block, gpus: r.hardware.gpus, notes: r.notes });
     }
     let v = verdict::verdict(&inputs, &opts).map_err(sonde_llm::schema::config_err)?;
     print!("{}", verdict::terminal(&v));
@@ -2090,6 +2090,9 @@ fn run_boot_audit(a: BootAuditArgs) -> anyhow::Result<i32> {
 }
 
 fn run_diff(base: PathBuf, new: PathBuf, threshold_pct: f64, markdown_out: Option<PathBuf>) -> anyhow::Result<i32> {
+    if !threshold_pct.is_finite() {
+        return Err(sonde_llm::schema::config_err("--threshold-pct must be a finite number"));
+    }
     let (base, new) = (read_receipt(&base)?, read_receipt(&new)?);
     sonde_llm::bench::diff::comparable(&base, &new).map_err(sonde_llm::schema::config_err)?;
     let d = sonde_llm::bench::diff::diff(&base, &new, threshold_pct);

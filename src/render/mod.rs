@@ -114,28 +114,49 @@ pub struct Headline {
     pub gate: Option<Status>,
 }
 
-impl Headline {
-    pub fn of(r: &Receipt) -> Self {
+/// The cells a recipe leads with, selected once: the card's tiles and the README's headline table both read this,
+/// so a receipt cannot show two different numbers under one label.
+pub(crate) struct Selection<'a> {
+    pub floor_one: Option<&'a Cell>,
+    pub ceiling_one: Option<&'a Cell>,
+    /// The floor cell with the most streams.
+    pub floor_widest: Option<&'a Cell>,
+    /// (the ceiling cell with the most streams, its streams, decode aggregate).
+    pub ceiling_widest_aggregate: Option<(&'a Cell, u32, f64)>,
+    /// The fastest prefill cell measured cold: a ramp step that appends to a cached prefix is not one.
+    pub cold_prefill: Option<f64>,
+}
+
+impl<'a> Selection<'a> {
+    pub(crate) fn of(r: &'a Receipt) -> Self {
         let cells = sorted_cells(r);
-        let widest = |kind: CellKind| {
-            cells
+        let one = |kind: CellKind| cells.iter().copied().find(|c| c.kind == kind && c.concurrency == 1);
+        Selection {
+            floor_one: one(CellKind::Floor),
+            ceiling_one: one(CellKind::Ceiling),
+            floor_widest: cells.iter().copied().filter(|c| c.kind == CellKind::Floor).max_by_key(|c| c.concurrency),
+            ceiling_widest_aggregate: cells
                 .iter()
-                .filter(|c| c.kind == kind)
-                .filter_map(|c| Some((c.concurrency, c.decode_aggregate_tok_s?)))
-                .max_by_key(|(n, _)| *n)
-        };
-        Headline {
-            ceiling_decode_c1: cells
-                .iter()
-                .filter(|c| c.kind == CellKind::Ceiling && c.concurrency == 1)
-                .find_map(|c| c.decode_tok_s_p50),
-            ceiling_decode_aggregate: widest(CellKind::Ceiling),
-            floor_decode_aggregate: widest(CellKind::Floor),
+                .filter(|c| c.kind == CellKind::Ceiling)
+                .filter_map(|c| Some((*c, c.concurrency, c.decode_aggregate_tok_s?)))
+                .max_by_key(|(_, n, _)| *n),
             cold_prefill: cells
                 .iter()
-                .filter(|c| c.kind == CellKind::Prefill)
+                .filter(|c| c.kind == CellKind::Prefill && c.cached_tokens_p50.unwrap_or(0.0) == 0.0)
                 .filter_map(|c| c.prefill_tok_s)
                 .max_by(f64::total_cmp),
+        }
+    }
+}
+
+impl Headline {
+    pub fn of(r: &Receipt) -> Self {
+        let sel = Selection::of(r);
+        Headline {
+            ceiling_decode_c1: sel.ceiling_one.and_then(|c| c.decode_tok_s_p50),
+            ceiling_decode_aggregate: sel.ceiling_widest_aggregate.map(|(_, n, v)| (n, v)),
+            floor_decode_aggregate: sel.floor_widest.and_then(|c| Some((c.concurrency, c.decode_aggregate_tok_s?))),
+            cold_prefill: sel.cold_prefill,
             gate: r.gates.iter().map(|g| g.status).max(),
         }
     }
