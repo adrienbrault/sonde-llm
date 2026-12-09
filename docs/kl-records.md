@@ -81,3 +81,31 @@ Two positions scored on one item, by an offline forward pass:
   ]
 }
 ```
+
+## Scoring a bundle outside sonde-llm
+
+`kl export` bundles a reference so another program can score a candidate on the same token IDs (see [comparing](comparing.md), "Export for an outside scorer"). `scripts/kl_score.py` is such a program: Python 3.9+, standard library only, no sonde-llm install and no contact with the reference server.
+
+```sh
+python3 scripts/kl_score.py record  --bundle bundle.json --base-url http://HOST:PORT/v1 --model MODEL --out candidate.json
+python3 scripts/kl_score.py compare --bundle bundle.json candidate.json --json-out score.json
+```
+
+`record` verifies the bundle first, then sends each item's `token_ids` to `/v1/completions` (`max_tokens` 1, `prompt_logprobs` k, greedy) and writes a `sonde-llm/kl/v1` candidate record: the same shape `kl record` writes, so `kl compare` reads it too. `compare` verifies the bundle again, checks the candidate's corpus, item ids, position counts and tokens, and writes `sonde-llm/kl-score/v1`: mean, p95 and max KL, top-1 and top-5 agreement, the mean |Δ logprob| of the corpus tokens and the positions it covers, per-category rows, and an `estimator` block naming what the number is:
+
+```json
+"estimator": {
+  "name": "topk-tail-bucket",
+  "k": 20,
+  "floor": 1e-10,
+  "reference_tail_mass_mean": 0.0007,
+  "candidate_tail_mass_mean": 0.0011,
+  "uncovered_positions": 0
+}
+```
+
+The estimator is the forward KL over the reference's top-k plus one bucket for the rest of each distribution, with a floor so a token one side never ranked keeps the divergence finite; the two tail masses are the mean mass each side left outside its top-k, and `uncovered_positions` counts the positions a side gave no top-k for. The arithmetic is `kl compare`'s, and the numbers match it on the same records. The `estimator` block travels with the score, so a reader knows which tail the top-k did not cover.
+
+A recipe card that links this script can publish `score.json` beside the `bundle.json` it scored, link the script (for example at `<recipe repo>/scripts/kl_score.py` or its upstream path), and quote the `estimator` block with the score.
+
+Exit 2: the bundle does not verify (schema, `bundle_sha256`, a prompt hash, the corpus hash, or a position against `token_ids`), the candidate is of another corpus or record schema, an item is missing, a position count differs, or a token at a position differs. Exit 1: the server refuses `prompt_logprobs`, has no route, or returns a body without usable positions.
