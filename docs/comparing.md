@@ -81,6 +81,8 @@ For each paired block, `d = ln(candidate / base)` (positive = faster). From `min
 - **`flat`**: `d̄ - h > -margin`
 - **`undecided`**: otherwise (`MORE`, exit 3, printing the next block index and randomized arm order)
 
+While `MORE`, the terminal prints `≈N more pair(s) to decide at this variance` (the largest over shapes still undecided on their deciding statistic; JSON `next.pairs_estimate`, per shape `pairs_to_decide`), or `not decidable within the cap of M pairs at this variance`. It is an estimate at the observed variance and never changes an outcome. Each shape also carries `step_pct` and `tokens_per_step_pct`, the percent forms (`100·(exp(x) − 1)`) of the two log ratios.
+
 Across boots, each shape's boot floor enters via its 95% upper confidence bound (`h = t·s/√n + z·bound`). If two paired blocks ran more than 24 hours apart, `verdict` warns about potential calendar drift.
 
 ### Safeguards against false PASS

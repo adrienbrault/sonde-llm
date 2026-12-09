@@ -179,6 +179,7 @@ async fn a_candidate_inside_the_margin_is_flat_after_three_pairs_and_two_ask_for
         ArmOrder::CandidateFirst => "candidate, then base",
     };
     assert!(r.out.contains(&format!("next: block 2: measure {order}")), "{r}");
+    assert!(r.out.contains("pairs: ≈") && r.out.contains("more pair(s) to decide at this variance"), "{r}");
     assert_eq!(decision(&r, "decode@c2"), "pending");
     let (b, c) = (
         Arm { label: "base", server: &base, boot: Some("switch") },
@@ -199,6 +200,7 @@ async fn a_candidate_inside_the_margin_is_flat_after_three_pairs_and_two_ask_for
     let saved: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
     assert_eq!((saved["outcome"].as_str(), saved["pairs"].as_u64()), (Some("pass"), Some(3)));
     assert_eq!(saved["shapes"][0]["statistic"], "step_ms_ex_stalls");
+    assert!(saved["shapes"][0]["step_pct"].is_number() && saved["shapes"][0]["tokens_per_step_pct"].is_number());
     assert!(std::fs::read_to_string(&md).unwrap().starts_with("# Verdict: PASS"));
 }
 

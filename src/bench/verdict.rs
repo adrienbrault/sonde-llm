@@ -25,7 +25,7 @@ use super::receipt::{
     valid_variant,
 };
 use crate::schema::{GUARD_MARGIN, VerdictConfig};
-use crate::stats::rule::{ArmOrder, Decision, Faster, Look, Rule, pair_order, speed_log_ratio};
+use crate::stats::rule::{ArmOrder, Decision, Faster, Look, Rule, pair_order, paired_summary, speed_log_ratio};
 use crate::stats::{count_excess, credibly_positive, lag1_autocorrelation, mean};
 
 /// nvidia-smi throttle reasons that are normal operation: idle, an applications-clocks setting, the software power cap
@@ -258,6 +258,15 @@ pub struct ShapeVerdict {
     /// more tokens per step): per-stream decode is the second over the first.
     pub step: Option<f64>,
     pub tokens_per_step: Option<f64>,
+    /// The same two ratios as percentages (`100·(exp(x) − 1)`) beside the log forms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub step_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tokens_per_step_pct: Option<f64>,
+    /// While the shape is undecided on its deciding statistic: the smallest look size within `max_pairs` at which the
+    /// observed mean and spread would decide (an estimate at this variance, never an outcome).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pairs_to_decide: Option<usize>,
     /// Mean per-pair log ratio of the step time with its stalls (positive: faster), over the pairs the rule reads: a
     /// flat stall-free step and stalls inside their own allowance can still add up past the margin.
     pub step_with_stalls: Option<f64>,
@@ -311,6 +320,10 @@ pub struct ArmInfo {
 pub struct Next {
     pub block: usize,
     pub arms: Vec<String>,
+    /// While MORE: how many further pairs, at the variance observed, the undecided shapes need (the largest); absent
+    /// when no look within the cap would decide, which the terminal says in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairs_estimate: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -349,7 +362,7 @@ pub fn first_pair(seed: &str, base: &str, candidate: &str) -> Next {
         ArmOrder::BaseFirst => [base, candidate],
         ArmOrder::CandidateFirst => [candidate, base],
     };
-    Next { block: 0, arms: arms.map(str::to_string).to_vec() }
+    Next { block: 0, arms: arms.map(str::to_string).to_vec(), pairs_estimate: None }
 }
 
 /// A run directory's block files for `arms`, `<arm>-b<N>.json`, sorted by arm and then block index. Refuses labels
@@ -1089,6 +1102,14 @@ fn shape_verdict(
     let capped = &cap(&d);
     let tps_all = ratios(a, id, |s| s.tokens_per_step, Faster::Higher)?;
     let tps = cap(&tps_all);
+    let step = mean(&ratios(a, id, |s| s.step_ms_ex_stalls, Faster::Lower)?);
+    let tokens_per_step = mean(&tps_all);
+    let pct = |x: Option<f64>| x.map(|v| (v.exp() - 1.0) * 100.0);
+    // An estimate only while the deciding statistic is still undecided (a frozen decision is not reopened).
+    let pairs_to_decide = match decision.map(|l| l.decision) {
+        None | Some(Decision::Undecided) => paired_summary(capped).and_then(|s| rule.pairs_to_decide(&s)),
+        _ => None,
+    };
     let (pb, pc) = (&a.base[..a.pairs], &a.cand[..a.pairs]);
     let stalls = |x: &[&Block]| x.iter().map(|b| u64::from(summary(b, id).stalls)).sum::<u64>();
     let floor = cfg.boot_floors.get(id).filter(|_| rule.boot_floor() > 0.0);
@@ -1108,8 +1129,11 @@ fn shape_verdict(
         decision: decision.map(LookRecord::from),
         all_pairs: rule.look(capped).map(LookRecord::from),
         lag1: lag1_autocorrelation(&d),
-        step: mean(&ratios(a, id, |s| s.step_ms_ex_stalls, Faster::Lower)?),
-        tokens_per_step: mean(&tps_all),
+        step,
+        tokens_per_step,
+        step_pct: pct(step),
+        tokens_per_step_pct: pct(tokens_per_step),
+        pairs_to_decide,
         step_with_stalls: mean(&cap(&ratios(a, id, |s| s.step_ms, Faster::Lower)?)),
         acceptance: reads_step.then(|| same.look(&tps).map(LookRecord::from)).flatten(),
         decode_rate,
@@ -1276,7 +1300,16 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String> 
             ArmOrder::CandidateFirst => (&v.candidate, &v.base),
         };
         let arms = [first, second].into_iter().filter(|arm| arm.blocks <= n).map(|arm| arm.label.clone()).collect();
-        v.next = Some(Next { block: n, arms });
+        // An estimate of how many further pairs the undecided shapes would need at this variance; shapes already
+        // past the cap cannot look further and are not counted.
+        let pairs_estimate = v
+            .shapes
+            .iter()
+            .filter(|s| matches!(decision(s), None | Some(Decision::Undecided)))
+            .filter(|s| s.d.len() < cfg.max_pairs)
+            .filter_map(|s| s.pairs_to_decide.map(|total| total.saturating_sub(s.d.len())))
+            .max();
+        v.next = Some(Next { block: n, arms, pairs_estimate });
     }
     notes(v, cfg, a);
     Ok(())
@@ -1565,6 +1598,20 @@ fn duration(seconds: f64) -> String {
     }
 }
 
+/// The MORE estimate as one line: how many further pairs at this variance would decide, or that no look within the cap
+/// would. None when no undecided shape can look further (MORE for another reason, such as unsettled acceptance).
+fn pairs_note(v: &Verdict) -> Option<String> {
+    let can_look = v
+        .shapes
+        .iter()
+        .any(|s| matches!(s.decision.map(|l| l.decision), None | Some(Decision::Undecided)) && s.d.len() < v.max_pairs);
+    match v.next.as_ref().and_then(|n| n.pairs_estimate) {
+        Some(k) => Some(format!("≈{k} more pair(s) to decide at this variance")),
+        None if can_look => Some(format!("not decidable within the cap of {} pairs at this variance", v.max_pairs)),
+        None => None,
+    }
+}
+
 /// The verdict for a terminal: one row per shape, then the controls, the outcome, the next pair and the warnings.
 pub fn terminal(v: &Verdict) -> String {
     let mut out = header(v) + "\n";
@@ -1606,6 +1653,9 @@ pub fn terminal(v: &Verdict) -> String {
     }
     if let Some(next) = &v.next {
         out.push_str(&format!("next: block {}: measure {}\n", next.block, next.arms.join(", then ")));
+    }
+    if let Some(note) = pairs_note(v) {
+        out.push_str(&format!("pairs: {note}\n"));
     }
     for w in &v.warnings {
         out.push_str(&format!("warning: {w}\n"));
@@ -1763,6 +1813,9 @@ pub fn to_markdown(v: &Verdict) -> String {
     }
     if let Some(next) = &v.next {
         out.push_str(&format!("\nNext: block {}: measure {}.\n", next.block, esc(&next.arms.join(", then "))));
+    }
+    if let Some(note) = pairs_note(v) {
+        out.push_str(&format!("\nPairs to decide: {note}.\n"));
     }
     for (title, lines) in [("Warnings", &v.warnings), ("Notes", &v.notes)] {
         if !lines.is_empty() {
@@ -1991,13 +2044,66 @@ mod tests {
             ArmOrder::BaseFirst => vec!["base".into(), "candidate".into()],
             ArmOrder::CandidateFirst => vec!["candidate".into(), "base".into()],
         };
-        assert_eq!(v.next, Some(Next { block: 2, arms: want }));
+        let next = v.next.clone().unwrap();
+        assert_eq!((next.block, next.arms), (2, want));
         assert!(v.reasons[0].contains("the first look comes at 3"), "{:?}", v.reasons);
         assert!(terminal(&v).contains("next: block 2: measure "), "{}", terminal(&v));
         // One arm ahead: only the other arm is asked for.
         let v = run(&arms(&cfg, &steps(3, 1.0), &steps(2, 1.0))).unwrap();
-        assert_eq!(v.next, Some(Next { block: 2, arms: vec!["candidate".into()] }));
+        let next = v.next.clone().unwrap();
+        assert_eq!((next.block, next.arms), (2, vec!["candidate".to_string()]));
         assert!(v.warnings.iter().any(|w| w.starts_with("base block 2 awaits a partner")), "{:?}", v.warnings);
+    }
+
+    #[test]
+    fn more_estimates_the_pairs_left_at_the_observed_variance() {
+        let cfg = VerdictConfig::default();
+        // Two tight pairs, before the first look: the estimate says how many more would decide.
+        let v = run(&arms(&cfg, &steps(2, 1.0), &steps(2, 1.0))).unwrap();
+        assert_eq!(v.outcome, Outcome::More, "{}", terminal(&v));
+        let total = v.shapes[0].pairs_to_decide.unwrap();
+        assert!(total > 2 && total <= v.max_pairs, "{total}");
+        let want = v.shapes.iter().filter_map(|s| s.pairs_to_decide.map(|n| n - 2)).max().unwrap();
+        let next = v.next.as_ref().unwrap();
+        assert_eq!(next.pairs_estimate, Some(want), "{next:?}");
+        let t = terminal(&v);
+        assert!(t.contains(&format!("pairs: ≈{want} more pair(s) to decide at this variance")), "{t}");
+        assert!(to_markdown(&v).contains("Pairs to decide: ≈"), "{}", to_markdown(&v));
+        assert!(serde_json::to_value(&v).unwrap()["next"]["pairs_estimate"].is_number());
+        // A spread no look within the cap tames: the terminal says so instead of guessing a number.
+        let base = steps(2, 1.0);
+        let cand: Vec<_> = base
+            .iter()
+            .enumerate()
+            .map(|(k, s)| {
+                let f = if k.is_multiple_of(2) { 1.05 } else { 0.95 };
+                s.map(|[a, b]| [a * f, b * f])
+            })
+            .collect();
+        let v = run(&arms(&cfg, &base, &cand)).unwrap();
+        assert_eq!(v.outcome, Outcome::More, "{}", terminal(&v));
+        assert_eq!(v.shapes[0].pairs_to_decide, None);
+        assert_eq!(v.next.as_ref().unwrap().pairs_estimate, None);
+        assert!(
+            terminal(&v).contains("pairs: not decidable within the cap of 12 pairs at this variance"),
+            "{}",
+            terminal(&v)
+        );
+    }
+
+    #[test]
+    fn percent_fields_beside_the_log_ratios() {
+        let cfg = VerdictConfig::default();
+        let v = run(&arms(&cfg, &steps(3, 1.0), &steps(3, 1.03))).unwrap();
+        let s = &v.shapes[0];
+        let pct = |x: Option<f64>| x.map(|v| (v.exp() - 1.0) * 100.0);
+        assert_eq!(s.step_pct, pct(s.step), "{s:?}");
+        assert_eq!(s.tokens_per_step_pct, pct(s.tokens_per_step), "{s:?}");
+        // A decided shape is not estimated.
+        assert_eq!(s.pairs_to_decide, None);
+        let j = serde_json::to_value(&v).unwrap();
+        assert!(j["shapes"][0]["step_pct"].is_number() && j["shapes"][0]["tokens_per_step_pct"].is_number());
+        assert!((j["shapes"][0]["step_pct"].as_f64().unwrap() + 2.9).abs() < 0.2, "{j}");
     }
 
     #[test]
