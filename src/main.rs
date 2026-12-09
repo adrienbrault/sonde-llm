@@ -2265,7 +2265,8 @@ fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
         return apply_readme(path, &plan);
     };
     let h = history.iter().map(|p| read_receipt(p)).collect::<anyhow::Result<Vec<_>>>()?;
-    let mut artefacts = render::artefacts_with(&r, &h, &waivers, a.theme.into())?;
+    let stamp = render::Stamp { build: sonde_llm::schema::TOOL_BUILD.into(), receipt_sha256: format!("sha256:{sha}") };
+    let mut artefacts = render::artefacts_with(&r, &h, &waivers, a.theme.into(), &stamp)?;
     let recipe = card_recipe.as_deref().map(read_json::<serde_json::Value>).transpose()?;
     // Every check runs before the first write: a refused recipe leaves the output directory untouched.
     let (card, note) = card_data::files(&r, &bytes, recipe).map_err(|e| match &card_recipe {

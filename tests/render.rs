@@ -31,6 +31,11 @@ fn history() -> Vec<Receipt> {
     vec![receipt("render/previous_receipt.json")]
 }
 
+/// A fixed provenance stamp, so goldens do not depend on the checkout's build or the receipt fixture's hash.
+fn stamp() -> render::Stamp {
+    render::Stamp { build: "sonde-llm test build".into(), receipt_sha256: format!("sha256:{}", "0".repeat(64)) }
+}
+
 /// Compares `actual` with the committed golden file, or rewrites it under `UPDATE_GOLDEN=1`.
 fn golden(name: &str, actual: &[u8]) {
     let path = fixtures().join("render").join(name);
@@ -60,7 +65,7 @@ fn parse_svg(svg: &str) {
 #[test]
 fn artefacts_match_their_golden_files() {
     let r = sample();
-    let artefacts = render::artefacts(&r, &history()).unwrap();
+    let artefacts = render::artefacts(&r, &history(), &stamp()).unwrap();
     let names: Vec<&str> = artefacts.iter().map(|a| a.file_name.as_str()).collect();
     let card_name = names.iter().find(|n| n.ends_with(".png")).unwrap().to_string();
     assert_eq!(
@@ -96,6 +101,23 @@ fn artefacts_match_their_golden_files() {
 }
 
 #[test]
+fn every_chart_carries_the_build_and_receipt_stamp() {
+    let (r, bytes) = (sample(), fixture_bytes("sample_receipt.json"));
+    let stamp = render::Stamp::of("sonde-llm abc1234", &bytes);
+    assert_eq!(stamp.receipt_sha256, format!("sha256:{}", hex::encode(Sha256::digest(&bytes))));
+    assert_eq!(stamp.receipt_sha256.strip_prefix("sha256:").unwrap().len(), 64);
+    let artefacts = render::artefacts(&r, &[], &stamp).unwrap();
+    for a in artefacts.iter().filter(|a| a.file_name.ends_with(".svg")) {
+        let svg = std::str::from_utf8(&a.bytes).unwrap();
+        assert!(svg.contains(r#"data-sonde-llm-build="sonde-llm abc1234""#), "{}", a.file_name);
+        assert!(svg.contains(&format!(r#"data-sonde-llm-receipt="{}""#, stamp.receipt_sha256)), "{}", a.file_name);
+    }
+    // The same receipt bytes and build give the same SVG bytes; another file changes the binding.
+    assert_eq!(render::artefacts(&r, &[], &stamp).unwrap(), artefacts);
+    assert_ne!(render::Stamp::of("sonde-llm abc1234", b"another receipt").receipt_sha256, stamp.receipt_sha256);
+}
+
+#[test]
 fn decode_and_prefill_render_as_800_px_squares_with_whole_subtitles() {
     // They sit side by side at half width in recipe READMEs: square, and drawn on a 625-unit canvas so their text and
     // marks show 1.28 times larger than the wide charts'. Both prefill layouts: one stat tile, and a ramp curve.
@@ -105,7 +127,7 @@ fn decode_and_prefill_render_as_800_px_squares_with_whole_subtitles() {
         ("prefill@128k".into(), Some(131_072.0), Some(65_536.0), Some(5_000.0));
     ramp.cells.push(step);
     for r in [sample(), ramp] {
-        let artefacts = render::artefacts(&r, &[]).unwrap();
+        let artefacts = render::artefacts(&r, &[], &stamp()).unwrap();
         for name in ["decode.svg", "decode-light.svg", "prefill.svg", "prefill-light.svg"] {
             let svg = find(&artefacts, name);
             let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
@@ -115,17 +137,17 @@ fn decode_and_prefill_render_as_800_px_squares_with_whole_subtitles() {
         }
     }
     let sweep = receipt("sweep_receipt.json");
-    assert!(find(&render::artefacts(&sweep, &[]).unwrap(), "sweep.svg").contains(r#"viewBox="0 0 800 412""#));
+    assert!(find(&render::artefacts(&sweep, &[], &stamp()).unwrap(), "sweep.svg").contains(r#"viewBox="0 0 800 412""#));
 }
 
 #[test]
 fn charts_are_dark_by_default_and_light_on_request() {
     let r = sample();
-    let dark = render::artefacts(&r, &[]).unwrap();
+    let dark = render::artefacts(&r, &[], &stamp()).unwrap();
     assert!(find(&dark, "decode.svg").contains(render::DARK.surface), "decode.svg is not dark by default");
     assert!(find(&dark, "decode-light.svg").contains(render::LIGHT.surface));
 
-    let light = render::artefacts_with(&r, &[], &[], render::ThemeChoice::Light).unwrap();
+    let light = render::artefacts_with(&r, &[], &[], render::ThemeChoice::Light, &stamp()).unwrap();
     assert!(find(&light, "decode.svg").contains(render::LIGHT.surface));
     assert!(!find(&light, "decode.svg").contains(render::DARK.surface));
     assert!(find(&light, "decode-dark.svg").contains(render::DARK.surface));
@@ -167,8 +189,8 @@ fn card_png_is_1600_by_900_and_byte_identical_across_renders() {
 fn render_all_writes_every_artefact_and_returns_its_path() {
     let dir = tempfile::tempdir().unwrap();
     let out = dir.path().join("out");
-    let paths = render::render_all(&sample(), &[], &out).unwrap();
-    let artefacts = render::artefacts(&sample(), &[]).unwrap();
+    let paths = render::render_all(&sample(), &[], &stamp(), &out).unwrap();
+    let artefacts = render::artefacts(&sample(), &[], &stamp()).unwrap();
     assert_eq!(paths.len(), artefacts.len());
     for (path, a) in paths.iter().zip(&artefacts) {
         assert_eq!(path, &out.join(&a.file_name));
@@ -187,9 +209,9 @@ fn invalid_receipts_are_refused_before_anything_is_written() {
     let mut date = sample();
     date.created_utc = "yesterday".into();
     for bad in [&negative, &schema, &date] {
-        assert!(render::render_all(bad, &[], &out).is_err());
+        assert!(render::render_all(bad, &[], &stamp(), &out).is_err());
     }
-    let err = render::render_all(&sample(), &[negative], &out).unwrap_err();
+    let err = render::render_all(&sample(), &[negative], &stamp(), &out).unwrap_err();
     assert!(format!("{err:#}").contains("history receipt 1"), "{err:#}");
     assert!(!out.exists());
 }
@@ -205,7 +227,7 @@ fn a_receipt_without_optional_cells_still_renders() {
     r.recipe.image_digest = None;
     r.recipe.max_model_len = None;
     r.hardware = Hardware::default();
-    let artefacts = render::artefacts(&r, &[]).unwrap();
+    let artefacts = render::artefacts(&r, &[], &stamp()).unwrap();
     assert!(!artefacts.iter().any(|a| a.file_name.starts_with("prefill")));
     let decode = find(&artefacts, "decode.svg");
     parse_svg(decode);
@@ -226,8 +248,8 @@ fn a_receipt_without_rates_still_renders_the_same_bytes() {
         (c.decode_tok_s_p50, c.decode_tok_s_p10, c.decode_aggregate_tok_s, c.burst_tok_s) = (None, None, None, None);
         (c.step_ms_p50, c.tokens_per_step, c.prefill_tok_s) = (None, None, None);
     }
-    let artefacts = render::artefacts(&r, &[]).unwrap();
-    assert_eq!(artefacts, render::artefacts(&r, &[]).unwrap());
+    let artefacts = render::artefacts(&r, &[], &stamp()).unwrap();
+    assert_eq!(artefacts, render::artefacts(&r, &[], &stamp()).unwrap());
     assert!(!artefacts.iter().any(|a| a.file_name.starts_with("decode") || a.file_name.starts_with("prefill")));
     assert!(!find(&artefacts, "recipe.md").contains("Decode aggregate (tok/s)"));
 }
@@ -237,13 +259,13 @@ fn mode_and_failed_requests_are_shown_and_only_a_publishable_receipt_is_green() 
     let mut screen = sample();
     screen.mode = "screen".into();
     screen.cells.iter_mut().for_each(|c| c.errors = 3);
-    for a in render::artefacts(&screen, &[]).unwrap().iter().filter(|a| a.file_name.ends_with(".svg")) {
+    for a in render::artefacts(&screen, &[], &stamp()).unwrap().iter().filter(|a| a.file_name.ends_with(".svg")) {
         let svg = std::str::from_utf8(&a.bytes).unwrap();
         parse_svg(svg);
         assert!(svg.contains("screen mode"), "{} omits the mode", a.file_name);
         assert!(svg.contains("Failed requests: 3 failed in Floor · 1 stream"), "{} omits the errors", a.file_name);
     }
-    let svg = find(&render::artefacts(&sample(), &[]).unwrap(), "decode.svg").to_string();
+    let svg = find(&render::artefacts(&sample(), &[], &stamp()).unwrap(), "decode.svg").to_string();
     assert!(svg.contains("qualify mode") && !svg.contains("Failed requests"));
 
     // Green (GOOD) only when nothing withholds the receipt; passing gates alone are not enough.
@@ -312,7 +334,7 @@ fn untrusted_text_is_escaped_in_every_artefact() {
     let mut r = sample();
     r.recipe.name = r#"Evil <script>&"quoted"</script>"#.into();
     r.hardware.notes = vec!["a | b <i>".into()];
-    let artefacts = render::artefacts(&r, &[]).unwrap();
+    let artefacts = render::artefacts(&r, &[], &stamp()).unwrap();
     for a in artefacts.iter().filter(|a| !a.file_name.ends_with(".png")) {
         let text = std::str::from_utf8(&a.bytes).unwrap();
         assert!(!text.contains("<script>") && !text.contains("<i>"), "{} leaks markup", a.file_name);
@@ -362,7 +384,7 @@ fn numbers_from_receipts<'a>(md: &str, receipts: impl Iterator<Item = &'a Receip
 #[test]
 fn a_sweep_receipt_renders_its_curve_and_no_card() {
     let r = receipt("sweep_receipt.json");
-    let artefacts = render::artefacts(&r, &[]).unwrap();
+    let artefacts = render::artefacts(&r, &[], &stamp()).unwrap();
     let names: Vec<&str> = artefacts.iter().map(|a| a.file_name.as_str()).collect();
     assert_eq!(names, ["sweep.svg", "sweep-light.svg", "recipe.md"]);
     for a in &artefacts {
@@ -404,14 +426,14 @@ fn a_sweep_receipt_renders_its_curve_and_no_card() {
     let s = flat.sweep.as_mut().unwrap();
     (s.knee, s.knee_not_reached_above, s.stop_reason) = (None, Some(16), StopReason::LevelsExhausted);
     s.stop_confirmed = false;
-    let svg = render::charts::sweep_svg(&flat, &render::LIGHT).unwrap();
+    let svg = render::charts::sweep_svg(&flat, &render::LIGHT, &stamp()).unwrap();
     parse_svg(&svg);
     assert!(svg.contains("Knee not reached at c16") && !svg.contains("stroke-dasharray"), "{svg}");
     assert!(svg.contains("stopped: levels_exhausted (not confirmed)"), "{svg}");
     let md = render::markdown::render(&flat, &[]);
     assert!(md.contains("Knee: not reached at c16.") && md.contains("**not confirmed** on the final numbers"), "{md}");
     // Non-sweep receipts draw no sweep chart.
-    assert!(render::charts::sweep_svg(&sample(), &render::LIGHT).is_none());
+    assert!(render::charts::sweep_svg(&sample(), &render::LIGHT, &stamp()).is_none());
 }
 
 /// Every way a receipt value may be printed: numbers at 0 to 3 decimals, grouped or not (TTFT in milliseconds too);
@@ -540,7 +562,7 @@ fn one_depth_label_names_the_id_the_chart_tick_and_the_numbers_table() {
     second.prompt_tokens_p50 = Some(130_000.0);
     second.prefill_tok_s = Some(5_000.0);
     r.cells.push(second);
-    let artefacts = render::artefacts(&r, &[]).unwrap();
+    let artefacts = render::artefacts(&r, &[], &stamp()).unwrap();
     let svg = find(&artefacts, "prefill.svg");
     assert!(svg.contains(">485K<"), "no 485K tick in\n{svg}");
     assert!(svg.contains(">128K<"), "no 128K tick in\n{svg}");
@@ -557,7 +579,7 @@ fn one_depth_label_names_the_id_the_chart_tick_and_the_numbers_table() {
         step.target_tokens = None;
         step.prompt_tokens_p50 = Some(500_120.0);
     }
-    assert!(find(&render::artefacts(&old, &[]).unwrap(), "recipe.md").contains("| Cold prefill · 501K |"));
+    assert!(find(&render::artefacts(&old, &[], &stamp()).unwrap(), "recipe.md").contains("| Cold prefill · 501K |"));
     let legacy = old.cells.iter().find(|c| c.kind == CellKind::Prefill).unwrap().clone();
     assert_eq!(legacy.depth_label().as_deref(), Some("501K"));
     let mut legacy = sample();
@@ -571,7 +593,7 @@ fn one_depth_label_names_the_id_the_chart_tick_and_the_numbers_table() {
 fn the_mixed_cell_shows_its_long_stream_depth() {
     let mut r = sample();
     r.cells.iter_mut().find(|c| c.kind == CellKind::FloorLong).unwrap().long_prompt_tokens = Some(65_536.0);
-    let artefacts = render::artefacts(&r, &[]).unwrap();
+    let artefacts = render::artefacts(&r, &[], &stamp()).unwrap();
     assert!(find(&artefacts, "decode.svg").contains("long prompt 65,536 tokens"), "{}", find(&artefacts, "decode.svg"));
     let md = find(&artefacts, "recipe.md");
     assert!(md.contains("| Long prompt tokens |"), "{md}");
@@ -587,7 +609,7 @@ fn a_preempted_cell_is_labelled_and_its_number_still_shows() {
     assert!(bound.capacity_bound());
     let h = render::Headline::of(&r);
     assert!(h.floor_decode_aggregate_bound && h.floor_decode_aggregate.is_some());
-    let artefacts = render::artefacts(&r, &[]).unwrap();
+    let artefacts = render::artefacts(&r, &[], &stamp()).unwrap();
     let md = find(&artefacts, "recipe.md");
     // The numbers table and the headline row keep the rate, now read as the bound.
     assert!(md.contains("| Floor · 8 streams · capacity-bound |"), "{md}");

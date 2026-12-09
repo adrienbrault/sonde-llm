@@ -36,10 +36,27 @@ pub struct Artefact {
     pub bytes: Vec<u8>,
 }
 
+/// Provenance every chart SVG's root carries: the tool build that drew it and the sha256 of the receipt file whose
+/// bytes it drew. The attribute names and formats are the contract `recipe lint` reads; do not change them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stamp {
+    pub build: String,
+    /// `sha256:<64 hex>`, the receipt file's bytes.
+    pub receipt_sha256: String,
+}
+
+impl Stamp {
+    /// The stamp of `receipt_bytes` drawn by `build`.
+    pub fn of(build: impl Into<String>, receipt_bytes: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        Stamp { build: build.into(), receipt_sha256: format!("sha256:{}", hex::encode(Sha256::digest(receipt_bytes))) }
+    }
+}
+
 /// Every artefact for `receipt`, in a fixed order, without touching the disk. `history` adds a progression table to
-/// the Markdown. Charts are dark slate by default. Refuses any receipt that fails validation.
-pub fn artefacts(receipt: &Receipt, history: &[Receipt]) -> anyhow::Result<Vec<Artefact>> {
-    artefacts_with(receipt, history, &[], ThemeChoice::default())
+/// the Markdown. Charts are dark slate by default and carry `stamp`. Refuses any receipt that fails validation.
+pub fn artefacts(receipt: &Receipt, history: &[Receipt], stamp: &Stamp) -> anyhow::Result<Vec<Artefact>> {
+    artefacts_with(receipt, history, &[], ThemeChoice::default(), stamp)
 }
 
 /// [`artefacts`] with the waivers that apply to `receipt` shown on the card and in the Markdown, and the theme the
@@ -49,12 +66,13 @@ pub fn artefacts_with(
     history: &[Receipt],
     waivers: &[crate::release::waiver::Waiver],
     theme: ThemeChoice,
+    stamp: &Stamp,
 ) -> anyhow::Result<Vec<Artefact>> {
     check(receipt).context("receipt")?;
     for (i, r) in history.iter().enumerate() {
         check(r).with_context(|| format!("history receipt {}", i + 1))?;
     }
-    let mut out: Vec<Artefact> = charts::all(receipt, theme)
+    let mut out: Vec<Artefact> = charts::all(receipt, theme, stamp)
         .into_iter()
         .map(|(file_name, svg)| Artefact { file_name, bytes: svg.into_bytes() })
         .collect();
@@ -70,8 +88,13 @@ pub fn artefacts_with(
 
 /// Writes every artefact into `out_dir` (created if missing) and returns their paths. Nothing is written when a
 /// receipt is refused.
-pub fn render_all(receipt: &Receipt, history: &[Receipt], out_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
-    write_all(&artefacts(receipt, history)?, out_dir)
+pub fn render_all(
+    receipt: &Receipt,
+    history: &[Receipt],
+    stamp: &Stamp,
+    out_dir: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    write_all(&artefacts(receipt, history, stamp)?, out_dir)
 }
 
 /// [`render_all`] with the chart theme chosen.
@@ -79,9 +102,10 @@ pub fn render_all_with(
     receipt: &Receipt,
     history: &[Receipt],
     theme: ThemeChoice,
+    stamp: &Stamp,
     out_dir: &Path,
 ) -> anyhow::Result<Vec<PathBuf>> {
-    write_all(&artefacts_with(receipt, history, &[], theme)?, out_dir)
+    write_all(&artefacts_with(receipt, history, &[], theme, stamp)?, out_dir)
 }
 
 /// Writes `artefacts` into `out_dir` (created if missing) and returns their paths.

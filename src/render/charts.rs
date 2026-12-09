@@ -11,8 +11,8 @@ use svg::node::element::path::Data;
 use svg::node::element::{Circle, Element, Group, Line, Path, Rectangle, Title};
 
 use super::{
-    DARK, LIGHT, Set, Theme, ThemeChoice, cell_label, ellipsize, failed_cells, fit_size, fmt_num, fmt_rate, fmt_secs,
-    kind_label, measured_on, px, sorted_cells, streams, text, text_width,
+    DARK, LIGHT, Set, Stamp, Theme, ThemeChoice, cell_label, ellipsize, failed_cells, fit_size, fmt_num, fmt_rate,
+    fmt_secs, kind_label, measured_on, px, sorted_cells, streams, text, text_width,
 };
 use crate::bench::receipt::{Cell, CellKind, Receipt, SweepLevel, fmt_depth};
 
@@ -31,11 +31,12 @@ const FONTS: &str = "system-ui, -apple-system, 'Segoe UI', 'DejaVu Sans', sans-s
 const LABEL: f64 = 11.5;
 const SMALL: f64 = 11.0;
 
-type Chart = fn(&Receipt, &Theme) -> Option<String>;
+type Chart = fn(&Receipt, &Theme, &Stamp) -> Option<String>;
 
 /// `(file name, SVG)` for every chart the receipt has data for. The chosen theme is written to the canonical name
-/// (`decode.svg`); the other set keeps its theme suffix (`decode-light.svg` or `decode-dark.svg`).
-pub fn all(r: &Receipt, choice: ThemeChoice) -> Vec<(String, String)> {
+/// (`decode.svg`); the other set keeps its theme suffix (`decode-light.svg` or `decode-dark.svg`). Every chart's root
+/// carries `stamp`.
+pub fn all(r: &Receipt, choice: ThemeChoice, stamp: &Stamp) -> Vec<(String, String)> {
     let charts: [(&str, Chart); 4] =
         [("decode", decode_svg), ("ttft", ttft_svg), ("prefill", prefill_svg), ("sweep", sweep_svg)];
     let (canonical, other) = match choice {
@@ -44,10 +45,10 @@ pub fn all(r: &Receipt, choice: ThemeChoice) -> Vec<(String, String)> {
     };
     let mut out = Vec::new();
     for (stem, chart) in charts {
-        if let Some(svg) = chart(r, canonical) {
+        if let Some(svg) = chart(r, canonical, stamp) {
             out.push((format!("{stem}.svg"), svg));
         }
-        if let Some(svg) = chart(r, other) {
+        if let Some(svg) = chart(r, other, stamp) {
             out.push((format!("{stem}{}.svg", other.suffix), svg));
         }
     }
@@ -57,7 +58,8 @@ pub fn all(r: &Receipt, choice: ThemeChoice) -> Vec<(String, String)> {
 /// The card a chart sits on: rounded surface, title, subtitle, and a provenance caption at the foot naming the mode,
 /// with a line above it for cells with failed requests (the card grows to hold it).
 /// `scale`: the rendered size over the drawing's units, so a smaller canvas shows everything larger.
-fn frame(r: &Receipt, t: &Theme, w: f64, h: f64, scale: f64, title: &str, subtitle: &str) -> Document {
+#[allow(clippy::too_many_arguments)]
+fn frame(r: &Receipt, t: &Theme, stamp: &Stamp, w: f64, h: f64, scale: f64, title: &str, subtitle: &str) -> Document {
     let caption = format!("{} · {} · {} mode · measured {}", r.recipe.name, r.recipe.model, r.mode, measured_on(r));
     let failed = failed_cells(r);
     let h = if failed.is_empty() { h } else { h + 18.0 };
@@ -67,6 +69,8 @@ fn frame(r: &Receipt, t: &Theme, w: f64, h: f64, scale: f64, title: &str, subtit
         .set("viewBox", (0, 0, w, h))
         .set("font-family", FONTS)
         .set("role", "img")
+        .set("data-sonde-llm-build", stamp.build.as_str())
+        .set("data-sonde-llm-receipt", stamp.receipt_sha256.as_str())
         .add(Title::new(format!("{title}: {}", r.recipe.name)))
         .add(
             Rectangle::new()
@@ -264,7 +268,7 @@ fn long_prompt(c: &Cell) -> String {
 
 /// Decode aggregate (sum of concurrent streams' rates) by concurrency: one full-width panel comparing Floor, Ceiling
 /// (coding), and Floor + long context.
-pub fn decode_svg(r: &Receipt, t: &Theme) -> Option<String> {
+pub fn decode_svg(r: &Receipt, t: &Theme, stamp: &Stamp) -> Option<String> {
     let cells = sorted_cells(r);
     let mut aggregate = Vec::new();
     let mut keys = Vec::new();
@@ -293,8 +297,16 @@ pub fn decode_svg(r: &Receipt, t: &Theme) -> Option<String> {
     let xs: BTreeSet<u32> = aggregate.iter().flat_map(|tr| tr.points.iter().map(|p| p.n)).collect();
     let xs: Vec<u32> = xs.into_iter().collect();
 
-    let mut doc =
-        frame(r, t, PAIR_W, PAIR_H, PAIR_SCALE, "Decode throughput", "Aggregate output tok/s by concurrent streams");
+    let mut doc = frame(
+        r,
+        t,
+        stamp,
+        PAIR_W,
+        PAIR_H,
+        PAIR_SCALE,
+        "Decode throughput",
+        "Aggregate output tok/s by concurrent streams",
+    );
     doc = legend(doc, t, 80.0, &keys);
     let (x0, w) = (PAD, PAIR_W - 2.0 * PAD);
     doc = panel(doc, t, x0, w, PAIR_PLOT_BOTTOM, "Decode aggregate · tok/s", &aggregate, &xs, None, XScale::Discrete);
@@ -304,7 +316,7 @@ pub fn decode_svg(r: &Receipt, t: &Theme) -> Option<String> {
 /// A sweep's curve against concurrent streams: throughput (every token in the window, the saturation signal) and the
 /// decode aggregate (the sum of the rates of streams decoding together) in one panel, per-stream decode p50 shaded down to p10 in
 /// the other, the knee marked in both and flagged levels drawn hollow.
-pub fn sweep_svg(r: &Receipt, t: &Theme) -> Option<String> {
+pub fn sweep_svg(r: &Receipt, t: &Theme, stamp: &Stamp) -> Option<String> {
     let s = r.sweep.as_ref()?;
     let levels: Vec<&SweepLevel> = s.sorted().into_iter().filter(|l| l.throughput_tok_s.is_some()).collect();
     if levels.is_empty() {
@@ -348,7 +360,7 @@ pub fn sweep_svg(r: &Receipt, t: &Theme) -> Option<String> {
     }
     let unconfirmed = if s.stop_confirmed { "" } else { " (not confirmed)" };
     facts.push(format!("stopped: {}{unconfirmed}", s.stop_reason));
-    let mut doc = frame(r, t, W, DECODE_H, 1.0, "Concurrency sweep", &facts.join(" · "));
+    let mut doc = frame(r, t, stamp, W, DECODE_H, 1.0, "Concurrency sweep", &facts.join(" · "));
     let mut keys = vec![
         (Key::Line(thr_colour), "Throughput".to_string()),
         (Key::Line(decode_colour), "Decode (aggregate, per stream)".to_string()),
@@ -545,7 +557,7 @@ const ROW_H: f64 = 30.0;
 
 /// Time to first token per cell as a p50–p99 dumbbell on a log-seconds axis, so a 38 s tail and a 0.4 s median
 /// both stay readable.
-pub fn ttft_svg(r: &Receipt, t: &Theme) -> Option<String> {
+pub fn ttft_svg(r: &Receipt, t: &Theme, stamp: &Stamp) -> Option<String> {
     let rows: Vec<&Cell> =
         sorted_cells(r).into_iter().filter(|c| c.ttft_s_p50.is_some() || c.ttft_s_p99.is_some()).collect();
     if rows.is_empty() {
@@ -569,6 +581,7 @@ pub fn ttft_svg(r: &Receipt, t: &Theme) -> Option<String> {
     let mut doc = frame(
         r,
         t,
+        stamp,
         W,
         h,
         1.0,
@@ -633,7 +646,7 @@ const TILES_PER_ROW: usize = 2;
 
 /// Prefill input rate: a line chart across context depths when multiple rungs were measured, or a single stat tile
 /// when only one prompt length was measured.
-pub fn prefill_svg(r: &Receipt, t: &Theme) -> Option<String> {
+pub fn prefill_svg(r: &Receipt, t: &Theme, stamp: &Stamp) -> Option<String> {
     let cells: Vec<(&Cell, f64)> = sorted_cells(r)
         .into_iter()
         .filter(|c| c.kind == CellKind::Prefill)
@@ -643,7 +656,7 @@ pub fn prefill_svg(r: &Receipt, t: &Theme) -> Option<String> {
         return None;
     }
     if cells.len() >= 2 && cells.iter().all(|(c, _)| c.prompt_tokens_p50.is_some_and(|n| n > 0.0)) {
-        return Some(prefill_curve_svg(r, t, &cells));
+        return Some(prefill_curve_svg(r, t, stamp, &cells));
     }
     let tile_rows = cells.len().div_ceil(TILES_PER_ROW);
     let tiles_h = tile_rows as f64 * (TILE_H + TILE_GAP) - TILE_GAP;
@@ -656,7 +669,7 @@ pub fn prefill_svg(r: &Receipt, t: &Theme) -> Option<String> {
     } else {
         ("Cold prefill", "Input tok/s to first token, no cached prefix")
     };
-    let mut doc = frame(r, t, PAIR_W, h, PAIR_SCALE, title, subtitle);
+    let mut doc = frame(r, t, stamp, PAIR_W, h, PAIR_SCALE, title, subtitle);
     let n = cells.len();
     for (i, (c, rate)) in cells.into_iter().enumerate() {
         // A row with fewer tiles than fit is centred, so a lone tile doesn't hug the left edge.
@@ -705,7 +718,7 @@ pub(crate) fn fmt_depth_tick(tokens: f64) -> String {
     fmt_depth(tokens.max(0.0).round() as u64)
 }
 
-fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
+fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64)]) -> String {
     let has_append = cells.iter().any(|(c, _)| c.cached_tokens_p50.is_some_and(|v| v > 0.0));
     let decode_pts: Vec<(usize, &Cell, f64)> =
         cells.iter().enumerate().filter_map(|(i, (c, _))| Some((i, *c, c.decode_tok_s_p50?))).collect();
@@ -743,7 +756,7 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, cells: &[(&Cell, f64)]) -> String {
         left + frac * plot_w
     };
 
-    let mut doc = frame(r, t, PAIR_W, h, PAIR_SCALE, title, subtitle);
+    let mut doc = frame(r, t, stamp, PAIR_W, h, PAIR_SCALE, title, subtitle);
     let p_color = t.series[0];
     let d_color = t.series[1];
 
