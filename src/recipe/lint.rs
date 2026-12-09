@@ -2,8 +2,8 @@
 //! copied script. Prose (the same rules as the recipe repositories' `check-prose.sh`: evaluative or promotional
 //! words, exclamation marks, questions in running text), recipe card images whose names match their sha256, card
 //! images the README no longer shows, managed-block markers, scaffold text still to write, an SPDX licence for every
-//! file under `patches/` and `docker/` (see [`super::spdx`]), and the evidence the README declares and links
-//! ([`evidence`]).
+//! file under `patches/` and `docker/` (see [`super::spdx`]), the evidence the README declares and links
+//! ([`evidence`]), and the README's editorial budgets, including link text set as code ([`code_in_link`]).
 
 use std::path::{Path, PathBuf};
 
@@ -213,9 +213,10 @@ pub fn cards_and_blocks(root: &Path, readme: &str) -> Vec<Finding> {
 }
 
 /// Editorial guardrails for a public recipe `README.md`: total body size (excluding reference-link definitions),
-/// per-paragraph/bullet word budget, section bullet caps (`How the configuration fits…`, `Method, caveats…`),
-/// dense multi-metric table cells, and internal lab shorthand leaked into public prose: the generic terms, plus every
-/// `private` pattern (the owner's deny file), reported by label so the finding never repeats a private word.
+/// per-paragraph/bullet word budget, section bullet caps (`How the configuration fits…`, kept for READMEs that still
+/// carry it, and `Method, caveats…`), dense multi-metric table cells, link text set as code ([`code_in_link`]), and
+/// internal lab shorthand leaked into public prose: the generic terms, plus every `private` pattern (the owner's deny
+/// file), reported by label so the finding never repeats a private word.
 pub fn readme_editorial(readme: &str, private: &[Rule]) -> Vec<Finding> {
     let rules = &*RULES;
     let mut out = Vec::new();
@@ -342,6 +343,59 @@ pub fn readme_editorial(readme: &str, private: &[Rule]) -> Vec<Finding> {
             ),
             text: String::new(),
         });
+    }
+    out.extend(code_in_link("README.md", readme));
+    out
+}
+
+/// Links whose text holds a backtick, so the link renders as a code pill: inline links, full (`[text][label]`) and
+/// collapsed (`[text][]`) references by their syntax, and shortcut references (`[text]`) a definition names. Images,
+/// link reference definitions, code blocks, links that start inside a code span, marker lines and lines carrying
+/// `prose-ok:` are not read; a backtick in a destination is not link text. One finding per link.
+pub fn code_in_link(file: &str, text: &str) -> Vec<Finding> {
+    let lines = text_lines(text);
+    let defined: std::collections::HashSet<String> =
+        lines.iter().filter_map(|(_, l)| REF_DEFINITION.captures(l)).map(|c| label(&c[1])).collect();
+    let mut out = Vec::new();
+    for (n, line) in lines {
+        if line.contains(PROSE_OK) || blocks::is_marker(line) || REF_DEFINITION.is_match(line) {
+            continue;
+        }
+        let spans = code_spans(line);
+        let in_code = |at: usize| spans.iter().any(|s| s.contains(&at));
+        let image = |at: usize| line[..at].ends_with('!');
+        let (mut found, mut taken) = (Vec::new(), Vec::new());
+        for m in INLINE_LINK.captures_iter(line) {
+            let whole = m.get(0).expect("match");
+            if in_code(whole.start()) {
+                continue;
+            }
+            taken.push(whole.range());
+            if !image(whole.start()) {
+                found.push((whole.start(), m.get(1).expect("text").as_str()));
+            }
+        }
+        for m in REF_LINK.captures_iter(line) {
+            let whole = m.get(0).expect("match");
+            let overlaps = taken.iter().any(|t| t.start < whole.end() && whole.start() < t.end);
+            if in_code(whole.start()) || overlaps || image(whole.start()) || line[whole.end()..].starts_with('(') {
+                continue;
+            }
+            // Bare brackets are text unless a definition makes them a link.
+            if m.get(2).is_some() || defined.contains(&label(&m[1])) {
+                found.push((whole.start(), m.get(1).expect("text").as_str()));
+            }
+        }
+        found.sort_by_key(|(at, _)| *at);
+        out.extend(found.into_iter().filter(|(_, t)| t.contains('`')).map(|(_, t)| Finding {
+            file: file.into(),
+            line: n,
+            rule: "code in link text",
+            detail: format!(
+                "[{t}] renders as a code pill inside the link: drop the backticks (bold a headline number)"
+            ),
+            text: line.into(),
+        }));
     }
     out
 }
@@ -637,9 +691,10 @@ pub fn evidence(root: &Path, readme: &str, files: &[PathBuf]) -> (Vec<Finding>, 
     (out, summary.join("; "))
 }
 
-/// Every finding for the repository at `root`, or for `files` (prose and placeholders only) when given; the number of
-/// prose files read; and what [`evidence`] checked (None for `files`: the evidence was not checked). `private`: the
-/// owner's deny-file patterns, flagged as internal jargon in README.md (empty without a deny file).
+/// Every finding for the repository at `root`, or for `files` (prose, placeholders and code in link text only) when
+/// given; the number of prose files read; and what [`evidence`] checked (None for `files`: the evidence was not
+/// checked). `private`: the owner's deny-file patterns, flagged as internal jargon in README.md (empty without a deny
+/// file).
 pub fn lint(root: &Path, files: &[PathBuf], private: &[Rule]) -> Result<(Vec<Finding>, usize, Option<String>), String> {
     if !root.is_dir() {
         return Err(format!("{}: not a directory", root.display()));
@@ -650,6 +705,10 @@ pub fn lint(root: &Path, files: &[PathBuf], private: &[Rule]) -> Result<(Vec<Fin
     for path in &files {
         let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
         out.extend(prose(&shown(root, path), &text));
+        // Without --file it is a README rule (in readme_editorial): reference pages may name files in code.
+        if explicit {
+            out.extend(code_in_link(&shown(root, path), &text));
+        }
     }
     let mut checked = None;
     if !explicit {
@@ -790,6 +849,47 @@ mod tests {
         );
         assert!(found[5].detail.ends_with("resolves outside the repository") && found[0].file == "docs/CARD.md");
         assert_eq!(summary, "no receipt= on the numbers block (its receipt hash is not verified); 12 evidence link(s)");
+    }
+
+    #[test]
+    fn code_in_link_text_is_flagged_in_every_link_form_and_nowhere_else() {
+        let md = "\
+[`foo`](a.md) and [see `x` here](b.md \"title\")
+[`foo`][r] [`bar`][] [`baz`] [`undefined`] [plain][r]
+![`alt`](img.png) `code` [link](c.md) `[x](d.md)` ``[`y`](e.md)`` [x](url-with-`backtick`) [z](f.md)`code`
+```
+[`fenced`](g.md)
+```
+~~~
+[`tilde`](h.md)
+~~~
+[`kept`](i.md) prose-ok: a quoted name
+
+    [`indented`](j.md)
+
+[r]: k.md
+[`baz`]: l.md
+";
+        let got: Vec<(usize, &str, String)> = code_in_link("f.md", md)
+            .into_iter()
+            .map(|f| (f.line, f.rule, f.detail.split(" renders").next().unwrap().to_string()))
+            .collect();
+        let rule = "code in link text";
+        assert_eq!(
+            got,
+            [
+                (1, rule, "[`foo`]".into()),
+                (1, rule, "[see `x` here]".into()),
+                (2, rule, "[`foo`]".into()),
+                (2, rule, "[`bar`]".into()),
+                (2, rule, "[`baz`]".into()),
+            ]
+        );
+        // A README finding carries the same shape, beside the other editorial rules.
+        let readme = readme_editorial("# Model\n\n- **Engine** ([`Dockerfile`](Dockerfile))\n", &[]);
+        assert_eq!(readme.len(), 1, "{readme:?}");
+        assert_eq!((readme[0].file.as_str(), readme[0].line, readme[0].rule), ("README.md", 3, rule));
+        assert!(readme[0].detail.ends_with("drop the backticks (bold a headline number)"));
     }
 
     #[test]

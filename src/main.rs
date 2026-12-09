@@ -977,20 +977,22 @@ enum RecipeCmd {
     /// promotional words, exclamation marks, questions in running text; fenced code, reference link definitions and
     /// lines carrying `prose-ok: <reason>` are not read), recipe card images named by the first eight hex digits of
     /// their sha256, card images the README no longer shows, managed-block markers, `_To write` scaffold text
-    /// (CLAUDE.md included), and licences: every file under patches/ and docker/ carries a valid SPDX-License-Identifier
-    /// header in its first 10 lines or is listed by path with its SPDX expression in SOURCE-INVENTORY.json or a
-    /// THIRD_PARTY.md row, plus its upstream and full commit when taken from elsewhere; an inventory entry with
-    /// neither is one original file (rules spdx, spdx-id, inventory). Evidence: the README numbers block's
-    /// `receipt=<path>`, given from README.md, must stay in the repository (an absolute path, or one that leaves it
-    /// through `..` or a symlink, is a finding), exist, be a receipt, match the sha256 the block quotes, and carry
-    /// every KL report its `kl=<name>,...` names (rule evidence). In the prose files every link to a .json or
+    /// (CLAUDE.md included), README.md's editorial budgets (body size, words per paragraph or bullet, top-level bullets
+    /// per section, percentages per table cell, internal jargon) and its links whose text holds a backtick, which
+    /// render as code pills (rule `code in link text`), and licences: every file under patches/ and docker/ carries a
+    /// valid SPDX-License-Identifier header in its first 10 lines or is listed by path with its SPDX expression in
+    /// SOURCE-INVENTORY.json or a THIRD_PARTY.md row, plus its upstream and full commit when taken from elsewhere; an
+    /// inventory entry with neither is one original file (rules spdx, spdx-id, inventory). Evidence: the README numbers
+    /// block's `receipt=<path>`, given from README.md, must stay in the repository (an absolute path, or one that
+    /// leaves it through `..` or a symlink, is a finding), exist, be a receipt, match the sha256 the block quotes, and
+    /// carry every KL report its `kl=<name>,...` names (rule evidence). In the prose files every link to a .json or
     /// .json.gz file (inline or reference-style, percent-decoded, from its file or, starting with `/`, from the
     /// repository root; code spans and code blocks are not read) must resolve inside the repository (rule link), and
-    /// such a link whose text quotes a hash (`sha256 <hex>`, `sha256:<hex>`, `SHA-256 <hex>`, 8 to 64 hex digits,
-    /// any case) must point at a file with that hash (rule hash); links to other files are not checked. Not caught: a
-    /// code fence inside a blockquote or indented four spaces or more in a list item is read as text, and a
-    /// git-ignored evidence file passes. With --file only prose and scaffold text are checked, and the last line says
-    /// the evidence was not.
+    /// such a link whose text quotes a hash (`sha256 <hex>`, `sha256:<hex>`, `SHA-256 <hex>`, 8 to 64 hex digits, any
+    /// case) must point at a file with that hash (rule hash); links to other files are not checked. Not caught: a code
+    /// fence inside a blockquote or indented four spaces or more in a list item is read as text, and a git-ignored
+    /// evidence file passes. With --file only prose, scaffold text and code in link text are checked in the named
+    /// files, and the last line says the evidence was not.
     /// Prints RECIPE_LINT_OK and exits 0 when clean, else one line per finding and exits 1; the last line sums up
     /// the evidence checked.
     Lint {

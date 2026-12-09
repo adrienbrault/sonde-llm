@@ -498,6 +498,37 @@ fn lint_checks_card_names_stale_cards_and_prose() {
     );
 }
 
+#[test]
+fn code_in_link_text_is_a_readme_rule_and_applies_to_named_files() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("docs")).unwrap();
+    let line = "Start it with [`scripts/serve.sh`](scripts/serve.sh); the `--port` flag is in the [launcher](x.sh).\n";
+    std::fs::write(dir.join("README.md"), format!("# T\n\n{line}")).unwrap();
+    std::fs::write(dir.join("docs/CONFIGURATION.md"), format!("# Configuration\n\n{line}")).unwrap();
+    let (code, out, _) = sonde_llm(&["recipe", "lint", s(dir)]);
+    assert_eq!(code, Some(1), "{out}");
+    // A reference page may name a file in code; the README may not.
+    let found: Vec<&str> = out.lines().filter(|l| l.contains(": code in link text: ")).collect();
+    assert_eq!(found.len(), 1, "{out}");
+    assert!(
+        found[0].starts_with("README.md:3: code in link text: [`scripts/serve.sh`] renders as a code pill"),
+        "{out}"
+    );
+    // --file reads every file it names for it.
+    let (code, out, _) = sonde_llm(&["recipe", "lint", s(dir), "--file", s(&dir.join("docs/CONFIGURATION.md"))]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.starts_with("docs/CONFIGURATION.md:3: code in link text: [`scripts/serve.sh`]"), "{out}");
+    // Plain link text passes.
+    std::fs::write(
+        dir.join("README.md"),
+        format!("# T\n\n{}", line.replace("[`scripts/serve.sh`]", "[scripts/serve.sh]")),
+    )
+    .unwrap();
+    let (code, out, _) = sonde_llm(&["recipe", "lint", s(dir)]);
+    assert_eq!(code, Some(0), "{out}");
+}
+
 /// A recipe whose README numbers block declares its receipt and two named KL reports, rendered from that receipt,
 /// and links the receipt (quoting its hash) and one KL report.
 fn evidence_repo() -> (tempfile::TempDir, std::path::PathBuf, String) {

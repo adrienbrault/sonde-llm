@@ -25,7 +25,7 @@ This repository is public: treat every file and every commit as published.
 
 ## Prose
 
-- `sonde-llm recipe lint` passes before every commit: plain declarative prose (no evaluative or promotional words, exclamation marks or questions in running text), recipe card images named by their sha256, no card image the README no longer shows, well-formed managed blocks, and no scaffold text left to write.
+- `sonde-llm recipe lint` passes before every commit: plain declarative prose (no evaluative or promotional words, exclamation marks or questions in running text), recipe card images named by their sha256, no card image the README no longer shows, well-formed managed blocks, README link text without backticks (bold a headline number instead), and no scaffold text left to write.
 - A line that must keep a flagged word (a quoted error string, a proper name) carries `prose-ok: <reason>`.
 - Every performance number carries its UTC date, workload, concurrency and configuration.
 - A paragraph occupies one source line.
