@@ -67,12 +67,12 @@ Benchmark prompts are the built-in `builtin/v1` set unless `bench.dataset` names
 
 ## Concurrent behaviour probes (N20–N23)
 
-`check --behaviour` and `gate --behaviour` add the opt-in behaviour layer. Each probe runs at its concurrency and again one request at a time (its control), and the row reports both, so a server that disagrees with itself without concurrency is not blamed on concurrency. Both runs send the same fixed prompts, so a reference and a candidate see the same prompts too, each run under its own `cache_salt` once a three-request check shows that the salt isolates. Where it does not (the salt is refused, ignored, or unverified because the server reports no cached tokens), the detail says that the control may have read what the concurrent run cached, and no disagreement is placed on either run. Every field is optional; the defaults keep the layer to a few minutes.
+`check --behaviour` and `gate --behaviour` add the opt-in behaviour layer. Each probe runs at its concurrency and again one request at a time (its control), and the row reports both, so a server that disagrees with itself without concurrency is not blamed on concurrency. Both runs send the same fixed prompts, so a reference and a candidate see the same prompts too, each run under its own `cache_salt` once a three-request check shows that the salt isolates. Where it does not (the salt is refused, ignored, or unverified because the server reports no cached tokens), the detail says that the control may have read what the concurrent run cached, and no disagreement is placed on either run. `greedy-repeat` (N23) is the exception: it uses the bench request settings and no cache salt, so its rounds always read fresh prompts. Every field is optional; the defaults keep the layer to a few minutes.
 
 ```yaml
 behaviour:
   budget_s: 300                      # cap of the whole layer
-  request: {reasoning_effort: none}  # extra fields on every behaviour chat request (no penalties, stop or n)
+  request: {reasoning_effort: none}  # extra fields on every behaviour chat request (no penalties, stop or n; greedy-repeat uses bench.request)
   count:                             # N20 count-churn
     streams: 4                       # counting streams at once
     numbers: 200                     # each counts 1..numbers, one per line
@@ -96,7 +96,7 @@ behaviour:
     min_identical: 3                 # declared: fewer rounds repeating the first digest in either run fails
 ```
 
-Without a threshold a disagreement reports `WARN`; a declared threshold missed in either run is `FAIL`. Missing evidence (including a refused evidence field or route) is `SKIP` in discovery mode, `FAIL` when the profile declares a threshold for that probe, and `WARN` otherwise; a request refused for anything else, such as a prompt over the window, fails the row. Set thresholds from the reference build's own run: a reference can miss a long count too.
+Without a threshold a disagreement reports `WARN`; a declared threshold missed in either run is `FAIL`. Missing evidence (including a refused evidence field or route) is `SKIP` in discovery mode, `FAIL` when the profile declares a threshold for that probe, and `WARN` otherwise; a request refused for anything else, such as a prompt over the window, fails the row. `greedy-repeat` can still compare text when token IDs are refused; that text-only evidence reports `WARN` at best and fails a declared `min_identical`. Set thresholds from the reference build's own run: a reference can miss a long count too.
 
 ## Static launcher analysis (`preflight`)
 
