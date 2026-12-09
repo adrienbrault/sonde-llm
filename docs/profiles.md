@@ -66,6 +66,7 @@ Benchmark prompts are the built-in `builtin/v1` set unless `bench.dataset` names
 - Set `cache_identity_gate: true` to enable the **N19** (`prefix-cache-identity`) hard gate: it passes only on a proven hit, two terminal completions, and identical token IDs over every generated token. It fails on any divergence, partial/text-only evidence, or incomplete response.
 - Set `cache_max_drift` (nats) to hold the pair's logprobs to a declared gap. It opts the N19 row in on its own and fails a larger `max_abs_delta_logprob`, or a pair without logprobs to measure; without it the gap is reported only.
 - `prefix-append` sends the same kind of document cold, then the document plus one short new user turn. A proven hit must reach its first token within `cache_append_ttft_ratio` × the cold TTFT (default `cache_ttft_ratio`); in discovery mode an unproven hit is SKIP and a slow one WARN, against a profile each is FAIL.
+- `--replay`'s `session-metrics` reports every follow-up turn's cache class (`full`, `partial`, `miss`, `unreported`) against the previous prompt size. `replay_cache_full_floor` (a fraction in (0,1]) fails when fewer follow-ups are `full`; without it the classes are reported only.
 
 ## Concurrent behaviour probes (N20–N23)
 

@@ -1296,6 +1296,10 @@ pub struct TargetProfile {
     pub long_max_tokens: u64,
     #[serde(default = "d_replay_max")]
     pub replay_max_tokens: u64,
+    /// N04: the share of an agent's follow-up turns that must read the whole prefix (`cached_tokens` at least 0.9 x the
+    /// previous prompt). Declared, fewer fail, and `unreported` counts as not full; absent, the classes are reported.
+    #[serde(default)]
+    pub replay_cache_full_floor: Option<f64>,
     #[serde(default)]
     pub cache_request: Map<String, Value>,
     /// N19: the prefix-cache probe's warm output must equal its cold output on token IDs (a row of its own).
@@ -1532,6 +1536,9 @@ impl TargetProfile {
         }
         if self.cache_append_ttft_ratio.is_some_and(|v| !(v.is_finite() && v > 0.0)) {
             return bad("cache_append_ttft_ratio must be a positive finite number");
+        }
+        if self.replay_cache_full_floor.is_some_and(|v| !(v > 0.0 && v <= 1.0)) {
+            return bad("replay_cache_full_floor must be in (0, 1]");
         }
         if !(2..=64).contains(&self.concurrency) {
             return bad("concurrency must be 2..64");
@@ -1810,6 +1817,18 @@ mod tests {
         assert!(q.validate().is_ok());
         q.delegated_env.insert("SLOTS".into(), "slots".into());
         assert!(q.validate().is_err());
+        // The cache probes' thresholds are positive (and the replay floor no more than one).
+        let mut q = p.clone();
+        q.cache_max_drift = Some(-0.1);
+        assert!(q.validate().is_err());
+        let mut q = p.clone();
+        q.cache_append_ttft_ratio = Some(0.0);
+        assert!(q.validate().is_err());
+        let mut q = p.clone();
+        q.replay_cache_full_floor = Some(1.5);
+        assert!(q.validate().is_err());
+        q.replay_cache_full_floor = Some(1.0);
+        assert!(q.validate().is_ok());
     }
 
     #[test]

@@ -6,6 +6,7 @@
 //! closed after its first generated delta and a new turn must still complete. Decode rates come from
 //! completion_tokens, never from SSE frame counts. Synthetic replay does not prove a production SLO.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -31,6 +32,7 @@ struct Rec {
     wall_s: f64,
     ttft_s: Option<f64>,
     gen_tokens: Option<u64>,
+    prompt_tokens: Option<u64>,
     cached_tokens: Option<u64>,
     decode_tok_s: Option<f64>,
     cancelled: bool,
@@ -44,6 +46,7 @@ impl Rec {
             wall_s: r.wall_s,
             ttft_s: r.ttft_s,
             gen_tokens: r.gen_tokens(),
+            prompt_tokens: r.prompt_tokens(),
             cached_tokens: r.cached_tokens(),
             decode_tok_s: r.decode_tok_s(),
             cancelled: r.cancelled,
@@ -265,6 +268,30 @@ async fn other_agent(s: Shared, sid: u32) -> Result<(), ApiError> {
     Ok(())
 }
 
+/// Every follow-up turn of every agent, in completion order: each completed record after that agent's first,
+/// classified by its cache read against the previous turn's prompt size.
+fn follow_up_classes(rows: &[&Rec]) -> Vec<Value> {
+    let mut last: BTreeMap<String, &Rec> = BTreeMap::new();
+    let mut turns = Vec::new();
+    for r in rows {
+        let agent = r.agent();
+        if let Some(prev) = last.get(agent).copied() {
+            let class = match (r.cached_tokens, prev.prompt_tokens) {
+                (None, _) | (_, None) => "unreported",
+                (Some(0), _) => "miss",
+                (Some(cached), Some(prompt)) if cached as f64 >= 0.9 * prompt as f64 => "full",
+                (Some(_), Some(_)) => "partial",
+            };
+            turns.push(json!({
+                "turn": r.turn, "class": class, "cached_tokens": r.cached_tokens,
+                "prompt_tokens": r.prompt_tokens, "previous_prompt_tokens": prev.prompt_tokens,
+            }));
+        }
+        last.insert(agent.to_string(), *r);
+    }
+    turns
+}
+
 fn score(records: &[Rec]) -> Value {
     let rows: Vec<&Rec> =
         records.iter().filter(|r| r.ttft_s.is_some() && r.gen_tokens.is_some() && !r.cancelled).collect();
@@ -284,6 +311,10 @@ fn score(records: &[Rec]) -> Value {
     }
     let ttft: Vec<f64> = rows.iter().filter_map(|r| r.ttft_s).collect();
     let generated: u64 = rows.iter().filter_map(|r| r.gen_tokens).sum();
+    let turns = follow_up_classes(&rows);
+    let class_count = |class: &str| turns.iter().filter(|t| t["class"] == class).count();
+    let (full, partial, miss, unreported) =
+        (class_count("full"), class_count("partial"), class_count("miss"), class_count("unreported"));
     json!({
         "requests": rows.len(),
         "aggregate_tok_s": generated as f64 / (end - start).max(1e-9),
@@ -292,6 +323,8 @@ fn score(records: &[Rec]) -> Value {
         "cached_turns": rows.iter().filter(|r| r.cached_tokens.is_some_and(|c| c > 0)).count(),
         "uncached_turns": rows.iter().filter(|r| r.cached_tokens == Some(0)).count(),
         "unknown_cache_turns": rows.iter().filter(|r| r.cached_tokens.is_none()).count(),
+        "followup_turns": turns.len(), "full_turns": full, "partial_turns": partial,
+        "miss_turns": miss, "unreported_turns": unreported, "turns": turns,
     })
 }
 
@@ -377,9 +410,27 @@ pub async fn run(ctx: &Ctx, recorded: Option<&Path>) -> Vec<Finding> {
         let metrics = score(&recs);
         let count = |k: &str| metrics.get(k).and_then(Value::as_u64).unwrap_or(0);
         let (cached, uncached) = (count("cached_turns"), count("uncached_turns"));
-        // Agents resend a growing history: across a whole session, some turns must reuse the prefix cache.
+        let followups = count("followup_turns");
+        let (full, partial, miss, unreported) =
+            (count("full_turns"), count("partial_turns"), count("miss_turns"), count("unreported_turns"));
+        // Agents resend a growing history: across a whole session, some turns must reuse the prefix cache. A declared
+        // floor holds the follow-up turns to whole-prefix reads; without one, a few misses are reported, not failed.
         let (status, verdict) = if count("requests") == 0 {
             (Status::Warn, "no completed turns to measure".to_string())
+        } else if let Some(floor) = s.ctx.profile.replay_cache_full_floor {
+            if followups == 0 {
+                (Status::Fail, format!("no follow-up turn to hold to replay_cache_full_floor {floor}"))
+            } else if full as f64 >= floor * followups as f64 {
+                (Status::Pass, format!("{full}/{followups} follow-up turns read the whole prefix (floor {floor})"))
+            } else {
+                (
+                    Status::Fail,
+                    format!(
+                        "only {full}/{followups} follow-up turns read the whole prefix, below \
+                         replay_cache_full_floor {floor}; {unreported} unreported count as not full"
+                    ),
+                )
+            }
         } else if cached == 0 && uncached > 0 {
             (s.ctx.soft(), format!("no turn reused the prefix cache ({uncached} reported uncached)"))
         } else if cached == 0 {
@@ -393,8 +444,9 @@ pub async fn run(ctx: &Ctx, recorded: Option<&Path>) -> Vec<Finding> {
             "N04,N11",
             status,
             format!(
-                "{verdict}; client-side rates: decode excludes time to first token, aggregate is generated tokens \
-                 over the session's wall time"
+                "{verdict}; follow-up cache classes: {full} full, {partial} partial, {miss} miss, {unreported} \
+                 unreported of {followups}; client-side rates: decode excludes time to first token, aggregate is \
+                 generated tokens over the session's wall time"
             ),
             "Keep prefix caching on for growing agent histories.",
         );

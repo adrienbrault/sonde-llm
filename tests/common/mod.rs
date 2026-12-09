@@ -246,6 +246,8 @@ pub struct St {
     live: Mutex<Live>,
     /// Completion requests received, for faults that hit every Nth request.
     served: std::sync::atomic::AtomicU64,
+    /// "Again:" follow-up requests received, for turn_miss's every-other zero read.
+    followups: std::sync::atomic::AtomicU64,
     /// Authorization header of every request received (None when absent), to prove where a key went.
     pub auth_seen: Mutex<Vec<Option<String>>>,
     /// /metrics requests answered.
@@ -289,6 +291,7 @@ pub async fn start(mode: Mode) -> Mock {
         counters: Mutex::new((0, 0, 0)),
         live: Mutex::new(Live::default()),
         served: std::sync::atomic::AtomicU64::new(0),
+        followups: std::sync::atomic::AtomicU64::new(0),
         auth_seen: Mutex::new(Vec::new()),
         scrapes: std::sync::atomic::AtomicU64::new(0),
         in_flight: Arc::new(AtomicUsize::new(0)),
@@ -812,11 +815,13 @@ async fn completions(State(st): State<Arc<St>>, axum::Json(req): axum::Json<Valu
     if st.mode.has("no_completions") {
         return bad(StatusCode::NOT_FOUND, "Not Found");
     }
-    st.requests.lock().unwrap().push(req.clone());
+    // A scored request never reaches `serve`, so it is logged here; a served one is logged there. Pushing before the
+    // decision and popping it back on the served path raced under concurrency (a pop could remove another request),
+    // so each request is logged exactly once, in the branch that answers it.
     if let Some(r) = scored(&st, &req) {
+        st.requests.lock().unwrap().push(req);
         return r;
     }
-    st.requests.lock().unwrap().pop();
     serve(st, req, false).await
 }
 
@@ -1016,7 +1021,14 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
     let appended = chat && prompt_text(&req, chat).contains("In one word, name the sensor on record 3");
     let cached = cached_prefix(&st, &prompt_ids, salt);
     // append_cold: the appended request reads nothing from the cache, as a server that rebuilt the prompt.
-    let cached = if appended && mode.has("append_cold") { 0 } else { cached };
+    let mut cached = if appended && mode.has("append_cold") { 0 } else { cached };
+    // turn_miss: every other "Again:" follow-up reports 0 cached tokens while the rest read it.
+    if mode.has("turn_miss") && chat && prompt_text(&req, chat).contains("Again:") {
+        let nth = st.followups.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if nth % 2 == 1 {
+            cached = 0;
+        }
+    }
     let mut plan_src = generate(&st, &req, chat);
     // count_slip_concurrent: a count that starts while another is decoding writes one wrong line halfway.
     let counting = (chat && count_to(&prompt_text(&req, chat)).is_some()).then(|| Gauge::up(&st.counting));

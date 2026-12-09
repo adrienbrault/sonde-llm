@@ -300,6 +300,54 @@ async fn a_session_that_never_reuses_the_cache_is_not_passed() {
     assert_eq!(f.status, Status::Fail, "{}", f.detail);
 }
 
+/// The replay layer alone against a profile with an optional follow-up cache floor.
+async fn replay_with(faults: &[&'static str], floor: Option<f64>) -> Vec<sonde_llm::schema::Finding> {
+    let mut p = healthy_profile();
+    if let Some(floor) = floor {
+        p["replay_cache_full_floor"] = json!(floor);
+    }
+    let server = start(mode(faults)).await;
+    let ctx = Ctx::new(common::client(&server, 180.0), profile(p), false, Some(300_000));
+    sonde_llm::check::context_replay::run(&ctx, None).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn session_metrics_classifies_each_follow_up_and_enforces_the_floor() {
+    // A healthy server: every follow-up reads the previous turn's prefix in full.
+    let fs = replay_with(&[], Some(1.0)).await;
+    let f = status_of(&fs, "session-metrics").unwrap();
+    assert_eq!(f.status, Status::Pass, "{}", f.detail);
+    assert!(f.detail.contains("follow-up cache classes"), "{}", f.detail);
+    let m = f.metrics.as_ref().unwrap();
+    let followups = m["followup_turns"].as_u64().unwrap();
+    assert!(followups >= 8, "{m}");
+    assert_eq!(
+        (m["full_turns"].as_u64(), m["turns"].as_array().unwrap().len() as u64),
+        (Some(followups), followups),
+        "{m}"
+    );
+    // A server that misses every other follow-up: below the declared floor.
+    let fs = replay_with(&["turn_miss"], Some(1.0)).await;
+    let f = status_of(&fs, "session-metrics").unwrap();
+    assert_eq!(f.status, Status::Fail, "{}", f.detail);
+    assert!(f.detail.contains("replay_cache_full_floor 1") && f.detail.contains("miss"), "{}", f.detail);
+    assert!(f.metrics.as_ref().unwrap()["miss_turns"].as_u64().unwrap() > 0, "{}", f.detail);
+    // Without a floor the same misses are reported, not failed: some turn still reused the cache.
+    let fs = replay_with(&["turn_miss"], None).await;
+    let f = status_of(&fs, "session-metrics").unwrap();
+    assert_eq!(f.status, Status::Pass, "{}", f.detail);
+    // A partial read is its own class and does not count as full.
+    let fs = replay_with(&["cache_partial"], Some(1.0)).await;
+    let f = status_of(&fs, "session-metrics").unwrap();
+    assert_eq!(f.status, Status::Fail, "{}", f.detail);
+    assert!(f.metrics.as_ref().unwrap()["partial_turns"].as_u64().unwrap() > 0, "{}", f.detail);
+    // Unreported cache reads count as not full under a declared floor.
+    let fs = replay_with(&["no_cached_tokens"], Some(1.0)).await;
+    let f = status_of(&fs, "session-metrics").unwrap();
+    assert_eq!(f.status, Status::Fail, "{}", f.detail);
+    assert!(f.metrics.as_ref().unwrap()["unreported_turns"].as_u64().unwrap() > 0, "{}", f.detail);
+}
+
 const N19: &str = "prefix-cache-identity";
 
 /// N04's cold/warm pair alone: the `prefix-cache` row, then N19's row when the profile opts in.
