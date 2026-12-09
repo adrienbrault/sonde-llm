@@ -145,7 +145,7 @@ The profile is `sonde-llm/workload/v1`:
 
 Measurements:
 
-- `T = ttft_s_p50 + answer_tokens / decode_tok_s` per shape and arm; TTFT and decode are exclusive and no aggregate throughput is mixed in. Every timed pass in both arms must have `gen_tokens == answer_tokens` (the shape's fixed work), a summary, no void on that pair, and positive finite TTFT and decode; otherwise the shape's weight is uncovered.
+- `T = ttft_s_p50 + answer_tokens / decode_tok_s` per shape and arm; TTFT and decode are exclusive and no aggregate throughput is mixed in. Every timed pass in both arms must have `gen_tokens == answer_tokens × the shape's concurrency` (every concurrent stream generates the fixed answer length), a summary, no void on that pair, and positive finite TTFT and decode; otherwise the shape's weight is uncovered.
 - Per pair `d_b = ln(T_base / T_candidate)` through `stats::rule::speed_log_ratio` (positive: the candidate is faster); per-pair `s_i = Σ_covered w_b · (1 − exp(−d_b))`. The headline is `mean(s_i)` and each shape's `saved_s_per_request_hour` is the mean over pairs of the same term, so the table adds up to the headline.
 - A pair is dropped whole when any covered shape is void in either arm; the weight vector never changes between pairs. Fewer than 2 usable pairs means no paired interval (`insufficient`).
 - `decode_in_window: true` (every current `measure` block) makes the decode term a modeled whole-answer time (`modeled_decode`); there is no modeled TTFT and no answer-length scaling. Any modeled shape, any uncovered shape, or a one-boot-per-arm design prevents `decided` and reports `covered` with a paired-only interval (which excludes the verdict's boot floor).

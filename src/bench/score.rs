@@ -763,8 +763,8 @@ fn arm_order<'a>(inputs: &'a [Input], label: &str) -> Vec<&'a Input> {
     arm
 }
 
-/// Fixed work is proven only when the summary exists, every timed pass generated exactly the shape's `answer_tokens`,
-/// and the shape's TTFT and decode are positive finite.
+/// Fixed work is proven only when the summary exists, every timed pass generated exactly the shape's per-stream
+/// `answer_tokens` once per concurrent stream, and the shape's TTFT and decode are positive finite.
 fn fixed_work(m: &MeasuredShape, answer_tokens: u64) -> Result<(), String> {
     let Some(s) = m.summary.as_ref() else {
         return Err("no summary".into());
@@ -778,14 +778,15 @@ fn fixed_work(m: &MeasuredShape, answer_tokens: u64) -> Result<(), String> {
     if m.passes.is_empty() {
         return Err("no timed pass".into());
     }
+    let expected = answer_tokens.saturating_mul(m.shape.concurrency as u64);
     for p in &m.passes {
         let Some(stats) = p.stats.as_ref() else {
             return Err(format!("timed pass {} has no statistics", p.index));
         };
-        if stats.gen_tokens != answer_tokens {
+        if stats.gen_tokens != expected {
             return Err(format!(
-                "timed pass {} generated {} tokens, not the shape's fixed {}",
-                p.index, stats.gen_tokens, answer_tokens
+                "timed pass {} generated {} tokens, not the shape's fixed {} ({} x {} streams)",
+                p.index, stats.gen_tokens, expected, answer_tokens, m.shape.concurrency
             ));
         }
     }

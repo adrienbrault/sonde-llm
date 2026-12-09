@@ -80,7 +80,8 @@ fn shape_json(s: &Shape, k: usize, start: f64, frames: u32) -> Value {
                 "double_gaps": 0.0, "lone_gaps": frames - 1, "bunched": 0.0, "tokens_per_step": 1.0,
                 "tokens_per_step_exact": true, "decode_tok_s_p50": s.decode_tok_s,
                 "decode_in_window": s.in_window, "decode_aggregate_tok_s": null, "tail_share": tail,
-                "ttft_s_p50": s.ttft_s, "gen_tokens": s.answer_tokens, "frames": frames,
+                "ttft_s_p50": s.ttft_s, "gen_tokens": s.answer_tokens * s.concurrency as u64,
+                "frames": frames,
                 "stream_steps": frames - 1
             }
         }],
@@ -243,6 +244,39 @@ fn decided_same_boot_full_coverage_gain() {
     assert_eq!(out.buckets[0].answer_tokens, Some(1024));
     assert!(out.buckets[0].d_b.iter().all(|d| *d > 0.0));
     assert_eq!(out.score.as_ref().unwrap().biggest_contributor.as_ref().unwrap().shape, "code@c2");
+}
+
+#[test]
+fn concurrent_shape_fixed_work_counts_every_stream() {
+    let base = vec![Shape {
+        id: "code@c4",
+        answer_tokens: 1024,
+        concurrency: 4,
+        ttft_s: 0.5,
+        decode_tok_s: 100.0,
+        step_ms: 10.0,
+        in_window: false,
+        void_at: None,
+    }];
+    let cand = vec![Shape {
+        id: "code@c4",
+        answer_tokens: 1024,
+        concurrency: 4,
+        ttft_s: 0.5,
+        decode_tok_s: 112.0,
+        step_ms: 9.0,
+        in_window: false,
+        void_at: None,
+    }];
+    let inputs = inputs(3, &base, &cand, false, (Some("boot-1"), Some("boot-1")));
+    let out = run(&inputs, &profile(Objective::Improvement, &[("code@c4", 100.0)]));
+
+    assert_eq!(out.decision, Decision::Decided);
+    assert_eq!(out.inputs.pairs_used, 3);
+    assert_eq!(out.buckets.len(), 1);
+    assert_eq!(out.buckets[0].status, "covered");
+    assert_eq!(out.buckets[0].n, 3);
+    assert_eq!(out.buckets[0].answer_tokens, Some(1024));
 }
 
 #[test]
