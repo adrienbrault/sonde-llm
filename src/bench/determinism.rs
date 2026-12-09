@@ -20,9 +20,9 @@ const NEED: &str = "N12";
 const FIX: &str = "Greedy output changed between identical requests or against the recorded reference: look for \
                    batch-variant kernels, a changed checkpoint or quantization, or a sampler that ignores \
                    temperature 0. Record a new bench.reference_digest only after the change is understood.";
-const PROMPT: &str = "List the first twelve prime numbers, then explain in three sentences how the sieve of \
-                      Eratosthenes finds them.";
-const MAX_TOKENS: u64 = 256;
+pub(crate) const PROMPT: &str = "List the first twelve prime numbers, then explain in three sentences how the sieve \
+                                 of Eratosthenes finds them.";
+pub(crate) const MAX_TOKENS: u64 = 256;
 
 /// `token_ids:sha256:…` over the IDs as decimal text joined by commas, so the digest does not depend on integer width.
 pub fn digest_ids(ids: &[u64]) -> String {
@@ -58,7 +58,7 @@ pub async fn run(ctx: &Ctx) -> (Option<Determinism>, Vec<Finding>) {
     (det, f.items)
 }
 
-fn greedy_request(ctx: &Ctx) -> Map<String, Value> {
+pub(crate) fn greedy_request(ctx: &Ctx) -> Map<String, Value> {
     let mut r = bench_request(ctx, MAX_TOKENS);
     r.insert("stream".into(), json!(false));
     r.insert("temperature".into(), json!(0));

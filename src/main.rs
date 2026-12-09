@@ -115,8 +115,8 @@ enum Command {
         #[arg(long, requires = "replay")]
         recorded: Option<PathBuf>,
         /// Also run the opt-in concurrent behaviour probes (N20 count-churn, N21 two-turn-replay, N22
-        /// decode-prefill), each beside its concurrency-1 control; sizes and thresholds come from the profile's
-        /// `behaviour` section.
+        /// decode-prefill, N23 greedy-repeat), each beside its concurrency-1 control; sizes and thresholds come from
+        /// the profile's `behaviour` section.
         #[arg(long)]
         behaviour: bool,
         /// Hard wall-clock seconds for the whole command.
@@ -187,8 +187,8 @@ enum Command {
         #[arg(long, requires = "replay")]
         recorded: Option<PathBuf>,
         /// Also run the opt-in concurrent behaviour probes (N20 count-churn, N21 two-turn-replay, N22
-        /// decode-prefill), each beside its concurrency-1 control; sizes and thresholds come from the profile's
-        /// `behaviour` section.
+        /// decode-prefill, N23 greedy-repeat), each beside its concurrency-1 control; sizes and thresholds come from
+        /// the profile's `behaviour` section.
         #[arg(long, conflicts_with = "smoke")]
         behaviour: bool,
         /// Skip the cliff layer (N14–N16).

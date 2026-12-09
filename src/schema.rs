@@ -472,6 +472,7 @@ pub struct BehaviourConfig {
     pub count: CountConfig,
     pub two_turn: TwoTurnConfig,
     pub decode_prefill: DecodePrefillConfig,
+    pub repeat: RepeatConfig,
 }
 
 impl Default for BehaviourConfig {
@@ -482,6 +483,7 @@ impl Default for BehaviourConfig {
             count: CountConfig::default(),
             two_turn: TwoTurnConfig::default(),
             decode_prefill: DecodePrefillConfig::default(),
+            repeat: RepeatConfig::default(),
         }
     }
 }
@@ -551,6 +553,24 @@ impl Default for DecodePrefillConfig {
     }
 }
 
+/// N23 `greedy-repeat`: one greedy prompt repeated in sequence, then repeated beside other greedy streams.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RepeatConfig {
+    /// Sends of the fixed greedy prompt, in each run.
+    pub rounds: u32,
+    /// Streams decoding together in the loaded run: the prompt and its distractors.
+    pub streams: u32,
+    /// The fewest rounds whose digest equals the run's first, in either run; absent, a difference warns.
+    pub min_identical: Option<u32>,
+}
+
+impl Default for RepeatConfig {
+    fn default() -> Self {
+        RepeatConfig { rounds: 3, streams: 4, min_identical: None }
+    }
+}
+
 impl BehaviourConfig {
     fn validate(&self) -> Result<(), String> {
         if !(self.budget_s.is_finite() && self.budget_s > 0.0) {
@@ -608,6 +628,13 @@ impl BehaviourConfig {
             if v.is_some_and(|v| !(v.is_finite() && v >= 0.0)) {
                 return Err(format!("behaviour.decode_prefill.{name} must be a finite number of nats, at least 0"));
             }
+        }
+        let r = &self.repeat;
+        if !(2..=64).contains(&r.rounds) || !(2..=64).contains(&r.streams) {
+            return Err("behaviour.repeat needs rounds and streams in 2..64".into());
+        }
+        if r.min_identical.is_some_and(|m| !(2..=r.rounds).contains(&m)) {
+            return Err("behaviour.repeat.min_identical must be between 2 and behaviour.repeat.rounds".into());
         }
         Ok(())
     }
@@ -1822,8 +1849,10 @@ mod tests {
         assert_eq!((b.count.streams, b.count.numbers, b.count.churn, b.count.min_exact), (4, 200, 2, None));
         assert_eq!((b.two_turn.streams, b.two_turn.turn1_tokens, b.two_turn.turn2_tokens), (4, 1024, 32));
         assert_eq!((b.decode_prefill.requests, b.decode_prefill.max_tokens), (4, 128));
+        assert_eq!((b.repeat.rounds, b.repeat.streams, b.repeat.min_identical), (3, 4, None));
         ok(serde_json::json!({"count": {"streams": 12, "min_exact": 11}, "request": {"reasoning_effort": "none"}}))
             .unwrap();
+        ok(serde_json::json!({"repeat": {"rounds": 5, "streams": 3, "min_identical": 4}})).unwrap();
         for (bad, needle) in [
             (serde_json::json!({"budget_s": 0}), "behaviour.budget_s"),
             (serde_json::json!({"count": {"streams": 1}}), "behaviour.count"),
@@ -1835,6 +1864,10 @@ mod tests {
             (serde_json::json!({"decode_prefill": {"requests": 1}}), "behaviour.decode_prefill"),
             (serde_json::json!({"decode_prefill": {"min_agreement": 95}}), "min_agreement"),
             (serde_json::json!({"decode_prefill": {"max_mean_drift": -1}}), "max_mean_drift"),
+            (serde_json::json!({"repeat": {"rounds": 1}}), "behaviour.repeat"),
+            (serde_json::json!({"repeat": {"streams": 1}}), "behaviour.repeat"),
+            (serde_json::json!({"repeat": {"rounds": 3, "min_identical": 4}}), "min_identical"),
+            (serde_json::json!({"repeat": {"min_identical": 1}}), "min_identical"),
             (serde_json::json!({"request": {"temperature": 1}}), "temperature"),
             (serde_json::json!({"request": {"n": 2}}), "must not set n"),
             (serde_json::json!({"request": {"stop": ["\n"]}}), "must not set stop"),

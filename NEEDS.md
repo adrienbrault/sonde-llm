@@ -9,7 +9,7 @@ Layers: `preflight` reads the launcher and profile without touching the server; 
 | Category | Needs | What it covers |
 | --- | --- | --- |
 | [Agent capabilities](#agent-capabilities) | N01, N02, N03, N05, N06, N07, N08, N09, N11, N13, N18 | What a coding agent relies on in every turn: images, reasoning, effort and budgets, tool calls, the served window, growing sessions and the Messages API. |
-| [Correctness](#correctness) | N12, N19, N20, N21, N22 | Answers stay right at full speed, at depth and beside other requests. |
+| [Correctness](#correctness) | N12, N19, N20, N21, N22, N23 | Answers stay right at full speed, at depth and beside other requests. |
 | [Interactivity](#interactivity) | N04, N15 | Time to first token and stream continuity under agent traffic: cached prefixes come back fast and a cold prefill does not freeze running streams. |
 | [Speed](#speed) | N14 | Aggregate decode holds when contexts grow. |
 | [Hardware health](#hardware-health) | N16 | GPUs, VRAM, ECC, Xids, preemptions and host memory stay healthy under the load. |
@@ -178,6 +178,16 @@ Motivation: A finite but wrong decode state, such as a recurrent state not repla
 Checks: behaviour: `decode-prefill`.
 
 Profile fields: `behaviour.decode_prefill.requests`, `behaviour.decode_prefill.max_tokens`, `behaviour.decode_prefill.min_agreement`, `behaviour.decode_prefill.max_mean_drift`, `behaviour.decode_prefill.max_drift`.
+
+### N23 — Greedy output repeats one request at a time and stays the same beside other streams.
+
+Motivation: A server answered greedy requests identically when they were sent one at a time, yet beside other streams its output changed from the first token (batch-variant kernels, a sampler that ignores temperature 0, state mixed between slots). `bench`'s `determinism` row sends its two requests in sequence and never sees it; only the same digest repeated alone and again under load names the difference.
+
+`greedy-repeat` (with `--behaviour`) uses the prompt and request of `bench`'s `determinism` row, so the digest is the one a receipt records and `bench.reference_digest` names. The evidence field (`return_token_ids`, else text) is negotiated once, on the first send, and reused for every round and distractor. Run 1 is alone: `behaviour.repeat.rounds` sends in sequence. Run 2 is loaded: the same rounds, each sent beside `behaviour.repeat.streams − 1` other greedy streams of different fixed prompts, so the target decodes with other requests in flight. The row reports the runs apart: per run the distinct digests and how many rounds carry the run's first digest; whether the loaded first digest equals the alone one; the evidence used (`token_ids` or `text`); and the first divergence of a differing pair, named as `identity compare` names it. When `bench.reference_digest` is set, the detail says whether the alone digest equals it, on the same evidence kind only. A difference warns; a declared `behaviour.repeat.min_identical` fails either run that repeats fewer rounds than it; `bench.determinism_advisory` turns that failure into WARN with its reason, as it does for bench. Text-only evidence or a non-terminal completion is WARN at best: missing token IDs is never a pass. A fork in the alone run is reported as "not repeatable at concurrency 1" and is not blamed on load; only a run that repeats alone and not beside other streams places the change on concurrency. Both runs are always reported.
+
+Checks: behaviour: `greedy-repeat`.
+
+Profile fields: `behaviour.repeat.rounds`, `behaviour.repeat.streams`, `behaviour.repeat.min_identical`.
 
 ## Interactivity
 

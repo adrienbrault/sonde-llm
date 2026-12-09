@@ -476,8 +476,8 @@ async fn behaviour_on(
     thresholds: Option<serde_json::Value>,
 ) -> (Vec<sonde_llm::schema::Finding>, common::Mock) {
     let (faults, server) = (m.faults.clone(), start(m).await);
-    let mut section =
-        json!({"count": {"numbers": 60}, "two_turn": {"turn1_tokens": 96}, "decode_prefill": {"max_tokens": 32}});
+    let mut section = json!({"count": {"numbers": 60}, "two_turn": {"turn1_tokens": 96},
+                             "decode_prefill": {"max_tokens": 32}, "repeat": {}});
     for (probe, fields) in thresholds.iter().flat_map(|t| t.as_object().unwrap()) {
         for (k, v) in fields.as_object().unwrap() {
             section[probe][k] = v.clone();
@@ -507,10 +507,11 @@ fn chats_by_salt(server: &common::Mock, needle: &str) -> std::collections::BTree
 /// Thresholds that a healthy mock meets exactly.
 fn strict_behaviour() -> serde_json::Value {
     json!({"count": {"min_exact": 4}, "two_turn": {"min_equal": 4, "max_drift": 0.0},
-           "decode_prefill": {"min_agreement": 1.0, "max_mean_drift": 0.01, "max_drift": 0.01}})
+           "decode_prefill": {"min_agreement": 1.0, "max_mean_drift": 0.01, "max_drift": 0.01},
+           "repeat": {"min_identical": 3}})
 }
 
-const BEHAVIOUR_ROWS: [&str; 3] = ["count-churn", "two-turn-replay", "decode-prefill"];
+const BEHAVIOUR_ROWS: [&str; 4] = ["count-churn", "two-turn-replay", "decode-prefill", "greedy-repeat"];
 
 #[tokio::test(flavor = "multi_thread")]
 async fn behaviour_probes_pass_a_healthy_server_beside_their_controls() {
@@ -600,7 +601,8 @@ async fn each_behaviour_fault_warns_in_auto_mode_and_fails_its_row_against_a_pro
             for want in wants {
                 assert!(row.detail.contains(want), "{fault}: {want}\n{}", row.detail);
             }
-            let others = fs.iter().filter(|f| f.id != id);
+            // greedy-repeat reuses one prompt in sequence, so a cache-hit fault also shows there; it has its own tests.
+            let others = fs.iter().filter(|f| f.id != id && f.id != "greedy-repeat");
             assert!(others.clone().all(|f| f.status == Status::Pass), "{fault} {thresholds:?}\n{}", show(&fs));
         }
     }
@@ -731,7 +733,8 @@ async fn a_request_over_the_window_fails_its_row_in_auto_mode_too() {
     // quotes the request, and with it every field the probe asked for.
     for faults in [BEHAVIOUR.to_vec(), [BEHAVIOUR, &["error_echoes_request"]].concat()] {
         let (fs, _) = behaviour_on(Mode { max_model_len: 200, ..mode(&faults) }, None).await;
-        for id in BEHAVIOUR_ROWS {
+        // The first three send prompts over the window; greedy-repeat's short prompt still fits.
+        for id in &BEHAVIOUR_ROWS[..3] {
             let row = status_of(&fs, id).unwrap();
             assert_eq!(row.status, Status::Fail, "{faults:?}\n{}", show(&fs));
             assert!(row.detail.contains("HTTP 400 (context length exceeded)"), "{}", row.detail);
@@ -801,4 +804,101 @@ async fn a_behaviour_row_without_its_evidence_is_never_passed() {
         "{}",
         row.detail
     );
+}
+
+/// The behaviour section used by the greedy-repeat tests.
+fn repeat_section() -> serde_json::Value {
+    json!({"count": {"numbers": 60}, "two_turn": {"turn1_tokens": 96},
+           "decode_prefill": {"max_tokens": 32}, "repeat": {}})
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn greedy_repeat_reports_bench_determinisms_digest_and_passes_a_healthy_server() {
+    let server = start(mode(BEHAVIOUR)).await;
+    let p = profile(json!({"model": common::MODEL, "behaviour": repeat_section()}));
+    let ctx = Ctx::new(common::client(&server, 120.0), p, false, Some(300_000));
+    let (det, _) = sonde_llm::bench::determinism::run(&ctx).await;
+    let digest = det.expect("a healthy server measures determinism").digest;
+    let fs = sonde_llm::check::run_behaviour(&ctx, ctx.client.deadline).await;
+    let row = status_of(&fs, "greedy-repeat").unwrap_or_else(|| panic!("no greedy-repeat row\n{}", show(&fs)));
+    assert_eq!((row.status, row.need.as_str()), (Status::Pass, "N23"), "{}", row.detail);
+    let m = row.metrics.as_ref().unwrap();
+    // The digest is the one bench's determinism row records for the same server and evidence kind.
+    assert_eq!(m["alone"]["digests"][0], json!(digest), "{m}");
+    assert_eq!((m["evidence"].as_str(), m["loaded_equals_alone"].as_bool()), (Some("token_ids"), Some(true)));
+    assert_eq!((m["alone"]["distinct"].as_u64(), m["loaded"]["distinct"].as_u64()), (Some(1), Some(1)));
+    assert!(
+        row.detail.contains("alone c1 1 distinct digest(s)")
+            && row.detail.contains("loaded c4 1 distinct")
+            && row.detail.contains("loaded digest matches the alone digest"),
+        "{}",
+        row.detail
+    );
+    assert_registered(&fs);
+
+    // A bench.reference_digest of the same evidence is compared, and reported as matching.
+    let p = profile(json!({"model": common::MODEL, "behaviour": repeat_section(),
+                           "bench": {"reference_digest": digest}}));
+    let ctx = Ctx::new(common::client(&server, 120.0), p, false, Some(300_000));
+    let fs = sonde_llm::check::run_behaviour(&ctx, ctx.client.deadline).await;
+    let row = status_of(&fs, "greedy-repeat").unwrap();
+    assert_eq!(row.status, Status::Pass, "{}", row.detail);
+    assert_eq!(row.metrics.as_ref().unwrap()["matches_reference"], json!(true));
+    assert!(row.detail.contains("matching bench.reference_digest"), "{}", row.detail);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_greedy_fork_alone_is_not_blamed_on_load_and_a_fork_under_load_is() {
+    // Nondeterministic: every send differs, so the alone run is not repeatable and load is not blamed.
+    let fs = behaviour(&["nondeterministic"], None).await;
+    let row = status_of(&fs, "greedy-repeat").unwrap();
+    assert_eq!(row.status, Status::Warn, "{}", row.detail);
+    assert!(row.detail.contains("not repeatable at concurrency 1, so nothing is blamed on load"), "{}", row.detail);
+    assert!(row.detail.contains("first divergence at token "), "{}", row.detail);
+    let m = row.metrics.as_ref().unwrap();
+    assert!(m["alone"]["distinct"].as_u64().unwrap() > 1 && m["loaded"]["distinct"].as_u64().unwrap() > 1, "{m}");
+    assert_eq!(m["loaded_equals_alone"], json!(false));
+    // Declared min_identical: either run below it fails.
+    let fs = behaviour(&["nondeterministic"], Some(strict_behaviour())).await;
+    assert_eq!(status_of(&fs, "greedy-repeat").unwrap().status, Status::Fail);
+
+    // Batch-variant: repeats alone, forks only beside other streams; both runs are still reported.
+    let fs = behaviour(&["batch_variant"], None).await;
+    let row = status_of(&fs, "greedy-repeat").unwrap();
+    assert_eq!(row.status, Status::Warn, "{}", row.detail);
+    assert!(row.detail.contains("the loaded run is not repeatable beside other streams"), "{}", row.detail);
+    let m = row.metrics.as_ref().unwrap();
+    assert_eq!(m["alone"]["distinct"], json!(1), "{m}");
+    assert!(m["loaded"]["distinct"].as_u64().unwrap() > 1, "{m}");
+    assert_eq!(m["loaded_equals_alone"], json!(false));
+    let fs = behaviour(&["batch_variant"], Some(strict_behaviour())).await;
+    assert_eq!(status_of(&fs, "greedy-repeat").unwrap().status, Status::Fail);
+    // The advisory keeps that failure a WARN, with its reason.
+    let server = start(mode(&[BEHAVIOUR, &["batch_variant"]].concat())).await;
+    let p = profile(json!({"model": common::MODEL,
+        "behaviour": {"count": {"numbers": 60}, "two_turn": {"turn1_tokens": 96},
+                      "decode_prefill": {"max_tokens": 32},
+                      "repeat": {"min_identical": 3, "streams": 4}},
+        "bench": {"determinism_advisory": "batch-variant kernels"}}));
+    let ctx = Ctx::new(common::client(&server, 120.0), p, false, Some(300_000));
+    let fs = sonde_llm::check::run_behaviour(&ctx, ctx.client.deadline).await;
+    let row = status_of(&fs, "greedy-repeat").unwrap();
+    assert_eq!(row.status, Status::Warn, "{}", row.detail);
+    assert!(
+        row.detail.contains("advisory by the profile (bench.determinism_advisory: batch-variant kernels)"),
+        "{}",
+        row.detail
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_greedy_row_without_token_ids_is_never_passed() {
+    // Without output IDs the text decides: identical text is still WARN, and a declared minimum changes nothing.
+    for thresholds in [None, Some(strict_behaviour())] {
+        let fs = behaviour(&["no_token_ids"], thresholds.clone()).await;
+        let row = status_of(&fs, "greedy-repeat").unwrap();
+        assert_eq!(row.status, Status::Warn, "{thresholds:?}\n{}", row.detail);
+        assert_eq!(row.metrics.as_ref().unwrap()["evidence"], json!("text"), "{thresholds:?}");
+        assert!(row.detail.contains("token-level identity is unproven"), "{}", row.detail);
+    }
 }

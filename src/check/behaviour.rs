@@ -10,6 +10,8 @@
 //!   from the prefix cache as cold; cache hits, token equality and logprob drift are reported apart.
 //! * `decode-prefill` (N22): greedy generations scored teacher-forced by the same server; argmax agreement and the
 //!   logprob drift between decode and prefill are reported apart.
+//! * `greedy-repeat` (N23): bench's determinism prompt repeated in sequence, then repeated beside other greedy streams;
+//!   the digest is the one a receipt records, and a fork alone is not blamed on load.
 //!
 //! Missing evidence is SKIP in auto mode, FAIL against a profile that declares a threshold for the probe and WARN
 //! against one that declares none; a declared threshold missed in either run fails; disagreement without one warns.
@@ -19,7 +21,7 @@ use serde_json::{Map, Value, json};
 use tokio_util::sync::CancellationToken;
 
 use super::{Ctx, Probe, run_probe};
-use crate::bench::patient;
+use crate::bench::{determinism, patient};
 use crate::http::{ApiError, Completion, SendOpts};
 use crate::identity::{Entry, PROMPTS, PromptResult, compare_entry};
 use crate::kl::parse_prompt_logprobs;
@@ -37,6 +39,7 @@ pub async fn run(ctx: &Ctx) -> Vec<Finding> {
     run_count(ctx, &mut f).await;
     run_two_turn(ctx, &mut f).await;
     run_decode_prefill(ctx, &mut f).await;
+    run_repeat(ctx, &mut f).await;
     f.items
 }
 
@@ -1038,6 +1041,287 @@ pub async fn run_decode_prefill(ctx: &Ctx, f: &mut Findings) {
         Ok(Probe::new(status, detail, metrics))
     });
     run_probe(f, &ctx.client, DECODE_ID, "N22", DECODE_FIX, fut).await;
+}
+
+const REPEAT_ID: &str = "greedy-repeat";
+const REPEAT_FIX: &str = "Find why greedy output repeats one request at a time but changes beside other streams: a \
+                          batch-variant kernel, a sampler that ignores temperature 0, or state mixed between slots. \
+                          Compare the alone run with the loaded one; a build that forks alone is not blamed on load, \
+                          and no bench.reference_digest is recorded until a build keeps it.";
+
+/// One send of the determinism prompt: both digests, the entry `identity compare` would diff, and its finish.
+struct Sent {
+    /// `token_ids:sha256:…` when the completion carried output token IDs.
+    digest_ids: Option<String>,
+    /// `text:sha256:…` over reasoning and answer.
+    digest_text: String,
+    entry: Entry,
+    terminal: bool,
+}
+
+impl Sent {
+    fn of(c: &Completion) -> Self {
+        Sent {
+            digest_ids: c.token_ids.as_deref().filter(|t| !t.is_empty()).map(determinism::digest_ids),
+            digest_text: determinism::digest_text(c),
+            entry: Entry::of(REPEAT_ID, c),
+            terminal: c.terminal_ok(),
+        }
+    }
+    fn digest(&self, evidence: &str) -> &str {
+        match evidence {
+            "token_ids" => self.digest_ids.as_deref().unwrap_or(""),
+            _ => &self.digest_text,
+        }
+    }
+}
+
+/// One run of the determinism prompt: its target sends.
+struct RepeatRun {
+    sends: Vec<Sent>,
+}
+
+fn digests(run: &RepeatRun, evidence: &str) -> Vec<String> {
+    run.sends.iter().map(|s| s.digest(evidence).to_string()).collect()
+}
+
+/// How many rounds carry the run's first digest.
+fn identical(digests: &[String]) -> usize {
+    digests.iter().filter(|d| **d == digests[0]).count()
+}
+
+fn distinct(digests: &[String]) -> usize {
+    let mut seen: Vec<&str> = digests.iter().map(String::as_str).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    seen.len()
+}
+
+/// The determinism prompt; `i > 0` is a distractor of another length, fixed for the run.
+fn repeat_prompt(i: u32) -> Value {
+    let content =
+        if i == 0 { determinism::PROMPT.to_string() } else { format!("{} (distractor {i})", determinism::PROMPT) };
+    json!([{"role": "user", "content": content}])
+}
+
+async fn repeat_send(c: &Ctx, messages: Value, request: &Map<String, Value>) -> Result<Sent, ApiError> {
+    let r = c.client.chat_opts(messages, request.clone(), patient(c)).await?;
+    Ok(Sent::of(&r))
+}
+
+/// The greedy request and its first completion, decided once: `return_token_ids` when the server answers it, else the
+/// plain request, so every round and distractor sends the same body and the evidence kind cannot drift.
+async fn repeat_request(c: &Ctx) -> Result<(Map<String, Value>, Sent), ApiError> {
+    let mut with_ids = determinism::greedy_request(c);
+    with_ids.insert("return_token_ids".into(), json!(true));
+    match c.client.chat_opts(repeat_prompt(0), with_ids.clone(), patient(c)).await {
+        Ok(r) => Ok((with_ids, Sent::of(&r))),
+        Err(e) if matches!(e.status(), Some(400 | 422)) => {
+            let request = determinism::greedy_request(c);
+            let r = c.client.chat_opts(repeat_prompt(0), request.clone(), patient(c)).await?;
+            Ok((request, Sent::of(&r)))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// `rounds` sends in sequence; the first is the negotiation's own completion.
+async fn repeat_alone(c: &Ctx, request: &Map<String, Value>, first: Sent, rounds: u32) -> Result<RepeatRun, ApiError> {
+    let mut sends = vec![first];
+    for _ in 1..rounds {
+        sends.push(repeat_send(c, repeat_prompt(0), request).await?);
+    }
+    Ok(RepeatRun { sends })
+}
+
+/// `rounds` batches of `streams` requests each, the determinism prompt first, decoded together.
+async fn repeat_loaded(
+    c: &Ctx,
+    request: &Map<String, Value>,
+    rounds: u32,
+    streams: u32,
+) -> Result<RepeatRun, ApiError> {
+    let mut sends = Vec::new();
+    for _ in 0..rounds {
+        let bodies: Vec<Value> = (0..streams).map(repeat_prompt).collect();
+        let sent: Vec<Result<Sent, ApiError>> =
+            stream::iter(bodies).map(|m| repeat_send(c, m, request)).buffered(streams as usize).collect().await;
+        let mut it = sent.into_iter();
+        // The target is first; a distractor's refused request is the run's failure too.
+        let target = it.next().expect("streams is at least 2")?;
+        for other in it {
+            other?;
+        }
+        sends.push(target);
+    }
+    Ok(RepeatRun { sends })
+}
+
+fn first_divergence(a: &Sent, b: &Sent, a_label: &str, b_label: &str) -> String {
+    let p = compare_entry(&a.entry, &b.entry);
+    match &p.divergence {
+        Some(d) => format!("{a_label} vs {b_label}: {}", d.describe(&p.evidence, a_label, b_label)),
+        None => format!("{a_label} vs {b_label}: identical on {}", p.evidence),
+    }
+}
+
+pub async fn run_repeat(ctx: &Ctx, f: &mut Findings) {
+    let c = ctx.clone();
+    let fut = Box::pin(async move {
+        let cfg = &c.profile.behaviour.repeat;
+        let (request, first) = repeat_request(&c).await?;
+        // Both runs always measure: one run's fork never hides the other's numbers.
+        let alone = repeat_alone(&c, &request, first, cfg.rounds).await?;
+        let loaded = repeat_loaded(&c, &request, cfg.rounds, cfg.streams).await?;
+        let all = || alone.sends.iter().chain(loaded.sends.iter());
+        let evidence = if all().all(|s| s.digest_ids.is_some()) { "token_ids" } else { "text" };
+        let alone_digests = digests(&alone, evidence);
+        let loaded_digests = digests(&loaded, evidence);
+        let (alone_distinct, loaded_distinct) = (distinct(&alone_digests), distinct(&loaded_digests));
+        let (alone_identical, loaded_identical) = (identical(&alone_digests), identical(&loaded_digests));
+        let alone_ok = alone_distinct == 1;
+        let loaded_ok = loaded_distinct == 1;
+        let same = alone_ok && loaded_ok && alone_digests[0] == loaded_digests[0];
+
+        let mut breached = Vec::new();
+        if let Some(m) = cfg.min_identical {
+            if alone_identical < m as usize {
+                breached.push(format!("alone c1: {alone_identical}/{} identical, under min_identical {m}", cfg.rounds));
+            }
+            if loaded_identical < m as usize {
+                breached.push(format!(
+                    "loaded c{}: {loaded_identical}/{} identical, under min_identical {m}",
+                    cfg.streams, cfg.rounds
+                ));
+            }
+        }
+        let mut disagree = Vec::new();
+        if !alone_ok {
+            disagree.push(format!(
+                "alone c1: {alone_distinct} distinct digest(s) over {} rounds (not repeatable at concurrency 1)",
+                cfg.rounds
+            ));
+        }
+        if !loaded_ok {
+            disagree.push(format!(
+                "loaded c{}: {loaded_distinct} distinct digest(s) over {} rounds",
+                cfg.streams, cfg.rounds
+            ));
+        }
+        if alone_ok && loaded_ok && !same {
+            disagree.push("the loaded digest differs from the alone one".into());
+        }
+        let mut weak = Vec::new();
+        if evidence == "text" {
+            weak.push("no output token IDs were returned, so token-level identity is unproven".into());
+        }
+        let non_terminal = all().filter(|s| !s.terminal).count();
+        if non_terminal > 0 {
+            weak.push(format!("{non_terminal} greedy completion(s) ended without a terminal finish"));
+        }
+
+        let reference = c.profile.bench.reference_digest.clone();
+        let matches_reference = reference
+            .as_ref()
+            .filter(|r| determinism::evidence_of(r) == Some(evidence))
+            .map(|r| *r == alone_digests[0]);
+        let reference_note = match (&reference, matches_reference) {
+            (None, _) => String::new(),
+            (Some(_), Some(true)) => "; matching bench.reference_digest".to_string(),
+            (Some(_), Some(false)) => "; differs from bench.reference_digest".to_string(),
+            (Some(r), None) => format!(
+                "; bench.reference_digest names {} evidence, not {evidence}, so it is not comparable",
+                determinism::evidence_of(r).unwrap_or("unnamed")
+            ),
+        };
+        let blame = if !alone_ok {
+            "; the alone run is not repeatable at concurrency 1, so nothing is blamed on load"
+        } else if !loaded_ok {
+            "; the loaded run is not repeatable beside other streams"
+        } else if !same {
+            "; the loaded digest differs from the alone one, so load changed it"
+        } else {
+            ""
+        };
+        let comparison = if !alone_ok {
+            "not comparable (the alone run does not repeat)"
+        } else if !loaded_ok {
+            "differs (the loaded run does not repeat)"
+        } else if same {
+            "matches the alone digest"
+        } else {
+            "differs from the alone digest"
+        };
+
+        // The first pair that differs, named as `identity compare` names it.
+        let mut divergences = Vec::new();
+        if let Some(k) = (0..alone_digests.len()).find(|k| alone_digests[*k] != alone_digests[0]) {
+            divergences.push(first_divergence(
+                &alone.sends[k],
+                &alone.sends[0],
+                &format!("alone round {k}"),
+                "alone round 0",
+            ));
+        }
+        if let Some(k) = (0..loaded_digests.len()).find(|k| loaded_digests[*k] != loaded_digests[0]) {
+            divergences.push(first_divergence(
+                &loaded.sends[k],
+                &loaded.sends[0],
+                &format!("loaded round {k}"),
+                "loaded round 0",
+            ));
+        }
+        if alone_ok && loaded_ok && !same {
+            divergences.push(first_divergence(&loaded.sends[0], &alone.sends[0], "loaded", "alone"));
+        }
+
+        let advisory = c.profile.bench.determinism_advisory.clone();
+        let mut why: Vec<String> = breached.iter().chain(&disagree).chain(&weak).cloned().collect();
+        let status = if !breached.is_empty() {
+            match &advisory {
+                Some(r) => {
+                    why.push(format!("advisory by the profile (bench.determinism_advisory: {r})"));
+                    Status::Warn
+                }
+                None => Status::Fail,
+            }
+        } else if !disagree.is_empty() || !weak.is_empty() {
+            if let Some(r) = &advisory
+                && !disagree.is_empty()
+            {
+                why.push(format!("advisory by the profile (bench.determinism_advisory: {r})"));
+            }
+            Status::Warn
+        } else {
+            Status::Pass
+        };
+
+        let mut detail = format!(
+            "{} greedy rounds of the determinism prompt: alone c1 {} distinct digest(s), {alone_identical}/{} identical; \
+             loaded c{} {} distinct, {loaded_identical}/{} identical; evidence {evidence}; loaded digest {comparison}\
+             {reference_note}{blame}",
+            cfg.rounds, alone_distinct, cfg.rounds, cfg.streams, loaded_distinct, cfg.rounds,
+        );
+        if !why.is_empty() {
+            detail += &format!("; {}", why.join("; "));
+        }
+        if !divergences.is_empty() {
+            detail += &format!("; {}", divergences.join("; "));
+        }
+        let metrics = json!({
+            "rounds": cfg.rounds, "streams": cfg.streams, "min_identical": cfg.min_identical,
+            "evidence": evidence,
+            "alone": {"concurrency": 1, "digests": alone_digests, "distinct": alone_distinct,
+                      "identical": alone_identical},
+            "loaded": {"concurrency": cfg.streams, "digests": loaded_digests, "distinct": loaded_distinct,
+                       "identical": loaded_identical},
+            "loaded_equals_alone": same,
+            "divergences": divergences,
+            "reference_digest": reference, "matches_reference": matches_reference,
+        });
+        Ok(Probe::new(status, detail, metrics))
+    });
+    run_probe(f, &ctx.client, REPEAT_ID, "N23", REPEAT_FIX, fut).await;
 }
 
 #[cfg(test)]
