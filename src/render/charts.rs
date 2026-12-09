@@ -11,8 +11,8 @@ use svg::node::element::path::Data;
 use svg::node::element::{Circle, Element, Group, Line, Path, Rectangle, Title};
 
 use super::{
-    DARK, LIGHT, Set, Theme, cell_label, ellipsize, failed_cells, fit_size, fmt_num, fmt_rate, fmt_secs, kind_label,
-    measured_on, px, sorted_cells, streams, text, text_width,
+    DARK, LIGHT, Set, Theme, ThemeChoice, cell_label, ellipsize, failed_cells, fit_size, fmt_num, fmt_rate, fmt_secs,
+    kind_label, measured_on, px, sorted_cells, streams, text, text_width,
 };
 use crate::bench::receipt::{Cell, CellKind, Receipt, SweepLevel};
 
@@ -33,16 +33,22 @@ const SMALL: f64 = 11.0;
 
 type Chart = fn(&Receipt, &Theme) -> Option<String>;
 
-/// `(file name, SVG)` for every chart the receipt has data for, light then dark.
-pub fn all(r: &Receipt) -> Vec<(String, String)> {
+/// `(file name, SVG)` for every chart the receipt has data for. The chosen theme is written to the canonical name
+/// (`decode.svg`); the other set keeps its theme suffix (`decode-light.svg` or `decode-dark.svg`).
+pub fn all(r: &Receipt, choice: ThemeChoice) -> Vec<(String, String)> {
     let charts: [(&str, Chart); 4] =
         [("decode", decode_svg), ("ttft", ttft_svg), ("prefill", prefill_svg), ("sweep", sweep_svg)];
+    let (canonical, other) = match choice {
+        ThemeChoice::Dark => (&DARK, &LIGHT),
+        ThemeChoice::Light => (&LIGHT, &DARK),
+    };
     let mut out = Vec::new();
     for (stem, chart) in charts {
-        for theme in [&LIGHT, &DARK] {
-            if let Some(svg) = chart(r, theme) {
-                out.push((format!("{stem}{}.svg", theme.suffix), svg));
-            }
+        if let Some(svg) = chart(r, canonical) {
+            out.push((format!("{stem}.svg"), svg));
+        }
+        if let Some(svg) = chart(r, other) {
+            out.push((format!("{stem}{}.svg", other.suffix), svg));
         }
     }
     out
@@ -72,7 +78,7 @@ fn frame(r: &Receipt, t: &Theme, w: f64, h: f64, scale: f64, title: &str, subtit
                 .set("ry", 10)
                 .set("fill", t.surface)
                 .set("stroke", t.border)
-                .set("stroke-opacity", 0.1),
+                .set("stroke-opacity", t.border_opacity),
         )
         .add(text(PAD, 34.0, 16.0, t.ink, title).set("font-weight", 600))
         .add(text(PAD, 54.0, 12.5, t.ink2, ellipsize(subtitle, 12.5, w - 2.0 * PAD)))
@@ -689,7 +695,7 @@ pub fn prefill_svg(r: &Receipt, t: &Theme) -> Option<String> {
     Some(doc.to_string())
 }
 
-fn fmt_depth_tick(tokens: f64) -> String {
+pub(crate) fn fmt_depth_tick(tokens: f64) -> String {
     if tokens >= 1_048_576.0 {
         format!("{}M", fmt_num(tokens / 1_048_576.0, 1))
     } else if tokens >= 1024.0 {

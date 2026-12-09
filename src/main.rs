@@ -459,6 +459,10 @@ enum Command {
         /// With --readme: render an unpublishable receipt; its numbers block says why it is not publishable.
         #[arg(long, requires = "readme")]
         allow_unpublishable: bool,
+        /// Theme of the canonical chart files (decode.svg, prefill.svg, ...): dark (the slate recipe-card palette) or
+        /// light. The other set is still written with a -dark/-light suffix.
+        #[arg(long, value_enum, default_value = "dark")]
+        theme: RenderTheme,
     },
     /// Every receipt under a results directory as one Markdown table, newest first: a recipe's progression table.
     ///
@@ -2109,6 +2113,26 @@ fn run_diff(base: PathBuf, new: PathBuf, threshold_pct: f64, markdown_out: Optio
 }
 
 #[cfg(feature = "render")]
+#[derive(Debug, Clone, Copy, Default, clap::ValueEnum)]
+enum RenderTheme {
+    /// The dark slate palette of the published recipe cards.
+    #[default]
+    Dark,
+    /// White surfaces, for a light README or a print page.
+    Light,
+}
+
+#[cfg(feature = "render")]
+impl From<RenderTheme> for sonde_llm::render::ThemeChoice {
+    fn from(t: RenderTheme) -> Self {
+        match t {
+            RenderTheme::Dark => Self::Dark,
+            RenderTheme::Light => Self::Light,
+        }
+    }
+}
+
+#[cfg(feature = "render")]
 #[cfg(feature = "render")]
 struct RenderArgs {
     receipt: PathBuf,
@@ -2120,6 +2144,7 @@ struct RenderArgs {
     card: Option<PathBuf>,
     force: bool,
     allow_unpublishable: bool,
+    theme: RenderTheme,
 }
 
 #[cfg(feature = "render")]
@@ -2173,7 +2198,7 @@ fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
         return apply_readme(path, &plan);
     };
     let h = history.iter().map(|p| read_receipt(p)).collect::<anyhow::Result<Vec<_>>>()?;
-    let mut artefacts = render::artefacts_with(&r, &h, &waivers)?;
+    let mut artefacts = render::artefacts_with(&r, &h, &waivers, a.theme.into())?;
     let recipe = card_recipe.as_deref().map(read_json::<serde_json::Value>).transpose()?;
     // Every check runs before the first write: a refused recipe leaves the output directory untouched.
     let (card, note) = card_data::files(&r, &bytes, recipe).map_err(|e| match &card_recipe {
@@ -2641,6 +2666,7 @@ fn main() -> ExitCode {
                 card,
                 force,
                 allow_unpublishable,
+                theme,
             } => run_render(RenderArgs {
                 receipt,
                 history,
@@ -2651,6 +2677,7 @@ fn main() -> ExitCode {
                 card,
                 force,
                 allow_unpublishable,
+                theme,
             }),
             Command::Recipe(cmd) => run_recipe(cmd),
             #[cfg(feature = "render")]

@@ -369,7 +369,22 @@ async fn bench_sweep_prints_its_curve_and_diff_and_render_read_it() {
         assert_eq!(rendered.code, 0, "{rendered}");
         let files: Vec<String> =
             rendered.out.lines().map(|l| Path::new(l).file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(files, ["sweep.svg", "sweep-dark.svg", "recipe.md"], "{rendered}");
+        assert_eq!(files, ["sweep.svg", "sweep-light.svg", "recipe.md"], "{rendered}");
+        // --theme light swaps the canonical file: the light set is `sweep.svg`, the dark one keeps its suffix.
+        let light_out = dir.path().join("render-light");
+        let light = run(vec![
+            "render".into(),
+            "--receipt".into(),
+            path.into(),
+            "--out".into(),
+            light_out.to_str().unwrap().into(),
+            "--theme".into(),
+            "light".into(),
+        ]);
+        assert_eq!(light.code, 0, "{light}");
+        let files: Vec<String> =
+            light.out.lines().map(|l| Path::new(l).file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(files, ["sweep.svg", "sweep-dark.svg", "recipe.md"], "{light}");
     }
 }
 

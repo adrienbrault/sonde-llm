@@ -1,6 +1,6 @@
 {
   "source": "2026-12-03",
-  "method": "fresh prompts 2,380 in, 1,024 out · cached code 65,611 in, 8,192 out · 1, 4, 8 agents · cold prefill 65,540 in",
+  "method": "fresh prompts 2K + 1,024 · cached code 64K + 8,192 · 1, 4, 8 agents · prefill 64K",
   "one": {
     "agents": 1,
     "metric": "decode tok/s per stream, p50",
@@ -9,12 +9,12 @@
       [
         "fresh prompts",
         88.4,
-        "2,380 in, 1,024 out"
+        "2K + 1,024"
       ],
       [
         "cached code",
         171.2,
-        "65,611 in, 8,192 out"
+        "64K + 8,192"
       ]
     ],
     "rate": 88.4,

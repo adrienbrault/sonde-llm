@@ -37,22 +37,24 @@ pub struct Artefact {
 }
 
 /// Every artefact for `receipt`, in a fixed order, without touching the disk. `history` adds a progression table to
-/// the Markdown. Refuses any receipt that fails validation.
+/// the Markdown. Charts are dark slate by default. Refuses any receipt that fails validation.
 pub fn artefacts(receipt: &Receipt, history: &[Receipt]) -> anyhow::Result<Vec<Artefact>> {
-    artefacts_with(receipt, history, &[])
+    artefacts_with(receipt, history, &[], ThemeChoice::default())
 }
 
-/// [`artefacts`] with the waivers that apply to `receipt` shown on the card and in the Markdown.
+/// [`artefacts`] with the waivers that apply to `receipt` shown on the card and in the Markdown, and the theme the
+/// canonical chart files use.
 pub fn artefacts_with(
     receipt: &Receipt,
     history: &[Receipt],
     waivers: &[crate::release::waiver::Waiver],
+    theme: ThemeChoice,
 ) -> anyhow::Result<Vec<Artefact>> {
     check(receipt).context("receipt")?;
     for (i, r) in history.iter().enumerate() {
         check(r).with_context(|| format!("history receipt {}", i + 1))?;
     }
-    let mut out: Vec<Artefact> = charts::all(receipt)
+    let mut out: Vec<Artefact> = charts::all(receipt, theme)
         .into_iter()
         .map(|(file_name, svg)| Artefact { file_name, bytes: svg.into_bytes() })
         .collect();
@@ -70,6 +72,16 @@ pub fn artefacts_with(
 /// receipt is refused.
 pub fn render_all(receipt: &Receipt, history: &[Receipt], out_dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
     write_all(&artefacts(receipt, history)?, out_dir)
+}
+
+/// [`render_all`] with the chart theme chosen.
+pub fn render_all_with(
+    receipt: &Receipt,
+    history: &[Receipt],
+    theme: ThemeChoice,
+    out_dir: &Path,
+) -> anyhow::Result<Vec<PathBuf>> {
+    write_all(&artefacts_with(receipt, history, &[], theme)?, out_dir)
 }
 
 /// Writes `artefacts` into `out_dir` (created if missing) and returns their paths.
@@ -307,11 +319,20 @@ pub(crate) fn fmt_compact(x: f64) -> String {
     format!("{scaled:.decimals$}{suffix}")
 }
 
+/// Which theme the canonical chart files (`decode.svg`, `prefill.svg`, ...) are drawn in. The dark slate is the
+/// default so a recipe README's charts sit on the same canvas as a dark recipe card; `Light` keeps the light set.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThemeChoice {
+    #[default]
+    Dark,
+    Light,
+}
+
 /// Colours for one rendering surface, taken from a validated palette: the three decode series pass the
 /// all-pairs colour-vision checks on their surface, and the TTFT pair is two steps of one ramp.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Theme {
-    /// Appended to chart file stems: empty for light, `-dark` for dark.
+    /// Appended to the non-canonical chart file stems: `-light` for the light set, `-dark` for the dark set.
     pub suffix: &'static str,
     pub surface: &'static str,
     /// The plane behind cards, also used for tiles set on a card.
@@ -320,8 +341,10 @@ pub struct Theme {
     pub ink2: &'static str,
     pub grid: &'static str,
     pub axis: &'static str,
-    /// Hairline ring around cards, drawn at 10 % opacity.
+    /// Hairline ring around cards, at [`Theme::border_opacity`].
     pub border: &'static str,
+    /// The ring's opacity: subtle on the light surface, crisp on the dark slate.
+    pub border_opacity: &'static str,
     /// Colours of [`charts::DECODE_KINDS`], fixed per kind so a colour always means the same bound.
     pub series: [&'static str; 3],
     pub p50: &'static str,
@@ -329,7 +352,7 @@ pub struct Theme {
 }
 
 pub const LIGHT: Theme = Theme {
-    suffix: "",
+    suffix: "-light",
     surface: "#ffffff",
     page: "#f9f9f9",
     ink: "#191919",
@@ -337,23 +360,26 @@ pub const LIGHT: Theme = Theme {
     grid: "#e7e7e7",
     axis: "#c2c2c2",
     border: "#0b0b0b",
+    border_opacity: "0.1",
     series: ["#257de0", "#f47230", "#00b894"],
     p50: "#6aabf1",
     p99: "#1757ac",
 };
 
+/// The dark slate recipe-card palette: `#0d1117` canvas, `#141b26` card surface, crisp borders and bright labels.
 pub const DARK: Theme = Theme {
     suffix: "-dark",
-    surface: "#191919",
-    page: "#0b0b0b",
-    ink: "#efefef",
-    ink2: "#9c9c9c",
-    grid: "#303030",
-    axis: "#474747",
-    border: "#ffffff",
-    series: ["#338ced", "#e76624", "#00a888"],
-    p50: "#1757ac",
-    p99: "#84b9f3",
+    surface: "#141b26",
+    page: "#0d1117",
+    ink: "#f0f3f6",
+    ink2: "#b3bfcc",
+    grid: "#2b3542",
+    axis: "#566475",
+    border: "#40516a",
+    border_opacity: "0.4",
+    series: ["#3d9bff", "#ff7a2f", "#00c79a"],
+    p50: "#8cc4ff",
+    p99: "#d6e9ff",
 };
 
 /// Advance width of `s` at `size` px in the embedded font (kerning ignored). DejaVu Sans is wider than the usual

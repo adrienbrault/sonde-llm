@@ -9,6 +9,7 @@
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
+use super::charts::fmt_depth_tick;
 use super::{Artefact, Selection, fmt_num, fmt_secs, measured_on, sorted_cells, streams};
 use crate::bench::receipt::{Cell, CellKind, Receipt};
 
@@ -37,7 +38,7 @@ pub const OWNED: [(&str, &[&str]); 5] = [
 pub struct Bar {
     pub label: &'static str,
     pub rate: f64,
-    /// Prompt and answer tokens, e.g. `2,380 in, 1,024 out`.
+    /// Prompt and answer tokens, compact, e.g. `2K + 1,024`.
     pub note: Option<String>,
 }
 
@@ -135,6 +136,13 @@ pub fn data(r: &Receipt, receipt_bytes: &[u8]) -> Result<Option<Value>, String> 
             None => json!([b.label, b.rate]),
         })
         .collect();
+    // One-stream decode measured on the prefill ramp, so the card's Decode-at-depth chart has data instead of a note.
+    let decode: Vec<Value> = sorted_cells(r)
+        .into_iter()
+        .filter(|c| c.kind == CellKind::Prefill)
+        .filter_map(|c| Some((c.prompt_tokens_p50?, round(c.decode_tok_s_p50?))))
+        .map(|(tokens, rate)| json!([tokens.round() as u64, rate]))
+        .collect();
     let depth_src = match sorted_cells(r).into_iter().find(|c| c.kind == CellKind::Prefill) {
         Some(c) => format!("{} · cold prefill, {}", measured_on(r), streams(c.concurrency)),
         None => measured_on(r).to_string(),
@@ -161,7 +169,7 @@ pub fn data(r: &Receipt, receipt_bytes: &[u8]) -> Result<Option<Value>, String> 
         "depth": {
             "src": depth_src,
             "prefill": n.prefill.iter().map(|(tokens, rate)| json!([tokens, rate])).collect::<Vec<_>>(),
-            "decode": [],
+            "decode": decode,
         },
     });
     if let Some(p) = power(r) {
@@ -303,16 +311,15 @@ fn ttft(c: &Cell) -> Result<String, String> {
     c.ttft_s_p50.map(fmt_ttft).ok_or_else(|| format!("{} has no TTFT p50", c.id))
 }
 
-/// `2,380 in, 1,024 out` from a cell's prompt tokens p50 and max tokens; None when it has neither.
+/// `2K + 1,024` from a cell's prompt tokens p50 and max tokens; None when it has neither. The depth axis is already
+/// compact in the charts, so the bars use the same tick (`65K`, not `64,676`) and the answer length stays exact.
 fn tokens_in_out(c: &Cell) -> Option<String> {
-    let parts: Vec<String> = [
-        c.prompt_tokens_p50.map(|t| format!("{} in", fmt_num(t, 0))),
-        c.max_tokens.map(|t| format!("{} out", fmt_num(t as f64, 0))),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    (!parts.is_empty()).then(|| parts.join(", "))
+    match (c.prompt_tokens_p50, c.max_tokens) {
+        (Some(prompt), Some(max)) => Some(format!("{} + {}", fmt_depth_tick(prompt), fmt_num(max as f64, 0))),
+        (Some(prompt), None) => Some(fmt_depth_tick(prompt)),
+        (None, Some(max)) => Some(format!("+ {}", fmt_num(max as f64, 0))),
+        (None, None) => None,
+    }
 }
 
 /// One line on what was measured: each bar's prompts, the chart's levels, the cold prefill sizes.
@@ -325,12 +332,17 @@ fn method(r: &Receipt, n: &Numbers) -> String {
         .collect();
     let levels: Vec<String> = n.conc.iter().map(|p| p.agents.to_string()).collect();
     parts.push(format!("{} agent{}", levels.join(", "), if levels == ["1"] { "" } else { "s" }));
-    parts.extend(
-        cells
-            .iter()
-            .filter(|c| c.kind == CellKind::Prefill)
-            .filter_map(|c| Some(format!("cold prefill {} in", fmt_num(c.prompt_tokens_p50?, 0)))),
-    );
+    // One compact range rather than a cell per rung: `prefill 4K→256K` keeps the footer on one line.
+    let depths: Vec<f64> =
+        cells.iter().filter(|c| c.kind == CellKind::Prefill).filter_map(|c| c.prompt_tokens_p50).collect();
+    if let (Some(first), Some(last)) = (depths.first(), depths.last()) {
+        let span = if first == last {
+            fmt_depth_tick(*first)
+        } else {
+            format!("{}→{}", fmt_depth_tick(*first), fmt_depth_tick(*last))
+        };
+        parts.push(format!("prefill {span}"));
+    }
     parts.join(" · ")
 }
 

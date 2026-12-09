@@ -67,11 +67,11 @@ fn artefacts_match_their_golden_files() {
         names,
         [
             "decode.svg",
-            "decode-dark.svg",
+            "decode-light.svg",
             "ttft.svg",
-            "ttft-dark.svg",
+            "ttft-light.svg",
             "prefill.svg",
-            "prefill-dark.svg",
+            "prefill-light.svg",
             card_name.as_str(),
             "recipe.md"
         ]
@@ -106,7 +106,7 @@ fn decode_and_prefill_render_as_800_px_squares_with_whole_subtitles() {
     ramp.cells.push(step);
     for r in [sample(), ramp] {
         let artefacts = render::artefacts(&r, &[]).unwrap();
-        for name in ["decode.svg", "decode-dark.svg", "prefill.svg", "prefill-dark.svg"] {
+        for name in ["decode.svg", "decode-light.svg", "prefill.svg", "prefill-light.svg"] {
             let svg = find(&artefacts, name);
             let tree = usvg::Tree::from_str(svg, &usvg::Options::default()).unwrap();
             assert_eq!((tree.size().width(), tree.size().height()), (800.0, 800.0), "{name}");
@@ -116,6 +116,42 @@ fn decode_and_prefill_render_as_800_px_squares_with_whole_subtitles() {
     }
     let sweep = receipt("sweep_receipt.json");
     assert!(find(&render::artefacts(&sweep, &[]).unwrap(), "sweep.svg").contains(r#"viewBox="0 0 800 412""#));
+}
+
+#[test]
+fn charts_are_dark_by_default_and_light_on_request() {
+    let r = sample();
+    let dark = render::artefacts(&r, &[]).unwrap();
+    assert!(find(&dark, "decode.svg").contains(render::DARK.surface), "decode.svg is not dark by default");
+    assert!(find(&dark, "decode-light.svg").contains(render::LIGHT.surface));
+
+    let light = render::artefacts_with(&r, &[], &[], render::ThemeChoice::Light).unwrap();
+    assert!(find(&light, "decode.svg").contains(render::LIGHT.surface));
+    assert!(!find(&light, "decode.svg").contains(render::DARK.surface));
+    assert!(find(&light, "decode-dark.svg").contains(render::DARK.surface));
+}
+
+#[test]
+fn card_data_carries_decode_at_depth_and_compact_prompt_labels() {
+    let (r, bytes) = (sample(), fixture_bytes("sample_receipt.json"));
+    let card = card_data::data(&r, &bytes).unwrap().unwrap();
+    assert_eq!(card["one"]["kinds"][0][2], json!("2K + 1,024"));
+    assert_eq!(
+        card["method"],
+        json!("fresh prompts 2K + 1,024 · cached code 64K + 8,192 · 1, 4, 8 agents · prefill 64K")
+    );
+    // A ramp step with a one-stream decode rate feeds the card's Decode-at-depth chart instead of an empty array.
+    let mut ramp = r.clone();
+    let mut step = ramp.cells.iter().find(|c| c.kind == CellKind::Prefill).unwrap().clone();
+    (step.id, step.prompt_tokens_p50, step.cached_tokens_p50, step.prefill_tok_s, step.decode_tok_s_p50) =
+        ("prefill@128k".into(), Some(131_072.0), Some(65_536.0), Some(5_000.0), Some(90.4));
+    ramp.cells.push(step);
+    let card = card_data::data(&ramp, &bytes).unwrap().unwrap();
+    assert_eq!(card["depth"]["decode"], json!([[131_072, 90.4]]));
+    assert_eq!(
+        card["method"],
+        json!("fresh prompts 2K + 1,024 · cached code 64K + 8,192 · 1, 4, 8 agents · prefill 64K→128K")
+    );
 }
 
 #[test]
@@ -321,7 +357,7 @@ fn a_sweep_receipt_renders_its_curve_and_no_card() {
     let r = receipt("sweep_receipt.json");
     let artefacts = render::artefacts(&r, &[]).unwrap();
     let names: Vec<&str> = artefacts.iter().map(|a| a.file_name.as_str()).collect();
-    assert_eq!(names, ["sweep.svg", "sweep-dark.svg", "recipe.md"]);
+    assert_eq!(names, ["sweep.svg", "sweep-light.svg", "recipe.md"]);
     for a in &artefacts {
         let text = std::str::from_utf8(&a.bytes).unwrap();
         if a.file_name.ends_with(".svg") {
