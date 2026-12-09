@@ -35,7 +35,21 @@ Every check maps to a documented serving failure mode in [NEEDS.md](NEEDS.md):
 
 ## Install
 
-Requires **Rust 1.98+** (or Docker):
+With Homebrew (macOS or Linux):
+
+```sh
+brew install adrienbrault/tap/sonde-llm
+```
+
+Prebuilt binaries for Linux (static musl, `x86_64`/`aarch64`) and macOS (`aarch64`/`x86_64`) come with each [release](https://github.com/adrienbrault/sonde-llm/releases), with `SHA256SUMS` and GitHub build provenance:
+
+```sh
+target=aarch64-apple-darwin   # or x86_64-apple-darwin, x86_64-unknown-linux-musl, aarch64-unknown-linux-musl
+curl -fsSL "https://github.com/adrienbrault/sonde-llm/releases/latest/download/sonde-llm-$target.tar.gz" | tar -xz
+install -m 755 "sonde-llm-$target/sonde-llm" ~/.local/bin/sonde-llm
+```
+
+From source, with **Rust 1.98+** (or Docker):
 
 ```sh
 cargo install --path .
@@ -56,6 +70,7 @@ cargo build --release --no-default-features
 </details>
 
 - **Build provenance:** `sonde-llm --version` prints the crate version and git commit (`-dirty` if uncommitted, or `SONDE_LLM_BUILD` in Docker); every receipt records the same build string and workload fingerprint.
+- **Releases:** CI builds all four binaries on every push to `main`; pushing a `vX.Y.Z` tag that matches `Cargo.toml`'s version publishes them (refusing a dirty build); the [tap](https://github.com/adrienbrault/homebrew-tap) picks up each release within the hour with `scripts/homebrew-formula.sh`.
 - **Default features:** `render` (SVG charts, 1600×900 PNG cards, Markdown tables) and `tokenizer` (local `tokenizer.json` sizing).
 
 ## Quick start
