@@ -291,6 +291,27 @@ impl Rule {
     pub fn never_flat(&self) -> bool {
         self.floor_z * self.boot_floor >= self.margin
     }
+
+    /// The smallest look size within the calibrated looks at which the half-width for these observed pairs (their
+    /// mean and spread, the boot floor included) would leave `undecided`: the estimate a MORE prints. The threshold is
+    /// the flat boundary `mean + margin` (the lower edge clearing `-margin`) when the mean is above `-margin`, and the
+    /// regression boundary `-(mean + margin)` (the upper edge clearing `-margin`) below it. None when no look within
+    /// the cap clears it, including an observed mean exactly on `-margin`, which the strict comparisons never cross.
+    /// It uses the observed sd for every look: an estimate at this variance, never an outcome.
+    pub fn pairs_to_decide(&self, summary: &PairedSummary) -> Option<usize> {
+        if !(summary.mean.is_finite() && summary.sd.is_finite() && summary.sd >= 0.0) {
+            return None;
+        }
+        let boundary =
+            if summary.mean > -self.margin { summary.mean + self.margin } else { -(summary.mean + self.margin) };
+        if boundary <= 0.0 {
+            return None;
+        }
+        (self.min_pairs..=self.max_pairs()).find(|&n| {
+            self.critical_t(n)
+                .is_some_and(|t| t * summary.sd / (n as f64).sqrt() + self.floor_z * self.boot_floor < boundary)
+        })
+    }
 }
 
 /// Which arm runs first within a pair.
@@ -579,6 +600,36 @@ mod tests {
         assert!(!Rule::new(0.01, 0.05, 3, 12, 0.0).unwrap().never_flat());
         // Even twelve identical pairs: the floor keeps the half-width over the margin.
         assert_eq!(over.sequential(&[0.0; 12]).unwrap().decision, Decision::Undecided);
+    }
+
+    #[test]
+    fn pairs_to_decide_finds_the_smallest_look_that_clears_the_boundary() {
+        let rule = Rule::new(0.01, 0.05, 3, 12, 0.0).unwrap();
+        let h = |n: usize, sd: f64| rule.critical_t(n).unwrap() * sd / (n as f64).sqrt();
+        // A mean inside the margin needs h under mean + margin; the first look that does is the estimate.
+        let inside = PairedSummary { n: 3, mean: 0.002, sd: 0.01 };
+        let n = rule.pairs_to_decide(&inside).unwrap();
+        assert!((4..=12).contains(&n), "{n}");
+        assert!(h(n, inside.sd) < inside.mean + rule.margin());
+        assert!((rule.min_pairs()..n).all(|m| h(m, inside.sd) >= inside.mean + rule.margin()), "{n}");
+        // Above -margin it is the flat boundary mean + margin (a gain comes later, at a smaller half-width); below
+        // it, the regression boundary -(mean + margin).
+        let up = PairedSummary { n: 3, mean: 0.02, sd: 0.01 };
+        let n = rule.pairs_to_decide(&up).unwrap();
+        let boundary = up.mean + rule.margin();
+        assert!(h(n, up.sd) < boundary && (rule.min_pairs()..n).all(|m| h(m, up.sd) >= boundary), "{n}");
+        let down = PairedSummary { n: 3, mean: -0.03, sd: 0.01 };
+        let n = rule.pairs_to_decide(&down).unwrap();
+        let boundary = -(down.mean + rule.margin());
+        assert!(h(n, down.sd) < boundary && (rule.min_pairs()..n).all(|m| h(m, down.sd) >= boundary), "{n}");
+        // A spread the cap cannot tame, a mean on the boundary, and a floor that fills the margin decide nothing.
+        assert_eq!(rule.pairs_to_decide(&PairedSummary { n: 3, mean: 0.0, sd: 0.5 }), None);
+        assert_eq!(rule.pairs_to_decide(&PairedSummary { n: 3, mean: -0.01, sd: 0.0 }), None);
+        let floored = Rule::new(0.01, 0.05, 3, 12, 0.02).unwrap();
+        assert_eq!(floored.pairs_to_decide(&PairedSummary { n: 3, mean: 0.0, sd: 0.0 }), None);
+        // A mean far from the boundary is already decidable at the first look.
+        assert_eq!(rule.pairs_to_decide(&PairedSummary { n: 3, mean: 0.1, sd: 1e-9 }), Some(rule.min_pairs()));
+        assert_eq!(rule.pairs_to_decide(&PairedSummary { n: 3, mean: f64::NAN, sd: 0.01 }), None);
     }
 
     #[test]
