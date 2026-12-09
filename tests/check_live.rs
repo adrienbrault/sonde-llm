@@ -320,7 +320,9 @@ async fn session_metrics_classifies_each_follow_up_and_enforces_the_floor() {
     assert!(f.detail.contains("follow-up cache classes"), "{}", f.detail);
     let m = f.metrics.as_ref().unwrap();
     let followups = m["followup_turns"].as_u64().unwrap();
-    assert!(followups >= 8, "{m}");
+    // The main agent's high-context turn is its follow-up too, not a new single-turn agent.
+    assert!(followups >= 9, "{m}");
+    assert!(m["turns"].as_array().unwrap().iter().any(|t| t["turn"] == "deep-context"), "{m}");
     assert_eq!(
         (m["full_turns"].as_u64(), m["turns"].as_array().unwrap().len() as u64),
         (Some(followups), followups),
@@ -346,6 +348,25 @@ async fn session_metrics_classifies_each_follow_up_and_enforces_the_floor() {
     let f = status_of(&fs, "session-metrics").unwrap();
     assert_eq!(f.status, Status::Fail, "{}", f.detail);
     assert!(f.metrics.as_ref().unwrap()["unreported_turns"].as_u64().unwrap() > 0, "{}", f.detail);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_deep_context_turn_counts_as_a_follow_up_of_the_main_agent() {
+    // A server that reads the small follow-ups back but recomputes the deep prompt: the floor must fail on that turn,
+    // so the deep-context record has to be classified as the main agent's follow-up, not as a new single-turn agent.
+    let fs = replay_with(&["deep_cold"], Some(1.0)).await;
+    let f = status_of(&fs, "session-metrics").unwrap();
+    assert_eq!(f.status, Status::Fail, "{}", f.detail);
+    let m = f.metrics.as_ref().unwrap();
+    let deep = m["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["turn"] == "deep-context")
+        .unwrap_or_else(|| panic!("the deep-context turn is not classified: {m}"));
+    assert_eq!(deep["class"], json!("miss"), "{deep}");
+    assert!(deep["previous_prompt_tokens"].as_u64().is_some(), "{deep}");
+    assert!(m["followup_turns"].as_u64().unwrap() >= 9, "{m}");
 }
 
 const N19: &str = "prefix-cache-identity";
@@ -568,6 +589,14 @@ async fn a_short_new_turn_over_a_cached_prefix_is_timed_against_the_cold_prefill
         let fs = append(&["append_cold"], p, auto).await;
         assert_eq!(fs[0].status, status, "{}", fs[0].detail);
         assert!(fs[0].detail.contains("cache hit not proven"), "{}", fs[0].detail);
+    }
+    // A server that drops the new user turn: the cached read looks proven but nothing was appended, so it is
+    // unproven, never a PASS on a fast TTFT.
+    for (auto, p, status) in [(true, json!({}), Status::Skip), (false, healthy_profile(), Status::Fail)] {
+        let fs = append(&["append_dropped"], p, auto).await;
+        assert_eq!(fs[0].status, status, "{}", fs[0].detail);
+        assert!(fs[0].detail.contains("was not appended"), "{}", fs[0].detail);
+        assert_eq!(fs[0].metrics.as_ref().unwrap()["appended_tokens"].as_u64(), Some(0), "{}", fs[0].detail);
     }
     // A proven hit that still pays the whole prefill: soft in discovery mode, FAIL against a profile.
     for (auto, p, status) in [(true, json!({}), Status::Warn), (false, healthy_profile(), Status::Fail)] {
@@ -1049,6 +1078,7 @@ async fn tier_persist_proves_a_cached_prefix_survives_a_restart() {
         (sonde_llm::check::tier::SCHEMA, sonde_llm::check::tier::PREFIXES)
     );
     assert!(seed.server_started_unix_s.is_some(), "{seed:?}");
+    assert!(seed.sha256.starts_with("sha256:") && seed.sha256 != seed.prefixes[0].digest, "{seed:?}");
     assert!(
         seed.prefixes
             .iter()
@@ -1071,26 +1101,38 @@ async fn tier_persist_proves_a_cached_prefix_survives_a_restart() {
         m["prefixes"].as_array().unwrap().iter().all(|p| p["hit"] == json!(true) && p["ttft_ratio"].as_f64().is_some()),
         "{m}"
     );
-    // An edited prompt is refused rather than verified against another prefix.
-    let mut v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    v["prefixes"][0]["messages"][0]["content"] = json!("tampered");
-    std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
-    assert!(sonde_llm::check::tier::Seed::read(&path).is_err());
-    v["schema"] = json!("not-the-schema");
-    std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
-    assert!(sonde_llm::check::tier::Seed::read(&path).is_err());
+    // The seed file authenticates the whole payload: a prompt, a start time, a prompt size or a cold TTFT is
+    // refused when edited, rather than verified against other evidence.
+    let original = std::fs::read_to_string(&path).unwrap();
+    let edited = |apply: &dyn Fn(&mut serde_json::Value)| {
+        let mut v: serde_json::Value = serde_json::from_str(&original).unwrap();
+        apply(&mut v);
+        std::fs::write(&path, serde_json::to_string(&v).unwrap()).unwrap();
+        assert!(sonde_llm::check::tier::Seed::read(&path).is_err());
+    };
+    edited(&|v| v["prefixes"][0]["messages"][0]["content"] = json!("tampered"));
+    edited(&|v| v["schema"] = json!("not-the-schema"));
+    edited(&|v| v["server_started_unix_s"] = json!(v["server_started_unix_s"].as_f64().unwrap() + 1.0));
+    edited(&|v| v["prefixes"][0]["prompt_tokens"] = json!(1));
+    edited(&|v| v["prefixes"][0]["cold_ttft_s"] = json!(0.001));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn tier_verify_reports_an_unshown_restart_and_prefixes_the_tier_did_not_keep() {
     let dir = tempfile::tempdir().unwrap();
-    // Two instances that report one fixed start time: the restart cannot be shown, so the row warns.
-    let (_, seed, _server) = seeded(&dir, &["tier_same_boot"]).await;
-    let other = start(mode(&["tier_same_boot"])).await;
-    let ctx = Ctx::new(common::client(&other, 60.0), profile(healthy_profile()), false, None);
+    // The seed's own server reports the same start time and still holds the prefixes: every prefix hits, and the
+    // row still warns "restart not shown" — a same-boot hit can never become a PASS.
+    let (_, seed, server) = seeded(&dir, &["tier_same_boot"]).await;
+    let ctx = Ctx::new(common::client(&server, 60.0), profile(healthy_profile()), false, None);
     let fs = sonde_llm::check::tier::run_verify(&ctx, &seed).await;
     assert_eq!(fs[0].status, Status::Warn, "{}", fs[0].detail);
     assert!(fs[0].detail.contains("restart not shown") && fs[0].detail.contains("unchanged"), "{}", fs[0].detail);
+    assert_eq!(
+        fs[0].metrics.as_ref().unwrap()["hits"].as_u64(),
+        Some(sonde_llm::check::tier::PREFIXES as u64),
+        "{}",
+        fs[0].detail
+    );
     // A restart that lost the tier: declared persistence fails, an undeclared one warns.
     let (_, seed, _server) = seeded(&dir, &[]).await;
     let lost = start(mode(&["tier_lost"])).await;

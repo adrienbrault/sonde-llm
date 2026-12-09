@@ -38,6 +38,10 @@ pub struct Seed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_started_unix_s: Option<f64>,
     pub prefixes: Vec<SeedPrefix>,
+    /// `sha256:<hex>` over the seed's canonical JSON with this field removed: every verdict-bearing field, including
+    /// the start time, prompt sizes and cold TTFTs, is authenticated.
+    #[serde(default)]
+    pub sha256: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -72,8 +76,28 @@ impl Seed {
                 return Err(format!("{}: prefix {} does not match its digest", path.display(), i));
             }
         }
+        if seed.sha256.is_empty() {
+            return Err(format!("{} carries no sha256: rewrite it with --tier-seed", path.display()));
+        }
+        if payload_digest(&seed) != seed.sha256 {
+            return Err(format!(
+                "{} does not match its sha256: a field was edited after the seed was written",
+                path.display()
+            ));
+        }
         Ok(seed)
     }
+}
+
+/// `sha256:<hex>` over the seed's canonical JSON with its own `sha256` field removed, so every field that decides a
+/// verdict is authenticated, not only the messages.
+fn payload_digest(seed: &Seed) -> String {
+    let mut value = serde_json::to_value(seed).unwrap_or(Value::Null);
+    if let Some(object) = value.as_object_mut() {
+        object.remove("sha256");
+    }
+    let canonical = serde_json::to_string(&value).unwrap_or_default();
+    format!("sha256:{}", hex::encode(Sha256::digest(canonical.as_bytes())))
 }
 
 /// `sha256:<hex>` over each message's role and content, NUL-separated so boundaries count.
@@ -142,13 +166,15 @@ pub async fn run_seed(ctx: &Ctx, path: &Path) -> Vec<Finding> {
             });
         }
         let start = started(&c).await;
-        let seed = Seed {
+        let mut seed = Seed {
             schema: SCHEMA.into(),
             created_utc: chrono::Utc::now().to_rfc3339(),
             model: c.client.model.clone(),
             server_started_unix_s: start,
             prefixes,
+            sha256: String::new(),
         };
+        seed.sha256 = payload_digest(&seed);
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)
                 .map_err(|e| ApiError::Config(format!("cannot create {} ({})", dir.display(), e.kind())))?;

@@ -613,6 +613,10 @@ fn generate(st: &St, req: &Value, chat: bool) -> Gen {
     } else if let Some(m) = count_to(&prompt) {
         // One number per token, each ending its line.
         (1..=m).map(|i| format!("{i}\n ")).collect()
+    } else if tools && prompt.contains("17*23") {
+        // The replay's deep-context turn keeps the agent's tools so its prompt extends the previous turn's; the math
+        // question is answered numerically even with tools available.
+        "391".into()
     } else if tools && prompt.contains("Call write_file") {
         // The literal after "character for character: ", up to the end of its line.
         let literal = prompt.split("character for character: ").nth(1).unwrap_or("").lines().next().unwrap_or("");
@@ -932,12 +936,21 @@ fn scored(st: &St, req: &Value) -> Option<Response> {
     Some(axum::Json(json!({"id": "cmpl-mock", "object": "text_completion", "model": MODEL, "choices": [choice], "usage": usage})).into_response())
 }
 
-async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
+async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
     let mode = st.mode.clone();
     if req["model"] != json!(MODEL) {
         return bad(StatusCode::NOT_FOUND, "The model does not exist.");
     }
     st.requests.lock().unwrap().push(req.clone());
+    // append_dropped: the appended turn's second user message never reaches the model (a template that merges it
+    // away or truncates it), so the prompt is the cold document's and nothing new is appended.
+    if mode.has("append_dropped")
+        && chat
+        && prompt_text(&req, chat).contains("In one word, name the sensor on record 3")
+        && let Some(messages) = req["messages"].as_array_mut()
+    {
+        messages.pop();
+    }
     let stream = req["stream"] == json!(true);
     let nth = st.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // flaky400: every third chat request gets a 400 whatever its fields (a transient rejection, not a refused field).
@@ -1040,6 +1053,11 @@ async fn serve(st: Arc<St>, req: Value, chat: bool) -> Response {
         if nth % 2 == 1 {
             cached = 0;
         }
+    }
+    // deep_cold: a server that reads the small follow-ups back but recomputes a deep prompt instead of its long
+    // prefix (the replay's deep-context turn is the only replay request past 50k tokens).
+    if mode.has("deep_cold") && chat && prompt_ids.len() as u64 > 50_000 {
+        cached = 0;
     }
     let mut plan_src = generate(&st, &req, chat);
     // count_slip_concurrent: a count that starts while another is decoding writes one wrong line halfway.

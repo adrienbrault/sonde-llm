@@ -102,15 +102,17 @@ struct RowReplayArgs {
     margin: bool,
 }
 
-/// `check --tier-seed` / `--tier-verify`: the KV-tier restart row only, around a restart the operator performs.
+/// `check --tier-seed` / `--tier-verify`: the KV-tier restart row, around a restart the operator performs.
 #[derive(Args)]
 struct TierArgs {
     /// Write a KV-tier persistence seed: K nonce-unique prefixes, each proven a hit on a resend, with their digests,
-    /// prompt sizes, cold TTFTs and the server's start time. Runs only the `tier-persist` row.
+    /// prompt sizes, cold TTFTs and the server's start time. Runs the `tier-persist` row beside the usual `models`
+    /// discovery row.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["tier_verify", "replay", "behaviour"])]
     tier_seed: Option<PathBuf>,
     /// Resend a seed's prefixes once after a restart, for one token, and report whether the KV tier kept them and
-    /// whether the restart is shown by the server's start time. Runs only the `tier-persist` row.
+    /// whether the restart is shown by the server's start time. Runs the `tier-persist` row beside the usual `models`
+    /// discovery row.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["tier_seed", "replay", "behaviour"])]
     tier_verify: Option<PathBuf>,
 }
@@ -119,9 +121,9 @@ struct TierArgs {
 enum Command {
     /// Capability and contract checklist (N01–N13) against a running server.
     ///
-    /// `--tier-seed FILE` and `--tier-verify FILE` run only the KV-tier restart row (N04): the first caches a set of
-    /// nonce-unique prefixes and writes their evidence and the server's start time, the second resends them after the
-    /// restart.
+    /// `--tier-seed FILE` and `--tier-verify FILE` run the KV-tier restart row (N04) beside the usual `models`
+    /// discovery row: the first caches a set of nonce-unique prefixes and writes their evidence and the server's start
+    /// time, the second resends them after the restart.
     Check {
         #[command(flatten)]
         target: Target,

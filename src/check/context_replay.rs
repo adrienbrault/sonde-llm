@@ -27,6 +27,8 @@ const FIX: &str = "Inspect the failed chat turn, history cap, parser, or context
 
 #[derive(Debug, Clone)]
 struct Rec {
+    /// The session that recorded the turn, which the row id need not name (`deep-context` belongs to agent0).
+    agent: String,
     turn: String,
     t_submit: f64,
     wall_s: f64,
@@ -39,8 +41,9 @@ struct Rec {
 }
 
 impl Rec {
-    fn of(turn: &str, r: &Completion) -> Self {
+    fn of(agent: &str, turn: &str, r: &Completion) -> Self {
         Rec {
+            agent: agent.into(),
             turn: turn.into(),
             t_submit: r.t_submit,
             wall_s: r.wall_s,
@@ -53,7 +56,7 @@ impl Rec {
         }
     }
     fn agent(&self) -> &str {
-        self.turn.split('.').next().unwrap_or("")
+        &self.agent
     }
 }
 
@@ -69,10 +72,16 @@ struct Shared {
 }
 
 impl Shared {
+    /// Record a turn under the agent its id names (`agent0.tool3` belongs to `agent0`).
     fn record(&self, id: &str, need: &str, ok: bool, detail: &str, r: Option<&Completion>) {
+        self.record_as(id.split('.').next().unwrap_or(""), id, need, ok, detail, r);
+    }
+
+    /// Record a turn under an explicit agent: `deep-context` is agent0's follow-up although its id has no prefix.
+    fn record_as(&self, agent: &str, id: &str, need: &str, ok: bool, detail: &str, r: Option<&Completion>) {
         let mut metrics = Value::Null;
         if let Some(r) = r {
-            let rec = Rec::of(id, r);
+            let rec = Rec::of(agent, id, r);
             let mut m = r.metrics();
             m["turn"] = json!(id);
             m["cache"] = json!(match rec.cached_tokens {
@@ -212,10 +221,13 @@ async fn main_agent(s: Shared) -> Result<(), ApiError> {
     // Release the other agents beside the large prefill.
     s.rendezvous(&s.deep, &s.deep_cancel, Duration::from_secs_f64(s.ctx.client.deadline.remaining_s())).await?;
     let opts = SendOpts { idle: Some(Duration::from_secs_f64(p.deep_context_timeout_s)), ..Default::default() };
-    let r = s.ask(&messages, false, Map::new(), opts).await?;
+    // The same tools as the agent's other turns: the deep prompt must extend the previous one, so the row can classify
+    // its cache read like every other follow-up.
+    let r = s.ask(&messages, true, Map::new(), opts).await?;
     let actual = r.prompt_tokens();
     let text = &r.message.content;
-    s.record(
+    s.record_as(
+        "agent0",
         "deep-context",
         "N09,N11,N12",
         actual.is_some_and(|a| a >= target) && text.contains("391") && !repeated(text) && separated(&r, false, true),
@@ -528,7 +540,7 @@ async fn replay_file(s: &Shared, path: &Path) {
                     f.check(&id, "N11", ok, "Local recorded request completed").metrics(r.metrics());
                 }
                 if let Ok(mut rs) = s.records.lock() {
-                    rs.push(Rec::of(&id, &r));
+                    rs.push(Rec::of(id.split('.').next().unwrap_or(""), &id, &r));
                 }
             }
             Err(_) => s.push(row(

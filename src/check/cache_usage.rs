@@ -258,6 +258,15 @@ pub async fn run_prefix_append(ctx: &Ctx, f: &mut Findings) {
                 ),
                 metrics,
             )
+        } else if !appended.is_some_and(|a| a > 0) {
+            Probe::new(
+                c.absent(),
+                format!(
+                    "the appended turn was not appended: the request grew by {} prompt tokens; {output}",
+                    show(appended)
+                ),
+                metrics,
+            )
         } else if !timed {
             Probe::new(Status::Fail, format!("no first token on the appended turn; {output}"), metrics)
         } else if faster {
