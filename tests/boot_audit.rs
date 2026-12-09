@@ -48,26 +48,25 @@ fn a_vllm_boot_yields_its_phases_pool_and_flags() {
 }
 
 #[test]
-fn kv_groups_and_blocks_are_read_and_a_changed_layout_is_only_a_note() {
+fn kv_groups_are_read_and_a_changed_layout_is_only_a_note() {
     let a = audit(&read("vllm-hybrid.log"));
     assert_eq!((a.kv.tokens, a.kv.pools), (Some(400_000), 2));
-    assert_eq!((a.kv.group_sizes.as_slice(), a.kv.blocks), (&[12, 24][..], Some(4096)), "two workers' blocks sum");
+    assert_eq!(a.kv.group_sizes.as_slice(), &[12, 24]);
     let json = serde_json::to_value(&a).unwrap();
-    assert_eq!(
-        (json["kv"]["group_sizes"].clone(), json["kv"]["blocks"].clone()),
-        (serde_json::json!([12, 24]), serde_json::json!(4096))
-    );
-    // An audit written before these fields still reads: they stay empty and unknown.
+    assert_eq!(json["kv"]["group_sizes"], serde_json::json!([12, 24]));
+    // An audit written before the field still reads: it stays empty.
     let mut old = json.clone();
-    let kv = old["kv"].as_object_mut().unwrap();
-    kv.remove("group_sizes");
-    kv.remove("blocks");
+    old["kv"].as_object_mut().unwrap().remove("group_sizes");
     let old: Audit = serde_json::from_value(old).unwrap();
-    assert!(old.kv.group_sizes.is_empty() && old.kv.blocks.is_none());
+    assert!(old.kv.group_sizes.is_empty());
+
+    // The dominant real form is a parenthesised tuple, also with two workers.
+    let paren = audit(&read("vllm-hybrid-paren.log"));
+    assert_eq!((paren.kv.group_sizes.as_slice(), paren.kv.pools), (&[12, 24, 8][..], 2));
 
     // A log without the lines claims nothing and raises no flag.
     let tabby = audit(&read("tabbyapi.log"));
-    assert!(tabby.kv.group_sizes.is_empty() && tabby.kv.blocks.is_none(), "{:?}", tabby.kv);
+    assert!(tabby.kv.group_sizes.is_empty(), "{:?}", tabby.kv);
 
     // A changed layout is printed in the comparison, with no flag row.
     let mut changed = a.clone();
@@ -80,6 +79,11 @@ fn kv_groups_and_blocks_are_read_and_a_changed_layout_is_only_a_note() {
     let mut same = a.clone();
     same.against(&a, Thresholds::default());
     assert!(!same.terminal().contains("kv groups"), "{}", same.terminal());
+    // A new log that does not report groups is absent, not a changed layout.
+    let mut absent = a.clone();
+    absent.kv.group_sizes.clear();
+    absent.against(&a, Thresholds::default());
+    assert!(!absent.terminal().contains("kv groups"), "{}", absent.terminal());
 }
 
 #[test]

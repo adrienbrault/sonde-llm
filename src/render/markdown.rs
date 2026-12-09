@@ -199,7 +199,9 @@ fn headline(n: &Numbers, r: &Receipt) -> Vec<String> {
     rows.push([format!("{} · {FLOOR_LABEL}, summed{}", agents(many.agents), bound(many.bound)), tok_s(many.sum)]);
     rows.push([format!("{} · {FLOOR_LABEL}, each{}", agents(many.agents), bound(many.bound)), tok_s(many.each)]);
     rows.push([format!("{} · first token", agents(many.agents)), n.many_ttft.clone()]);
-    let prefill_cell = |t: u64| r.cells.iter().find(|c| c.kind == CellKind::Prefill && c.depth_tokens() == Some(t));
+    let prefill_cell = |t: u64| {
+        r.cells.iter().find(|c| c.kind == CellKind::Prefill && c.prompt_tokens_p50.map(f64::round) == Some(t as f64))
+    };
     rows.extend(n.prefill.iter().map(|(t, v)| {
         let label = prefill_cell(*t).map_or_else(|| format!("Cold prefill · {}", fmt_depth(*t)), cell_label);
         [label, tok_s(*v)]

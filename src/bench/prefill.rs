@@ -349,6 +349,9 @@ mod tests {
         // Another target rounding to 250k falls back to exact token count
         assert_eq!(rung_id(256_000, &mut seen), "prefill@256000");
         assert_eq!(rung_id(512, &mut seen), "prefill@512");
+        // At and above 1,048,576 the ID stays in historical kilo-token spelling, never `1.0m`.
+        assert_eq!(rung_id(1_048_576, &mut seen), "prefill@1024k");
+        assert_eq!(rung_id(2_054_185, &mut seen), "prefill@2006k");
     }
 
     #[test]

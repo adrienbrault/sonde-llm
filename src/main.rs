@@ -408,7 +408,7 @@ enum Command {
     /// Audit a vLLM or TabbyAPI boot log offline for phase timings, KV pool layout, and warning flags.
     ///
     /// Reads raw logs or `docker logs --timestamps`: phase timings (weights, compile, warmup, autotune, CUDA graphs,
-    /// engine init, ready), the KV pool (tokens, group sizes and blocks), and flags naming a need (errors, OOM,
+    /// engine init, ready), the KV pool (tokens and group sizes), and flags naming a need (errors, OOM,
     /// unpinned host memory, recompiles, Triton cache misses, eager mode, cold compile cache). With `--baseline`, also
     /// flags phases that grew, a pool that shrank, a compile cache that went cold, and warnings the baseline lacked;
     /// a changed KV group layout is printed, not flagged. Exits 1 on a warn flag under `--strict`, 2 on unreadable

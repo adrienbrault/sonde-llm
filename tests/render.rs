@@ -177,6 +177,22 @@ fn card_data_carries_decode_at_depth_and_compact_prompt_labels() {
 }
 
 #[test]
+fn card_depth_axis_plots_the_measured_prompt_while_labels_name_the_target() {
+    let mut r = sample();
+    let step = r.cells.iter_mut().find(|c| c.kind == CellKind::Prefill).unwrap();
+    step.id = "prefill@485k".into();
+    step.target_tokens = Some(496_722);
+    step.prompt_tokens_p50 = Some(490_000.0);
+    step.prefill_tok_s = Some(4_000.0);
+    step.decode_tok_s_p50 = Some(90.4);
+    let card = card_data::data(&r, b"").unwrap().unwrap();
+    // The chart plots what ran; the target only names the depth in the labels.
+    assert_eq!(card["depth"]["prefill"], json!([[490_000, 4000.0]]));
+    assert_eq!(card["depth"]["decode"], json!([[490_000, 90.4]]));
+    assert!(card["method"].as_str().unwrap().contains("prefill 485K"), "{card}");
+}
+
+#[test]
 fn card_png_is_1600_by_900_and_byte_identical_across_renders() {
     let r = sample();
     let first = card::png(&r).unwrap();
@@ -621,6 +637,14 @@ fn a_preempted_cell_is_labelled_and_its_number_still_shows() {
     let data = card_data::data(&r, b"").unwrap().unwrap();
     assert!(data["method"].as_str().unwrap().contains("capacity-bound at 8 agents"), "{data}");
     assert!(!r.cells.iter().find(|c| c.id == "floor@c1").unwrap().capacity_bound());
+
+    // A bound receipt in the README progression prints its value with the label, not as a plain speed result.
+    let mut history = sample();
+    history.created_utc = "2026-12-01T00:00:00Z".into();
+    history.cells.iter_mut().find(|c| c.id == "floor@c8").unwrap().pressure =
+        Some(Pressure { samples: 3, kv_peak_pct: Some(96.0), preemptions: Some(2.0) });
+    let md = markdown::render(&sample(), &[history]);
+    assert!(md.contains("331.7 (8 streams) (capacity-bound)"), "{md}");
 }
 
 #[test]

@@ -64,8 +64,7 @@ pattern!(
     r"(?i)directly load(?:ed)? the compiled graph|\bload(?:ed|ing)? (?:the )?(?:AOT )?compiled (?:function|graph)s? from"
 );
 pattern!(KV_TOKENS, r"GPU KV cache size: ([\d,]+) tokens");
-pattern!(KV_GROUPS, r"(?i)KV cache group sizes\s*[:(]?\s*\[([0-9,\s]+)\]");
-pattern!(GPU_BLOCKS, r"(?i)(?:#\s*)?GPU blocks\s*[:=]\s*([\d,]+)");
+pattern!(KV_GROUPS, r"(?i)kv cache group sizes\s*:?\s*[\[(]([0-9,\s]+)[\])]");
 pattern!(CONCURRENCY, r"Maximum concurrency for ([\d,]+) tokens per request: ([\d.]+)x");
 pattern!(KV_MEMORY, r"(?:Available KV cache memory: ([\d.]+) ?GiB|reserved ([\d.]+) ?GiB memory for KV [Cc]ache)");
 pattern!(CACHE_SIZE, r"\bcache_size[:=]?\s*([\d,]+)");
@@ -360,13 +359,10 @@ pub struct Kv {
     pub max_concurrency: Option<f64>,
     pub per_request_tokens: Option<u64>,
     pub max_seq_len: Option<u64>,
-    /// The engine's `KV cache group sizes: [...]` line (hybrid attention groups), in order; empty when it prints none.
+    /// The engine's `kv cache group sizes (...)` line (hybrid attention groups; older boots print `[...]`), in order;
+    /// empty when it prints none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_sizes: Vec<u64>,
-    /// The engine's `GPU blocks: N` line per worker, summed over the processes as the pool's tokens are; absent
-    /// without one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub blocks: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -497,7 +493,6 @@ pub fn audit(text: &str) -> Audit {
     let (mut weights_gib, mut graphs_gib, mut model_loading) = (None, None, None);
     let mut kv = Kv::default();
     let mut pools: BTreeMap<String, u64> = BTreeMap::new();
-    let mut blocks: BTreeMap<String, u64> = BTreeMap::new();
     let mut compile = Compile::default();
     let (mut first_t, mut known_t) = (None::<f64>, None::<f64>);
     let (mut autotune_start, mut autotune_end) = (None::<f64>, None::<f64>);
@@ -577,9 +572,6 @@ pub fn audit(text: &str) -> Audit {
         if let Some(v) = KV_TOKENS.captures(m).and_then(|c| f(&c, 1)) {
             pools.insert(l.proc_.clone(), v as u64);
         }
-        if let Some(v) = GPU_BLOCKS.captures(m).and_then(|c| f(&c, 1)) {
-            blocks.insert(l.proc_.clone(), v as u64);
-        }
         if let Some(c) = KV_GROUPS.captures(m)
             && kv.group_sizes.is_empty()
         {
@@ -653,9 +645,6 @@ pub fn audit(text: &str) -> Audit {
     if !pools.is_empty() {
         kv.pools = pools.len();
         kv.tokens = Some(pools.values().sum());
-    }
-    if !blocks.is_empty() {
-        kv.blocks = Some(blocks.values().sum());
     }
     compile.graphs_compile_s = round2(compile.graphs_compile_s);
     compile.cache = match (compile.graphs_compiled, compile.graphs_loaded) {
@@ -787,7 +776,10 @@ impl Audit {
             }
         }
         // A changed hybrid-attention group layout is a fact about the boot worth printing, not a judgment: no flag.
-        if !base.kv.group_sizes.is_empty() && base.kv.group_sizes != self.kv.group_sizes {
+        if !base.kv.group_sizes.is_empty()
+            && !self.kv.group_sizes.is_empty()
+            && base.kv.group_sizes != self.kv.group_sizes
+        {
             self.baseline_group_sizes = Some(base.kv.group_sizes.clone());
         }
         if let (Some(new), Some(old)) = (self.kv.tokens, base.kv.tokens)
@@ -843,9 +835,6 @@ impl Audit {
             }
             if let (Some(c), Some(r)) = (kv.max_concurrency, kv.per_request_tokens) {
                 out.push_str(&format!(", {c}x at {r} tokens per request"));
-            }
-            if let Some(b) = kv.blocks {
-                out.push_str(&format!(", {b} blocks"));
             }
             if !kv.group_sizes.is_empty() {
                 out.push_str(&format!("; KV groups {:?}", kv.group_sizes));

@@ -69,7 +69,7 @@ pub struct Numbers {
     pub many_ttft: String,
     /// The ceiling at every floor level, else None.
     pub peak: Option<Vec<Point>>,
-    /// (depth tokens, input tok/s) of every prefill cell, by depth; a ramp step's rate is over its appended tokens.
+    /// (measured prompt tokens p50, input tok/s) of every prefill cell; a ramp step's rate is over its appended tokens.
     pub prefill: Vec<(u64, f64)>,
 }
 
@@ -103,7 +103,7 @@ impl Numbers {
         let mut prefill: Vec<(u64, f64)> = cells
             .iter()
             .filter(|c| c.kind == CellKind::Prefill)
-            .filter_map(|c| Some((c.depth_tokens()?, round(c.prefill_tok_s?))))
+            .filter_map(|c| Some((c.prompt_tokens_p50?.round() as u64, round(c.prefill_tok_s?))))
             .collect();
         prefill.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
         Ok(Some(Numbers { one, one_ttft: ttft(floor1)?, conc, many_ttft: ttft(last)?, peak, prefill }))
@@ -147,7 +147,7 @@ pub fn data(r: &Receipt, receipt_bytes: &[u8]) -> Result<Option<Value>, String> 
     let decode: Vec<Value> = sorted_cells(r)
         .into_iter()
         .filter(|c| c.kind == CellKind::Prefill)
-        .filter_map(|c| Some((c.depth_tokens()?, round(c.decode_tok_s_p50?))))
+        .filter_map(|c| Some((c.prompt_tokens_p50?.round() as u64, round(c.decode_tok_s_p50?))))
         .map(|(tokens, rate)| json!([tokens, rate]))
         .collect();
     let depth_src = match sorted_cells(r).into_iter().find(|c| c.kind == CellKind::Prefill) {

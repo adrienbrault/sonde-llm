@@ -148,7 +148,7 @@ Creates a public recipe repo: a README in the fixed section order (Goal bullets,
 | `gate` | Load | Runs `preflight → check (+ --replay, --behaviour) → cliff` under one budget; `--smoke` for fast boot checks, `--only <row>` for targeted repeats/margins |
 | `identity` | `record`/`repeat` | Records greedy token IDs on six frozen prompts (`record`), reports first-token divergence (`compare`), and checks greedy repeatability per concurrency before an A/A (`repeat`) |
 | `kl` | `record`/`score`/`sample` | Next-token KL divergence, top-1/top-5 agreement, and `\|Δ logprob\|` (`.json`/`.json.gz`); `--prompts` manifests (chat, tools, thinking); `kl export` bundles for outside scorers; offline `kl table` joins runs across checkpoints and corpora |
-| `boot-audit` | No | Parses vLLM or TabbyAPI boot logs into phase timings, KV pool size, KV group sizes and block count, and `--baseline` regressions |
+| `boot-audit` | No | Parses vLLM or TabbyAPI boot logs into phase timings, KV pool size, KV group sizes, and `--baseline` regressions |
 
 ### Benchmark and compare
 

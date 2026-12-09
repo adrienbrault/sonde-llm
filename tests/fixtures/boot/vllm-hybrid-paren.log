@@ -1,0 +1,6 @@
+(APIServer pid=1) INFO 01-15 11:00:00 [api_server.py:1] non-default args: {'max_model_len': 131072}
+(Worker_TP0 pid=50) INFO 01-15 11:00:10 [gpu_worker.py:1] GPU KV cache size: 200,000 tokens
+(Worker_TP1 pid=51) INFO 01-15 11:00:10 [gpu_worker.py:1] GPU KV cache size: 200,000 tokens
+(EngineCore pid=40) INFO 01-15 11:00:11 [kv_cache_utils.py:1] Maximum concurrency for 131,072 tokens per request: 3.05x
+(EngineCore pid=40) INFO 01-15 11:00:11 [kv_cache_utils.py:1] kv cache group sizes (12, 24, 8)
+INFO:     Application startup complete.

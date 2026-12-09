@@ -929,6 +929,32 @@ mod tests {
         assert!(d.terminal().contains("added cell ceiling@c4: 3 failed request(s)  REGRESSION"));
     }
 
+    fn prefill(id: &str, prompt: f64) -> Cell {
+        let mut c = cell(id, 0.0, 0.0);
+        c.kind = CellKind::Prefill;
+        c.concurrency = 1;
+        c.decode_tok_s_p50 = None;
+        c.decode_tok_s_p10 = None;
+        c.decode_aggregate_tok_s = None;
+        c.prefill_tok_s = Some(100.0);
+        c.prompt_tokens_p50 = Some(prompt);
+        c
+    }
+
+    #[test]
+    fn a_very_long_context_rung_keeps_its_historical_id_across_receipts() {
+        let mut seen = std::collections::BTreeSet::new();
+        let first = crate::bench::prefill::rung_id(1_048_576, &mut seen);
+        let second = crate::bench::prefill::rung_id(2_054_185, &mut seen);
+        assert_eq!((first.as_str(), second.as_str()), ("prefill@1024k", "prefill@2006k"));
+        // An old receipt's IDs and one written now join, so neither cell is reported added or removed.
+        let old = receipt(vec![prefill("prefill@1024k", 1_040_000.0), prefill("prefill@2006k", 2_040_000.0)]);
+        let new = receipt(vec![prefill(&first, 1_040_000.0), prefill(&second, 2_040_000.0)]);
+        let d = diff(&old, &new, DEFAULT_THRESHOLD_PCT);
+        assert!(d.added.is_empty() && d.removed.is_empty(), "{:?} / {:?}", d.added, d.removed);
+        assert_eq!(d.cells.len(), 2);
+    }
+
     #[test]
     fn a_preempted_cells_drop_is_a_note_not_a_regression() {
         let base = receipt(vec![cell("floor@c8", 100.0, 300.0)]);

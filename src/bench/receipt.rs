@@ -788,16 +788,11 @@ pub enum CellKind {
     Prefill,
 }
 
-/// A context depth in 1,024-token units, upper-case `K` (`4K`, `501K`), one decimal `M` from 1,048,576; full digits
-/// below 1,024. The one depth formatter: cell IDs keep their lower-case spelling for `diff`/`history` joins.
+/// A context depth in 1,024-token units, upper-case `K` (`4K`, `501K`, `1024K`); full digits below 1,024. The one
+/// depth formatter: cell IDs keep their lower-case spelling for `diff`/`history` joins, so a depth never switches to
+/// another unit and renames an existing rung.
 pub fn fmt_depth(tokens: u64) -> String {
-    if tokens >= 1_048_576 {
-        format!("{:.1}M", tokens as f64 / 1_048_576.0)
-    } else if tokens >= 1024 {
-        format!("{}K", (tokens as f64 / 1024.0).round() as u64)
-    } else {
-        tokens.to_string()
-    }
+    if tokens >= 1024 { format!("{}K", (tokens as f64 / 1024.0).round() as u64) } else { tokens.to_string() }
 }
 
 impl Cell {
@@ -1452,7 +1447,8 @@ mod tests {
             [fmt_depth(512), fmt_depth(4096), fmt_depth(255_878), fmt_depth(513_024)],
             ["512", "4K", "250K", "501K"]
         );
-        assert_eq!(fmt_depth(1_048_576), "1.0M");
+        assert_eq!(fmt_depth(1_048_576), "1024K");
+        assert_eq!(fmt_depth(2_054_185), "2006K");
         let mut r = sample();
         let c = r.cells.iter_mut().find(|c| c.kind == CellKind::Prefill).unwrap();
         c.id = "prefill@501k".into();
