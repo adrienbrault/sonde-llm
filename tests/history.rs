@@ -495,6 +495,94 @@ fn a_waived_fail_stays_a_fail_with_its_reason_while_the_receipt_is_unchanged() {
     assert_eq!(h.unreadable[0].path, "2026-12-08/qualify.waivers.json");
 }
 
+/// A valid hand-written summary of a pre-qualification measurement.
+fn legacy(model: &str, measured: &str) -> Value {
+    json!({
+        "schema": "sonde-llm/legacy-summary/v1", "model": model, "measured_utc": measured,
+        "release": "r0", "description": "Old copy", "source": "old/table.md",
+        "floor": [{"concurrency": 1, "decode_aggregate_tok_s": 70.0, "decode_tok_s_p50": 75.0,
+                   "ttft_s_p50": 0.5}],
+        "prefill_tok_s": 8000.0, "kv_pool_tokens": 100000
+    })
+}
+
+#[test]
+fn legacy_summaries_are_a_second_table_never_a_receipt_or_a_progression_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put_json(root, "r.json", &fixture("sample_receipt.json"));
+    put_json(root, "old.json", &legacy("example/Model-27B", "2026-11-01T10:00:00Z"));
+    put_json(root, "other.json", &legacy("example/Other", "2026-10-01T10:00:00Z"));
+
+    let h = history::scan(root).unwrap();
+    assert_eq!((h.receipts.len(), h.legacy_summaries.len(), h.skipped), (1, 2, 0));
+    assert_eq!(h.legacy_summaries[1].model, "example/Other", "newest first, ties by path");
+    let md = history::to_markdown(&h);
+    assert!(md.contains("Earlier measurements, before qualification receipts:"), "{md}");
+    let header = "| Measured (UTC) | Model | Release | Floor c1 (tok/s) | TTFT p50 c1 (s) | Prefill | KV pool | \
+                  Description | Source | File |";
+    assert!(md.contains(header), "{md}");
+    assert!(
+        md.contains(
+            "| 2026-11-01 10:00 | example/Model-27B | r0 | 70.0 (75.0) | 0.50 | 8.00k | 100k | Old copy | \
+                     old/table.md | old.json |"
+        ),
+        "{md}"
+    );
+    assert!(md.contains("2 legacy summaries listed separately: hand-written, not receipts."), "{md}");
+
+    let index = serde_json::to_value(&h).unwrap();
+    assert_eq!(index["legacy_summaries"].as_array().unwrap().len(), 2);
+    let oldest = &index["legacy_summaries"][1];
+    assert_eq!(
+        (oldest["path"].clone(), oldest["model"].clone(), oldest["release"].clone()),
+        (json!("other.json"), json!("example/Other"), json!("r0"))
+    );
+    assert_eq!(oldest["floor"][0]["decode_aggregate_tok_s"], json!(70.0));
+
+    // The README progression gets the same columns and a dash for Receipt; another model is left out.
+    let (readme, rows) = history::readme_table(&h, "example/Model-27B", "base", false).unwrap();
+    assert_eq!(rows, 1);
+    assert!(readme.contains("<summary>Earlier measurements, before qualification receipts (1)</summary>"), "{readme}");
+    assert!(
+        readme.contains("| **r0**<br>`26-11-01` | 70.0 (75.0) | — | — | 0.50<br>— | 8.00k | — | Old copy |"),
+        "{readme}"
+    );
+    assert!(!readme.contains("example/Other") && !readme.contains("other.json"), "{readme}");
+
+    // Summaries alone make no progression.
+    let only = tempfile::tempdir().unwrap();
+    put_json(only.path(), "old.json", &legacy("example/Model-27B", "2026-11-01T10:00:00Z"));
+    let h = history::scan(only.path()).unwrap();
+    assert!(h.receipts.is_empty() && h.legacy_summaries.len() == 1);
+    assert!(history::readme_table(&h, "example/Model-27B", "base", false).is_none());
+}
+
+#[test]
+fn a_legacy_summary_that_is_not_the_declared_schema_is_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let mut unknown = legacy("example/Model-27B", "2026-11-01T10:00:00Z");
+    unknown["extra"] = json!(1);
+    put_json(root, "unknown.json", &unknown);
+    let mut wrong = legacy("example/Model-27B", "2026-11-01T10:00:00Z");
+    wrong["schema"] = json!("sonde-llm/legacy-summary/v2");
+    put_json(root, "wrong.json", &wrong);
+    let time = legacy("example/Model-27B", "yesterday");
+    put_json(root, "time.json", &time);
+    let mut table = legacy("example/Model-27B", "2026-11-01T10:00:00Z");
+    table["source"] = json!("a | b");
+    put_json(root, "source.json", &table);
+    let h = history::scan(root).unwrap();
+    assert!(h.legacy_summaries.is_empty(), "{:?}", h.legacy_summaries);
+    let errors: Vec<&str> = h.unreadable.iter().map(|u| u.error.as_str()).collect();
+    assert_eq!(errors.len(), 4, "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("unknown field `extra`")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("legacy-summary/v2")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("is not RFC 3339")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("source")), "{errors:?}");
+}
+
 #[test]
 fn a_build_change_inside_a_progression_marks_the_newer_row_and_its_json() {
     let dir = tempfile::tempdir().unwrap();

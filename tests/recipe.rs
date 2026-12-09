@@ -506,6 +506,65 @@ fn only_rerenders_the_named_blocks_and_keeps_the_others_byte_for_byte() {
 }
 
 #[test]
+fn render_readme_appends_declared_legacy_summaries_under_the_progression() {
+    let (_tmp, dir, results) = repo();
+    put_json(
+        &results.join("legacy/old.json"),
+        &json!({
+            "schema": "sonde-llm/legacy-summary/v1", "model": sample()["recipe"]["model"].clone(),
+            "measured_utc": "2026-11-01T10:00:00Z", "release": "r0", "description": "Copied by hand",
+            "floor": [{"concurrency": 1, "decode_aggregate_tok_s": 70.0, "ttft_s_p50": 0.5}],
+            "prefill_tok_s": 8000.0
+        }),
+    );
+    let readme = dir.join("README.md");
+    let receipt = results.join("b/receipt.json");
+    let args = ["render", "--receipt", s(&receipt), "--readme", s(&readme), "--history-dir", s(&results)];
+    let (code, out, err) = sonde_llm(&args);
+    assert_eq!(code, Some(0), "{out}{err}");
+    let rendered = std::fs::read_to_string(&readme).unwrap();
+    let progression = block_body(&rendered, "progression");
+    assert!(
+        progression.contains("<summary>Earlier measurements, before qualification receipts (1)</summary>"),
+        "{progression}"
+    );
+    assert!(
+        progression.contains("| **r0**<br>`26-11-01` |") && progression.contains("| — | Copied by hand |"),
+        "{progression}"
+    );
+    // Idempotent, and the generated legacy table does not wake the prose or evidence rules.
+    sonde_llm(&args);
+    assert_eq!(std::fs::read_to_string(&readme).unwrap(), rendered);
+    let (_, rules) = lint_rules(&dir);
+    assert!(rules.iter().all(|r| r == "placeholder"), "{rules:?}");
+}
+
+#[test]
+fn a_legacy_summary_never_satisfies_the_declared_receipt() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    std::fs::create_dir_all(dir.join("bench")).unwrap();
+    let legacy = json!({
+        "schema": "sonde-llm/legacy-summary/v1", "model": "example/Model-27B",
+        "measured_utc": "2026-11-01T10:00:00Z", "floor": []
+    });
+    put_json(&dir.join("bench/old.json"), &legacy);
+    let sha = hex::encode(Sha256::digest(std::fs::read(dir.join("bench/old.json")).unwrap()));
+    std::fs::write(
+        dir.join("README.md"),
+        format!(
+            "# T\n\n<!-- sonde-llm:numbers:start receipt=bench/old.json -->\nreceipt sha256 `{}`\n\
+             <!-- sonde-llm:numbers:end -->\n",
+            &sha[..8]
+        ),
+    )
+    .unwrap();
+    let (code, out, _) = sonde_llm(&["recipe", "lint", s(dir)]);
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("evidence: receipt=bench/old.json: bench/old.json is not a receipt"), "{out}");
+}
+
+#[test]
 fn another_variant_or_an_unpublishable_receipt_is_refused_without_writing() {
     let (tmp, dir, results) = repo();
     let readme = dir.join("README.md");

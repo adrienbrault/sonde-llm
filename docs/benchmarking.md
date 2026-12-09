@@ -122,6 +122,16 @@ The label and description come from `bench --release LABEL --description TEXT`, 
 
 Either field may be left out; a field the note sets wins over the receipt's. A note is presentation, not evidence: it does not bind to the receipt's sha256, so editing it never changes what qualified. A note that cannot be read, has another schema, an unknown field or a value a receipt could not hold is listed as unreadable (by `history`, and in `render --readme`'s report), and its receipt keeps its own label.
 
+### Earlier measurements, before qualification receipts
+
+A measurement taken before receipts existed is a hand-written sidecar, `sonde-llm/legacy-summary/v1`, anywhere under the results directory:
+
+```json
+{"schema": "sonde-llm/legacy-summary/v1", "model": "org/model", "variant": "base", "measured_utc": "2026-01-01T10:00:00Z", "release": "r0", "description": "Copied from the old table", "source": "bench/old.md", "floor": [{"concurrency": 1, "decode_aggregate_tok_s": 80.0, "decode_tok_s_p50": 82.0, "ttft_s_p50": 0.4}], "prefill_tok_s": 9000.0, "kv_pool_tokens": 100000}
+```
+
+Only `schema`, `model`, `measured_utc` and `floor` are required; `variant` defaults to `base`. `history` prints the summaries in a second table (Model, Release, its floor concurrencies, TTFT, Prefill, KV pool, Description, Source and File), and `render --readme --history-dir` appends a collapsible `Earlier measurements, before qualification receipts (N)` table to the progression of the same model and variant, with the progression's columns and `—` for Receipt. An unknown field, another schema, a `measured_utc` that is not RFC 3339, or a release, description or source a table could not hold is listed as unreadable. A summary is presentation, not evidence: it is never a receipt, never a row of the progression, never satisfies `receipt=` on the numbers block, and is never read by `diff`.
+
 ### Build and workload in receipts
 
 Two receipts of one crate version can come from different code, and two runs of one build can ask the server for different work (a new default floor, a longer prompt). Every receipt therefore records:

@@ -6,12 +6,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::markdown::{ABSENT, md, split_tag};
 use super::{fmt_compact, fmt_rate, fmt_secs};
-use crate::bench::receipt::{CellKind, Receipt, Workload, is_receipt_schema};
+use crate::bench::receipt::{CellKind, Receipt, Workload, check_release_note, is_receipt_schema, valid_variant};
 use crate::release::note;
 use crate::release::waiver::{self, Waiver};
 use crate::schema::Status;
@@ -32,6 +32,10 @@ const WORKLOAD_LEGEND: &str = "Build is the sonde-llm build that wrote the recei
                                previous receipt of the same mode, model and variant, whose numbers it does not compare \
                                with.";
 
+/// The legacy summaries under the receipts (no digits, as above).
+const LEGACY_LEGEND: &str = "Legacy summaries are hand-written presentation, not receipts: no build or workload, never \
+                             publishable evidence, and never read by `diff` or the README progression.";
+
 /// The Release and Description columns (no digits, as above).
 const RELEASE_LEGEND: &str = "Release and Description are the receipt's release label and one-line description \
                               (bench --release and --description), or those of the release note beside it, which \
@@ -51,7 +55,10 @@ pub struct History {
     pub skipped: usize,
     /// Measure blocks, which `verdict` reads.
     pub measure_blocks: usize,
-    /// Files that could not be read, and receipts that failed to parse or validate, by path.
+    /// Hand-written summaries of measurements taken before qualification receipts existed, newest first; never
+    /// receipts, never rows of the progression.
+    pub legacy_summaries: Vec<LegacyEntry>,
+    /// Files that could not be read, and receipts or summaries that failed to parse or validate, by path.
     pub unreadable: Vec<Unreadable>,
 }
 
@@ -59,6 +66,93 @@ pub struct History {
 pub struct Unreadable {
     pub path: String,
     pub error: String,
+}
+
+/// The declared schema of a hand-written summary of a pre-qualification measurement (the release-note precedent:
+/// presentation, not evidence).
+pub const LEGACY_SUMMARY_SCHEMA: &str = "sonde-llm/legacy-summary/v1";
+
+/// Written by hand, so an unknown field is refused rather than dropped.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacySummary {
+    pub schema: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    pub measured_utc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Where the numbers came from (an old summary, a note), shown by `history`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub floor: Vec<LegacyFloor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_pool_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LegacyFloor {
+    pub concurrency: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_aggregate_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_tok_s_p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_s_p50: Option<f64>,
+}
+
+impl LegacySummary {
+    /// A wrong schema, unknown field, impossible time or value a table could not hold is an unreadable file.
+    fn validate(&self) -> Result<DateTime<Utc>, String> {
+        if self.schema != LEGACY_SUMMARY_SCHEMA {
+            return Err(format!("summary schema {:?}, expected {LEGACY_SUMMARY_SCHEMA:?}", self.schema));
+        }
+        if self.model.trim().is_empty() || self.model.contains(['\n', '\r', '|']) {
+            return Err(format!("model {:?} must be one non-blank line without `|`", self.model));
+        }
+        if let Some(v) = self.variant.as_deref().filter(|v| !valid_variant(v)) {
+            return Err(format!("variant {v:?} must be letters, digits, `.`, `_`, `+` or `-`"));
+        }
+        if let Some(s) = self.source.as_deref().filter(|s| s.trim().is_empty() || s.contains(['\n', '\r', '|'])) {
+            return Err(format!("source {s:?} must be one non-blank line without `|`"));
+        }
+        check_release_note(self.release.as_deref(), self.description.as_deref())?;
+        DateTime::parse_from_rfc3339(&self.measured_utc)
+            .map(|t| t.with_timezone(&Utc))
+            .map_err(|e| format!("measured_utc {:?} is not RFC 3339: {e}", self.measured_utc))
+    }
+}
+
+/// One legacy summary in the JSON index: its file, numbers and presentation, with nothing a receipt needs.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct LegacyEntry {
+    /// Relative to the scanned directory, `/`-separated.
+    pub path: String,
+    /// Hex sha256 of the file's bytes.
+    pub sha256: String,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variant: Option<String>,
+    pub measured_utc: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub floor: Vec<AtConcurrency>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefill_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kv_pool_tokens: Option<u64>,
+    #[serde(skip)]
+    measured: DateTime<Utc>,
 }
 
 /// One receipt's row.
@@ -145,6 +239,7 @@ enum Found {
     Other,
     Measure,
     Receipt(Box<Receipt>, DateTime<Utc>),
+    Legacy(Box<LegacySummary>, DateTime<Utc>),
 }
 
 /// Reads every `*.json` under `dir` (symlinked directories are not followed). Fails only when `dir` is not a
@@ -157,7 +252,7 @@ pub fn scan(dir: &Path) -> Result<History, String> {
     walk(dir, &mut files, &mut failed);
     let mut unreadable: Vec<Unreadable> =
         failed.into_iter().map(|(p, error)| Unreadable { path: relative(dir, &p), error }).collect();
-    let (mut skipped, mut measure_blocks, mut found) = (0, 0, Vec::new());
+    let (mut skipped, mut measure_blocks, mut found, mut legacy) = (0, 0, Vec::new(), Vec::new());
     for file in files {
         let path = relative(dir, &file);
         let read = std::fs::read(&file).map_err(|e| e.to_string());
@@ -166,6 +261,33 @@ pub fn scan(dir: &Path) -> Result<History, String> {
             Ok((Found::Measure, _)) => measure_blocks += 1,
             Ok((Found::Receipt(r, measured), bytes)) => {
                 found.push((path, file, hex::encode(Sha256::digest(&bytes)), r, measured))
+            }
+            Ok((Found::Legacy(s, measured), bytes)) => {
+                let floor = s
+                    .floor
+                    .iter()
+                    .map(|f| AtConcurrency {
+                        concurrency: f.concurrency,
+                        decode_aggregate_tok_s: f.decode_aggregate_tok_s,
+                        decode_tok_s_p50: f.decode_tok_s_p50,
+                        throughput_tok_s: None,
+                        ttft_s_p50: f.ttft_s_p50,
+                    })
+                    .collect();
+                legacy.push(LegacyEntry {
+                    path,
+                    sha256: hex::encode(Sha256::digest(&bytes)),
+                    model: s.model.clone(),
+                    variant: s.variant.clone(),
+                    measured_utc: s.measured_utc.clone(),
+                    release: s.release.clone(),
+                    description: s.description.clone(),
+                    source: s.source.clone(),
+                    floor,
+                    prefill_tok_s: s.prefill_tok_s,
+                    kv_pool_tokens: s.kv_pool_tokens,
+                    measured,
+                });
             }
             Err(error) => unreadable.push(Unreadable { path, error }),
         }
@@ -230,8 +352,9 @@ pub fn scan(dir: &Path) -> Result<History, String> {
     receipts.sort_by(|a, b| b.measured.cmp(&a.measured).then_with(|| a.path.cmp(&b.path)));
     mark_workload_changes(&mut receipts);
     mark_build_changes(&mut receipts);
+    legacy.sort_by(|a, b| b.measured.cmp(&a.measured).then_with(|| a.path.cmp(&b.path)));
     unreadable.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(History { floor_concurrency, receipts, skipped, measure_blocks, unreadable })
+    Ok(History { floor_concurrency, receipts, legacy_summaries: legacy, skipped, measure_blocks, unreadable })
 }
 
 /// Each receipt's workload against the one before it in its progression (oldest first): a receipt without a workload
@@ -282,22 +405,30 @@ fn walk(dir: &Path, files: &mut Vec<PathBuf>, failed: &mut Vec<(PathBuf, String)
     }
 }
 
-/// A receipt only by its top-level `schema`; past that, a parse or validation failure is the receipt's error. A file
-/// that is not JSON at all cannot say what it is, so it is an error too rather than silently skipped.
+/// A receipt or a declared legacy summary by its top-level `schema`; past that, a parse or validation failure is the
+/// file's error. A schema under `sonde-llm/legacy-summary/` is read as a summary so a wrong version is unreadable, not
+/// silently counted as another JSON file. A file that is not JSON at all cannot say what it is, so it is an error too
+/// rather than silently skipped.
 fn classify(bytes: &[u8]) -> Result<Found, String> {
     let v: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| format!("not JSON: {e}"))?;
-    if !v.get("schema").and_then(serde_json::Value::as_str).is_some_and(is_receipt_schema) {
-        return Ok(Found::Other);
+    let schema = v.get("schema").and_then(serde_json::Value::as_str);
+    if schema.is_some_and(is_receipt_schema) {
+        let r: Receipt = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        r.validate()?;
+        if r.measure.is_some() {
+            return Ok(Found::Measure);
+        }
+        let measured = DateTime::parse_from_rfc3339(&r.created_utc)
+            .map_err(|e| format!("created_utc {:?} is not RFC 3339: {e}", r.created_utc))?
+            .with_timezone(&Utc);
+        return Ok(Found::Receipt(Box::new(r), measured));
     }
-    let r: Receipt = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
-    r.validate()?;
-    if r.measure.is_some() {
-        return Ok(Found::Measure);
+    if schema.is_some_and(|s| s.starts_with("sonde-llm/legacy-summary/")) {
+        let s: LegacySummary = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        let measured = s.validate()?;
+        return Ok(Found::Legacy(Box::new(s), measured));
     }
-    let measured = DateTime::parse_from_rfc3339(&r.created_utc)
-        .map_err(|e| format!("created_utc {:?} is not RFC 3339: {e}", r.created_utc))?
-        .with_timezone(&Utc);
-    Ok(Found::Receipt(Box::new(r), measured))
+    Ok(Found::Other)
 }
 
 fn relative(dir: &Path, path: &Path) -> String {
@@ -416,6 +547,89 @@ pub fn to_markdown(h: &History) -> String {
         }
         cells.push(md(&e.path));
         out.push(row(&cells));
+    }
+    // Declared legacy summaries are presentation between the receipts, never rows of the progression.
+    if !h.legacy_summaries.is_empty() {
+        let legacy = &h.legacy_summaries;
+        let concurrency: Vec<u32> = legacy
+            .iter()
+            .flat_map(|e| e.floor.iter().map(|a| a.concurrency))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let mut ttft: Vec<u32> = concurrency.iter().copied().filter(|&c| c == 1).collect();
+        ttft.extend(concurrency.last().copied().filter(|&c| c != 1));
+        ttft.retain(|&c| legacy.iter().any(|e| e.floor.iter().any(|a| a.concurrency == c && a.ttft_s_p50.is_some())));
+        let has_release = legacy.iter().any(|e| e.release.is_some());
+        let has_prefill = legacy.iter().any(|e| e.prefill_tok_s.is_some());
+        let has_kv = legacy.iter().any(|e| e.kv_pool_tokens.is_some());
+        let has_description = legacy.iter().any(|e| e.description.is_some());
+        let has_source = legacy.iter().any(|e| e.source.is_some());
+        let mut header: Vec<String> = ["Measured (UTC)", "Model"].map(String::from).into();
+        if has_release {
+            header.push("Release".into());
+        }
+        let first_number = header.len();
+        header.extend(concurrency.iter().map(|c| format!("Floor c{c} (tok/s)")));
+        header.extend(ttft.iter().map(|c| format!("TTFT p50 c{c} (s)")));
+        if has_prefill {
+            header.push("Prefill".into());
+        }
+        if has_kv {
+            header.push("KV pool".into());
+        }
+        if has_description {
+            header.push("Description".into());
+        }
+        if has_source {
+            header.push("Source".into());
+        }
+        header.push("File".into());
+        let numeric = first_number..first_number + concurrency.len() + ttft.len() + usize::from(has_kv);
+        let align: Vec<String> =
+            (0..header.len()).map(|i| if numeric.contains(&i) { "---:" } else { "---" }.to_string()).collect();
+        out.extend([
+            "".into(),
+            "Earlier measurements, before qualification receipts:".into(),
+            "".into(),
+            row(&header),
+            row(&align),
+        ]);
+        for e in legacy {
+            let mut cells = vec![e.measured.format("%Y-%m-%d %H:%M").to_string(), md(&e.model)];
+            if has_release {
+                cells.push(e.release.as_deref().map_or_else(|| ABSENT.to_string(), md));
+            }
+            cells.extend(concurrency.iter().map(|&c| {
+                (e.floor.iter().find(|a| a.concurrency == c)).map_or_else(|| ABSENT.to_string(), floor_value)
+            }));
+            cells.extend(ttft.iter().map(|&c| {
+                (e.floor.iter().find(|a| a.concurrency == c))
+                    .and_then(|a| a.ttft_s_p50)
+                    .map_or_else(|| ABSENT.to_string(), fmt_secs)
+            }));
+            if has_prefill {
+                cells.push(e.prefill_tok_s.map_or_else(|| ABSENT.to_string(), fmt_compact));
+            }
+            if has_kv {
+                cells.push(e.kv_pool_tokens.map_or_else(|| ABSENT.to_string(), |n| fmt_compact(n as f64)));
+            }
+            if has_description {
+                cells.push(e.description.clone().unwrap_or_else(|| ABSENT.into()));
+            }
+            if has_source {
+                cells.push(e.source.as_deref().map_or_else(|| ABSENT.to_string(), md));
+            }
+            cells.push(md(&e.path));
+            out.push(row(&cells));
+        }
+        out.extend(["".into(), LEGACY_LEGEND.into(), "".into()]);
+        out.push(format!(
+            "{} legacy summar{} listed separately: hand-written, not receipts.",
+            legacy.len(),
+            if legacy.len() == 1 { "y" } else { "ies" }
+        ));
+        out.push(String::new());
     }
     out.extend(["".into(), LEGEND.into(), "".into()]);
     if has_build || has_workload {
@@ -546,6 +760,49 @@ pub fn readme_table(h: &History, model: &str, variant: &str, allow_unpublishable
         out.extend(table(README_VISIBLE..rows));
         out.extend(["".into(), "</details>".into()]);
     }
+    // Declared legacy summaries of the same model and variant: the progression's columns, no Receipt.
+    let legacy: Vec<&LegacyEntry> = (h.legacy_summaries.iter())
+        .filter(|e| e.model == model && e.variant.as_deref().unwrap_or("base") == variant)
+        .collect();
+    if !legacy.is_empty() {
+        let mut shown = vec![row(&header), row(&align)];
+        for e in &legacy {
+            let mut cells = vec![legacy_release_cell(e)];
+            cells.extend(columns.iter().map(|&i| {
+                e.floor
+                    .iter()
+                    .find(|a| a.concurrency == h.floor_concurrency[i])
+                    .map_or_else(|| ABSENT.to_string(), floor_value)
+            }));
+            if !ttft.is_empty() {
+                let at: Vec<String> = (ttft.iter())
+                    .map(|&i| {
+                        (e.floor.iter().find(|a| a.concurrency == h.floor_concurrency[i]))
+                            .and_then(|a| a.ttft_s_p50)
+                            .map_or_else(|| ABSENT.to_string(), fmt_secs)
+                    })
+                    .collect();
+                cells.push(at.join("<br>"));
+            }
+            if has_prefill {
+                cells.push(e.prefill_tok_s.map_or_else(|| ABSENT.to_string(), fmt_compact));
+            }
+            if has_kv {
+                cells.push(e.kv_pool_tokens.map_or_else(|| ABSENT.to_string(), |n| fmt_compact(n as f64)));
+            }
+            cells.push(ABSENT.into());
+            cells.push(e.description.clone().unwrap_or_else(|| ABSENT.into()));
+            shown.push(row(&cells));
+        }
+        out.extend([
+            "".into(),
+            "<details>".into(),
+            format!("<summary>Earlier measurements, before qualification receipts ({})</summary>", legacy.len()),
+            "".into(),
+        ]);
+        out.extend(shown);
+        out.extend(["".into(), "</details>".into()]);
+    }
     out.extend(["".into(), README_LEGEND.into()]);
     if (1..rows).any(|i| boundary(i).is_some()) {
         out.push(README_BOUNDARY_LEGEND.into());
@@ -558,6 +815,12 @@ pub fn readme_table(h: &History, model: &str, variant: &str, allow_unpublishable
 fn release_cell(e: &Entry) -> String {
     let label =
         e.release.as_deref().map(md).or_else(|| image_label(e)).map_or_else(|| ABSENT.into(), |l| format!("**{l}**"));
+    format!("{label}<br>`{}`", e.measured.format("%y-%m-%d"))
+}
+
+/// A legacy summary's release label in bold (or `—`), above the date measured as `YY-MM-DD`.
+fn legacy_release_cell(e: &LegacyEntry) -> String {
+    let label = e.release.as_deref().map(md).map_or_else(|| ABSENT.into(), |l| format!("**{l}**"));
     format!("{label}<br>`{}`", e.measured.format("%y-%m-%d"))
 }
 
