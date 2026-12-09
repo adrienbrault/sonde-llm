@@ -63,7 +63,8 @@ fn tabby_narrow(mode: &str) -> bool {
 fn image_key(image: &str) -> Option<(String, &'static str)> {
     if let Some((_, rest)) = image.split_once("sha256:") {
         let hex: String = rest.chars().take_while(char::is_ascii_hexdigit).collect();
-        return (hex.len() >= 12).then(|| (hex[..12].to_ascii_lowercase(), "digest"));
+        // An all-zero digest is `init`'s placeholder, not a pin: caches keyed by it are shared by every image.
+        return (hex.len() >= 12 && hex.bytes().any(|b| b != b'0')).then(|| (hex[..12].to_ascii_lowercase(), "digest"));
     }
     let name = image.rsplit('/').next().unwrap_or(image);
     let tag = name.split_once(':').map(|(_, t)| t).filter(|t| !t.is_empty() && *t != "latest")?;
@@ -346,7 +347,7 @@ impl Branch<'_> {
             .or_else(|| env("XDG_CACHE_HOME").map(|x| format!("{x}/vllm")))
             .unwrap_or_else(|| "/root/.cache/vllm".into());
         let (image, image_line) = (&c.image.0, c.image.1);
-        let mount = c.mount_of(&root);
+        let mount = c.covers(&root);
         let shared = "a cache shared across images can load a stale ahead-of-time artifact";
         let (verdict, line) = match (mount, image_key(image)) {
             (None, _) => {
@@ -404,7 +405,7 @@ impl Branch<'_> {
 
     fn triton_cache(&self, f: &mut Findings, profile: &TargetProfile, c: &Container) {
         let (verdict, line, unresolved) = match c.env.get("TRITON_CACHE_DIR") {
-            None => match c.mount_of("/root/.triton") {
+            None => match c.covers("/root/.triton") {
                 Some((host, target, ml)) => (
                     (
                         Status::Pass,
@@ -422,7 +423,7 @@ impl Branch<'_> {
                     self.cfg.unresolved.is_some(),
                 ),
             },
-            Some((dir, l)) => match c.mount_of(dir) {
+            Some((dir, l)) => match c.covers(dir) {
                 Some((host, target, _)) => (
                     (Status::Pass, format!("TRITON_CACHE_DIR={dir} is inside mount {host}:{target}")),
                     *l,

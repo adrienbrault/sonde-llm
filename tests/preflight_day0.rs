@@ -300,6 +300,13 @@ fn the_cache_is_keyed_by_the_image_digest_or_tag() {
         (digest, "/var/cache/serve/vllm-abcdef012345", Status::Pass, "keyed by the image digest abcdef012345"),
         (digest, "/var/cache/serve/vllm-abcdef01234", Status::Warn, "not keyed by the image digest"),
         (&tagged_and_pinned, "/var/cache/serve/vllm-v1", Status::Warn, "not keyed by the image digest"),
+        // `init` without --image-digest writes 64 zeros; a placeholder pins no image.
+        (
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            "/var/cache/serve/vllm-000000000000",
+            Status::Warn,
+            "no digest or version tag",
+        ),
     ] {
         let (s, detail) = key(image, dir);
         assert_eq!(s, status, "{image} {dir}: {detail}");
@@ -423,4 +430,40 @@ fn every_day0_row_is_registered_under_n17() {
     let n17 = r["needs"].as_array().unwrap().iter().find(|n| n["id"] == "N17").unwrap();
     let checks: Vec<&str> = n17["checks"]["preflight"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert_eq!(checks, DAY0_ROWS);
+}
+
+#[test]
+fn attached_environment_and_mounts_read_like_the_split_forms() {
+    // -eVLLM_CACHE_ROOT is read as --env: a root outside every mount warns, never PASSes.
+    let (_d, launcher) = edited(
+        "day0/vllm.sh",
+        "-e TRITON_CACHE_DIR=/root/.cache/triton",
+        "-eVLLM_CACHE_ROOT=/tmp/vllm -e TRITON_CACHE_DIR=/root/.cache/triton",
+    );
+    let rows = run(&launcher, healthy());
+    let r = row(&rows, "day0-compile-cache");
+    assert_eq!(r.status, Status::Warn, "{}", show(&rows));
+    assert!(r.detail.contains("cache root /tmp/vllm is not mounted"), "{}", r.detail);
+
+    // -vSRC:DST is read as -v SRC:DST: the same launcher still passes.
+    let (_d, launcher) = edited("day0/vllm.sh", "-v \"$CACHE_DIR\":/root/.cache", "-v\"$CACHE_DIR\":/root/.cache");
+    let rows = run(&launcher, healthy());
+    assert!(not_passing(&rows).is_empty(), "{}", show(&rows));
+    assert!(row(&rows, "day0-compile-cache").detail.contains("keyed by the image digest"));
+}
+
+#[test]
+fn a_mount_below_the_cache_root_covers_the_subcache() {
+    // The real daily mounts the subdirectory vLLM writes to, not the root itself.
+    let (_d, launcher) = edited(
+        "day0/vllm.sh",
+        "-v \"$CACHE_DIR\":/root/.cache",
+        "-v \"$CACHE_DIR/torch_compile_cache\":/root/.cache/vllm/torch_compile_cache",
+    );
+    let rows = run(&launcher, healthy());
+    // Triton's directory is now outside every mount; the compile cache under the root is covered.
+    assert_eq!(not_passing(&rows), ["day0-triton-cache"], "{}", show(&rows));
+    let r = row(&rows, "day0-compile-cache");
+    assert_eq!(r.status, Status::Pass, "{}", show(&rows));
+    assert!(r.detail.contains("in mount"), "{}", r.detail);
 }

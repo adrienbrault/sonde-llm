@@ -91,7 +91,10 @@ fn vllm_tp1_starter_passes_preflight_once_the_parsers_are_given() {
     let (r, bad) = preflight(&dir);
     assert_eq!(r.code, 1, "{r}");
     let fail = |id: &str| (id.to_string(), "FAIL".to_string());
-    assert_eq!(bad, [fail("tool-call-parser"), fail("reasoning-parser"), fail("auto-tools")], "{r}");
+    // The unpinned placeholder digest is a WARN: a cache keyed by 64 zeros is shared by every image.
+    let mut want = vec![fail("tool-call-parser"), fail("reasoning-parser"), fail("auto-tools")];
+    want.push(("day0-compile-cache".to_string(), "WARN".to_string()));
+    assert_eq!(bad, want, "{r}");
     let notes = init(&tmp.path().join("other"), &base).out;
     assert!(notes.contains("reasoning-parser row FAILs") && notes.contains("tool-call-parser and auto-tools"));
 
@@ -102,7 +105,9 @@ fn vllm_tp1_starter_passes_preflight_once_the_parsers_are_given() {
     assert_eq!(r.code, 2, "{r}");
     assert!(r.err.contains("--force"), "{r}");
     assert_eq!(std::fs::read_to_string(dir.join("serve.sh")).unwrap(), before);
-    let r = init(&dir, &[&base[..], &parsers[..], &["--force"][..]].concat());
+    // A pinned image is what lets the Day-0 cache row pass: the 64-zero placeholder is a WARN.
+    let digest = format!("sha256:{}", "ab".repeat(32));
+    let r = init(&dir, &[&base[..], &parsers[..], &["--force", "--image-digest", digest.as_str()][..]].concat());
     assert_eq!(r.code, 0, "{r}");
     let (r, bad) = preflight(&dir);
     assert_eq!((r.code, bad), (0, vec![]), "{r}");

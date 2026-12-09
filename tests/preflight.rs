@@ -774,3 +774,87 @@ fn tabby_command_line_overrides_are_not_read_as_the_config() {
     let rows = run(&launcher, healthy());
     assert!(rows.iter().any(|r| r.status == Status::Warn && r.detail.contains("--max-batch-size")), "{}", show(&rows));
 }
+
+#[test]
+fn attached_short_docker_options_keep_the_image_boundary() {
+    let rows = run(&fixture("vllm-attached.sh"), healthy());
+    for id in VLLM_ROWS {
+        assert_eq!(status(&rows, id), Status::Pass, "{id}\n{}", show(&rows));
+    }
+    assert_registered(&rows);
+
+    // The false-clean direction: an attached -p before IMAGE must not push the engine's flags into the docker slice.
+    let (_d, path) =
+        edited("vllm-attached.sh", "--enable-prefix-caching", "--language-model-only --enable-prefix-caching");
+    let rows = run(&path, healthy());
+    assert_eq!(status(&rows, "vision-served"), Status::Fail, "{}", show(&rows));
+
+    // The `--` terminator: the word after it is the image, not an option value.
+    let (_d, term) = edited("vllm-attached.sh", "  \"$IMAGE\" /model \\", "  -- \"$IMAGE\" /model \\");
+    let rows = run(&term, healthy());
+    for id in VLLM_ROWS {
+        assert_eq!(status(&rows, id), Status::Pass, "terminator {id}\n{}", show(&rows));
+    }
+}
+
+#[test]
+fn a_config_reader_that_is_not_the_tabby_entrypoint_serves_nothing() {
+    let rows = run(&fixture("tabby-validator.sh"), with(json!({"server_port": 5000})));
+    // No capability row may PASS on a script that never starts the server.
+    assert!(
+        !rows.iter().any(|r| {
+            matches!(r.id.as_str(), "vision-served" | "prefix-caching" | "tool-call-parser" | "context-margin")
+                && r.status == Status::Pass
+        }),
+        "{}",
+        show(&rows)
+    );
+    let r = row(&rows, "launcher-boundary");
+    assert_eq!(r.status, Status::Warn, "{}", show(&rows));
+    assert!(r.detail.contains("not a TabbyAPI entrypoint"), "{}", r.detail);
+    assert_registered(&rows);
+}
+
+#[test]
+fn the_engine_default_port_is_read_before_the_published_one() {
+    // No --port: the engine listens on 8000 and the host publishes 8020.
+    let rows = run(&fixture("vllm-default-port.sh"), with(json!({"server_port": 8020})));
+    assert_eq!(status(&rows, "serving-port"), Status::Pass, "{}", show(&rows));
+    assert!(row(&rows, "serving-port").detail.contains("listener 8020"), "{}", show(&rows));
+    // With no published mapping the container's own 8000 is the listener.
+    let (_d, bare) = edited("vllm-default-port.sh", "-p 0.0.0.0:8020:8000 ", "");
+    let rows = run(&bare, healthy());
+    assert_eq!(status(&rows, "serving-port"), Status::Pass, "{}", show(&rows));
+    assert!(row(&rows, "serving-port").detail.contains("listener 8000"), "{}", show(&rows));
+}
+
+#[test]
+fn a_simple_bash_c_engine_argv_is_read() {
+    let rows = run(&fixture("vllm-bash-c.sh"), healthy());
+    for id in VLLM_ROWS {
+        assert_eq!(status(&rows, id), Status::Pass, "{id}\n{}", show(&rows));
+    }
+    assert_registered(&rows);
+}
+
+#[test]
+fn a_complex_bash_c_string_is_an_explicit_warning() {
+    let rows = run(&fixture("vllm-bash-c-complex.sh"), healthy());
+    assert!(!rows.iter().any(|r| VLLM_ROWS.contains(&r.id.as_str()) && r.status == Status::Pass), "{}", show(&rows));
+    let r = row(&rows, "launcher-boundary");
+    assert_eq!(r.status, Status::Warn, "{}", show(&rows));
+    assert!(r.detail.contains("bash -c") || r.detail.contains("-c string"), "{}", r.detail);
+    assert_registered(&rows);
+}
+
+#[test]
+fn a_trailing_unresolved_argv_taints_the_flags_it_can_override() {
+    let (_d, path) = edited("vllm-docker.sh", "  \"${PARSER_ARGS[@]}\"", "  \"${PARSER_ARGS[@]}\" $EXTRA_VLLM_ARGS");
+    let rows = run(&path, healthy());
+    assert_eq!(status(&rows, "unresolved-arguments"), Status::Warn, "{}", show(&rows));
+    for id in ["prefix-caching", "tool-call-parser", "serving-port", "vision-served"] {
+        let r = row(&rows, id);
+        assert_eq!(r.status, Status::Warn, "{id}\n{}", show(&rows));
+        assert!(r.detail.contains("Unresolved branch/expansion"), "{id}: {}", r.detail);
+    }
+}

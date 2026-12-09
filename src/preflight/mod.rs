@@ -385,8 +385,9 @@ impl Branch<'_> {
         detail: String,
         fix: &str,
     ) {
+        // An unresolved trailing argv can carry a later, last-wins override for any flag the rows read.
         let unresolved = keys.iter().any(|k| self.val(k).is_some_and(|a| is_unresolved(a.text())))
-            || (self.cfg.unresolved.is_some() && keys.iter().any(|k| !self.cfg.flags.contains_key(*k)));
+            || (!keys.is_empty() && self.cfg.unresolved.is_some());
         let (status, detail) = if unresolved {
             (Status::Warn, format!("Unresolved branch/expansion; set profile.env: {detail}"))
         } else {

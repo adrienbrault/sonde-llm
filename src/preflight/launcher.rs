@@ -121,6 +121,21 @@ impl Container {
             })
             .max_by_key(|(_, target, _)| target.trim_end_matches('/').len())
     }
+
+    /// The deepest mount that holds `path` or sits below it. A cache root persists through a mount of the
+    /// subdirectory the engine writes to, not only through a mount of the root itself.
+    pub fn covers(&self, path: &str) -> Option<&(String, String, usize)> {
+        let path = path.trim_end_matches('/');
+        self.mounts
+            .iter()
+            .filter(|(_, target, _)| {
+                let target = target.trim_end_matches('/');
+                path == target
+                    || path.strip_prefix(target).is_some_and(|rest| rest.starts_with('/'))
+                    || target.strip_prefix(path).is_some_and(|rest| rest.starts_with('/'))
+            })
+            .max_by_key(|(_, target, _)| target.trim_end_matches('/').len())
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -202,6 +217,16 @@ pub fn analyze(text: &str, inputs: &Inputs) -> Result<Analysis, ParseFailure> {
         it.out
             .unserved
             .push((l, format!("Every path exits by line {l} before a serving command, with this profile.env")));
+    }
+    // A generated config a non-entrypoint command read and no server ever did is not a serving configuration:
+    // its rows would certify a server that nothing starts.
+    let rejected: BTreeSet<usize> = it.generated.iter().filter(|g| g.rejected && !g.read).map(|g| g.index).collect();
+    if !rejected.is_empty() {
+        it.out.configs = std::mem::take(&mut it.out.configs)
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, c)| (!rejected.contains(&i)).then_some(c))
+            .collect();
     }
     Ok(it.out)
 }
@@ -1269,7 +1294,10 @@ struct Generated {
     file: String,
     index: usize,
     port: Option<(Arg, usize)>,
+    /// A serving command this analysis follows read the config.
     read: bool,
+    /// A command that is not the TabbyAPI entrypoint read it: it serves nothing.
+    rejected: bool,
 }
 
 /// What one command did about serving.
@@ -1319,6 +1347,12 @@ fn docker_switch(a: &str) -> bool {
     ) || (a.len() > 1 && !a.starts_with("--") && a[1..].chars().all(|c| "dtiPq".contains(c)))
 }
 
+/// A valued short option written attached: `-p8000:80`, `-eNAME=VALUE`, `-vSRC:DST`. One word, never a value.
+fn attached_short(a: &str) -> bool {
+    let mut chars = a.chars();
+    chars.next() == Some('-') && chars.next().is_some_and(|c| c != '-' && "acehlmpuvw".contains(c)) && a.len() > 2
+}
+
 /// `docker run -p [ip:]host:container[/proto]`: container port → the host port it is published on.
 fn published(docker: &[(String, usize)]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
@@ -1363,26 +1397,37 @@ fn docker_values<'w>(docker: &'w [(String, usize)], long: &str, short: Option<&s
             out.extend(words.next());
         } else if w.strip_prefix(long).is_some_and(|v| v.starts_with('=')) {
             out.push(item);
+        } else if let Some(short) = short
+            && let Some(value) = w.strip_prefix(short)
+            && !value.is_empty()
+            && !value.starts_with('-')
+        {
+            // `-eNAME=VALUE`, `-vSRC:DST`: a valued short option written attached.
+            out.push(item);
         }
     }
     out
 }
 
-/// The value of a `docker_values` word: `--opt=value` written in one word, else the word itself.
-fn option_value(w: &str, long: &str) -> String {
-    w.strip_prefix(long).and_then(|v| v.strip_prefix('=')).unwrap_or(w).to_string()
+/// The value of a `docker_values` word: `--opt=value` or `-oVALUE` written in one word, else the word itself.
+fn option_value(w: &str, long: &str, short: Option<&str>) -> String {
+    w.strip_prefix(long)
+        .and_then(|v| v.strip_prefix('='))
+        .or_else(|| short.and_then(|s| w.strip_prefix(s)))
+        .unwrap_or(w)
+        .to_string()
 }
 
 /// What a container bind-mounts (`-v SRC:DST[:opts]`, `--volume`, `--mount type=bind,source=SRC,target=DST`):
 /// (source, destination, line). An anonymous `-v DST` persists nothing across containers and is left out.
 fn bind_mounts(docker: &[(String, usize)]) -> Vec<(String, String, usize)> {
     let volumes = docker_values(docker, "--volume", Some("-v")).into_iter().filter_map(|(w, l)| {
-        let spec = option_value(w, "--volume");
+        let spec = option_value(w, "--volume", Some("-v"));
         let mut parts = spec.splitn(3, ':');
         Some((parts.next()?.to_string(), parts.next()?.to_string(), *l))
     });
     let mounts = docker_values(docker, "--mount", None).into_iter().filter_map(|(w, l)| {
-        let spec = option_value(w, "--mount");
+        let spec = option_value(w, "--mount", None);
         let field = |keys: &[&str]| {
             spec.split(',').find_map(|kv| keys.iter().find_map(|k| kv.strip_prefix(k)?.strip_prefix('=')))
         };
@@ -1403,7 +1448,7 @@ fn container_facts(docker: &[(String, usize)]) -> Option<Container> {
     let (image, options) = docker.split_last().filter(|(image, _)| !image.0.starts_with('-'))?;
     let mut env = BTreeMap::new();
     for (w, l) in docker_values(options, "--env", Some("-e")) {
-        let pair = option_value(w, "--env");
+        let pair = option_value(w, "--env", Some("-e"));
         let (name, value) = match pair.split_once('=') {
             Some((n, v)) => (n.to_string(), v.to_string()),
             None => (pair.clone(), marker(&format!("{pair}:host-environment"))),
@@ -1472,12 +1517,113 @@ fn for_words(env: &mut Env, f: &ForClauseCommand) -> Option<Vec<String>> {
 fn after_image(args: &[(String, usize)]) -> usize {
     let mut i = 0;
     while let Some((a, _)) = args.get(i) {
+        // `--` ends the options: the next word is the image.
+        if a == "--" {
+            return (i + 2).min(args.len());
+        }
         if !a.starts_with('-') {
             return i + 1;
         }
-        i += if a.contains('=') || docker_switch(a) { 1 } else { 2 };
+        i += if a.contains('=') || docker_switch(a) || attached_short(a) { 1 } else { 2 };
     }
     args.len()
+}
+
+/// The TabbyAPI entrypoint: `python* main.py`, or a `tabbyapi` command. A validator that reads the same config does
+/// not serve it.
+fn tabby_entrypoint(line: &[(String, usize)]) -> bool {
+    let Some((cmd, _)) = line.first() else { return false };
+    let base = basename(cmd);
+    base.starts_with("tabby") || (base.starts_with("python") && line.iter().any(|(w, _)| basename(w) == "main.py"))
+}
+
+/// A container command that runs shell code with `-c`: one simple command is read, anything else is refused.
+enum ShellCode<'a> {
+    NotShell,
+    Simple(&'a str),
+    Complex(String),
+}
+
+/// `bash|sh [flags] -c CODE`: the code when exactly one word follows a `-c`-bearing flag. A script path (no `-c`)
+/// is not shell code here.
+fn shell_code(command: &[(String, usize)]) -> ShellCode<'_> {
+    let Some((prog, _)) = command.first() else { return ShellCode::NotShell };
+    if !matches!(basename(prog), "bash" | "sh") {
+        return ShellCode::NotShell;
+    }
+    let mut i = 1;
+    let mut found = false;
+    while let Some((w, _)) = command.get(i) {
+        if w == "-c" || (w.starts_with('-') && !w.starts_with("--") && w[1..].contains('c')) {
+            found = true;
+            i += 1;
+            break;
+        }
+        if w.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return ShellCode::NotShell;
+    }
+    if !found {
+        return ShellCode::NotShell;
+    }
+    match command.get(i) {
+        Some((code, _)) if i + 1 == command.len() => ShellCode::Simple(code),
+        Some(_) => ShellCode::Complex("the -c string has words after it".into()),
+        None => ShellCode::Complex("the -c flag has no string".into()),
+    }
+}
+
+/// The words of shell code that is exactly one simple command with literal words. Anything else — a pipeline, a
+/// redirect, an assignment, an expansion this analysis cannot resolve — is refused with the reason, never guessed.
+fn simple_shell_words(code: &str, at: usize) -> Result<Argv, String> {
+    let program = Parser::new(BufReader::new(code.as_bytes()), &options())
+        .parse_program()
+        .map_err(|e| format!("the code does not parse ({e})"))?;
+    if program.complete_commands.len() != 1 {
+        return Err("it holds more than one command".into());
+    }
+    let list = &program.complete_commands[0];
+    if list.0.len() != 1 {
+        return Err("it holds more than one command".into());
+    }
+    let and_or = &list.0[0].0;
+    if !and_or.additional.is_empty() {
+        return Err("it joins commands with && or ||".into());
+    }
+    let pipeline = &and_or.first;
+    if pipeline.bang || pipeline.timed.is_some() || pipeline.seq.len() != 1 {
+        return Err("it is a pipeline, negated or timed".into());
+    }
+    let Command::Simple(s) = &pipeline.seq[0] else { return Err("it is not one simple command".into()) };
+    if s.prefix.as_ref().is_some_and(|p| !p.0.is_empty()) {
+        return Err("it assigns variables before its command".into());
+    }
+    let mut env = Env::new();
+    let mut argv = Argv::new();
+    if let Some(w) = &s.word_or_name {
+        argv.extend(expand(&mut env, &w.value, Mode::Fields).into_iter().map(|f| (f, at)));
+    }
+    for item in s.suffix.iter().flat_map(|x| &x.0) {
+        match item {
+            CommandPrefixOrSuffixItem::Word(w) => {
+                argv.extend(expand(&mut env, &w.value, Mode::Fields).into_iter().map(|f| (f, at)));
+            }
+            CommandPrefixOrSuffixItem::IoRedirect(_) => return Err("it redirects its command".into()),
+            CommandPrefixOrSuffixItem::ProcessSubstitution(..) => {
+                return Err("it holds a process substitution".into());
+            }
+            CommandPrefixOrSuffixItem::AssignmentWord(..) => return Err("it assigns a variable".into()),
+        }
+    }
+    if argv.iter().any(|(w, _)| is_unresolved(w)) {
+        return Err("it expands a variable this analysis cannot resolve".into());
+    }
+    if argv.is_empty() {
+        return Err("it names no command".into());
+    }
+    Ok(argv)
 }
 
 /// vLLM's short options the rows read, as its parser expands them: `-tp`, `-cc`, `-sc` (with `=value` or `.key`), and
@@ -1909,7 +2055,7 @@ impl<'a> Interp<'a> {
         });
         if let Some(file) = file.filter(|f| !is_unresolved(f)) {
             let index = self.out.configs.len() - 1;
-            self.generated.push(Generated { file: file.clone(), index, port, read: false });
+            self.generated.push(Generated { file: file.clone(), index, port, read: false, rejected: false });
         }
     }
 
@@ -2268,27 +2414,42 @@ impl<'a> Interp<'a> {
             return self.tabby(g, rest, own, &published(docker), Some(via), at);
         }
         // TabbyAPI's command line reads a generated config with --config; its --port overrides network.port.
+        // Only the TabbyAPI entrypoint serves: a validator that also reads the config serves nothing.
         if let Some((Arg::Value(file), _)) = flags(rest).get("--config")
             && let Some(g) = self.generated.iter().position(|g| &g.file == file)
         {
+            if !tabby_entrypoint(rest) {
+                self.generated[g].rejected = true;
+                return Started::Unknown(format!(
+                    "line {at} reads generated TabbyAPI config {file} through {}, which is not a TabbyAPI entrypoint",
+                    basename(cmd)
+                ));
+            }
             return self.tabby(g, rest, rest, &BTreeMap::new(), None, at);
         }
         match basename(cmd) {
             "docker" | "podman" => {
                 let Some((run, engine)) = container else { return Started::No };
-                if !serves_vllm(rest) {
-                    return Started::No;
-                }
-                let started = self.push_vllm(rest, &rest[engine..], at);
-                // Clients reach the engine's --port through the host port it is published on.
-                let ports = published(&rest[run..engine]);
-                if let Some(cfg) = self.out.configs.last_mut() {
-                    if let Some((Arg::Value(port), _)) = cfg.flags.get_mut("--port")
-                        && let Some(host) = ports.get(port.as_str())
-                    {
-                        *port = host.clone();
+                let command = container_command(rest, (run, engine));
+                // A container whose command is one simple `bash|sh -c` string carries the engine argv inside it.
+                let started = match shell_code(&command) {
+                    ShellCode::Simple(code) => match simple_shell_words(code, at) {
+                        Ok(words) if serves_vllm(&words) || serves_vllm(rest) => self.capture(&words, Vec::new(), at),
+                        Ok(_) => Started::No,
+                        Err(why) => Started::Unknown(format!("line {at}: bash -c string is not read: {why}")),
+                    },
+                    ShellCode::Complex(why) => {
+                        Started::Unknown(format!("line {at}: bash -c string is not read: {why}"))
                     }
-                    cfg.container = container_facts(&rest[run..engine]);
+                    ShellCode::NotShell => {
+                        if !serves_vllm(rest) {
+                            return Started::No;
+                        }
+                        self.push_vllm(rest, &rest[engine..], at)
+                    }
+                };
+                if matches!(started, Started::Yes) {
+                    self.container_engine(rest, (run, engine), at);
                 }
                 started
             }
@@ -2334,6 +2495,23 @@ impl<'a> Interp<'a> {
                 "line {at} runs {cmd} with a vLLM server in its arguments, through a wrapper this analysis does not follow"
             )),
             _ => Started::No,
+        }
+    }
+
+    /// The container facts and published listener for the configuration just recorded. vLLM listens on 8000 when
+    /// its argv does not say otherwise; clients reach it through the host port published for that one.
+    fn container_engine(&mut self, rest: &[(String, usize)], (run, engine): (usize, usize), at: usize) {
+        let ports = published(&rest[run..engine]);
+        if let Some(cfg) = self.out.configs.last_mut() {
+            if cfg.backend == Backend::Vllm && !cfg.flags.contains_key("--port") {
+                let listener = ports.get("8000").cloned().unwrap_or_else(|| "8000".into());
+                cfg.flags.insert("--port".into(), (Arg::Value(listener), at));
+            } else if let Some((Arg::Value(port), _)) = cfg.flags.get_mut("--port")
+                && let Some(host) = ports.get(port.as_str())
+            {
+                *port = host.clone();
+            }
+            cfg.container = container_facts(&rest[run..engine]);
         }
     }
 
@@ -2934,7 +3112,24 @@ mod tests {
         assert_eq!(c.mount_of("/root/.cache/vllm").map(|m| m.0.as_str()), Some("/cache"));
         assert_eq!(c.mount_of("/root/.cache/").map(|m| m.0.as_str()), Some("/cache"));
         assert!(c.mount_of("/root/.cachex").is_none());
+        // covers: a mount below the path covers the subcache the engine writes to.
+        assert_eq!(c.covers("/root/.cache/vllm").map(|m| m.0.as_str()), Some("/cache"));
+        assert_eq!(c.covers("/root").map(|m| m.0.as_str()), Some("/cache"));
+        assert!(c.covers("/root/.cachex").is_none());
         assert_eq!(bind_sources(&docker), ["/cache", "named", "/src"]);
+
+        // Attached short options are one word: the image boundary stays where it is.
+        let attached = ["-d", "-p8000:80", "-v/host:/ctr", "-eA=1", "-u1000", "--", "img", "--port", "9"];
+        let argv: Vec<(String, usize)> = attached.iter().enumerate().map(|(i, w)| (w.to_string(), i + 1)).collect();
+        assert_eq!(after_image(&argv), 7);
+        let bare = ["-d", "-p8000:80", "-v/host:/ctr", "-eA=1", "-u1000", "img"];
+        let argv: Vec<(String, usize)> = bare.iter().enumerate().map(|(i, w)| (w.to_string(), i + 1)).collect();
+        assert_eq!(after_image(&argv), 6);
+        let facts = ["-v/host:/ctr", "-eA=1", "-eVLLM_CACHE_ROOT=/tmp/vllm", "img"];
+        let argv: Vec<(String, usize)> = facts.iter().enumerate().map(|(i, w)| (w.to_string(), i + 1)).collect();
+        let c = container_facts(&argv).unwrap();
+        assert_eq!(c.mounts[0].0, "/host");
+        assert_eq!((c.env["A"].0.as_str(), c.env["VLLM_CACHE_ROOT"].0.as_str()), ("1", "/tmp/vllm"));
     }
 
     #[test]
