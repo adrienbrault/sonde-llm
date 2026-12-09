@@ -48,6 +48,41 @@ fn a_vllm_boot_yields_its_phases_pool_and_flags() {
 }
 
 #[test]
+fn kv_groups_and_blocks_are_read_and_a_changed_layout_is_only_a_note() {
+    let a = audit(&read("vllm-hybrid.log"));
+    assert_eq!((a.kv.tokens, a.kv.pools), (Some(400_000), 2));
+    assert_eq!((a.kv.group_sizes.as_slice(), a.kv.blocks), (&[12, 24][..], Some(4096)), "two workers' blocks sum");
+    let json = serde_json::to_value(&a).unwrap();
+    assert_eq!(
+        (json["kv"]["group_sizes"].clone(), json["kv"]["blocks"].clone()),
+        (serde_json::json!([12, 24]), serde_json::json!(4096))
+    );
+    // An audit written before these fields still reads: they stay empty and unknown.
+    let mut old = json.clone();
+    let kv = old["kv"].as_object_mut().unwrap();
+    kv.remove("group_sizes");
+    kv.remove("blocks");
+    let old: Audit = serde_json::from_value(old).unwrap();
+    assert!(old.kv.group_sizes.is_empty() && old.kv.blocks.is_none());
+
+    // A log without the lines claims nothing and raises no flag.
+    let tabby = audit(&read("tabbyapi.log"));
+    assert!(tabby.kv.group_sizes.is_empty() && tabby.kv.blocks.is_none(), "{:?}", tabby.kv);
+
+    // A changed layout is printed in the comparison, with no flag row.
+    let mut changed = a.clone();
+    changed.kv.group_sizes = vec![10, 20];
+    changed.against(&a, Thresholds::default());
+    let out = changed.terminal();
+    assert!(out.contains("kv groups      [12, 24] -> [10, 20] in the baseline (changed)"), "{out}");
+    assert!(changed.flags.iter().all(|f| !f.id.contains("group")), "{:?}", changed.flags);
+    // The same layout prints nothing.
+    let mut same = a.clone();
+    same.against(&a, Thresholds::default());
+    assert!(!same.terminal().contains("kv groups"), "{}", same.terminal());
+}
+
+#[test]
 fn a_warm_baseline_turns_the_cold_boot_into_regressions() {
     let base = audit(&read("vllm-warm.log"));
     assert_eq!((base.compile.cache.as_str(), base.status), ("warm", Status::Pass));
