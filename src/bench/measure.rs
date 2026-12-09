@@ -6,6 +6,7 @@
 //! steps.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -15,7 +16,7 @@ use super::pass::{self, BUNCHED_SHARE, DOUBLE_SHARE, Sent, round6};
 use super::receipt::{
     Block, Boot, ChangeClass, Comparability, CounterCheck, FLAG_BUNCHED, FLAG_COUNTERS, FLAG_MERGED, FLAG_SKIPPED,
     GpuInfo, GpuState, Hardware, MeasuredShape, PassRecord, PassStats, Receipt, Recipe, ShapeSummary,
-    pooled_double_share,
+    pooled_double_share, valid_variant,
 };
 use super::runner;
 use super::specbench::{self, BenchPrompt, PREFIX_LEAD, Strata};
@@ -23,7 +24,7 @@ use super::{bench_request, code_ctx, now_utc, prompt_set_id, prompts, receipt_fo
 use crate::check::Ctx;
 use crate::cliff::{self, telemetry};
 use crate::http::round3;
-use crate::schema::{ContentKind, ShapeConfig, config_err};
+use crate::schema::{ContentKind, ShapeConfig, TOOL_BUILD, TargetProfile, config_err};
 use crate::stats::{cv, mean, median};
 use crate::workload::{code_text, filler};
 
@@ -56,6 +57,12 @@ pub struct MeasureOptions {
     pub hardware_notes: Vec<String>,
     /// The boot's identity when the caller knows it; else the server's process start time, when exported.
     pub boot_id: Option<String>,
+    /// Write the block here as `<arm>-b<N>.json`, against the blocks already in it (see [`precheck`]).
+    pub run_dir: Option<PathBuf>,
+    /// The run id recorded in the block; default the run directory's name.
+    pub run: Option<String>,
+    /// Replace an existing block file in the run directory (it is not compared with itself).
+    pub force: bool,
 }
 
 /// Every output frame of one timed request, in seconds from its pass's submission (`--raw-out`, one JSON line each).
@@ -88,6 +95,188 @@ impl MeasureRun {
     }
 }
 
+/// What [`precheck`] decided: the run id to record, and the unknowns that leave equality unproven (they go in the
+/// receipt's notes).
+#[derive(Debug)]
+pub struct Precheck {
+    pub run: Option<String>,
+    pub notes: Vec<String>,
+}
+
+/// Refuse a `--run-dir` block before any request when the blocks already in the directory could not be compared with
+/// it: a different tool build, seed, class, shapes, skip steps, verdict rule, prompt set, or request extras within the
+/// same arm. Everything here comes from the profile and arguments, so the refusal costs no GPU time. Also refuses an
+/// existing block file without `--force`.
+pub fn precheck(profile: &TargetProfile, opts: &MeasureOptions) -> anyhow::Result<Precheck> {
+    let kept = super::prompts_for(profile)?;
+    precheck_kept(&kept, profile, opts)
+}
+
+fn precheck_kept(kept: &[BenchPrompt], profile: &TargetProfile, opts: &MeasureOptions) -> anyhow::Result<Precheck> {
+    let cfg = &profile.bench;
+    let Some(dir) = &opts.run_dir else {
+        if let Some(run) = &opts.run {
+            valid_run_id(run)?;
+        }
+        return Ok(Precheck { run: opts.run.clone(), notes: Vec::new() });
+    };
+    if !valid_variant(&opts.arm) {
+        return Err(config_err(format!(
+            "--arm {:?} must be letters, digits, `.`, `_`, `+` or `-` with --run-dir (it names the file)",
+            opts.arm
+        )));
+    }
+    let run = match &opts.run {
+        Some(run) => {
+            valid_run_id(run)?;
+            run.clone()
+        }
+        None => dir_run_id(dir)?,
+    };
+    let target = block_path(dir, &opts.arm, opts.block);
+    if target.exists() && !opts.force {
+        return Err(config_err(format!("{}: exists; pass --force to overwrite it", target.display())));
+    }
+    let mut notes = Vec::new();
+    if build_unproven(TOOL_BUILD) {
+        notes.push(format!(
+            "tool build {TOOL_BUILD:?} is not a committed revision, so equal builds across blocks prove no more than \
+             the string says"
+        ));
+    }
+    let (shapes_sha256, request_sha256, verdict_sha256) = key_hashes(profile);
+    let prompt_set = specbench::prompt_set(&super::prompt_set_id(profile), kept);
+    let mut unknown_build = Vec::new();
+    let mut unknown_prompt = Vec::new();
+    for path in existing_blocks(dir)? {
+        if path == target {
+            continue;
+        }
+        let (receipt, block) = read_block(&path)?;
+        let differ = |what: &str, old: &dyn std::fmt::Debug, new: &dyn std::fmt::Debug| {
+            config_err(format!(
+                "{}: {what} differs: {old:?} there, {new:?} here (one comparison's blocks must share it)",
+                path.display()
+            ))
+        };
+        match &receipt.tool_build {
+            Some(build) if build == TOOL_BUILD => {}
+            Some(build) => return Err(differ("tool_build", build, &TOOL_BUILD)),
+            None => unknown_build.push(path.display().to_string()),
+        }
+        if block.seed != opts.seed {
+            return Err(differ("seed", &block.seed, &opts.seed));
+        }
+        if block.class != opts.class {
+            return Err(differ("class", &block.class.as_str(), &opts.class.as_str()));
+        }
+        if block.skip_steps != cfg.skip_steps {
+            return Err(differ("skip_steps", &block.skip_steps, &cfg.skip_steps));
+        }
+        if block.key.shapes_sha256 != shapes_sha256 {
+            return Err(differ("shapes_sha256", &block.key.shapes_sha256, &shapes_sha256));
+        }
+        if block.key.verdict_sha256 != verdict_sha256 {
+            return Err(differ("verdict_sha256", &block.key.verdict_sha256, &verdict_sha256));
+        }
+        if block.arm == opts.arm && block.key.request_sha256 != request_sha256 {
+            return Err(differ("request_sha256", &block.key.request_sha256, &request_sha256));
+        }
+        match &receipt.prompt_set {
+            Some(set) if set.sha256 == prompt_set.sha256 => {}
+            Some(set) => return Err(differ("the prompt set (prompt_set.sha256)", &set.sha256, &prompt_set.sha256)),
+            None => unknown_prompt.push(path.display().to_string()),
+        }
+    }
+    if !unknown_build.is_empty() {
+        notes.push(format!(
+            "the tool build is unknown in {} (written by a build that recorded none), so equality with this build is \
+             not proven",
+            unknown_build.join(", ")
+        ));
+    }
+    if !unknown_prompt.is_empty() {
+        notes.push(format!(
+            "the prompt set is unknown in {} (written before receipts recorded one), so equality is not proven",
+            unknown_prompt.join(", ")
+        ));
+    }
+    Ok(Precheck { run: Some(run), notes })
+}
+
+/// `DIR/<arm>-b<N>.json`.
+pub fn block_path(dir: &Path, arm: &str, block: u32) -> PathBuf {
+    dir.join(format!("{arm}-b{block}.json"))
+}
+
+fn valid_run_id(run: &str) -> anyhow::Result<()> {
+    if valid_variant(run) {
+        return Ok(());
+    }
+    Err(config_err(format!("run id {run:?} must be letters, digits, `.`, `_`, `+` or `-`")))
+}
+
+/// The directory's own name as the run id; it must be a variant, else the caller names one.
+fn dir_run_id(dir: &Path) -> anyhow::Result<String> {
+    dir.file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|name| valid_variant(name))
+        .map(str::to_string)
+        .ok_or_else(|| config_err(format!("--run-dir {} has no name usable as a run id: pass --run", dir.display())))
+}
+
+/// A build string that is a committed revision proves equality; a dirty or unknown one only repeats itself.
+fn build_unproven(build: &str) -> bool {
+    build.ends_with("-dirty") || build.eq_ignore_ascii_case("unknown") || build.trim().is_empty()
+}
+
+/// Every block file already in the run directory (top-level `*.json`), sorted; a missing directory holds none.
+fn existing_blocks(dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(config_err(format!("--run-dir {}: {e}", dir.display()))),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let path = entry.map_err(|e| config_err(format!("--run-dir {}: {e}", dir.display())))?.path();
+        if path.is_file() && path.extension().is_some_and(|x| x == "json") {
+            out.push(path);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// A run directory's block: readable, valid, and a measure block. Anything else there is refused, never skipped.
+fn read_block(path: &Path) -> anyhow::Result<(Receipt, Block)> {
+    let text = std::fs::read_to_string(path).map_err(|e| config_err(format!("{}: {e}", path.display())))?;
+    let receipt: Receipt = serde_json::from_str(&text).map_err(|e| config_err(format!("{}: {e}", path.display())))?;
+    receipt.validate().map_err(|e| config_err(format!("{}: {e}", path.display())))?;
+    let block = receipt.measure.clone().ok_or_else(|| {
+        config_err(format!(
+            "{}: a {} receipt, not a measure block: remove it from the run directory",
+            path.display(),
+            receipt.mode
+        ))
+    })?;
+    Ok((receipt, block))
+}
+
+/// The three profile hashes a block records: shapes (with the window settings), shared request extras, and the rule.
+fn key_hashes(profile: &TargetProfile) -> (String, String, String) {
+    let cfg = &profile.bench;
+    (
+        sha256_json(&json!({
+            "shapes": cfg.shapes, "skip_steps": cfg.skip_steps, "continuous_usage": cfg.continuous_usage
+        })),
+        sha256_json(&json!({
+            "cliff": profile.cliff.request, "bench": cfg.request, "length_field": cfg.length_field
+        })),
+        sha256_json(&cfg.verdict),
+    )
+}
+
 /// One block. A shape that could not be measured carries its reason and no number; the block still completes.
 pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun> {
     let cfg = &ctx.profile.bench;
@@ -100,6 +289,9 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
     let created_utc = now_utc();
     let mut notes = cfg.verdict.never_flat();
     let dataset = prompts(ctx)?;
+    // Library callers reach this after discovery; the CLI refuses a run directory before it contacts the server.
+    let pre = precheck_kept(&dataset, &ctx.profile, opts)?;
+    notes.extend(pre.notes);
     let sizing = Sizing::new(ctx, &cfg.shapes).await;
     let first = telemetry::scrape(ctx).await;
     let counts = first.as_ref().ok().map(telemetry::EngineCounts::of);
@@ -133,17 +325,14 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
             notes.push(format!("{}: not measured: {why}", m.shape.id));
         }
     }
+    let (shapes_sha256, request_sha256, verdict_sha256) = key_hashes(&ctx.profile);
     let key = Comparability {
         model: ctx.client.model.clone(),
         image_digest: opts.recipe.image_digest.clone(),
         power_limits_w: gpus_before.iter().map(|(_, s)| s.power_limit_w).collect(),
-        shapes_sha256: sha256_json(&json!({
-            "shapes": cfg.shapes, "skip_steps": cfg.skip_steps, "continuous_usage": cfg.continuous_usage
-        })),
-        request_sha256: sha256_json(&json!({
-            "cliff": ctx.profile.cliff.request, "bench": cfg.request, "length_field": cfg.length_field
-        })),
-        verdict_sha256: sha256_json(&cfg.verdict),
+        shapes_sha256,
+        request_sha256,
+        verdict_sha256,
     };
     let hardware =
         Hardware { gpus: gpus_before.iter().map(|(g, _)| g.clone()).collect(), notes: opts.hardware_notes.clone() };
@@ -154,7 +343,7 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
         seed: opts.seed.clone(),
         block: opts.block,
         arm: opts.arm.clone(),
-        run: None,
+        run: pre.run,
         class: opts.class,
         key,
         verdict: Some(cfg.verdict.clone()),
@@ -797,6 +986,14 @@ mod tests {
         assert_eq!(w.sha256, "sha256:73624569d26d0ab897de9e81ef572f853567c75dfe0ba2c6fd5fc76ec0a9f992");
         let digest = crate::bench::specbench::consumed_sha256(&kept);
         assert_eq!(w.get("prompts.sha256").and_then(|v| v.as_str()), Some(digest.as_str()));
+    }
+
+    #[test]
+    fn a_dirty_or_unknown_build_proves_nothing() {
+        for unproven in ["abc1234-dirty", "unknown", "UNKNOWN", ""] {
+            assert!(build_unproven(unproven), "{unproven:?}");
+        }
+        assert!(!build_unproven("abc1234"));
     }
 
     #[test]

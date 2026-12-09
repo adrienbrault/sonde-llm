@@ -7,9 +7,12 @@
 
 mod common;
 
+use std::path::Path;
+use std::process::Command;
+
 use common::{Load, MODEL, Mock, Mode, profile, start};
 use serde_json::{Value, json};
-use sonde_llm::bench::measure::{MeasureOptions, MeasureRun, run};
+use sonde_llm::bench::measure::{MeasureOptions, MeasureRun, block_path, precheck, run};
 use sonde_llm::bench::receipt::{ChangeClass, FLAG_BUNCHED, FLAG_MERGED, FLAG_SKIPPED, MeasuredShape, PassStats};
 use sonde_llm::check::Ctx;
 
@@ -288,4 +291,233 @@ async fn a_cache_that_keeps_whole_pages_is_not_an_eviction() {
     let cold = evicted(&cold);
     assert_eq!(cold.len(), 1, "{cold:?}");
     assert!(cold[0].starts_with("decode@c1: 2 of 2 timed request(s) left over 10 % of the prompt and more than 256"));
+}
+
+fn seed_block(dir: &Path, receipt: &Value) {
+    let path = block_path(dir, "base", 0);
+    std::fs::write(path, serde_json::to_string_pretty(receipt).unwrap()).unwrap();
+}
+
+fn run_opts(dir: &Path, seed: &str, class: ChangeClass) -> MeasureOptions {
+    MeasureOptions {
+        seed: seed.into(),
+        block: 1,
+        arm: "base".into(),
+        class,
+        run_dir: Some(dir.to_path_buf()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_directory_refuses_a_block_it_could_not_compare_and_notes_an_older_one() {
+    let server = load_mock(Load { token_ms: STEP_MS, ..Default::default() }).await;
+    let p = measure_profile(json!([shape("decode@c1", 1, "prose", 32, 2)]), json!({}));
+    let ctx =
+        Ctx::new(common::client(&server, 120.0), profile(p.clone()), false, Some(server.state.mode.max_model_len));
+    let first_dir = tempfile::tempdir().unwrap();
+    let opts0 = MeasureOptions {
+        seed: "s".into(),
+        block: 0,
+        arm: "base".into(),
+        class: ChangeClass::Identical,
+        run_dir: Some(first_dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let measured = run(&ctx, &opts0).await.unwrap();
+    let run_id = first_dir.path().file_name().unwrap().to_str().unwrap();
+    assert_eq!(measured.block().run.as_deref(), Some(run_id), "the directory names the run");
+    let set = measured.receipt.prompt_set.as_ref().expect("a measure receipt carries its prompt set");
+    assert_eq!((set.id.as_str(), set.count), ("builtin/v1", 16), "{set:?}");
+    let good = serde_json::to_value(&measured.receipt).unwrap();
+
+    // The next block of the same run is comparable; each mismatch is refused naming its field.
+    let each = || {
+        let dir = tempfile::tempdir().unwrap();
+        seed_block(dir.path(), &good);
+        (dir, profile(p.clone()))
+    };
+    let (d, prof) = each();
+    let ok = precheck(&prof, &run_opts(d.path(), "s", ChangeClass::Identical)).unwrap();
+    // A test build is dirty, so equality is noted as unproven; nothing else warns.
+    assert!(ok.notes.iter().all(|n| n.contains("not a committed revision")), "{:?}", ok.notes);
+    assert_eq!(ok.run.as_deref(), d.path().file_name().and_then(|n| n.to_str()));
+
+    let cases: Vec<(&str, Value, MeasureOptions)> = vec![
+        ("seed differs", p.clone(), run_opts(Path::new("unused"), "t", ChangeClass::Identical)),
+        ("class differs", p.clone(), run_opts(Path::new("unused"), "s", ChangeClass::Numerics)),
+        (
+            "shapes_sha256 differs",
+            {
+                let mut q = p.clone();
+                q["bench"]["shapes"][0]["context_tokens"] = json!(301);
+                q
+            },
+            run_opts(Path::new("unused"), "s", ChangeClass::Identical),
+        ),
+        (
+            "skip_steps differs",
+            {
+                let mut q = p.clone();
+                q["bench"]["skip_steps"] = json!(8);
+                q
+            },
+            run_opts(Path::new("unused"), "s", ChangeClass::Identical),
+        ),
+        (
+            "verdict_sha256 differs",
+            {
+                let mut q = p.clone();
+                q["bench"]["verdict"] = json!({"margin": 0.03});
+                q
+            },
+            run_opts(Path::new("unused"), "s", ChangeClass::Identical),
+        ),
+        (
+            "prompt set (prompt_set.sha256) differs",
+            {
+                let mut q = p.clone();
+                q["bench"]["floor_categories"] = json!(["qa"]);
+                q
+            },
+            run_opts(Path::new("unused"), "s", ChangeClass::Identical),
+        ),
+        (
+            "request_sha256 differs",
+            {
+                let mut q = p.clone();
+                q["bench"]["request"]["top_p"] = json!(0.9);
+                q
+            },
+            run_opts(Path::new("unused"), "s", ChangeClass::Identical),
+        ),
+    ];
+    for (field, q, mut opts) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        seed_block(dir.path(), &good);
+        opts.run_dir = Some(dir.path().to_path_buf());
+        let e = precheck(&profile(q), &opts).unwrap_err().to_string();
+        assert!(e.contains(field) && e.contains("base-b0.json"), "{field}: {e}");
+    }
+
+    // A block of another tool build or prompt set, and a corrupt file, are refused.
+    let mut bad = good.clone();
+    bad["tool_build"] = json!("another-build");
+    let dir = tempfile::tempdir().unwrap();
+    seed_block(dir.path(), &bad);
+    let e = precheck(&profile(p.clone()), &run_opts(dir.path(), "s", ChangeClass::Identical)).unwrap_err().to_string();
+    assert!(e.contains("tool_build differs"), "{e}");
+    let mut bad = good.clone();
+    bad["prompt_set"]["sha256"] = json!("sha256:other");
+    let dir = tempfile::tempdir().unwrap();
+    seed_block(dir.path(), &bad);
+    let e = precheck(&profile(p.clone()), &run_opts(dir.path(), "s", ChangeClass::Identical)).unwrap_err().to_string();
+    assert!(e.contains("prompt set (prompt_set.sha256) differs"), "{e}");
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(block_path(dir.path(), "base", 0), "{ not json").unwrap();
+    assert!(precheck(&profile(p.clone()), &run_opts(dir.path(), "s", ChangeClass::Identical)).is_err());
+
+    // Blocks written before prompt sets and builds were recorded still pass, with a note that equality is unproven.
+    let dir = tempfile::tempdir().unwrap();
+    let mut old = good.clone();
+    old.as_object_mut().unwrap().remove("tool_build");
+    old.as_object_mut().unwrap().remove("prompt_set");
+    old["measure"].as_object_mut().unwrap().remove("run");
+    seed_block(dir.path(), &old);
+    let ok = precheck(&profile(p.clone()), &run_opts(dir.path(), "s", ChangeClass::Identical)).unwrap();
+    // The dirty test build is noted first, then each unknown.
+    assert_eq!(ok.notes.len(), 3, "{:?}", ok.notes);
+    assert!(ok.notes[0].contains("not a committed revision"), "{:?}", ok.notes);
+    assert!(ok.notes[1].contains("tool build is unknown"), "{:?}", ok.notes);
+    assert!(ok.notes[2].contains("prompt set is unknown"), "{:?}", ok.notes);
+
+    // The block being written is refused when it exists, unless --force replaces it.
+    let dir = tempfile::tempdir().unwrap();
+    seed_block(dir.path(), &good);
+    let mut same = MeasureOptions {
+        seed: "s".into(),
+        block: 0,
+        arm: "base".into(),
+        class: ChangeClass::Identical,
+        run_dir: Some(dir.path().to_path_buf()),
+        ..Default::default()
+    };
+    let e = precheck(&profile(p.clone()), &same).unwrap_err().to_string();
+    assert!(e.contains("exists; pass --force"), "{e}");
+    same.force = true;
+    assert!(precheck(&profile(p.clone()), &same).is_ok());
+}
+
+async fn cli(args: Vec<String>) -> (i32, String, String) {
+    tokio::task::spawn_blocking(move || {
+        let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(&args).output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_cli_writes_a_run_block_and_refuses_an_incomparable_one_before_discovery() {
+    let server = load_mock(Load { token_ms: STEP_MS, ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile_dir = tempfile::tempdir().unwrap();
+    let profile_path = profile_dir.path().join("profile.json");
+    let p = measure_profile(json!([shape("decode@c1", 1, "prose", 32, 2)]), json!({}));
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let args = |arm: &str, extra: &[&str]| {
+        let mut a: Vec<String> = [
+            "measure",
+            "--base-url",
+            server.base.as_str(),
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--seed",
+            "s",
+            "--block",
+            "0",
+            "--arm",
+            arm,
+            "--class",
+            "identical",
+            "--run-dir",
+            dir.path().to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        a.extend(extra.iter().map(|s| s.to_string()));
+        a
+    };
+    let (code, out, err) = cli(args("base", &[])).await;
+    assert_eq!(code, 0, "exit {code}\n{out}\n{err}");
+    assert!(block_path(dir.path(), "base", 0).exists(), "{}", block_path(dir.path(), "base", 0).display());
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(block_path(dir.path(), "base", 0)).unwrap()).unwrap();
+    assert_eq!(saved["measure"]["run"], json!(dir.path().file_name().unwrap().to_str().unwrap()));
+
+    // The same block again is refused before discovery, as is a block of another tool build.
+    let requests = server.state.requests.lock().unwrap().len();
+    assert!(requests > 0);
+    let (code, _, err) = cli(args("base", &[])).await;
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("exists; pass --force"), "{err}");
+    assert_eq!(server.state.requests.lock().unwrap().len(), requests, "no request for an overwrite refusal");
+
+    let mut other = saved.clone();
+    other["tool_build"] = json!("another-build");
+    std::fs::write(block_path(dir.path(), "base", 0), serde_json::to_string_pretty(&other).unwrap()).unwrap();
+    let (code, _, err) = cli(args("candidate", &[])).await;
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("tool_build differs") && err.contains("base-b0.json"), "{err}");
+    assert_eq!(server.state.requests.lock().unwrap().len(), requests, "no request for a comparability refusal");
+
+    // An arm label outside the variant alphabet never names a file.
+    let (code, _, err) = cli(args("no good", &[])).await;
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("--arm"), "{err}");
 }

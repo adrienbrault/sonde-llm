@@ -155,7 +155,7 @@ Creates a public recipe repo: a README in the fixed section order (Goal bullets,
 | Command | Server | What it does |
 |---|---|---|
 | `bench` | Load | Fixed-work floor/ceiling qualification (`--mode qualify`, with peak KV use and preemptions) or concurrency sweep (`--mode sweep`); `--kl-report [NAME=]PATH` (repeatable) attaches named KL comparisons; `--release`/`--description` label the README progression row |
-| `measure` | Load | Collects one synchronized steady-state block for paired A/B testing (`--seed`, `--block`, `--arm`, `--class identical\|numerics`) |
+| `measure` | Load | Collects one synchronized steady-state block for paired A/B testing (`--seed`, `--block`, `--arm`, `--class identical\|numerics`); `--run-dir DIR` writes `<arm>-b<N>.json` and refuses, before any load, a block that could not be compared with the run's others |
 | `verdict` | No | Offline paired sequential test over `measure` blocks: `PASS`, `FAIL`, `VOID`, or `MORE` (`--guard` for 4% regression guard) |
 | `diff` | No | Cell-by-cell receipt diff (or sweep knee/peak diff) failing past `--threshold-pct`; flags workload-fingerprint changes |
 

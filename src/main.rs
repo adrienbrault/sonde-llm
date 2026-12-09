@@ -313,8 +313,20 @@ enum Command {
         /// Hardware fact for the receipt; repeatable.
         #[arg(long)]
         hardware_note: Vec<String>,
-        #[arg(long)]
-        receipt_out: PathBuf,
+        /// Write the block receipt here, overwriting any file; one of --receipt-out or --run-dir.
+        #[arg(long, conflicts_with = "run_dir", required_unless_present = "run_dir")]
+        receipt_out: Option<PathBuf>,
+        /// Write the block to DIR/<arm>-b<N>.json and refuse, before any request, a block of another tool build, seed,
+        /// class, shapes/verdict/request hash or prompt set already in DIR (and an existing file without --force);
+        /// one of --run-dir or --receipt-out.
+        #[arg(long, value_name = "DIR", conflicts_with = "receipt_out", required_unless_present = "receipt_out")]
+        run_dir: Option<PathBuf>,
+        /// The run id recorded in the block (letters, digits, `.`, `_`, `+`, `-`); default the run directory's name.
+        #[arg(long, value_name = "ID")]
+        run: Option<String>,
+        /// Overwrite this block's file in --run-dir (the other blocks are still compared).
+        #[arg(long, requires = "run_dir")]
+        force: bool,
         /// Also write every timed output frame as JSONL (one line per request).
         #[arg(long)]
         raw_out: Option<PathBuf>,
@@ -1692,7 +1704,10 @@ struct MeasureArgs {
     image: Option<String>,
     image_digest: Option<String>,
     hardware_note: Vec<String>,
-    receipt_out: PathBuf,
+    receipt_out: Option<PathBuf>,
+    run_dir: Option<PathBuf>,
+    run: Option<String>,
+    force: bool,
     raw_out: Option<PathBuf>,
     budget: Option<f64>,
 }
@@ -1708,6 +1723,18 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
     for n in profile.bench.verdict.never_flat() {
         eprintln!("note: {n}");
     }
+    // A run directory is checked against the blocks already in it before discovery: a refusal costs no GPU time.
+    let pre = sonde_llm::bench::measure::MeasureOptions {
+        seed: a.seed.clone(),
+        block: a.block,
+        arm: a.arm.clone(),
+        class: a.class,
+        run_dir: a.run_dir.clone(),
+        run: a.run.clone(),
+        force: a.force,
+        ..Default::default()
+    };
+    sonde_llm::bench::measure::precheck(&profile, &pre)?;
     let (ctx, discovery) = context(&target, Some(profile), Deadline::after(a.budget.unwrap_or(900.0))).await?;
     let Some(ctx) = ctx else {
         let report = GateReport::new("measure", vec![discovery], started.elapsed().as_secs_f64(), false, None);
@@ -1728,10 +1755,20 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
         },
         hardware_notes: a.hardware_note,
         boot_id: a.boot_id,
+        run_dir: a.run_dir,
+        run: a.run,
+        force: a.force,
     };
     let run = sonde_llm::bench::measure::run(&ctx, &opts).await?;
     run.receipt.validate().map_err(|e| anyhow::anyhow!("measure produced an invalid receipt: {e}"))?;
-    write_json(&a.receipt_out, &run.receipt)?;
+    let block_ref = run.block();
+    let out = match &opts.run_dir {
+        Some(dir) => sonde_llm::bench::measure::block_path(dir, &block_ref.arm, block_ref.block),
+        None => {
+            a.receipt_out.ok_or_else(|| sonde_llm::schema::config_err("measure needs --receipt-out or --run-dir"))?
+        }
+    };
+    write_json(&out, &run.receipt)?;
     if let Some(path) = &a.raw_out {
         let mut text = String::new();
         for row in &run.raw {
@@ -1748,7 +1785,7 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
     for n in &run.receipt.notes {
         println!("note: {n}");
     }
-    println!("receipt: {}", a.receipt_out.display());
+    println!("receipt: {}", out.display());
     // A block with a shape left unmeasured cannot be paired shape by shape: incomplete, never a pass.
     Ok(if block.shapes.iter().all(|s| s.summary.is_some()) { 0 } else { 1 })
 }
@@ -2611,6 +2648,9 @@ fn main() -> ExitCode {
                 image_digest,
                 hardware_note,
                 receipt_out,
+                run_dir,
+                run,
+                force,
                 raw_out,
                 budget,
             } => {
@@ -2625,6 +2665,9 @@ fn main() -> ExitCode {
                     image_digest,
                     hardware_note,
                     receipt_out,
+                    run_dir,
+                    run,
+                    force,
                     raw_out,
                     budget,
                 };
