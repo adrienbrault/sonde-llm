@@ -106,6 +106,8 @@ For external scripts or wrappers that `preflight` cannot inspect directly, decla
   - `tabbyapi`: a wrapper invoking TabbyAPI's entry point; `preflight` reads the generated config passed via `--config` (or bind-mounted) and treats `--port` as the listener.
 - **`sourced_files`**: maps a sourced file path or basename to a local copy (relative to the profile) read in its place.
 
+A launcher whose argv is built dynamically and cannot be read statically is expected to implement `--print-argv`: print the final server argv as a JSON array and exit `0` without starting anything. `preflight --launcher -` and `gate --launcher -` read that JSON (or a shell script) from stdin, so the operator runs `<launcher> --print-argv | sonde-llm preflight --launcher - --profile <profile>`. sonde-llm never runs the launcher: the analyzer stays inert, and the rows are the rows of the same text in a file, located at `-:<line>`.
+
 ## Day-0 settings and explicit acceptances (N17)
 
 `preflight` checks a baseline set of Day-0 serving settings:

@@ -142,7 +142,7 @@ Creates a public recipe repo: a README in the fixed section order (Goal bullets,
 
 | Command | Server | What it does |
 |---|---|---|
-| `preflight` | No | Statically parses launcher scripts (`brush-parser`, never executed) for flags, Day-0 settings (`N17`), parsers, and context margin |
+| `preflight` | No | Statically parses launcher scripts or JSON argv (`brush-parser`, never executed) for flags, Day-0 settings (`N17`), parsers, and context margin; `--launcher -` reads it from stdin (a launcher's `--print-argv`) |
 | `check` | Yes | Agent contract probes (`N01–N13`, `N18` `/v1/messages`, `N19` cache identity, vision ingest); `--replay` adds multi-agent sessions; `--behaviour` adds concurrent behaviour probes (`N20`–`N22`) beside c1 controls |
 | `cliff` | Load | Concurrent long-context throughput (`N14`), cold-prefill contention (`N15`), and GPU/host telemetry (`N16`) |
 | `gate` | Load | Runs `preflight → check (+ --replay, --behaviour) → cliff` under one budget; `--smoke` for fast boot checks, `--only <row>` for targeted repeats/margins |

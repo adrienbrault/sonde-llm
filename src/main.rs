@@ -136,7 +136,8 @@ enum Command {
     ///
     /// Prints PREFLIGHT_OK last when the exit code is 0.
     Preflight {
-        /// Launcher shell script, or a JSON argv file (`["run", ..., IMAGE, <engine args>]`).
+        /// Launcher shell script, a JSON argv file (`["run", ..., IMAGE, <engine args>]`), or `-` to read either
+        /// from stdin (e.g. `<launcher> --print-argv | sonde-llm preflight --launcher - ...`).
         #[arg(long)]
         launcher: Option<PathBuf>,
         #[command(flatten)]
@@ -173,7 +174,7 @@ enum Command {
     Gate {
         #[command(flatten)]
         target: Target,
-        /// Launcher shell script or JSON argv for the preflight layer.
+        /// Launcher shell script or JSON argv for the preflight layer; `-` reads either from stdin.
         #[arg(long)]
         launcher: Option<PathBuf>,
         /// Checkpoint config.json (or its directory) for the preflight vision expectation.
@@ -1249,7 +1250,7 @@ fn preflight_rows(
     launcher: Option<&Path>,
     checkpoint: Option<&Path>,
 ) -> anyhow::Result<Vec<Finding>> {
-    for path in launcher.iter().chain(&checkpoint) {
+    for path in checkpoint.iter() {
         if !path.exists() {
             return Err(sonde_llm::schema::config_err(format!("{}: no such file", path.display())));
         }
@@ -1260,6 +1261,20 @@ fn preflight_rows(
         provider: args.provider.as_deref().unwrap_or_default(),
         model: &client_model,
     });
+    // `--launcher -` is the JSON argv a launcher's own --print-argv prints; nothing is executed here.
+    if launcher.is_some_and(|path| path == Path::new("-")) {
+        use std::io::Read as _;
+        let mut text = String::new();
+        std::io::stdin()
+            .read_to_string(&mut text)
+            .map_err(|e| sonde_llm::schema::config_err(format!("--launcher -: {e}")))?;
+        return Ok(sonde_llm::preflight::run_preflight_text_with(&text, profile, checkpoint, client));
+    }
+    for path in launcher.iter() {
+        if !path.exists() {
+            return Err(sonde_llm::schema::config_err(format!("{}: no such file", path.display())));
+        }
+    }
     Ok(sonde_llm::preflight::run_preflight_with(launcher, profile, checkpoint, client))
 }
 

@@ -593,6 +593,62 @@ fn cli_exit_codes_and_preflight_ok() {
     assert!(out.contains(&format!("PASS [preflight/client-images] N01 {}:8", client.display())), "{out}");
 }
 
+fn cli_stdin(args: &[&str], input: &str) -> (i32, String) {
+    use std::io::Write as _;
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_sonde-llm"))
+        .arg("preflight")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+#[test]
+fn a_launcher_read_from_stdin_gives_the_file_rows() {
+    let profile = fixture("profile.json");
+    let p = profile.to_str().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let rows = |path: &Path| -> Vec<(String, String, String, String)> {
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        saved["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["id"].as_str().unwrap().into(),
+                    f["status"].as_str().unwrap().into(),
+                    f["need"].as_str().unwrap().into(),
+                    f["detail"].as_str().unwrap().into(),
+                )
+            })
+            .collect()
+    };
+    for (name, launcher) in [("argv.json", fixture("argv.json")), ("vllm-docker.sh", fixture("vllm-docker.sh"))] {
+        let (from_file, from_stdin) =
+            (dir.path().join(format!("{name}.file.json")), dir.path().join(format!("{name}.stdin.json")));
+        let text = std::fs::read_to_string(&launcher).unwrap();
+        let (code, out) =
+            cli(&["--launcher", launcher.to_str().unwrap(), "--profile", p, "--json-out", from_file.to_str().unwrap()]);
+        assert_eq!(code, 0, "{name}: {out}");
+        let (code, out) =
+            cli_stdin(&["--launcher", "-", "--profile", p, "--json-out", from_stdin.to_str().unwrap()], &text);
+        assert_eq!(code, 0, "{name}: {out}");
+        assert_eq!(rows(&from_file), rows(&from_stdin), "{name}");
+        // The same rows, located in the stdin launcher.
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(&from_stdin).unwrap()).unwrap();
+        let placed =
+            saved["findings"].as_array().unwrap().iter().all(|f| f["location"].as_str().unwrap().starts_with("-:"));
+        assert!(placed, "{name}: {saved}");
+    }
+}
+
 #[test]
 fn round_two_launchers_never_pass_what_they_hide() {
     // Each hides an 8-slot server's alternative (a function reached through a loop, a condition or another

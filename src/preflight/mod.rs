@@ -37,12 +37,37 @@ pub fn run_preflight_with(
     checkpoint: Option<&Path>,
     client: Option<ClientSource>,
 ) -> Vec<Finding> {
+    let source = launcher.map(|path| {
+        let name = path.display().to_string();
+        let text = std::fs::read_to_string(path).map_err(|e| e.to_string());
+        (name, text)
+    });
+    run_preflight_source(source, profile, checkpoint, client)
+}
+
+/// [`run_preflight_with`] on a launcher read from standard input (`--launcher -`): the same rows, located at
+/// `-:<line>`. The analyzer stays inert; it never runs the launcher whose argv was printed.
+pub fn run_preflight_text_with(
+    text: &str,
+    profile: &TargetProfile,
+    checkpoint: Option<&Path>,
+    client: Option<ClientSource>,
+) -> Vec<Finding> {
+    run_preflight_source(Some(("-".to_string(), Ok(text.to_string()))), profile, checkpoint, client)
+}
+
+fn run_preflight_source(
+    launcher: Option<(String, Result<String, String>)>,
+    profile: &TargetProfile,
+    checkpoint: Option<&Path>,
+    client: Option<ClientSource>,
+) -> Vec<Finding> {
     let mut f = Findings::new("preflight");
-    let first_line = launcher.map_or_else(|| format!("{}:1", profile.source), |p| format!("{}:1", p.display()));
+    let first_line = launcher.as_ref().map_or_else(|| format!("{}:1", profile.source), |(name, _)| format!("{name}:1"));
     let vision = expected_vision(&mut f, profile, checkpoint, &first_line);
     client_rows(&mut f, profile, vision, client);
     match launcher {
-        Some(path) => launcher_rows(&mut f, path, profile, vision),
+        Some((name, text)) => launcher_rows(&mut f, &name, text, profile, vision),
         None => {
             f.add("launcher-boundary", "N10", Status::Warn, "No launcher given: serving flags are not qualified")
                 .at(first_line)
@@ -220,9 +245,14 @@ fn client_rows(f: &mut Findings, profile: &TargetProfile, vision: Option<bool>, 
     }
 }
 
-fn launcher_rows(f: &mut Findings, path: &Path, profile: &TargetProfile, vision: Option<bool>) {
-    let name = path.display().to_string();
-    let text = match std::fs::read_to_string(path) {
+fn launcher_rows(
+    f: &mut Findings,
+    name: &str,
+    text: Result<String, String>,
+    profile: &TargetProfile,
+    vision: Option<bool>,
+) {
+    let text = match text {
         Ok(t) => t,
         Err(e) => {
             f.add("launcher-boundary", "N10", Status::Fail, format!("launcher unreadable: {e}"))
@@ -240,7 +270,7 @@ fn launcher_rows(f: &mut Findings, path: &Path, profile: &TargetProfile, vision:
                 f.add("launcher-boundary", "N10", Status::Fail, e)
                     .at(format!("{}:1", profile.source))
                     .fix("Point the profile's sourced_files entry at a readable local copy of the sourced file.");
-                fallback_rows(f, &name, &text, profile, vision);
+                fallback_rows(f, name, &text, profile, vision);
                 return;
             }
         };
@@ -250,7 +280,7 @@ fn launcher_rows(f: &mut Findings, path: &Path, profile: &TargetProfile, vision:
         Ok(a) => {
             let total = a.configs.len();
             for (i, cfg) in a.configs.iter().enumerate() {
-                Branch { cfg, n: i + 1, total, launcher: &name }.rows(f, profile, vision);
+                Branch { cfg, n: i + 1, total, launcher: name }.rows(f, profile, vision);
             }
             // What the profile answered for code that is not read, so a reader sees what the rows rest on.
             let answers: Vec<String> = a.assumed.iter().map(|(l, what)| format!("line {l}: {what}")).collect();
@@ -284,7 +314,7 @@ fn launcher_rows(f: &mut Findings, path: &Path, profile: &TargetProfile, vision:
                 .fix("Fix the launcher syntax (bash -n) and rerun preflight.");
         }
     }
-    fallback_rows(f, &name, &text, profile, vision);
+    fallback_rows(f, name, &text, profile, vision);
 }
 
 /// The profile's launcher inputs, with each `sourced_files` copy read (relative to the profile).
@@ -426,7 +456,12 @@ impl Branch<'_> {
                     format!("Only the environment passed to the delegated launcher {script} is visible; its serving flags remain unqualified"),
                 )
                 .at(format!("{}:{}", self.launcher, self.cfg.line))
-                .fix("Run preflight on the delegated launcher too: its own serving argv qualifies the flags.");
+                .fix(
+                    "Run preflight on the delegated launcher too: its own serving argv qualifies the flags. A \
+                     launcher whose argv cannot be read statically implements --print-argv (print the final server \
+                     argv as a JSON array and exit 0 without starting anything); pipe it: `<launcher> --print-argv | \
+                     sonde-llm preflight --launcher - --profile <profile>`.",
+                );
                 ("max_seq_len", "max_batch_size", "port")
             }
         };
