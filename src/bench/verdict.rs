@@ -1906,6 +1906,8 @@ mod tests {
                     unmeasured: None,
                     flags: Vec::new(),
                     counters: None,
+                    retried: false,
+                    void: None,
                 }
             })
             .collect();

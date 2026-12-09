@@ -310,6 +310,14 @@ pub struct MeasuredShape {
     /// Engine counters against client frames over the timed passes; absent when the server exports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counters: Option<CounterCheck>,
+    /// The timed passes ran once more because the first attempt carried bunched frames or a stall cost past the
+    /// margin; the better attempt's numbers are kept. Absent in blocks measured before it was recorded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retried: bool,
+    /// The kept numbers came from an attempt still over the threshold (or a retry that could not be measured): the
+    /// shape's pairs are dropped. Absent when the shape is usable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub void: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1105,6 +1113,9 @@ impl Block {
             if m.summary.is_some() == m.unmeasured.is_some() {
                 return Err(format!("measure shape {id} needs exactly one of a summary and an unmeasured reason"));
             }
+            if m.void.is_some() && m.summary.is_none() {
+                return Err(format!("measure shape {id} is void without its summary: a void keeps its numbers"));
+            }
             let mut nums: Vec<f64> = m.prompt_tokens_p50.into_iter().collect();
             if let Some(s) = &m.summary {
                 nums.extend([s.step_ms, s.step_ms_ex_stalls, s.tokens_per_step, s.decode_tok_s, s.ttft_s_p50]);
@@ -1354,6 +1365,8 @@ mod tests {
                 unmeasured: None,
                 flags: Vec::new(),
                 counters: None,
+                retried: false,
+                void: None,
             }],
         });
         r

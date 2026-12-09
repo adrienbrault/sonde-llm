@@ -89,6 +89,9 @@ pub struct Load {
     /// Every this-many-th engine step takes `stall_ms` longer, for every stream.
     pub stall_every: Option<usize>,
     pub stall_ms: f64,
+    /// Stall only while the shared engine clock is under this many steps: a transient stall a later attempt escapes
+    /// (the retry tests). None: every step the schedule reaches.
+    pub stall_until_tick: Option<usize>,
     /// A stream sends no frame on every this-many-th of its steps after its first, at an offset set by the prompt
     /// (text a detokenizer held back); the next frame carries those tokens. The engine still counts the step.
     pub skip_every: Option<usize>,
@@ -99,6 +102,9 @@ pub struct Load {
     pub merge: usize,
     /// Frames are held and sent back to back in groups of this many (a buffering proxy).
     pub bunch: usize,
+    /// Apply `bunch` only to the first this many served requests, then send frames one by one: a proxy that stops
+    /// buffering, so a `measure` retry sees clean frames (the retry's `void` tests).
+    pub bunch_first_requests: Option<usize>,
 }
 
 impl Default for Load {
@@ -116,10 +122,12 @@ impl Default for Load {
             accept: Vec::new(),
             stall_every: None,
             stall_ms: 0.0,
+            stall_until_tick: None,
             skip_every: None,
             stagger: 0,
             merge: 1,
             bunch: 1,
+            bunch_first_requests: None,
         }
     }
 }
@@ -165,7 +173,9 @@ struct Clock {
 impl Clock {
     fn length(&mut self, load: &Load, decoding: usize, in_flight: usize) -> Duration {
         let mut ms = load.step_ms(decoding, in_flight) * (1.0 + load.jitter * (2.0 * self.jitter.unit() - 1.0));
-        if load.stall_every.is_some_and(|n| (self.ticks.len() + 1).is_multiple_of(n)) {
+        if load.stall_every.is_some_and(|n| (self.ticks.len() + 1).is_multiple_of(n))
+            && load.stall_until_tick.is_none_or(|t| self.ticks.len() < t)
+        {
             ms += load.stall_ms;
         }
         Duration::from_micros((ms * 1000.0) as u64)
@@ -1456,7 +1466,10 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
                                         "total_tokens": prompt_len as usize + sent_tokens});
             }
             held.push(send(chunk));
-            let group = mode.load.as_ref().map_or(1, |l| l.bunch.max(1));
+            let group = mode
+                .load
+                .as_ref()
+                .map_or(1, |l| if l.bunch_first_requests.is_none_or(|n| nth < n as u64) { l.bunch.max(1) } else { 1 });
             if held.len() >= group || i == last {
                 for h in held.drain(..) {
                     ok = ok && tx.send(h).await.is_ok();

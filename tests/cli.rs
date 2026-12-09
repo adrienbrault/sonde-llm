@@ -809,7 +809,8 @@ fn hygiene_exit_codes() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn measure_writes_a_block_and_its_frames_that_only_verdict_reads() {
-    let load = common::Load { token_ms: 2.0, slowdown: 0.0, ..Default::default() };
+    // Slow enough steps that a host's timer noise does not bunch the frames into a void cell (the retry's threshold).
+    let load = common::Load { token_ms: 10.0, slowdown: 0.0, ..Default::default() };
     let server = start(Mode { load: Some(load), ..Default::default() }).await;
     let dir = tempfile::tempdir().unwrap();
     // nvidia-smi answered by a stand-in through the command prefix: one GPU at a 575 W limit.

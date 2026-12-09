@@ -466,6 +466,8 @@ async fn measure_shape(
         unmeasured: None,
         flags: Vec::new(),
         counters: None,
+        retried: false,
+        void: None,
     };
     let units = match units {
         Ok(u) => u,
@@ -518,6 +520,95 @@ async fn measure_shape(
         return m;
     }
     let extra = request(ctx, shape, shape.answer_tokens);
+    // The margin verdict's stall blocker reads for this shape: the retry threshold costs no new profile field.
+    let margin = ctx
+        .profile
+        .bench
+        .verdict
+        .rule(&shape.id, false)
+        .map(|r| r.margin())
+        .unwrap_or(ctx.profile.bench.verdict.margin);
+    let mut kept = timed_attempt(ctx, job, &sets, &extra).await;
+    let mut retried = false;
+    let mut void = None;
+    if kept.unmeasured.is_none() {
+        let reasons = disturbance(&kept, margin);
+        if !reasons.is_empty() {
+            retried = true;
+            let second = timed_attempt(ctx, job, &sets, &extra).await;
+            match second.unmeasured.as_ref() {
+                Some(why) => {
+                    void = Some(format!(
+                        "the retry could not be measured ({why}); the first attempt's {}",
+                        reasons.join("; ")
+                    ));
+                }
+                None => {
+                    let (sb, ss) = attempt_score(&second);
+                    let (kb, ks) = attempt_score(&kept);
+                    if sb < kb || (sb == kb && ss < ks) {
+                        kept = second;
+                    }
+                    let kept_reasons = disturbance(&kept, margin);
+                    if !kept_reasons.is_empty() {
+                        void =
+                            Some(format!("after a retry the better attempt still shows {}", kept_reasons.join("; ")));
+                    }
+                }
+            }
+        }
+    }
+    m.prompt_tokens_p50 = median(&kept.prompt_tokens);
+    raw.extend(kept.raw);
+    notes.extend(kept.notes);
+    if kept.evicted > 0 {
+        notes.push(format!(
+            "{}: {} of {} timed request(s) left over 10 % of the prompt and more than {CACHE_PAGE_TOKENS} tokens (a \
+             cache page) uncached: their prompts were evicted after the prefill, so their TTFT includes one (every \
+             prompt set of a shape must fit the KV cache together: fewer passes or a shorter context)",
+            shape.id, kept.evicted, kept.timed
+        ));
+    }
+    m.passes = kept.passes;
+    m.counters = kept.counters;
+    m.summary = kept.summary;
+    m.flags = kept.flags;
+    m.unmeasured = kept.unmeasured;
+    m.retried = retried;
+    m.void = void;
+    m
+}
+
+/// One run of a shape's timed passes: the records, raw frames, counters and summary, with the notes describing them.
+struct Attempt {
+    passes: Vec<PassRecord>,
+    raw: Vec<RawStream>,
+    prompt_tokens: Vec<f64>,
+    evicted: usize,
+    timed: usize,
+    counters: Option<CounterCheck>,
+    summary: Option<ShapeSummary>,
+    flags: Vec<String>,
+    notes: Vec<String>,
+    unmeasured: Option<String>,
+}
+
+/// Runs the shape's timed passes once over its prompt sets. The retry calls it again on the same sets and requests.
+async fn timed_attempt(
+    ctx: &Ctx,
+    job: &Job<'_>,
+    sets: &BTreeMap<usize, Vec<Value>>,
+    extra: &Map<String, Value>,
+) -> Attempt {
+    let (shape, opts) = (job.shape, job.opts);
+    let c = shape.concurrency as usize;
+    let set_of = |p: usize| match opts.class {
+        ChangeClass::Identical => 0,
+        ChangeClass::Numerics => p,
+    };
+    let mut passes: Vec<PassRecord> = Vec::new();
+    let mut raw = Vec::new();
+    let mut notes = Vec::new();
     let mut check = job.counters_on.then_some(CounterCheck {
         usage_tokens: 0,
         generated_tokens: Some(0.0),
@@ -526,13 +617,14 @@ async fn measure_shape(
         outputs: Some(0.0),
     });
     let (mut prompt_tokens, mut evicted, mut timed) = (Vec::new(), 0, 0);
+    let mut unmeasured = None;
     for p in 0..shape.passes {
         let set = set_of(p);
         let before = match check {
             Some(_) => Some(telemetry::scrape(ctx).await),
             None => None,
         };
-        let sent = pass::send(ctx, sets[&set].clone(), &extra).await;
+        let sent = pass::send(ctx, sets[&set].clone(), extra).await;
         let after = match before {
             Some(_) => Some(telemetry::scrape(ctx).await),
             None => None,
@@ -547,32 +639,23 @@ async fn measure_shape(
         };
         match pass::analyze(&sent.done, shape.answer_tokens, ctx.profile.bench.skip_steps, shape.concurrency) {
             Ok(stats) => {
-                tally(&mut check, before.zip(after), &sent, &stats, &shape.id, notes);
+                tally(&mut check, before.zip(after), &sent, &stats, &shape.id, &mut notes);
                 record.stats = Some(stats);
                 let ok: Vec<_> = sent.done.iter().flatten().collect();
                 prompt_tokens.extend(ok.iter().filter_map(|c| c.prompt_tokens()).map(|n| n as f64));
                 let missed = ok.iter().filter(|c| runner::cache_missed_past(c, CACHE_PAGE_TOKENS)).count();
                 (evicted, timed) = (evicted + missed, timed + ok.len());
-                m.passes.push(record);
+                passes.push(record);
             }
             Err(why) => {
                 record.unmeasured = Some(why.clone());
-                m.passes.push(record);
-                m.unmeasured = Some(format!("pass {p}: {why}"));
+                passes.push(record);
+                unmeasured = Some(format!("pass {p}: {why}"));
                 break;
             }
         }
     }
-    m.prompt_tokens_p50 = median(&prompt_tokens);
-    if evicted > 0 {
-        notes.push(format!(
-            "{}: {evicted} of {timed} timed request(s) left over 10 % of the prompt and more than {CACHE_PAGE_TOKENS} \
-             tokens (a cache page) uncached: their prompts were evicted after the prefill, so their TTFT includes one \
-             (every prompt set of a shape must fit the KV cache together: fewer passes or a shorter context)",
-            shape.id
-        ));
-    }
-    let measured: Vec<&PassStats> = m.passes.iter().filter_map(|p| p.stats.as_ref()).collect();
+    let measured: Vec<&PassStats> = passes.iter().filter_map(|p| p.stats.as_ref()).collect();
     let skip = ctx.profile.bench.skip_steps as u64;
     if let Some((p, share, window, steps)) = short_window(&measured, c, skip) {
         notes.push(format!(
@@ -585,24 +668,25 @@ async fn measure_shape(
             STEADY_MIN_SHARE * 100.0
         ));
     }
+    let mut flags = Vec::new();
     if measured.iter().any(|s| s.bunched > BUNCHED_SHARE) {
-        m.flags.push(FLAG_BUNCHED.into());
+        flags.push(FLAG_BUNCHED.into());
     }
     if let Some(k) = check.as_ref().filter(|k| k.stream_steps > 0) {
         let usage = k.usage_tokens as f64;
         let steps = k.stream_steps as f64;
         if k.generated_tokens.is_some_and(|g| (g - usage).abs() > (0.005 * usage).max(1.0)) {
-            m.flags.push(FLAG_COUNTERS.into());
+            flags.push(FLAG_COUNTERS.into());
         }
         // Read on its own: a token counter that disagrees does not make merged frames steps. At least one step per
         // pass for every stream: a clock rebuilt from delivered frames may misplace one.
         let slack = (0.01 * steps).max((c * measured.len()) as f64);
         if k.outputs.is_some_and(|o| o - steps > slack) {
-            m.flags.push(FLAG_MERGED.into());
+            flags.push(FLAG_MERGED.into());
         }
     }
     if frames_skipped(&measured) {
-        m.flags.push(FLAG_SKIPPED.into());
+        flags.push(FLAG_SKIPPED.into());
     }
     if let Some(n) = measured.iter().map(|s| s.clocks).max().filter(|n| *n > 1) {
         notes.push(format!(
@@ -611,11 +695,41 @@ async fn measure_shape(
             shape.id
         ));
     }
-    m.counters = check;
-    if m.unmeasured.is_none() {
-        m.summary = Some(summarize(&measured));
+    let summary = unmeasured.is_none().then(|| summarize(&measured));
+    Attempt { passes, raw, prompt_tokens, evicted, timed, counters: check, summary, flags, notes, unmeasured }
+}
+
+/// Why an attempt must be retried: bunched frames, or a stall cost `ln(step_ms / step_ms_ex_stalls)` past the shape's
+/// verdict margin (the threshold verdict's stall blocker reads).
+fn disturbance(a: &Attempt, margin: f64) -> Vec<String> {
+    if a.unmeasured.is_some() {
+        return Vec::new();
     }
-    m
+    let mut out = Vec::new();
+    if a.flags.iter().any(|f| f == FLAG_BUNCHED) {
+        out.push("bunched_frames".to_string());
+    }
+    if let Some(s) = &a.summary
+        && s.step_ms > 0.0
+        && s.step_ms_ex_stalls > 0.0
+    {
+        let cost = (s.step_ms / s.step_ms_ex_stalls).ln();
+        if cost > margin {
+            out.push(format!("stall cost {:.2} % above the {:.2} % margin", cost * 100.0, margin * 100.0));
+        }
+    }
+    out
+}
+
+/// How good an attempt is: no bunched frames first, then a lower stall cost. A tie keeps the first attempt.
+fn attempt_score(a: &Attempt) -> (u8, f64) {
+    let bunched = u8::from(a.flags.iter().any(|f| f == FLAG_BUNCHED));
+    let stall = a
+        .summary
+        .as_ref()
+        .and_then(|s| (s.step_ms > 0.0 && s.step_ms_ex_stalls > 0.0).then(|| (s.step_ms / s.step_ms_ex_stalls).ln()))
+        .unwrap_or(0.0);
+    (bunched, stall)
 }
 
 /// The pass whose steady window held the smallest share of a stream's decode steps past its first `skip` (which no
@@ -900,6 +1014,12 @@ pub fn terminal(b: &Block) -> String {
                 s.concurrency,
                 m.unmeasured.as_deref().unwrap_or("no reason recorded")
             )),
+        }
+        if m.retried {
+            out.push_str(&format!("{}: retried once, the better attempt kept\n", s.id));
+        }
+        if let Some(why) = &m.void {
+            out.push_str(&format!("{}: VOID: {why}\n", s.id));
         }
     }
     out.push_str(

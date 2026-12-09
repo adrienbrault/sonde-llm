@@ -30,6 +30,7 @@ One `measure` run measures every shape in `bench.shapes` once and writes a `mode
   - The steady window runs from the latest stream's `bench.skip_steps`-th frame (default `16`) to the earliest stream's last frame, ensuring all `c` streams decode together with zero prefill overlap.
   - If the steady window covers less than half of a stream's decode steps, `measure` flags `short steady window` (raise `answer_tokens`).
   - Any early stop or request failure leaves the shape unmeasured and exits `1`.
+  - After a shape's timed passes, one carrying `bunched_frames` or a stall cost (`ln(step_ms / step_ms_ex_stalls)`) past its verdict margin is measured once more on the same prompt sets. The better attempt (no bunched frames first, then lower stall cost) is kept with `retried: true`; if it is still over the threshold, or the retry fails, the shape carries `void: "<why>"` with its numbers kept, and `measure` exits `1`. `verdict` drops that shape's pairs (see below).
 
 ### Change classes (`--class`)
 

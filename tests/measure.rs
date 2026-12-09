@@ -272,6 +272,71 @@ async fn frames_that_are_not_steps_raise_a_flag() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transient_disturbance_is_retried_and_the_clean_attempt_is_kept() {
+    // The first attempt's requests are buffered in pairs (frames bunch); the retry's frames arrive singly.
+    let bunched = load_mock(Load {
+        token_ms: STEP_MS,
+        slowdown: 0.0,
+        bunch: 2,
+        bunch_first_requests: Some(6),
+        ..Default::default()
+    })
+    .await;
+    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 96, 2)]), json!({}));
+    let run = measure(&bunched, p, "s", 1, ChangeClass::Identical).await;
+    let m = only(&run);
+    assert!(m.retried && m.void.is_none(), "{m:#?}");
+    assert!(!m.flags.iter().any(|f| f == FLAG_BUNCHED), "{m:#?}");
+    // Only the kept attempt's frames reach the raw file: two passes of two streams.
+    assert_eq!(run.raw.len(), 4);
+    let t = sonde_llm::bench::measure::terminal(run.block());
+    assert!(t.contains("retried once, the better attempt kept") && !t.contains("VOID"), "{t}");
+
+    // A stall every tenth engine step for the first 260 steps (attempt 1) is gone by the retry.
+    let stalled = load_mock(Load {
+        token_ms: STEP_MS,
+        slowdown: 0.0,
+        stall_every: Some(10),
+        stall_ms: 40.0,
+        stall_until_tick: Some(260),
+        ..Default::default()
+    })
+    .await;
+    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 96, 2)]), json!({}));
+    let run = measure(&stalled, p, "s", 2, ChangeClass::Identical).await;
+    let m = only(&run);
+    assert!(m.retried && m.void.is_none(), "{m:#?}");
+    assert_eq!(m.summary.as_ref().unwrap().stalls, 0, "{m:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_disturbance_the_retry_does_not_fix_is_void_with_its_numbers_kept() {
+    // Bunched frames persist across both attempts.
+    let bunched = load_mock(Load { token_ms: STEP_MS, slowdown: 0.0, bunch: 2, ..Default::default() }).await;
+    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 96, 2)]), json!({}));
+    let run = measure(&bunched, p, "s", 1, ChangeClass::Identical).await;
+    let m = only(&run);
+    assert!(m.retried && m.summary.is_some(), "{m:#?}");
+    assert!(m.void.as_deref().is_some_and(|w| w.contains("bunched_frames")), "{m:#?}");
+    let t = sonde_llm::bench::measure::terminal(run.block());
+    assert!(t.contains("VOID:") && t.contains("bunched_frames"), "{t}");
+
+    // A stall every tenth step forever: the stall cost stays past the margin on the retry.
+    let stalled = load_mock(Load {
+        token_ms: STEP_MS,
+        slowdown: 0.0,
+        stall_every: Some(10),
+        stall_ms: 40.0,
+        ..Default::default()
+    })
+    .await;
+    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 96, 2)]), json!({}));
+    let run = measure(&stalled, p, "s", 2, ChangeClass::Identical).await;
+    let m = only(&run);
+    assert!(m.retried && m.void.as_deref().is_some_and(|w| w.contains("stall cost")), "{m:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cache_that_keeps_whole_pages_is_not_an_eviction() {
     // A warmed prompt of about 300 tokens reports only its first 256-token page cached (under 90 %), as ExLlamaV3 does;
     // without a prefix cache every prompt is uncached, a real eviction.

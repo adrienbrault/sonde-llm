@@ -1864,8 +1864,9 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
         println!("note: {n}");
     }
     println!("receipt: {}", out.display());
-    // A block with a shape left unmeasured cannot be paired shape by shape: incomplete, never a pass.
-    Ok(if block.shapes.iter().all(|s| s.summary.is_some()) { 0 } else { 1 })
+    // A block with a shape left unmeasured, or void after its retry, cannot be paired shape by shape: incomplete,
+    // never a pass.
+    Ok(if block.shapes.iter().all(|s| s.summary.is_some() && s.void.is_none()) { 0 } else { 1 })
 }
 
 fn run_verdict(
