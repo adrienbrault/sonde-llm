@@ -83,11 +83,16 @@ Never tune kernels or tile shapes inside a slow, noisy end-to-end speculative se
 
 ## 5. Guarded serving confirmation and release
 
-1. **Confirm on one serving boot:**
+1. **Boot & GPU-budget discipline (no redundant boots):**
+   - **≤ 1 boot per arm during a screen:** run cheap per-arm probes (`decode_agree`, cached-vs-cold two-turn, append TTFT) inside the same boot right after `measure` before stopping the server — never compose separate helper scripts that each boot, run a 2-minute probe, and stop.
+   - **Winner-only KL and full fidelity:** pick the speed winner from `verdict` / step time first; run KL and full fidelity checks only on the winning arm (plus the control if not already recorded), never unconditionally on every arm in a screen.
+   - **Qualify once per wave:** if a cheap sibling screen is already running or queued that could stack onto the same release, fold its winner in *before* spending ~1 h on `gate --strict` + `bench --mode qualify`.
+   - **Match block count to the deciding metric:** use 3–4 blocks when step time + `--guard` decides; do not burn 6+ blocks chasing ±10% single-boot `c1` tok/s noise.
+2. **Confirm on one serving boot:**
    - For kernel/graph changes: check fixed-draft step time + `sonde-llm gate --smoke` + `sonde-llm verdict --guard` (default 4% regression margin; do not chase `±1%` end-to-end flatness proofs while adaptive speculative decoding is active).
    - For numerics/quant/attention/drafter changes: run `sonde-llm kl score --ref ref-kl.json --base-url <url>/v1 --profile <profile.json> --image-digest <sha256> --json-out kl.json` (plus the model's quality gate when applicable) and attach `--kl-report kl.json` and `--boot-audit boot.log` (or `--kv-pool <tokens>`) to `bench --mode qualify` so TPS, KL divergence, and KV pool travel together in the receipt.
-2. **Ship cleanly:** follow `serve-release` (`bake` → `gate --strict` → `bench --mode qualify` → `promote` → `publish`) and update public docs/cards deterministically via `sonde-llm render --readme --card-recipe`.
-3. **Record 1-line verdicts** in the track's ledger (winner, key number, receipt link) and archive superseded logs to keep startup context small.
+3. **Ship cleanly:** follow `serve-release` (`bake` → `gate --strict` → `bench --mode qualify` → `promote` → `publish`) and update public docs/cards deterministically via `sonde-llm render --readme --card-recipe`.
+4. **Record 1-line verdicts** in the track's ledger (winner, key number, receipt link) and archive superseded logs to keep startup context small.
 
 ## Execution & reporting discipline
 
