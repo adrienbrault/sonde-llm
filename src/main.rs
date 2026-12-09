@@ -121,7 +121,7 @@ struct TierArgs {
 enum Command {
     /// Capability and contract checklist (N01–N13) against a running server.
     ///
-    /// `--tier-seed FILE` and `--tier-verify FILE` run the KV-tier restart row (N04) beside the usual `models`
+    /// `--tier-seed FILE` and `--tier-verify FILE` run the KV-tier restart row (N24) beside the usual `models`
     /// discovery row: the first caches a set of nonce-unique prefixes and writes their evidence and the server's start
     /// time, the second resends them after the restart.
     Check {

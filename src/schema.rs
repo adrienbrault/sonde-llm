@@ -1376,7 +1376,7 @@ pub struct TargetProfile {
     pub telemetry: TelemetryConfig,
     #[serde(default)]
     pub bench: BenchConfig,
-    /// The KV tier's persistence across a restart (N04's `tier-persist`).
+    /// The KV tier's persistence across a restart (N24's `tier-persist`).
     #[serde(default)]
     pub kv_tier: KvTierConfig,
     /// Directory relative paths resolve against (the profile's own directory).

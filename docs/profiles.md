@@ -68,7 +68,7 @@ Benchmark prompts are the built-in `builtin/v1` set unless `bench.dataset` names
 - `prefix-append` sends the same kind of document cold, then the document plus one short new user turn. A proven hit must reach its first token within `cache_append_ttft_ratio` × the cold TTFT (default `cache_ttft_ratio`); in discovery mode an unproven hit is SKIP and a slow one WARN, against a profile each is FAIL.
 - `--replay`'s `session-metrics` reports every follow-up turn's cache class (`full`, `partial`, `miss`, `unreported`) against the previous prompt size. `replay_cache_full_floor` (a fraction in (0,1]) fails when fewer follow-ups are `full`; without it the classes are reported only.
 
-## KV-tier persistence (N04)
+## KV-tier persistence (N24)
 
 A recipe whose KV tier keeps prefixes across a restart (a persistent cache tier) declares it:
 

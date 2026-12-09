@@ -1,4 +1,4 @@
-//! N04: a cached prefix survives a server restart the operator performs. `check --tier-seed` caches nonce-unique
+//! N24: a cached prefix survives a server restart the operator performs. `check --tier-seed` caches nonce-unique
 //! prefixes, proves each is a hit on a resend, and records their evidence and the server's boot time; `check
 //! --tier-verify` resends each once after the restart. The restart is proven from the metrics' process start time,
 //! never declared.
@@ -21,7 +21,7 @@ pub const SCHEMA: &str = "sonde-llm/tier-seed/v1";
 pub const ID: &str = "tier-persist";
 /// How many prefixes a seed caches and a verify resends.
 pub const PREFIXES: usize = 4;
-const NEED: &str = "N04";
+const NEED: &str = "N24";
 /// A prefix counts as kept when it reads this fraction of its prompt back from the cache.
 const HIT: f64 = 0.9;
 const FIX: &str = "Keep the KV tier's persistent store mounted and sized for the prefixes the recipe reuses; a prefix \
@@ -129,7 +129,7 @@ fn show(v: Option<u64>) -> String {
     v.map_or_else(|| "?".into(), |v| v.to_string())
 }
 
-/// N04: write the seed. Each prefix is sent cold for its prefill baseline, then once more to prove the cache hit.
+/// N24: write the seed. Each prefix is sent cold for its prefill baseline, then once more to prove the cache hit.
 pub async fn run_seed(ctx: &Ctx, path: &Path) -> Vec<Finding> {
     let c = ctx.clone();
     let path = path.to_path_buf();
@@ -210,7 +210,7 @@ pub async fn run_seed(ctx: &Ctx, path: &Path) -> Vec<Finding> {
     f.items
 }
 
-/// N04: resend every seeded prefix once after the restart, for one token, and hold the cache reads and the restart
+/// N24: resend every seeded prefix once after the restart, for one token, and hold the cache reads and the restart
 /// evidence to the row.
 pub async fn run_verify(ctx: &Ctx, seed: &Seed) -> Vec<Finding> {
     let c = ctx.clone();

@@ -10,7 +10,7 @@ Layers: `preflight` reads the launcher and profile without touching the server; 
 | --- | --- | --- |
 | [Agent capabilities](#agent-capabilities) | N01, N02, N03, N05, N06, N07, N08, N09, N11, N13, N18 | What a coding agent relies on in every turn: images, reasoning, effort and budgets, tool calls, the served window, growing sessions and the Messages API. |
 | [Correctness](#correctness) | N12, N19, N20, N21, N22, N23 | Answers stay right at full speed, at depth and beside other requests. |
-| [Interactivity](#interactivity) | N04, N15 | Time to first token and stream continuity under agent traffic: cached prefixes come back fast and a cold prefill does not freeze running streams. |
+| [Interactivity](#interactivity) | N04, N15, N24 | Time to first token and stream continuity under agent traffic: cached prefixes come back fast, a cold prefill does not freeze running streams, and a declared KV tier survives a restart. |
 | [Speed](#speed) | N14 | Aggregate decode holds when contexts grow. |
 | [Hardware health](#hardware-health) | N16 | GPUs, VRAM, ECC, Xids, preemptions and host memory stay healthy under the load. |
 | [Operations](#operations) | N10, N17 | The operator checks the listener actually serving and starts a new model from the settings that always win. |
@@ -205,11 +205,19 @@ The live pair's answer is one record copied from the document; its row also comp
 
 `session-metrics` classifies every completed follow-up turn of an agent (each record after that agent's first) by its `cached_tokens` against the previous turn's prompt size: `full` when the read reaches 0.9 × that size, `partial` when it reads some but less, `miss` when it reads none, and `unreported` when either count is missing. The counts are in the detail and the per-turn list in `metrics.turns`. Status is unchanged without a declared floor, so a correct server that misses or evicts a few turns is reported, not failed; `replay_cache_full_floor` (a fraction in (0,1]) fails a lower share of `full` follow-ups, with `unreported` turns counted as not full.
 
+Checks: preflight: `prefix-caching`, `fallback`; live: `prefix-cache`, `prefix-append`; replay: `session-metrics`; cliff: `telemetry`, `deep-prefix-reuse`.
+
+Profile fields: `cache_ttft_ratio`, `cache_append_ttft_ratio`, `replay_cache_full_floor`, `cache_records`, `cache_request` (the pair's request fields; it may ask for token IDs), `cache_identity_gate` (N19), `fallback_patterns`, `telemetry.cache_hit_floor`, `cliff.deep_warm_ttft_ratio`, `cliff.deep_warm_ttft_max_s`.
+
+### N24 — A KV tier a recipe declares persistent keeps cached prefixes across a server restart.
+
+Motivation: An operator restarted a server believing its KV tier persisted, but the first post-restart send recomputed every prefix: the tier was volatile, or the restart did not mount it. Steady-state cache-hit metrics look healthy because the tier is only exercised at startup.
+
 A KV tier a recipe declares persistent (`kv_tier.persist: true`) is probed around a restart the operator performs. `check --tier-seed FILE` sends four nonce-unique prefixes cold and once more, proves each resend is a hit, and writes their digests, prompts, prompt sizes, cold TTFTs and the server's `process_start_time_seconds`. After the restart, `check --tier-verify FILE` resends each once for one token and passes only when the start time changed and every prefix read at least 0.9 × its prompt from the cache on that first send. A prefix the tier did not keep fails under `kv_tier.persist` and warns without it; the same start time, or none on either side, warns "restart not shown", never a pass; no `cached_tokens` is SKIP in discovery mode and FAIL under the declaration. Each kept prefix's first-send TTFT is reported against the seed's cold prefill. The seed file is private local input: a wrong-schema or edited file is refused with exit 2.
 
-Checks: preflight: `prefix-caching`, `fallback`; live: `prefix-cache`, `prefix-append`, `tier-persist`; replay: `session-metrics`; cliff: `telemetry`, `deep-prefix-reuse`.
+Checks: live: `tier-persist`.
 
-Profile fields: `cache_ttft_ratio`, `cache_append_ttft_ratio`, `replay_cache_full_floor`, `cache_records`, `cache_request` (the pair's request fields; it may ask for token IDs), `cache_identity_gate` (N19), `kv_tier.persist`, `fallback_patterns`, `telemetry.cache_hit_floor`, `cliff.deep_warm_ttft_ratio`, `cliff.deep_warm_ttft_max_s`.
+Profile fields: `kv_tier.persist`.
 
 ### N15 — A cold prefill arriving during active decode does not stall the running streams.
 

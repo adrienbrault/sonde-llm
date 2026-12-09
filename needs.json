@@ -80,11 +80,11 @@
       "layers": ["preflight", "live", "replay", "cliff"],
       "checks": {
         "preflight": ["prefix-caching", "fallback"],
-        "live": ["prefix-cache", "prefix-append", "tier-persist"],
+        "live": ["prefix-cache", "prefix-append"],
         "replay": ["session-metrics"],
         "cliff": ["telemetry", "deep-prefix-reuse"]
       },
-      "profile_fields": ["cache_ttft_ratio", "cache_append_ttft_ratio", "replay_cache_full_floor", "cache_records", "cache_request", "cache_identity_gate", "kv_tier.persist", "fallback_patterns", "telemetry.cache_hit_floor", "cliff.deep_warm_ttft_ratio", "cliff.deep_warm_ttft_max_s"]
+      "profile_fields": ["cache_ttft_ratio", "cache_append_ttft_ratio", "replay_cache_full_floor", "cache_records", "cache_request", "cache_identity_gate", "fallback_patterns", "telemetry.cache_hit_floor", "cliff.deep_warm_ttft_ratio", "cliff.deep_warm_ttft_max_s"]
     },
     {
       "id": "N05",
@@ -313,6 +313,17 @@
         "behaviour": ["greedy-repeat"]
       },
       "profile_fields": ["behaviour.repeat.rounds", "behaviour.repeat.streams", "behaviour.repeat.min_identical"]
+    },
+    {
+      "id": "N24",
+      "category": "interactivity",
+      "requirement": "A KV tier a recipe declares persistent keeps cached prefixes across a server restart.",
+      "motivating_incident": "An operator restarted a server believing its KV tier persisted, but the first post-restart send recomputed every prefix: the tier was volatile, or the restart did not mount it. Steady-state cache-hit metrics look healthy because the tier is only exercised at startup.",
+      "layers": ["live"],
+      "checks": {
+        "live": ["tier-persist"]
+      },
+      "profile_fields": ["kv_tier.persist"]
     }
   ]
 }
