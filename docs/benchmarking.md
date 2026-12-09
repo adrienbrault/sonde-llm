@@ -19,6 +19,7 @@ Rather than an arbitrary grid, `bench` measures two honest operating bounds plus
 - **Secondary metrics**: TTFT p50/p99, engine step time, tokens per step, and end-to-end burst (generated tokens / wall time) are reported separately.
 - **Context depth**: a prefill rung's depth is its target in 1,024-token units with an upper-case `K` (`4K`, `501K`, one-decimal `M` from 1,048,576), the same string the cell ID carries in lower case (`prefill@501k`). Charts, tables and cards use that one label; the measured prompt median stays in full digits beside it.
 - **Rates and counts** use decimal units with lower-case suffixes (`950`, `31.3k`, `2.46M`), never the depth's 1,024-token units.
+- **Mixed cell depth**: `floor-long@cN` records `long_prompt_tokens`, the long stream's measured prompt tokens (median over its requests), shown in the numbers table and the cell's chart tooltip.
 
 ### Cache pressure per cell
 

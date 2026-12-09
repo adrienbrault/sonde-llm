@@ -783,6 +783,7 @@ mod tests {
             early_stops: 0,
             prompt_tokens_p50: Some(2400.0),
             target_tokens: None,
+            long_prompt_tokens: None,
             cached_tokens_p50: None,
             decode_tok_s_p50: Some(decode),
             decode_tok_s_p10: Some(decode * 0.9),

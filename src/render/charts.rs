@@ -257,6 +257,11 @@ const DECODE_H: f64 = 412.0;
 /// The pair's plots end as far above the foot as the wide charts' do (axis ticks, axis title, caption).
 const PAIR_PLOT_BOTTOM: f64 = PAIR_H - (DECODE_H - PLOT_BOTTOM);
 
+/// The mixed cell's high-context request, for a tooltip; empty for every other cell.
+fn long_prompt(c: &Cell) -> String {
+    c.long_prompt_tokens.map(|t| format!(" · long prompt {} tokens", fmt_num(t, 0))).unwrap_or_default()
+}
+
 /// Decode aggregate (sum of concurrent streams' rates) by concurrency: one full-width panel comparing Floor, Ceiling
 /// (coding), and Floor + long context.
 pub fn decode_svg(r: &Receipt, t: &Theme) -> Option<String> {
@@ -271,7 +276,8 @@ pub fn decode_svg(r: &Receipt, t: &Theme) -> Option<String> {
                 let v = c.decode_aggregate_tok_s.or_else(|| (c.concurrency == 1).then_some(c.decode_tok_s_p50?))?;
                 let each =
                     c.decode_tok_s_p50.map(|p| format!(" ({} tok/s per stream)", fmt_rate(p))).unwrap_or_default();
-                let tip = format!("{}: {} tok/s decode aggregate{each}", cell_label(c), fmt_rate(v));
+                let long = long_prompt(c);
+                let tip = format!("{}: {} tok/s decode aggregate{each}{long}", cell_label(c), fmt_rate(v));
                 Some(Point { n: c.concurrency, value: v, low: None, tip, flagged: false })
             })
             .collect();
@@ -584,7 +590,7 @@ pub fn ttft_svg(r: &Receipt, t: &Theme) -> Option<String> {
             .filter_map(|(q, v)| v.map(|v| format!("{q} {}", secs_label(v))))
             .collect();
         let mut row = Group::new()
-            .add(Title::new(format!("{name}: time to first token {}", tip.join(", "))))
+            .add(Title::new(format!("{name}: time to first token {}{}", tip.join(", "), long_prompt(c))))
             .add(
                 Rectangle::new()
                     .set("x", PAD)

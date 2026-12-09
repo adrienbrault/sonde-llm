@@ -13,6 +13,7 @@ use super::{Plan, bench_request, patient, runner};
 use crate::check::Ctx;
 use crate::cliff::{self, long_concurrency::long_tokens};
 use crate::schema::config_err;
+use crate::stats::median;
 use crate::workload::filler;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,6 +223,14 @@ pub(crate) async fn floor_long_cell(ctx: &Ctx, plan: &Plan, notes: &mut Vec<Stri
     let run = runner::closed_loop(ctx, c as usize - 1, jobs, cfg.floor_max_tokens, Some(long_prompt)).await;
     let pressure = watch.stop(ctx, &id, notes).await;
     let mut cell = Cell { pressure, ..runner::finish(&id, CellKind::FloorLong, c, &run, notes) };
+    // The long stream's own usage says how deep its prompt really was; a server that reports none claims nothing.
+    let long_prompts: Vec<f64> = run.done[run.background_from..]
+        .iter()
+        .filter(|c| c.terminal_ok())
+        .filter_map(|c| c.prompt_tokens())
+        .map(|n| n as f64)
+        .collect();
+    cell.long_prompt_tokens = median(&long_prompts);
     runner::note_cache_misses(&id, "long request(s)", &run.done[run.background_from..], notes);
     runner::count_warmup(&mut cell, warm, notes);
     Some(cell)

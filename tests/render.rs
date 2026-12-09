@@ -568,6 +568,18 @@ fn one_depth_label_names_the_id_the_chart_tick_and_the_numbers_table() {
 }
 
 #[test]
+fn the_mixed_cell_shows_its_long_stream_depth() {
+    let mut r = sample();
+    r.cells.iter_mut().find(|c| c.kind == CellKind::FloorLong).unwrap().long_prompt_tokens = Some(65_536.0);
+    let artefacts = render::artefacts(&r, &[]).unwrap();
+    assert!(find(&artefacts, "decode.svg").contains("long prompt 65,536 tokens"), "{}", find(&artefacts, "decode.svg"));
+    let md = find(&artefacts, "recipe.md");
+    assert!(md.contains("| Long prompt tokens |"), "{md}");
+    let row = md.lines().find(|l| l.starts_with("| Floor + long context · 8 streams |")).unwrap();
+    assert!(row.contains("| 65,536 |"), "{row}");
+}
+
+#[test]
 fn the_peak_series_needs_a_ceiling_at_every_floor_level() {
     let mut r = sample();
     let mut c4 = r.cell("ceiling@c8").unwrap().clone();

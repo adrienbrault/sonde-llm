@@ -854,6 +854,10 @@ pub struct Cell {
     /// reads it, else the cell's ID, else the measured prompt, so one depth has one label.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_tokens: Option<u64>,
+    /// On `floor-long@cN`, the long stream's measured prompt tokens (`usage.prompt_tokens`, median over its requests):
+    /// the mixed cell's high-context request really was that deep.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_prompt_tokens: Option<f64>,
     /// Cached prefix tokens (`usage.prompt_tokens_details.cached_tokens`), median, when a prefill ramp rung reused a
     /// prior prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1055,6 +1059,7 @@ impl Receipt {
             let nums = [
                 c.gen_tokens_p50,
                 c.prompt_tokens_p50,
+                c.long_prompt_tokens,
                 c.cached_tokens_p50,
                 c.decode_tok_s_p50,
                 c.decode_tok_s_p10,

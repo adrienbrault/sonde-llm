@@ -65,8 +65,15 @@ async fn a_qualify_run_measures_every_cell() {
         requests(r, &["floor@c1", "floor@c4", "ceiling@c1", "ceiling@c4", "prefill@1k", "prefill@2k", "prefill@4k"]),
         [4, 8, 2, 8, 1, 1, 1]
     );
-    // The long slot completes requests of its own beside the eight floor requests.
-    assert!(r.cell("floor-long@c4").unwrap().requests > 8, "{:?}", r.cell("floor-long@c4"));
+    // The long slot completes requests of its own beside the eight floor requests, and records how deep its prompt ran.
+    let long = r.cell("floor-long@c4").unwrap();
+    assert!(long.requests > 8, "{long:?}");
+    assert!(
+        long.long_prompt_tokens
+            .is_some_and(|t| t > 2000.0 && t > r.cell("floor@c4").unwrap().prompt_tokens_p50.unwrap()),
+        "{long:?}"
+    );
+    assert!(r.cells.iter().filter(|c| !c.id.starts_with("floor-long")).all(|c| c.long_prompt_tokens.is_none()));
     for c in r.cells.iter().filter(|c| !c.id.starts_with("prefill")) {
         let measured = [
             c.decode_tok_s_p50,
