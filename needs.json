@@ -157,7 +157,7 @@
       "checks": {
         "preflight": ["serving-port", "dashboard-port", "launcher-boundary", "unresolved-arguments", "fixture.*"],
         "discovery": ["models"],
-        "boot": ["error", "not-ready", "nothing-recognised", "unknown-env", "phase-regression"]
+        "boot": ["error", "not-ready", "nothing-recognised", "multiple-boots", "unknown-env", "phase-regression"]
       },
       "profile_fields": ["server_port", "dashboard_port", "env", "delegated_env", "launcher_commands", "sourced_files", "fixtures"]
     },

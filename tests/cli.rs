@@ -734,13 +734,13 @@ fn release_manifest_takes_flags_from_evidence_first() {
     assert!(r.err.contains("needs the serving flags") && !out.exists(), "{r}");
     let r = run(["release", "manifest", "--image-digest", &digest, "--launcher", &argv].map(String::from).into());
     assert_eq!(r.code, 2, "{r}");
-    // A log spanning two boots with different flags: which ran is unknown, and the launcher does not stand in.
+    // A log spanning two boots: which boot's flags the image ran is not one, and the launcher does not stand in.
     let two = dir.path().join("two-boots.log");
     let line = |len: u32| format!("INFO 01-15 10:00:00 [utils.py:1] non-default args: {{'max_model_len': {len}}}\n");
     std::fs::write(&two, line(1) + &line(2)).unwrap();
     let r = base(&["--boot-audit", two.to_str().unwrap(), "--launcher", &argv]);
     assert_eq!(r.code, 2, "{r}");
-    assert!(r.err.contains("lines 1 and 2 record different engine args (max_model_len: 1 vs 2)"), "{r}");
+    assert!(r.err.contains("boots in one log") && r.err.contains("pass the log of one boot"), "{r}");
     assert!(!out.exists(), "{r}");
     // A possible credential in the boot log: its name is bound, its value never written.
     let keyed = dir.path().join("keyed.log");

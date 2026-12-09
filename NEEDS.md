@@ -245,9 +245,9 @@ The operator checks the listener actually serving and starts a new model from th
 
 Motivation: A dashboard watched the wrong port; wrapper scripts delegated to launchers that were not inspected, so their effective argv could not be certified.
 
-`boot-audit` reads the listener's own boot log: an ERROR line or traceback, no line saying the server is ready, a log it recognises nothing in, environment variables the engine does not know, and, against a baseline boot, weights, engine init or time to ready grown past the thresholds (25 % and 5 s by default).
+`boot-audit` reads the listener's own boot log: an ERROR line or traceback, no line saying the server is ready, a log it recognises nothing in, a log that spans several boots (the last one is audited and the span is named), environment variables the engine does not know, and, against a baseline boot, weights, engine init or time to ready grown past the thresholds (25 % and 5 s by default). A log from a wrapper (`docker compose logs`' service prefix, journald's date and host) is read through its prefix.
 
-Checks: preflight: `serving-port`, `dashboard-port`, `launcher-boundary`, `unresolved-arguments`, `fixture.*`; discovery: `models`; boot: `error`, `not-ready`, `nothing-recognised`, `unknown-env`, `phase-regression`.
+Checks: preflight: `serving-port`, `dashboard-port`, `launcher-boundary`, `unresolved-arguments`, `fixture.*`; discovery: `models`; boot: `error`, `not-ready`, `nothing-recognised`, `multiple-boots`, `unknown-env`, `phase-regression`.
 
 Profile fields: `server_port`, `dashboard_port`, `env`, `delegated_env`, `launcher_commands`, `sourced_files`, `fixtures`.
 

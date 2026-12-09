@@ -119,6 +119,49 @@ fn a_coloured_frontend_log_is_read_through_its_colour_codes() {
     assert_eq!(flag(&a, "error").line, Some(3));
 }
 
+#[test]
+fn a_log_spanning_boots_audits_only_the_last() {
+    let log = [
+        "(APIServer pid=1) INFO 01-15 10:00:00 [api_server.py:1] non-default args: {'model_tag': '/model'}",
+        "(EngineCore pid=2) INFO 01-15 10:00:01 [kv_cache_utils.py:1] GPU KV cache size: 100,000 tokens",
+        "INFO:     Application startup complete.",
+        "(APIServer pid=1) INFO 01-15 10:10:00 [api_server.py:1] non-default args: {'model_tag': '/model'}",
+        "(EngineCore pid=3) INFO 01-15 10:10:01 [kv_cache_utils.py:1] GPU KV cache size: 200,000 tokens",
+        "(EngineCore pid=3) ERROR 01-15 10:10:02 [core.py:1] boom",
+    ]
+    .join("\n");
+    let a = audit(&log);
+    // The last boot never became ready: the first boot's ready line is not evidence for it.
+    assert_eq!((a.kv.tokens, a.ready, a.phases.ready_s), (Some(200_000), false, None));
+    assert_eq!(flag(&a, "error").line, Some(6));
+    let span = flag(&a, "multiple-boots");
+    assert_eq!((span.severity.as_str(), span.detail.contains("2 boots")), ("warn", true), "{}", span.detail);
+    assert_eq!(a.status, Status::Warn);
+}
+
+#[test]
+fn compose_and_journald_prefixes_are_stripped() {
+    // `docker compose logs` prefixes every line with the service name.
+    let mut log: Vec<String> = read("vllm-cold.log").lines().map(|l| format!("vllm-1  | {l}")).collect();
+    log.push("vllm-1  | (EngineCore pid=40) ERROR 01-15 10:01:50 [x.py:1] boom".into());
+    let lines = log.len();
+    let a = audit(&log.join("\n"));
+    assert_eq!((a.engine.as_str(), a.timestamps, a.ready, a.kv.tokens), ("vllm", true, true, Some(400_000)));
+    assert_eq!(flag(&a, "error").line, Some(lines));
+
+    // journald: `Mon DD HH:MM:SS host message`; the host's clock is used.
+    let j = "Dec  9 10:00:00 host (EngineCore pid=1) INFO 01-15 10:00:01 [kv.py:1] GPU KV cache size: 50,000 tokens\n\
+             Dec  9 10:00:02 host INFO:     Application startup complete.\n";
+    let a = audit(j);
+    assert_eq!((a.timestamps, a.ready, a.kv.tokens, a.phases.ready_s), (true, true, Some(50_000), Some(2.0)));
+}
+
+#[test]
+fn torch_compile_took_matches() {
+    let a = audit("INFO 01-15 10:00:00 [monitor.py:1] torch.compile took 16.53 s in total\n");
+    assert_eq!(a.phases.compile_s, Some(16.53));
+}
+
 fn run(args: &[&str]) -> (i32, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(args).output().unwrap();
     (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned())

@@ -28,8 +28,11 @@ macro_rules! pattern {
     };
 }
 
-// Line prefixes. Colour codes (a frontend that colours its level and clock) are stripped first.
+// Line prefixes. Colour codes (a frontend that colours its level and clock) are stripped first, then a wrapper's
+// own prefix (`docker compose logs`: `service-1  | `; journald: `Dec  9 10:00:00 host `).
 pattern!(ANSI, r"\x1b\[[0-9;]*[A-Za-z]");
+pattern!(COMPOSE_PREFIX, r"^[A-Za-z0-9][A-Za-z0-9_.-]*\s*\|\s+");
+pattern!(SYSLOG_PREFIX, r"^[A-Z][a-z]{2}\s+\d{1,2}\s+(\d{2}):(\d{2}):(\d{2})\s+\S+\s+");
 pattern!(DOCKER_TS, r"^\d{4}-\d{2}-\d{2}T(\d{2}):(\d{2}):(\d{2})(\.\d+)?(?:Z|[+-]\d{2}:?\d{2}) ?");
 pattern!(PROC, r"^\(([^)]*?)\s+pid=\d+\)\s+");
 pattern!(
@@ -49,7 +52,7 @@ pattern!(LOADING_WEIGHTS, r"Loading weights took ([\d.]+) ?s");
 pattern!(TABBY_LOADED, r"Model loaded in ([\d.]+) ?s");
 pattern!(TABBY_LOADING, r"^Loading model\b");
 pattern!(TABBY_DONE, r"Model successfully loaded");
-pattern!(TORCH_COMPILE, r"torch\.compile tak(?:es|e|en|ook) ([\d.]+) ?s in total");
+pattern!(TORCH_COMPILE, r"torch\.compile (?:takes|take|taken|took) ([\d.]+) ?s in total");
 pattern!(INIT_ENGINE, r"init engine \(.*?\) took ([\d.]+) ?s(?:econds)?(?: \(compilation: ([\d.]+) ?s\))?");
 pattern!(WARMUP, r"Initial profiling/warmup run took ([\d.]+) ?s");
 pattern!(GRAPHS, r"Graph capturing finished in ([\d.]+) ?secs?(?:, took ([\d.]+) ?GiB)?");
@@ -164,10 +167,11 @@ fn args_differ(a: Option<&EngineArgs>, b: Option<&EngineArgs>) -> String {
 
 /// The flags a boot log can raise, with the need each names: (id, need, severity, pattern or "" when the flag is
 /// derived rather than matched, what it means).
-pub const RULES: [(&str, &str, &str, &str, &str); 14] = [
+pub const RULES: [(&str, &str, &str, &str, &str); 15] = [
     ("error", "N10", "warn", "", "an ERROR or CRITICAL line, or a traceback"),
     ("not-ready", "N10", "warn", "", "no line says the server is ready (startup complete, listening)"),
     ("nothing-recognised", "N10", "warn", "", "no phase or KV pool line was recognised: not a vLLM or TabbyAPI boot"),
+    ("multiple-boots", "N10", "warn", "", "more than one boot in the log: only the last was audited"),
     ("unknown-env", "N10", "info", "", "environment variables the engine does not know (typos, or a patch's own)"),
     ("phase-regression", "N10", "warn", "", "a boot phase took longer than the baseline's"),
     (
@@ -244,15 +248,30 @@ fn clock(h: &str, m: &str, s: &str, frac: Option<&str>) -> f64 {
     n(h) * 3600.0 + n(m) * 60.0 + n(s) + frac
 }
 
+/// A wrapper's own prefix: compose's `service-1  | `, or journald's `Dec  9 10:00:00 host ` (whose clock becomes
+/// the line's timestamp). Returns the remainder.
+fn wrapper_prefix(segment: &str) -> (&str, Option<f64>) {
+    if let Some(c) = COMPOSE_PREFIX.captures(segment) {
+        return (&segment[c.get(0).expect("the whole prefix").end()..], None);
+    }
+    if let Some(c) = SYSLOG_PREFIX.captures(segment) {
+        return (&segment[c.get(0).expect("the whole prefix").end()..], Some(clock(&c[1], &c[2], &c[3], None)));
+    }
+    (segment, None)
+}
+
 fn lines(text: &str) -> Vec<Line> {
     let mut out: Vec<Line> = Vec::new();
     let (mut last_raw, mut offset) = (None::<f64>, 0.0);
     for (i, physical) in text.lines().enumerate() {
         for segment in physical.split('\r') {
             let segment = ANSI.replace_all(segment, "");
-            let mut rest: &str = &segment;
-            let mut t = None;
-            if let Some(c) = DOCKER_TS.captures(rest) {
+            let (stripped, wrapper_t) = wrapper_prefix(segment.as_ref());
+            let mut rest: &str = stripped;
+            let mut t = wrapper_t;
+            if t.is_none()
+                && let Some(c) = DOCKER_TS.captures(rest)
+            {
                 t = Some(clock(&c[1], &c[2], &c[3], c.get(4).map(|m| m.as_str())));
                 rest = &rest[c.get(0).unwrap().end()..];
             }
@@ -430,8 +449,35 @@ fn max_opt(a: Option<f64>, b: f64) -> Option<f64> {
     Some(a.map_or(b, |a| a.max(b)))
 }
 
+/// The index the last boot starts at, and how many boots the log spans. Data-parallel ranks repeat one args line
+/// before any ready line; a later args line after a ready line (or carrying different args) starts a new boot.
+fn last_boot(lines: &[Line]) -> (usize, usize) {
+    let mut starts = Vec::new();
+    let mut ready = false;
+    let mut first: Option<Option<EngineArgs>> = None;
+    for (i, l) in lines.iter().enumerate() {
+        let m = l.msg.as_str();
+        if let Some(c) = NON_DEFAULT_ARGS.captures(m) {
+            let these = engine_args(&c[1]);
+            let differs = first.as_ref().is_some_and(|a| a != &these);
+            if first.is_some() && (ready || differs) {
+                starts.push(i);
+            }
+            if first.is_none() {
+                first = Some(these);
+            }
+            ready = false;
+        }
+        if READY_FINAL.is_match(m) || READY.is_match(m) {
+            ready = true;
+        }
+    }
+    (starts.last().copied().unwrap_or(0), starts.len() + 1)
+}
+
 pub fn audit(text: &str) -> Audit {
     let lines = lines(text);
+    let (from, boots) = last_boot(&lines);
     let (mut loading_weights, mut torch_compile, mut warmup) =
         (PerProc::default(), PerProc::default(), PerProc::default());
     let mut p = Phases::default();
@@ -455,7 +501,7 @@ pub fn audit(text: &str) -> Audit {
             e.3.push(v);
         }
     };
-    for l in &lines {
+    for l in &lines[from..] {
         if let Some(t) = l.t {
             first_t.get_or_insert(t);
             known_t = Some(t);
@@ -622,6 +668,15 @@ pub fn audit(text: &str) -> Audit {
                 "{} graph(s) compiled in {:.1} s, {} loaded from the cache",
                 compile.graphs_compiled, compile.graphs_compile_s, compile.graphs_loaded
             ),
+            Vec::new(),
+        );
+    }
+    if boots > 1 {
+        push(
+            "multiple-boots",
+            boots,
+            Some(from + 1),
+            format!("{boots} boots in one log; audited the last from line {}", from + 1),
             Vec::new(),
         );
     }
@@ -850,20 +905,17 @@ mod tests {
         // Data-parallel ranks repeat one line: kept.
         let a = audit(&(line(1, 1) + &line(2, 1)));
         assert_eq!((a.engine_args.unwrap()["max_model_len"].as_str(), a.engine_args_conflict), ("1", None));
-        // A log spanning two boots: neither is taken as what ran.
+        // A log spanning two boots: the last boot is what ran, and the span is named.
         let a = audit(&(line(1, 1) + "INFO 01-15 10:00:01 [x.py:1] hi\n" + &line(1, 2)));
-        assert_eq!(a.engine_args, None);
-        assert_eq!(
-            a.engine_args_conflict.as_deref(),
-            Some("lines 1 and 3 record different engine args (max_model_len: 1 vs 2)")
-        );
-        // Whether a withheld argument is set differs too, named without its value.
+        assert_eq!((a.engine_args.unwrap()["max_model_len"].as_str(), a.engine_args_conflict), ("2", None));
+        assert!(a.flags.iter().any(|f| f.id == "multiple-boots"), "{:?}", a.flags);
+        // Whether a withheld argument is set differs too: the last boot's withheld name is kept, never its value.
         let keyed = "INFO 01-15 10:00:00 [utils.py:1] non-default args: {'max_model_len': 1, 'admin_key': 'sekrit'}\n";
         let a = audit(&(line(1, 1) + keyed));
-        assert_eq!(
-            a.engine_args_conflict.as_deref(),
-            Some("lines 1 and 2 record different engine args (admin_key: unset vs withheld)")
-        );
+        assert_eq!(a.engine_args_conflict, None);
+        assert_eq!(a.engine_args.unwrap()["max_model_len"].as_str(), "1");
+        assert_eq!(a.engine_args_withheld, ["admin_key"]);
+        assert!(a.flags.iter().any(|f| f.id == "multiple-boots"), "{:?}", a.flags);
     }
 
     #[test]

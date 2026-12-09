@@ -1468,9 +1468,14 @@ fn build_manifest(
     let checkpoint =
         Checkpoint::new(parts.checkpoint_revision.clone(), parts.checkpoint_dir.as_deref()).map_err(config_err)?;
     let audit = boot_audit.map(read_boot_audit).transpose()?;
-    if let (Some(path), Some(conflict)) = (boot_audit, audit.as_ref().and_then(|a| a.engine_args_conflict.as_ref())) {
+    if let (Some(path), Some(audit)) = (boot_audit, audit.as_ref()) {
         // Which boot's flags were qualified is unknown: no fallback to the launcher hides that.
-        return Err(config_err(format!("{}: {conflict}; pass the log of one boot", path.display())));
+        if let Some(conflict) = &audit.engine_args_conflict {
+            return Err(config_err(format!("{}: {conflict}; pass the log of one boot", path.display())));
+        }
+        if let Some(span) = audit.flags.iter().find(|f| f.id == "multiple-boots") {
+            return Err(config_err(format!("{}: {}; pass the log of one boot", path.display(), span.detail)));
+        }
     }
     let audited = audit.and_then(|a| a.engine_args.map(|args| (args, a.engine_args_withheld)));
     let flags = match (audited, &parts.launcher) {
