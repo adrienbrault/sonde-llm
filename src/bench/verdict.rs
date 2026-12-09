@@ -1795,6 +1795,7 @@ mod tests {
             seed: SEED.into(),
             block: k as u32,
             arm: arm.into(),
+            run: None,
             class: ChangeClass::Identical,
             key: Comparability {
                 model: "m".into(),

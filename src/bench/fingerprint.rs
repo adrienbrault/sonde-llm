@@ -4,7 +4,7 @@
 //! words per token calibrated on salted text are left out, as are a measure block's seed, index and arm (its
 //! `prompts_sha256` and comparability key carry those). `history` and `diff` name the components that differ.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde_json::{Map, Value, json};
 
@@ -38,12 +38,8 @@ fn request(ctx: &Ctx) -> Value {
 /// as every mode consumes them (`specbench::Strata`: by category, in dataset order within one), so a reorder across
 /// categories that sends the same requests keeps the hash.
 fn prompts(prompts: &[BenchPrompt]) -> Value {
-    let mut by_category: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for p in prompts {
-        by_category.entry(&p.category).or_default().push(&p.text);
-    }
-    let categories: BTreeSet<&str> = by_category.keys().copied().collect();
-    json!({"categories": categories, "count": prompts.len(), "sha256": measure::sha256_json(&by_category)})
+    let categories: BTreeSet<&str> = prompts.iter().map(|p| p.category.as_str()).collect();
+    json!({"categories": categories, "count": prompts.len(), "sha256": specbench::consumed_sha256(prompts)})
 }
 
 fn common(ctx: &Ctx, mode: &str, generator: String, kept: &[BenchPrompt]) -> Map<String, Value> {

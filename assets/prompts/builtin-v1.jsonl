@@ -1,0 +1,34 @@
+{"category":"writing","prompt":"Write a short welcome note for new members of a community garden, covering watering days and where the tools are kept."}
+{"category":"writing","prompt":"Draft a polite email asking a landlord to repair a leaking kitchen tap, saying when it started."}
+{"category":"writing","prompt":"Write an eight-line poem about a lighthouse keeper's last night before the lamp was automated."}
+{"category":"writing","prompt":"Write a candid post-mortem memo explaining why a small neighborhood bakery stopped offering next-day delivery and what it will do instead."}
+{"category":"writing","prompt":"Describe a quiet train station at dawn from the point of view of a night-shift mechanic heading home, focusing on sound and light."}
+{"category":"writing","prompt":"Draft a thoughtful letter to a city council arguing for shaded benches and drinking fountains along a busy commuter bike path."}
+{"category":"writing","prompt":"Write a short essay on why learning to repair everyday objects changes how people value the things they own."}
+{"category":"writing","prompt":"Write a travel journal entry about getting caught in an unexpected mountain rainstorm and waiting it out in a wooden shelter."}
+{"category":"reasoning","prompt":"Three friends each own one pet: a cat, a parrot or a tortoise. Ana does not own the cat. Ben owns the tortoise. Who owns which pet? Explain each step."}
+{"category":"reasoning","prompt":"A train leaves at 09:40 and arrives 2 hours 35 minutes later, after one 10-minute stop. When does it arrive, and for how long is it moving?"}
+{"category":"reasoning","prompt":"Every blue box is heavy and some heavy boxes are fragile. Can we conclude that some blue boxes are fragile? Explain why or why not."}
+{"category":"reasoning","prompt":"A small ferry carries at most two vehicles per crossing. Five cars and one ambulance wait on the shore; the ambulance must cross first and one car has a flat tire that takes ten minutes to change. Outline an orderly boarding plan and explain the bottleneck."}
+{"category":"reasoning","prompt":"Two colleagues disagree about whether to rewrite a reliable legacy billing service or wrap it behind a new API. Lay out the strongest argument for each side and the concrete evidence that would settle it."}
+{"category":"reasoning","prompt":"A town builds a wider bypass road to reduce downtown traffic, yet five years later congestion is just as high. Walk through the causal mechanisms that could explain this outcome."}
+{"category":"reasoning","prompt":"Four runners finish a race with no ties. Clara finishes ahead of Diego, Elena finishes behind Farouk, and Diego finishes ahead of Farouk. What is the complete finishing order, and which comparison is redundant if you also know Clara beat Elena?"}
+{"category":"reasoning","prompt":"A hospital notices that patients who take a new vitamin supplement recover faster, but the supplement was offered only to patients who requested it. Explain the confounding factors and how to design a fair comparison."}
+{"category":"math","prompt":"Solve for x: 3(x - 4) + 7 = 2x + 9. Show each step."}
+{"category":"math","prompt":"What is the sum of all integers from 1 to 250 that are divisible by 7? Show the method."}
+{"category":"math","prompt":"A rectangle is three times as long as it is wide and its perimeter is 64 cm. Find its area."}
+{"category":"coding","prompt":"Write a Python function that merges two sorted lists into one sorted list without calling sort(), with a short docstring."}
+{"category":"coding","prompt":"Explain what a race condition is and show a minimal example in Go together with the fix."}
+{"category":"coding","prompt":"Write a SQL query that returns each customer's most recent order date and that order's total."}
+{"category":"extraction","prompt":"List every date in this text and what happened on it, as JSON: The library opened on 4 March 2019. Its reading room closed for repairs on 12 August 2021 and reopened on 30 January 2022, the day the new archive wing was dedicated."}
+{"category":"extraction","prompt":"Extract the product name, price and warranty length as key: value lines: The K2 travel kettle costs 49.90 euros and comes with a two-year warranty."}
+{"category":"extraction","prompt":"Name every person in this paragraph and the organisation they work for: A planner from the city transport office met an engineer from the regional rail company and the director of a cycling charity; the planner, Dana, and the engineer, Omar, agreed to share passenger counts."}
+{"category":"translation","prompt":"Translate into French: The meeting moved to Thursday afternoon because the projector broke."}
+{"category":"translation","prompt":"Translate into Spanish, keeping the informal tone: Hey, can you pick up some bread on your way home? Thanks!"}
+{"category":"translation","prompt":"Translate into German: Please keep your ticket until the end of the journey."}
+{"category":"summarization","prompt":"Summarize in two sentences: A small town replaced its streetlights with LED fixtures last year. Energy use for lighting fell by more than half and the savings will repay the project within four years. Some residents found the new light harsh, so the council fitted warmer lamps on residential streets and kept brighter ones on main roads."}
+{"category":"summarization","prompt":"Give three bullet points summarizing: Remote work changed commuting in many cities. Weekday peak traffic fell, but midday trips grew as people ran errands between calls. Transit companies answered with more off-peak services and fewer rush-hour trains."}
+{"category":"summarization","prompt":"State the main argument in one sentence: Backups only help if they can be restored. Teams should test restores on a schedule, keep one copy offline, and write the steps down so that someone other than their author can follow them during an outage."}
+{"category":"qa","prompt":"Why does ice float on water?"}
+{"category":"qa","prompt":"What is the difference between weather and climate?"}
+{"category":"qa","prompt":"How does a vaccine train the immune system?"}

@@ -686,6 +686,8 @@ impl Default for TelemetryConfig {
 pub struct BenchConfig {
     /// Spec-Bench-style JSONL (`{"category", "turns": [...]}` or `{"category", "prompt"}`); built-in prompts otherwise.
     pub dataset: Option<PathBuf>,
+    /// The dataset's name in a receipt's `prompt_set.id`; default its path as written in the profile.
+    pub dataset_id: Option<String>,
     /// Requests of the floor@c1 cell.
     pub floor_requests_c1: usize,
     /// Requests of every other floor cell, floor-long included.
@@ -785,6 +787,13 @@ impl BenchConfig {
     fn validate_shapes(&self) -> Result<(), String> {
         if self.skip_steps == 0 {
             return Err("bench.skip_steps must be at least 1".into());
+        }
+        match (&self.dataset, &self.dataset_id) {
+            (None, Some(_)) => return Err("bench.dataset_id names no dataset: set bench.dataset too".into()),
+            (Some(_), Some(id)) if id.trim().is_empty() => {
+                return Err("bench.dataset_id must be non-empty".into());
+            }
+            _ => {}
         }
         let mut ids = std::collections::BTreeSet::new();
         for s in &self.shapes {
@@ -1098,6 +1107,7 @@ impl Default for BenchConfig {
     fn default() -> Self {
         BenchConfig {
             dataset: None,
+            dataset_id: None,
             floor_requests_c1: 36,
             floor_requests: 120,
             floor_max_tokens: 1024,

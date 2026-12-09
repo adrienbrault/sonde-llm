@@ -18,8 +18,8 @@ use super::receipt::{
     pooled_double_share,
 };
 use super::runner;
-use super::specbench::{BenchPrompt, PREFIX_LEAD, Strata};
-use super::{bench_request, code_ctx, now_utc, prompts, receipt_for};
+use super::specbench::{self, BenchPrompt, PREFIX_LEAD, Strata};
+use super::{bench_request, code_ctx, now_utc, prompt_set_id, prompts, receipt_for};
 use crate::check::Ctx;
 use crate::cliff::{self, telemetry};
 use crate::http::round3;
@@ -147,12 +147,14 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
     };
     let hardware =
         Hardware { gpus: gpus_before.iter().map(|(g, _)| g.clone()).collect(), notes: opts.hardware_notes.clone() };
-    let mut receipt = receipt_for(ctx, &opts.recipe, "measure", created_utc, hardware, notes);
+    let prompt_set = Some(specbench::prompt_set(&prompt_set_id(&ctx.profile), &dataset));
+    let mut receipt = receipt_for(ctx, &opts.recipe, "measure", created_utc, hardware, notes, prompt_set);
     receipt.workload = Some(super::fingerprint::measure(ctx, &dataset, opts.class));
     receipt.measure = Some(Block {
         seed: opts.seed.clone(),
         block: opts.block,
         arm: opts.arm.clone(),
+        run: None,
         class: opts.class,
         key,
         verdict: Some(cfg.verdict.clone()),
@@ -779,6 +781,22 @@ mod tests {
         // Blocks measured before lone_gaps was recorded count every step gap.
         let old = PassStats { lone_gaps: None, ..lone_pass(3, 200) };
         assert_eq!(old.double_gap_counts(), (3.0, 200.0));
+    }
+
+    /// The default profile's measure workload is pinned: this slice adds `prompt_set` outside the workload, so the
+    /// workload hash of an unchanged profile must stay exactly where it was.
+    #[test]
+    fn the_default_profiles_measure_workload_sha_is_pinned() {
+        use crate::http::{Client, Deadline};
+        use crate::schema::TargetProfile;
+        let profile: TargetProfile = serde_json::from_value(json!({"model": "m"})).unwrap();
+        let client = Client::new("http://127.0.0.1:9/v1", "m", None, 1.0, Deadline::after(1.0)).unwrap();
+        let ctx = Ctx::new(client, profile, false, None);
+        let kept = crate::bench::prompts_for(&ctx.profile).unwrap();
+        let w = crate::bench::fingerprint::measure(&ctx, &kept, ChangeClass::Identical);
+        assert_eq!(w.sha256, "sha256:73624569d26d0ab897de9e81ef572f853567c75dfe0ba2c6fd5fc76ec0a9f992");
+        let digest = crate::bench::specbench::consumed_sha256(&kept);
+        assert_eq!(w.get("prompts.sha256").and_then(|v| v.as_str()), Some(digest.as_str()));
     }
 
     #[test]

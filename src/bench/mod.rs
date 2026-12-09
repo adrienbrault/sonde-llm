@@ -28,9 +28,9 @@ use serde_json::{Map, Value, json};
 use crate::check::Ctx;
 use crate::cliff;
 use crate::http::SendOpts;
-use crate::schema::{Finding, TOOL_BUILD, TOOL_NAME, TOOL_VERSION, config_err};
+use crate::schema::{Finding, TOOL_BUILD, TOOL_NAME, TOOL_VERSION, TargetProfile, config_err};
 use crate::workload::nonce;
-use receipt::{GpuInfo, Hardware, RECEIPT_SCHEMA, Receipt, Recipe};
+use receipt::{GpuInfo, Hardware, PromptSet, RECEIPT_SCHEMA, Receipt, Recipe};
 
 /// Cold prefill repetitions of the prefill cell.
 const PREFILL_REPS: usize = 3;
@@ -173,7 +173,8 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
         None
     };
 
-    let mut receipt = receipt(ctx, opts, created_utc, hardware, notes.clone());
+    let prompt_set = Some(specbench::prompt_set(&prompt_set_id(&ctx.profile), &plan.prompts));
+    let mut receipt = receipt(ctx, opts, created_utc, hardware, notes.clone(), prompt_set);
     receipt.workload = Some(workload);
     receipt.cells = cells;
     receipt.determinism = determinism;
@@ -186,17 +187,38 @@ fn now_utc() -> String {
 }
 
 /// The profile's dataset, else the built-in prompts, filtered by `bench.floor_categories`.
-fn prompts(ctx: &Ctx) -> anyhow::Result<Vec<specbench::BenchPrompt>> {
-    let all = match &ctx.profile.bench.dataset {
-        Some(path) => specbench::load_dataset(&ctx.profile.resolve(path))?,
+pub(crate) fn prompts_for(profile: &TargetProfile) -> anyhow::Result<Vec<specbench::BenchPrompt>> {
+    let all = match &profile.bench.dataset {
+        Some(path) => specbench::load_dataset(&profile.resolve(path))?,
         None => specbench::builtin(),
     };
-    specbench::filter_floor(all, ctx.profile.bench.floor_categories.as_deref()).map_err(|e| config_err(&e))
+    specbench::filter_floor(all, profile.bench.floor_categories.as_deref()).map_err(|e| config_err(&e))
+}
+
+fn prompts(ctx: &Ctx) -> anyhow::Result<Vec<specbench::BenchPrompt>> {
+    prompts_for(&ctx.profile)
+}
+
+/// The id a profile's prompt set is named by: the built-in id, else `bench.dataset_id`, else the dataset path.
+pub(crate) fn prompt_set_id(profile: &TargetProfile) -> String {
+    let cfg = &profile.bench;
+    match (&cfg.dataset, &cfg.dataset_id) {
+        (None, _) => specbench::BUILTIN_PROMPT_SET_ID.into(),
+        (Some(path), None) => path.display().to_string(),
+        (Some(_), Some(id)) => id.clone(),
+    }
 }
 
 /// A receipt with no measurements yet: identity (model and window filled from the listener), hardware and notes.
-fn receipt(ctx: &Ctx, opts: &BenchOptions, created_utc: String, hardware: Hardware, notes: Vec<String>) -> Receipt {
-    receipt_for(ctx, &opts.recipe, opts.mode.as_str(), created_utc, hardware, notes)
+fn receipt(
+    ctx: &Ctx,
+    opts: &BenchOptions,
+    created_utc: String,
+    hardware: Hardware,
+    notes: Vec<String>,
+    prompt_set: Option<PromptSet>,
+) -> Receipt {
+    receipt_for(ctx, &opts.recipe, opts.mode.as_str(), created_utc, hardware, notes, prompt_set)
 }
 
 fn receipt_for(
@@ -206,6 +228,7 @@ fn receipt_for(
     created_utc: String,
     hardware: Hardware,
     notes: Vec<String>,
+    prompt_set: Option<PromptSet>,
 ) -> Receipt {
     let mut recipe = recipe.clone();
     if recipe.model.is_empty() {
@@ -233,6 +256,7 @@ fn receipt_for(
         kv_pool_tokens: None,
         vision: None,
         workload: None,
+        prompt_set,
     }
 }
 

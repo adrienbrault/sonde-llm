@@ -62,6 +62,10 @@ pub struct Receipt {
     /// What the run asked the server to do; absent in receipts written before it was recorded (workload unknown).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workload: Option<Workload>,
+    /// The prompt set the run measured: named, digested and counted outside `workload`, so a set that changes under one
+    /// name is visible without moving the workload hash. Absent in receipts written before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_set: Option<PromptSet>,
 }
 
 /// A run's workload ([`super::fingerprint`]): named components, and the sha256 of their canonical JSON. Two receipts
@@ -113,6 +117,16 @@ impl Workload {
     }
 }
 
+/// A run's prompt set, as data: the id it is named by, the sha256 of the kept prompts as every mode consumes them
+/// (category-grouped, dataset order within one), and their count. Equal digests promise the same prompts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptSet {
+    pub id: String,
+    /// `sha256:<hex>`, the same digest as `workload.components.prompts.sha256` for the same kept set.
+    pub sha256: String,
+    pub count: usize,
+}
+
 /// Multi-screenshot cold and warm (repeat) ingestion throughput recorded on vision recipes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VisionBench {
@@ -139,6 +153,10 @@ pub struct Block {
     pub block: u32,
     /// The arm's label (e.g. `base`, `candidate`).
     pub arm: String,
+    /// The run the block belongs to (`measure --run`, default the run directory's name): blocks of one comparison share
+    /// it, and `verdict` refuses two runs. Absent in blocks measured before it was recorded, or with `--receipt-out`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
     pub class: ChangeClass,
     pub key: Comparability,
     /// The profile's `bench.verdict` the block was measured under (its hash is `key.verdict_sha256`), so `verdict`
@@ -951,6 +969,11 @@ impl Receipt {
         if let Some(w) = self.workload.as_ref().filter(|w| Workload::new(w.components.clone()).sha256 != w.sha256) {
             return Err(format!("workload sha256 {} does not match its components", w.sha256));
         }
+        if let Some(p) = &self.prompt_set
+            && (p.id.trim().is_empty() || p.count == 0 || !p.sha256.starts_with("sha256:"))
+        {
+            return Err(format!("prompt set {:?} needs a non-empty id, a sha256 digest and a count", p.id));
+        }
         match (&self.sweep, self.mode == "sweep") {
             (Some(s), true) if self.cells.is_empty() => s.validate()?,
             (Some(_), true) => return Err("a sweep receipt carries no cells".into()),
@@ -1020,6 +1043,9 @@ impl Block {
         let bad = |x: f64| !x.is_finite() || x < 0.0;
         if bad(self.started_unix_s) || bad(self.ended_unix_s) {
             return Err("measure block has a negative or non-finite time".into());
+        }
+        if self.run.as_deref().is_some_and(|r| !valid_variant(r)) {
+            return Err("measure block run id must be letters, digits, `.`, `_`, `+` or `-`".into());
         }
         let mut ids = std::collections::BTreeSet::new();
         for m in &self.shapes {
@@ -1246,6 +1272,7 @@ mod tests {
             seed: "7".into(),
             block: 1,
             arm: "base".into(),
+            run: None,
             class: ChangeClass::Identical,
             key: Comparability {
                 model: "m".into(),

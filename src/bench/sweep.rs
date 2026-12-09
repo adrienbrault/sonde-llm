@@ -23,8 +23,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::receipt::{StopReason, Sweep, SweepLevel};
 use super::runner::{Stream, causes, decode_aggregate};
-use super::specbench::{BenchPrompt, Strata, floor_message};
-use super::{BenchOptions, BenchRun, EARLY_STOP_FIX, bench_request, hardware, now_utc, patient, prompts, receipt};
+use super::specbench::{self, BenchPrompt, Strata, floor_message};
+use super::{
+    BenchOptions, BenchRun, EARLY_STOP_FIX, bench_request, hardware, now_utc, patient, prompt_set_id, prompts, receipt,
+};
 use crate::check::Ctx;
 use crate::cliff::{self, telemetry};
 use crate::http::{ApiResult, Completion, SendOpts, now_s, round3};
@@ -873,7 +875,8 @@ pub(crate) async fn run(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchR
         (stop, stop_confirmed) = ((reason, detail), holds);
     }
     let (knee, knee_not_reached_above, peak) = knee_and_peak(&levels, cfg, stop.0.bent() && stop_confirmed);
-    let mut r = receipt(ctx, opts, created_utc, hardware, notes.clone());
+    let prompt_set = Some(specbench::prompt_set(&prompt_set_id(&ctx.profile), &sw.job.prompts));
+    let mut r = receipt(ctx, opts, created_utc, hardware, notes.clone(), prompt_set);
     r.workload = Some(super::fingerprint::sweep(ctx, &sw.job.prompts));
     r.sweep = Some(Sweep {
         levels,

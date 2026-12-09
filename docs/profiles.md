@@ -54,6 +54,8 @@ You can also pass `--client-config <path> --provider <name>` to read client-side
 | `variant` | Configuration variant served by this profile (default `base`, e.g. `lora`). Recorded in receipts so `render --readme` never mixes variants in one README. |
 | `fallback_patterns` | Log or flag patterns indicating a degraded fallback mode (N01). |
 
+Benchmark prompts are the built-in `builtin/v1` set unless `bench.dataset` names a JSONL prompt set; `bench.dataset_id` names that set in receipts (`prompt_set.id`) and defaults to its path. Every receipt records the set's id, sha256 and kept count at the top level, outside the workload hash, so a prompt set that changes under one id is visible without moving the workload boundary.
+
 ## Prefix cache and cache identity (N04, N19)
 
 `check` probes prefix caching with a cold/warm pair configured via `cache_records`, `cache_request`, and `cache_ttft_ratio`:

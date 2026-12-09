@@ -816,6 +816,7 @@ mod tests {
             kv_pool_tokens: None,
             vision: None,
             workload: None,
+            prompt_set: None,
         }
     }
 

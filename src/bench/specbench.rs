@@ -8,7 +8,7 @@ use std::path::Path;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::receipt::{Cell, CellKind};
+use super::receipt::{Cell, CellKind, PromptSet};
 use super::{Plan, bench_request, patient, runner};
 use crate::check::Ctx;
 use crate::cliff::{self, long_concurrency::long_tokens};
@@ -22,6 +22,7 @@ pub struct BenchPrompt {
 }
 
 impl BenchPrompt {
+    #[cfg(test)]
     fn new(category: &str, text: &str) -> Self {
         BenchPrompt { category: category.into(), text: text.into() }
     }
@@ -69,142 +70,28 @@ pub fn load_dataset(path: &Path) -> anyhow::Result<Vec<BenchPrompt>> {
     parse_dataset(&text).map_err(|e| config_err(format!("{}: {e}", path.display())))
 }
 
+/// The data asset the built-in prompts live in, byte for byte: its id names the set in every receipt.
+pub const BUILTIN_PROMPT_SET_ID: &str = "builtin/v1";
+const BUILTIN_PROMPTS: &str = include_str!("../../assets/prompts/builtin-v1.jsonl");
+
 /// The built-in set: eight categories in the spirit of Spec-Bench, written for sonde-llm.
 pub fn builtin() -> Vec<BenchPrompt> {
-    const SET: &[(&str, &str)] = &[
-        (
-            "writing",
-            "Write a short welcome note for new members of a community garden, covering watering days and where the \
-             tools are kept.",
-        ),
-        ("writing", "Draft a polite email asking a landlord to repair a leaking kitchen tap, saying when it started."),
-        ("writing", "Write an eight-line poem about a lighthouse keeper's last night before the lamp was automated."),
-        (
-            "writing",
-            "Write a candid post-mortem memo explaining why a small neighborhood bakery stopped offering next-day \
-             delivery and what it will do instead.",
-        ),
-        (
-            "writing",
-            "Describe a quiet train station at dawn from the point of view of a night-shift mechanic heading home, \
-             focusing on sound and light.",
-        ),
-        (
-            "writing",
-            "Draft a thoughtful letter to a city council arguing for shaded benches and drinking fountains along a \
-             busy commuter bike path.",
-        ),
-        (
-            "writing",
-            "Write a short essay on why learning to repair everyday objects changes how people value the things they \
-             own.",
-        ),
-        (
-            "writing",
-            "Write a travel journal entry about getting caught in an unexpected mountain rainstorm and waiting it out \
-             in a wooden shelter.",
-        ),
-        (
-            "reasoning",
-            "Three friends each own one pet: a cat, a parrot or a tortoise. Ana does not own the cat. Ben owns the \
-             tortoise. Who owns which pet? Explain each step.",
-        ),
-        (
-            "reasoning",
-            "A train leaves at 09:40 and arrives 2 hours 35 minutes later, after one 10-minute stop. When does it \
-             arrive, and for how long is it moving?",
-        ),
-        (
-            "reasoning",
-            "Every blue box is heavy and some heavy boxes are fragile. Can we conclude that some blue boxes are \
-             fragile? Explain why or why not.",
-        ),
-        (
-            "reasoning",
-            "A small ferry carries at most two vehicles per crossing. Five cars and one ambulance wait on the shore; \
-             the ambulance must cross first and one car has a flat tire that takes ten minutes to change. Outline an \
-             orderly boarding plan and explain the bottleneck.",
-        ),
-        (
-            "reasoning",
-            "Two colleagues disagree about whether to rewrite a reliable legacy billing service or wrap it behind a \
-             new API. Lay out the strongest argument for each side and the concrete evidence that would settle it.",
-        ),
-        (
-            "reasoning",
-            "A town builds a wider bypass road to reduce downtown traffic, yet five years later congestion is just as \
-             high. Walk through the causal mechanisms that could explain this outcome.",
-        ),
-        (
-            "reasoning",
-            "Four runners finish a race with no ties. Clara finishes ahead of Diego, Elena finishes behind Farouk, \
-             and Diego finishes ahead of Farouk. What is the complete finishing order, and which comparison is \
-             redundant if you also know Clara beat Elena?",
-        ),
-        (
-            "reasoning",
-            "A hospital notices that patients who take a new vitamin supplement recover faster, but the supplement \
-             was offered only to patients who requested it. Explain the confounding factors and how to design a fair \
-             comparison.",
-        ),
-        ("math", "Solve for x: 3(x - 4) + 7 = 2x + 9. Show each step."),
-        ("math", "What is the sum of all integers from 1 to 250 that are divisible by 7? Show the method."),
-        ("math", "A rectangle is three times as long as it is wide and its perimeter is 64 cm. Find its area."),
-        (
-            "coding",
-            "Write a Python function that merges two sorted lists into one sorted list without calling sort(), with \
-             a short docstring.",
-        ),
-        ("coding", "Explain what a race condition is and show a minimal example in Go together with the fix."),
-        ("coding", "Write a SQL query that returns each customer's most recent order date and that order's total."),
-        (
-            "extraction",
-            "List every date in this text and what happened on it, as JSON: The library opened on 4 March 2019. Its \
-             reading room closed for repairs on 12 August 2021 and reopened on 30 January 2022, the day the new \
-             archive wing was dedicated.",
-        ),
-        (
-            "extraction",
-            "Extract the product name, price and warranty length as key: value lines: The K2 travel kettle costs \
-             49.90 euros and comes with a two-year warranty.",
-        ),
-        (
-            "extraction",
-            "Name every person in this paragraph and the organisation they work for: A planner from the city \
-             transport office met an engineer from the regional rail company and the director of a cycling charity; \
-             the planner, Dana, and the engineer, Omar, agreed to share passenger counts.",
-        ),
-        ("translation", "Translate into French: The meeting moved to Thursday afternoon because the projector broke."),
-        (
-            "translation",
-            "Translate into Spanish, keeping the informal tone: Hey, can you pick up some bread on your way home? \
-             Thanks!",
-        ),
-        ("translation", "Translate into German: Please keep your ticket until the end of the journey."),
-        (
-            "summarization",
-            "Summarize in two sentences: A small town replaced its streetlights with LED fixtures last year. Energy \
-             use for lighting fell by more than half and the savings will repay the project within four years. Some \
-             residents found the new light harsh, so the council fitted warmer lamps on residential streets and kept \
-             brighter ones on main roads.",
-        ),
-        (
-            "summarization",
-            "Give three bullet points summarizing: Remote work changed commuting in many cities. Weekday peak \
-             traffic fell, but midday trips grew as people ran errands between calls. Transit companies answered \
-             with more off-peak services and fewer rush-hour trains.",
-        ),
-        (
-            "summarization",
-            "State the main argument in one sentence: Backups only help if they can be restored. Teams should test \
-             restores on a schedule, keep one copy offline, and write the steps down so that someone other than \
-             their author can follow them during an outage.",
-        ),
-        ("qa", "Why does ice float on water?"),
-        ("qa", "What is the difference between weather and climate?"),
-        ("qa", "How does a vaccine train the immune system?"),
-    ];
-    SET.iter().map(|(c, t)| BenchPrompt::new(c, t)).collect()
+    parse_dataset(BUILTIN_PROMPTS).expect("the built-in prompt asset is valid JSONL")
+}
+
+/// The kept prompts' digest as every mode consumes them (grouped by category, dataset order within one): a reorder
+/// across categories that sends the same requests keeps it. [`super::fingerprint`] and [`prompt_set`] share it.
+pub fn consumed_sha256(prompts: &[BenchPrompt]) -> String {
+    let mut by_category: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for p in prompts {
+        by_category.entry(&p.category).or_default().push(&p.text);
+    }
+    super::measure::sha256_json(&by_category)
+}
+
+/// A named, digested, counted prompt set for a receipt.
+pub fn prompt_set(id: &str, prompts: &[BenchPrompt]) -> PromptSet {
+    PromptSet { id: id.into(), sha256: consumed_sha256(prompts), count: prompts.len() }
 }
 
 /// Default floor categories: open-ended prose and reasoning (lowest draft acceptance, honest worst-case floor).
@@ -385,5 +272,14 @@ mod tests {
     fn builtin_set_covers_eight_categories() {
         let cats: std::collections::BTreeSet<String> = builtin().into_iter().map(|p| p.category).collect();
         assert_eq!(cats.len(), 8);
+        assert_eq!(builtin().len(), 34);
+    }
+
+    /// The default floor's digest is pinned: an edit to any built-in prompt or to the digest rule moves it.
+    #[test]
+    fn the_builtin_digest_is_pinned() {
+        let kept = filter_floor(builtin(), None).unwrap();
+        assert_eq!(kept.len(), 16);
+        assert_eq!(consumed_sha256(&kept), "sha256:4b13b568788487428ae952b2da137dd6f69a9b3b6b0e9ba9335e20b6f9fa990b");
     }
 }
