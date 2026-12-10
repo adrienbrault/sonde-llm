@@ -332,6 +332,19 @@ impl Lab {
             std::thread::sleep(Duration::from_millis(20));
         }
     }
+
+    /// [`Lab::wait_log`] for an entry that comes after a measurement, as long as `runner` runs: a runner that exits
+    /// first fails at once, and a loaded host's slower blocks never race a deadline.
+    fn wait_log_while(&self, runner: &mut Child, what: impl Fn(&Value) -> bool) {
+        loop {
+            let exited = runner.try_wait().unwrap();
+            if self.calls().iter().any(&what) {
+                return;
+            }
+            assert!(exited.is_none(), "the runner exited ({exited:?}) before the fake logged it: {:#?}", self.calls());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 #[test]
@@ -1535,8 +1548,8 @@ fn an_interrupted_qualification_is_not_run_and_a_later_run_retries_it() {
     // One boot per arm: SIGINT while the gate hangs, a child of its own in its group.
     let lab = deciding_per_arm(json!({}), 1000.0).qualify();
     lab.script(|sc| sc["qualify"]["gate"]["hang"] = true.into());
-    let child = lab.command(HOLD).spawn().unwrap();
-    lab.wait_log(|e| e["phase"] == "hang");
+    let mut child = lab.command(HOLD).spawn().unwrap();
+    lab.wait_log_while(&mut child, |e| e["phase"] == "hang");
     let grandchild = lab.calls().iter().find(|e| e["phase"] == "hang").unwrap()["child"].as_i64().unwrap();
     signal(&child, libc::SIGINT);
     let (code, o, e) = out(child.wait_with_output().unwrap());
