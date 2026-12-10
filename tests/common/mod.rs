@@ -9,7 +9,11 @@
 //! frame, and frames that do not match steps. `/metrics` exports vLLM-named engine counters, a KV-cache usage gauge that
 //! rises with the streams in flight, and a process start time.
 //! The completions route also scores a prompt teacher-forced (`prompt_logprobs`, or `echo` with `logprobs`). A counting
-//! prompt ("Count from 1 to M, one number per line, digits only") answers 1..M, one number per line.
+//! prompt ("Count from 1 to M, one number per line, digits only") answers 1..M, one number per line. Replay faults:
+//! no_forcing ignores `ignore_eos` and `min_tokens`, min_tokens_cap honours `min_tokens` up to 1024, length_follows_cap
+//! ignores both and runs every reply capped under 1024 tokens to its cap, refuse_token_prompt refuses a token-ID prompt,
+//! two_models also serves `mock-model-b`, and sentinel marks every answer, reasoning and tool argument and fails a
+//! "fail-me" prompt (or its tokenization) with a body that echoes it. Every served reply's hash is kept with its seed.
 #![allow(dead_code)]
 
 use std::collections::HashSet;
@@ -27,6 +31,8 @@ use axum::routing::{get, post};
 use serde_json::{Value, json};
 
 pub const MODEL: &str = "mock-model";
+/// The second name `two_models` serves the same checkpoint under.
+pub const MODEL_B: &str = "mock-model-b";
 /// What the mock names itself: `owned_by` on /v1/models and `version` on /version, as vLLM reports them.
 pub const ENGINE: &str = "mock-engine";
 pub const ENGINE_VERSION: &str = "0.0.1-mock";
@@ -279,6 +285,8 @@ pub struct St {
     pub started_unix_s: f64,
     /// Every completion request body received, in arrival order.
     pub requests: Mutex<Vec<Value>>,
+    /// (the request's `seed`, a hash of the reply generated) for every request served past its checks.
+    pub replies: Mutex<Vec<(Option<u64>, u64)>>,
     /// serial_prefill: the one short prompt being prefilled.
     prefill_queue: tokio::sync::Mutex<()>,
     /// batch_variant: chat requests received, and those inside their overlap window.
@@ -321,6 +329,7 @@ pub async fn start(mode: Mode) -> Mock {
             .map(|d| d.as_micros() as f64 / 1e6)
             .unwrap_or(0.0),
         requests: Mutex::new(Vec::new()),
+        replies: Mutex::new(Vec::new()),
         prefill_queue: tokio::sync::Mutex::new(()),
         arrivals: std::sync::atomic::AtomicU64::new(0),
         overlapping: Arc::new(AtomicUsize::new(0)),
@@ -697,9 +706,16 @@ fn generate(st: &St, req: &Value, chat: bool) -> Gen {
         }
         reasoning = r.split_whitespace().map(|w| format!("{w} ")).collect();
     }
+    if mode.has("sentinel") {
+        reasoning.push("SENTINEL-reasoning ".into());
+        call = json!({"name": "read_file", "arguments": "{\"path\": \"SENTINEL-args\"}"});
+    }
     let mut content_tokens: Vec<String> = content.split_inclusive(' ').map(str::to_string).collect();
     if content.is_empty() {
         content_tokens.clear();
+    }
+    if mode.has("sentinel") && !tool {
+        content_tokens.insert(0, "SENTINEL-content ".into());
     }
     if mode.has("reasoning_leak") && chat {
         content_tokens.insert(0, "<think>hidden</think> ".into());
@@ -712,8 +728,13 @@ fn bad(status: StatusCode, msg: &str) -> Response {
 }
 
 async fn models(State(st): State<Arc<St>>) -> Response {
-    let card = json!({"id": MODEL, "object": "model", "owned_by": ENGINE, "max_model_len": st.mode.max_model_len});
-    axum::Json(json!({"object": "list", "data": [card]})).into_response()
+    let card =
+        |id: &str| json!({"id": id, "object": "model", "owned_by": ENGINE, "max_model_len": st.mode.max_model_len});
+    let mut data = vec![card(MODEL)];
+    if st.mode.has("two_models") {
+        data.push(card(MODEL_B));
+    }
+    axum::Json(json!({"object": "list", "data": data})).into_response()
 }
 
 async fn metrics(State(st): State<Arc<St>>) -> Response {
@@ -785,6 +806,9 @@ async fn tokenize(State(st): State<Arc<St>>, axum::Json(req): axum::Json<Value>)
     if st.mode.has("no_tokenize") {
         return bad(StatusCode::NOT_FOUND, "Not Found");
     }
+    if st.mode.has("sentinel") && req.to_string().contains("fail-me") {
+        return bad(StatusCode::BAD_REQUEST, "SENTINEL: cannot tokenize SENTINEL /SENTINEL/path");
+    }
     let ids = if req.get("messages").is_some() {
         tokens(&render(&st, &req).text, 0)
     } else {
@@ -852,6 +876,9 @@ async fn chat(State(st): State<Arc<St>>, axum::Json(req): axum::Json<Value>) -> 
 async fn completions(State(st): State<Arc<St>>, axum::Json(req): axum::Json<Value>) -> Response {
     if st.mode.has("no_completions") {
         return bad(StatusCode::NOT_FOUND, "Not Found");
+    }
+    if st.mode.has("refuse_token_prompt") && req["prompt"].is_array() {
+        return bad(StatusCode::BAD_REQUEST, "prompt token IDs are not supported");
     }
     // A scored request never reaches `serve`, so it is logged here; a served one is logged there. Pushing before the
     // decision and popping it back on the served path raced under concurrency (a pop could remove another request),
@@ -960,7 +987,7 @@ fn scored(st: &St, req: &Value) -> Option<Response> {
 
 async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
     let mode = st.mode.clone();
-    if req["model"] != json!(MODEL) {
+    if req["model"] != json!(MODEL) && !(mode.has("two_models") && req["model"] == json!(MODEL_B)) {
         return bad(StatusCode::NOT_FOUND, "The model does not exist.");
     }
     st.requests.lock().unwrap().push(req.clone());
@@ -975,6 +1002,9 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
     }
     let stream = req["stream"] == json!(true);
     let nth = st.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if mode.has("sentinel") && prompt_text(&req, chat).contains("fail-me") {
+        return bad(StatusCode::BAD_REQUEST, "SENTINEL: invalid request near SENTINEL /SENTINEL/path");
+    }
     // flaky400: every third chat request gets a 400 whatever its fields (a transient rejection, not a refused field).
     if mode.has("flaky400") && chat && nth % 3 == 2 {
         return bad(StatusCode::BAD_REQUEST, "transient rejection");
@@ -1152,14 +1182,23 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
         }
     }
     // vLLM's ignore_eos: decode exactly max_tokens and finish on length.
-    let ignore_eos = req["ignore_eos"] == json!(true);
+    let unforced = mode.has("no_forcing") || mode.has("length_follows_cap");
+    let ignore_eos = req["ignore_eos"] == json!(true) && !unforced;
     if ignore_eos {
         while plan.len() < max_tokens {
             plan.push(("content", format!("{} ", plan.len())));
         }
     }
     // TabbyAPI-style min_tokens: decode at least that many, and refuse a minimum above max_tokens with HTTP 500.
-    if let Some(min) = req["min_tokens"].as_u64().map(|n| n as usize) {
+    let min_tokens = req["min_tokens"].as_u64().filter(|_| !unforced);
+    let min_tokens = min_tokens.map(|n| if mode.has("min_tokens_cap") { n.min(1024) } else { n });
+    // length_follows_cap: a reply whose length varies with its cap, not with any forcing key.
+    if mode.has("length_follows_cap") && max_tokens < 1024 {
+        while plan.len() < max_tokens {
+            plan.push(("content", format!("{} ", plan.len())));
+        }
+    }
+    if let Some(min) = min_tokens.map(|n| n as usize) {
         if min > max_tokens {
             return bad(StatusCode::INTERNAL_SERVER_ERROR, "min_tokens must not exceed max_tokens");
         }
@@ -1169,6 +1208,11 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
     }
     let truncated = plan.len() > max_tokens || ignore_eos;
     plan.truncate(max_tokens);
+    let reply: String = plan.iter().map(|(k, w)| format!("{k}:{w}")).collect();
+    let digest = format!("{reply}{}", plan_src.call)
+        .bytes()
+        .fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    st.replies.lock().unwrap().push((req["seed"].as_u64(), digest));
     // decode_cache: the blocks decode writes are cached too, up to the last token (sampled, never computed), so a later
     // prompt that resends the output reads them.
     if mode.has("decode_cache") {

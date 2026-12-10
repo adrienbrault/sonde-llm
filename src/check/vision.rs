@@ -95,6 +95,19 @@ pub fn png_url(rgb: [u8; 3]) -> String {
     salted_png_url(64, 64, rgb, None)
 }
 
+/// A private image file inline as a data URL, its type sniffed from its first bytes (PNG, JPEG, GIF, WebP): None for
+/// anything else, which is never sent.
+pub fn data_url(bytes: &[u8]) -> Option<String> {
+    let mime = match bytes {
+        [0x89, b'P', b'N', b'G', ..] => "image/png",
+        [0xff, 0xd8, 0xff, ..] => "image/jpeg",
+        [b'G', b'I', b'F', b'8', ..] => "image/gif",
+        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => "image/webp",
+        _ => return None,
+    };
+    Some(format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes)))
+}
+
 pub fn image_part() -> Value {
     json!({"type": "image_url", "image_url": {"url": png_url([255, 0, 0])}})
 }

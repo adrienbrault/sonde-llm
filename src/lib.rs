@@ -7,7 +7,8 @@
 //! `identity` (greedy output compared token by token), `kl` (teacher-forced logprob divergence from a reference),
 //! `boot-audit` (a boot log's phases, KV pool and flags), `diff`, `render` (including a recipe README's managed blocks),
 //! `history`, `recipe` (a public recipe repository's scaffold and lint), `release`, `hygiene`, `session` (a session
-//! corpus checked offline, and workload weights derived from it). Host specifics never live here: they come in through a target profile.
+//! corpus checked offline, and workload weights derived from it), `replay` (a session corpus replayed as fixed work
+//! against one arm). Host specifics never live here: they come in through a target profile.
 
 pub mod bench;
 pub mod bootaudit;
@@ -26,6 +27,7 @@ pub mod recipe;
 pub mod release;
 #[cfg(feature = "render")]
 pub mod render;
+pub mod replay;
 pub mod schema;
 pub mod session;
 pub mod stats;

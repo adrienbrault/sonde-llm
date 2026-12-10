@@ -1325,6 +1325,10 @@ pub struct TargetProfile {
     pub concurrency: u32,
     #[serde(default)]
     pub server_port: Option<u16>,
+    /// The listener's host when it is not loopback: a raw-tier session corpus is replayed only to a loopback host or
+    /// this one, on `server_port`.
+    #[serde(default)]
+    pub server_host: Option<String>,
     #[serde(default)]
     pub dashboard_port: Option<u16>,
     #[serde(default = "d_replay_images")]
@@ -1533,6 +1537,10 @@ impl TargetProfile {
 
     pub fn validate(&self) -> anyhow::Result<()> {
         let bad = |m: &str| Err(config_err(format!("{}: {m}", self.source)));
+        let bare = |h: &str| !h.is_empty() && h.bytes().all(|b| b.is_ascii_alphanumeric() || b".-:[]".contains(&b));
+        if self.server_host.as_deref().is_some_and(|h| !bare(h)) {
+            return bad("server_host must be a bare host name or address: no scheme, port, path or credentials");
+        }
         if self.vision == Some(false) && self.text_only_reason.as_deref().is_none_or(|s| s.trim().is_empty()) {
             return bad("vision:false requires text_only_reason (intentional text-only recipe)");
         }

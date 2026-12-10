@@ -356,3 +356,82 @@ async fn no_sentinel_reaches_split_export_or_the_kl_chain() {
     assert!(saved.contains("hmac-sha256:"), "{saved}");
     clean((code, all + &saved), 0, "bench attachment");
 }
+
+/// `replay run` of `lines` from a sentinel-named directory against `server`: (exit code, stdout + stderr + every file
+/// written into the private directory). A marked private directory unless `marked` is false.
+async fn replay(base_url: &str, lines: &[Value], profile: Value, args: &[&str], marked: bool) -> (i32, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("SENTINEL-dir");
+    let private = base.join("SENTINEL-private");
+    std::fs::create_dir_all(&private).unwrap();
+    if marked {
+        std::fs::write(private.join(hygiene::PRIVATE_MARKER), "").unwrap();
+    }
+    let (corpus, profile_path) = (base.join("SENTINEL.jsonl"), base.join("profile.json"));
+    std::fs::write(&corpus, join(lines)).unwrap();
+    std::fs::write(&profile_path, profile.to_string()).unwrap();
+    let mut all_args = vec!["replay", "run", corpus.to_str().unwrap(), "--mode", "frozen", "--arm", "a", "--seed", "s"];
+    all_args.extend(["--block", "0", "--base-url", base_url, "--profile", profile_path.to_str().unwrap()]);
+    all_args.extend(["--private-dir", private.to_str().unwrap()]);
+    let (code, mut all) = run(&[&all_args[..], args].concat()).await;
+    for e in std::fs::read_dir(&private).unwrap() {
+        all.push_str(&std::fs::read_to_string(e.unwrap().path()).unwrap());
+    }
+    (code, all)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_sentinel_reaches_any_replay_output() {
+    let clean = |(code, all): (i32, String), want: i32, case: &str| {
+        assert_eq!(code, want, "{case}: {all}");
+        assert!(!all.to_lowercase().contains("sentinel"), "{case}: {all}");
+    };
+    // A raw-tier corpus with every text, ID and name marked: one turn asks for a tool call, one draws an error whose
+    // body echoes the sentinel, one keeps an image whose private reference does not resolve.
+    let mut lines = marked_lines();
+    for (k, l) in lines.iter_mut().enumerate() {
+        (l["text_tier"], l["images"]) = (json!(RAW), json!([]));
+        // Roles are structure, not text: a server reads them as sent.
+        for m in l["messages"].as_array_mut().unwrap() {
+            m["role"] = json!(m["role"].as_str().unwrap().trim_start_matches("SENTINEL "));
+        }
+        let last = l["messages"].as_array_mut().unwrap().last_mut().unwrap();
+        let suffix = match k {
+            1 => " Call read_file",
+            4 => " fail-me",
+            _ => "",
+        };
+        last["content"] = json!(format!("{}{suffix}", last["content"].as_str().unwrap()));
+        if k == 6 {
+            l["images"] = json!([{"sha256": format!("sha256:{}", "a".repeat(64)), "private_ref": "SENTINEL/img.png"}]);
+        }
+        l["corpus_request_sha256"] = json!(sonde_llm::session::request_sha256(l));
+    }
+    let server = common::start(common::Mode::with(&["sentinel"])).await;
+    let port: u16 = server.base.rsplit(':').next().unwrap().trim_end_matches("/v1").parse().unwrap();
+    let profile = json!({"model": common::MODEL, "server_port": port, "bench": {"length_field": "min_tokens"}});
+    for args in [&["--cache", "cold", "--force-input-tokens", "never"][..], &["--cache", "append"]] {
+        let (code, all) = replay(&server.base, &lines, profile.clone(), args, true).await;
+        assert!(all.contains("error 1") && all.contains("image_unavailable 1"), "{args:?}: {all}");
+        // On the text arm the mock answered the tool turn with a call: its arguments reached the client.
+        assert!(args.len() == 2 || all.contains("\"finish_reason\": \"tool_calls\""), "{all}");
+        clean((code, all), 1, &format!("{args:?}"));
+    }
+    // The tool call, its arguments and the reasoning came back on the text arm: the mock wrote them.
+    let answered = server.state.requests.lock().unwrap().iter().any(|r| r.get("tools").is_some());
+    assert!(answered, "no tool turn was sent");
+    // Refusals say nothing of the corpus or the server either.
+    let cold = ["--cache", "cold"];
+    clean(replay(&server.base, &lines, profile.clone(), &cold, false).await, 2, "an unmarked private directory");
+    let unbound = json!({"model": common::MODEL, "bench": {"length_field": "min_tokens"}});
+    clean(replay(&server.base, &lines, unbound, &cold, true).await, 2, "a raw-tier corpus off the profile's port");
+    let unforced = json!({"model": common::MODEL, "server_port": port});
+    clean(replay(&server.base, &lines, unforced, &cold, true).await, 2, "no forcing mechanism");
+    let foreign = format!("http://foreign-lab-host.invalid:{port}/v1");
+    clean(replay(&foreign, &lines, profile.clone(), &cold, true).await, 2, "a raw-tier corpus to a foreign host");
+    let refusing = common::start(common::Mode::with(&["sentinel", "refuse_token_prompt"])).await;
+    let port: u16 = refusing.base.rsplit(':').next().unwrap().trim_end_matches("/v1").parse().unwrap();
+    let profile = json!({"model": common::MODEL, "server_port": port, "bench": {"length_field": "min_tokens"}});
+    let require = ["--cache", "cold", "--force-input-tokens", "require"];
+    clean(replay(&refusing.base, &lines, profile, &require, true).await, 2, "a text fallback under require");
+}

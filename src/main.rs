@@ -649,6 +649,9 @@ enum Command {
     /// Session corpora (`sonde-llm/session-replay-corpus/v1`), offline: no session command opens a socket.
     #[command(subcommand)]
     Session(SessionCmd),
+    /// Replay a session corpus against one serving arm into a private run record (docs/replay.md).
+    #[command(subcommand)]
+    Replay(ReplayCmd),
     /// Scan a tree (and the commit messages that touched it) for credentials and private patterns.
     Hygiene {
         #[arg(default_value = ".")]
@@ -1141,6 +1144,65 @@ enum SessionCmd {
         /// A directory holding a `.sonde-private` marker: kl-coverage.json is written there.
         #[arg(long)]
         out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum ReplayCmd {
+    /// Replay a session corpus as fixed work against one arm, one request at a time (docs/replay.md).
+    ///
+    /// Each turn is sent from its recorded history, never from this arm's replies, with only its closed list of
+    /// forwarded fields (sampler, thinking settings, tools, tool_choice, parallel_tool_calls, response_format): the
+    /// corpus sampler, never a profile extra. Recorded `stop` strings are dropped (`stop_dropped`); other keys are
+    /// counted as not forwarded. The runner sets model, stream, max_tokens and the length field to `budget.frozen`, a
+    /// seed and a leading tag from (seed, block, turn), and the forcing key. One probe per run establishes the forcing
+    /// (`length_field:<name>` or `ignore_eos`, the only key read from cliff.request); none, or a server that reports
+    /// no cached tokens, refuses frozen mode. Input is token IDs on /completions when the server proves it (else text,
+    /// with a template identity), and an image turn needs a hash-checked `private_ref` under --private-dir and a text
+    /// arm. A cold turn reads nothing past its tag's position (found with /tokenize; a tag past one page is
+    /// `untaggable`); `--cache append` prepares an extending turn by sending its previous turn's prompt under its own
+    /// tag, then reads at most that prompt and misses no more than `measure` allows. A server whose cache holds an
+    /// earlier run of the block reads warm: rerun there under a new --block. A turn that stops short, fails its cache
+    /// check, or lacks an image is a gap, never fixed work. Writes `sonde-llm/session-replay-run/v1` to
+    /// --private-dir/replay-<arm>-b<block>.json: counts, timings, finish reasons, hashes and error categories, never
+    /// model output. A raw-tier corpus is sent only to the profile's `server_port` at a loopback host or its
+    /// `server_host`. Exits 0 when every turn completed, 1 with gaps (or when the server cannot be reached), 2 on an
+    /// invalid corpus or profile, an unmarked --private-dir, an existing record, no forcing mechanism, no cached-token
+    /// report, or a text fallback under `--force-input-tokens require`.
+    Run {
+        #[command(flatten)]
+        target: Target,
+        /// The corpus (JSONL), checked as `session check` does.
+        corpus: PathBuf,
+        /// `frozen`: fixed work from the recorded history (live mode is a later slice).
+        #[arg(long, value_parser = ["frozen"])]
+        mode: String,
+        /// The arm's label, e.g. base or candidate: letters, digits, `.`, `_` and `-`.
+        #[arg(long)]
+        arm: String,
+        /// With --block, fixes every tag and seed: two arms with the same seed and block send identical requests.
+        #[arg(long)]
+        seed: String,
+        /// The block's index; blocks with different indexes share no prompt prefix.
+        #[arg(long)]
+        block: u32,
+        /// `cold`: every turn unprepared, nothing read past its tag; `append`: an extending turn's previous prompt
+        /// prefilled first under its tag, then read from the cache.
+        #[arg(long, value_parser = ["cold", "append"])]
+        cache: String,
+        /// A directory holding a `.sonde-private` marker: the run record is written there and image references
+        /// resolve under it.
+        #[arg(long)]
+        private_dir: PathBuf,
+        /// `auto`: token IDs when the server proves them, else text; `require`: refuse text; `never`: text.
+        #[arg(long, value_parser = ["auto", "require", "never"], default_value = "auto")]
+        force_input_tokens: String,
+        /// This arm's serving key: recorded class splits describe the replayed tokens only on turns it served.
+        #[arg(long)]
+        serving_key: Option<String>,
+        /// Hard wall-clock seconds for the whole run (default 6 h); later turns past it are errors.
+        #[arg(long)]
+        budget: Option<f64>,
     },
 }
 
@@ -3517,6 +3579,77 @@ fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+/// `replay run`: every refusal before discovery sends nothing; a refusal after it (no forcing, `require`) sends only
+/// the probes.
+async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
+    use sonde_llm::replay::{self, Cache, ForceInput};
+    use sonde_llm::schema::config_err;
+    let ReplayCmd::Run {
+        target,
+        corpus,
+        arm,
+        seed,
+        block,
+        cache,
+        private_dir,
+        force_input_tokens,
+        serving_key,
+        budget,
+        ..
+    } = cmd;
+    if !private_dir.join(hygiene::PRIVATE_MARKER).is_file() {
+        return Err(config_err(format!(
+            "--private-dir holds no {} marker: the run record is private",
+            hygiene::PRIVATE_MARKER
+        )));
+    }
+    if arm.is_empty() || arm.len() > 64 || !arm.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
+        return Err(config_err("--arm takes letters, digits, '.', '_' and '-' (64 at most): it names the record"));
+    }
+    let out = private_dir.join(format!("replay-{arm}-b{block}.json"));
+    if out.exists() {
+        return Err(config_err(
+            "--private-dir already holds this arm and block's run record. A replay on a server whose cache may hold an \
+             earlier run needs a new --block; remove the record only to replace it",
+        ));
+    }
+    let profile = load_profile(&target.profile, target.model.as_deref())?
+        .ok_or_else(|| config_err("replay reads its forcing mechanism from a profile: pass --profile"))?;
+    let bytes = std::fs::read(&corpus).map_err(|e| config_err(format!("cannot read the corpus ({})", e.kind())))?;
+    let text = String::from_utf8(bytes).map_err(|_| config_err("the corpus is not UTF-8"))?;
+    let corpus = sonde_llm::session::read_corpus(&text, &[]).map_err(|problems| {
+        let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        config_err(format!("session corpus refused:\n{}", lines.join("\n")))
+    })?;
+    replay::endpoint_allowed(corpus.tier, &profile, &target.base_url).map_err(config_err)?;
+    let (ctx, discovery) = context(&target, Some(profile), Deadline::after(budget.unwrap_or(21_600.0))).await?;
+    let Some(ctx) = ctx else {
+        eprintln!("FAIL: replay: {}", discovery.detail);
+        return Ok(1);
+    };
+    let opts = replay::Options {
+        arm,
+        seed,
+        block,
+        cache: if cache == "append" { Cache::Append } else { Cache::Cold },
+        force_input: match force_input_tokens.as_str() {
+            "require" => ForceInput::Require,
+            "never" => ForceInput::Never,
+            _ => ForceInput::Auto,
+        },
+        serving_key,
+        corpus_sha256: format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()))),
+        private_dir,
+    };
+    let run = replay::run(&ctx, &corpus, &opts).await?;
+    let record = serde_json::to_string_pretty(&run)? + "\n";
+    hygiene::write_private(&out, record.as_bytes())
+        .map_err(|e| anyhow::anyhow!("cannot write the run record ({})", e.kind()))?;
+    print!("{}", run.terminal());
+    println!("run record written into --private-dir");
+    Ok(if run.gaps() == 0 { 0 } else { 1 })
+}
+
 fn run_hygiene(root: PathBuf, deny_file: Option<PathBuf>, git_history: bool) -> anyhow::Result<i32> {
     let deny = match &deny_file {
         Some(p) => Some(
@@ -3855,6 +3988,7 @@ fn main() -> ExitCode {
                 })
             }
             Command::Session(cmd) => run_session(cmd),
+            Command::Replay(cmd) => run_replay(cmd).await,
             Command::Hygiene { root, deny_file, git_history } => run_hygiene(root, deny_file, git_history),
             Command::JudgePython { .. } => unreachable!("handled above"),
         }
