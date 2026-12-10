@@ -167,11 +167,22 @@ pub fn marked(path: &Path) -> bool {
 
 /// Writes a private-tier file, only into a directory that holds [`PRIVATE_MARKER`]; the error names no path.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if !marked(path) {
-        let why = format!("a private-tier file is written only into a directory holding {PRIVATE_MARKER}");
-        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why));
-    }
+    refuse_unmarked(path)?;
     std::fs::write(path, bytes)
+}
+
+/// As [`write_private`], but never over an existing file: of two runs racing for one path, the second fails.
+pub fn create_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    refuse_unmarked(path)?;
+    std::io::Write::write_all(&mut std::fs::File::create_new(path)?, bytes)
+}
+
+fn refuse_unmarked(path: &Path) -> std::io::Result<()> {
+    if marked(path) {
+        return Ok(());
+    }
+    let why = format!("a private-tier file is written only into a directory holding {PRIVATE_MARKER}");
+    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why))
 }
 
 /// 32 random bytes from the operating system: the salt of one export or one attachment, never reused.

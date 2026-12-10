@@ -1,4 +1,4 @@
-//! `replay run --mode frozen` against the loopback mock: one mock per arm, the run record read back from a marked
+//! `replay run` against the loopback mock, frozen and live: one mock per arm, the run record read back from a marked
 //! private directory, and the bodies the mock received checked field by field.
 
 mod common;
@@ -65,20 +65,20 @@ async fn replay(mock: &Mock, dir: &Path, profile: Value, lines: &[Value], extra:
     replay_at(&mock.base, dir, profile, lines, extra).await
 }
 
-/// `replay run` of `lines` against `base` from `dir` (arm `a`, seed `s`, block 0 and cold unless `extra` says
-/// otherwise): (exit code, stdout + stderr, the run record or null).
+/// `replay run` of `lines` against `base` from `dir` (frozen, arm `a`, seed `s`, block 0 and cold unless `extra` says
+/// otherwise; live mode takes no cache): (exit code, stdout + stderr, the run record or null).
 async fn replay_at(base: &str, dir: &Path, profile: Value, lines: &[Value], extra: &[&str]) -> (i32, String, Value) {
     let text: String = lines.iter().map(|l| l.to_string() + "\n").collect();
     std::fs::write(dir.join("corpus.jsonl"), text).unwrap();
     std::fs::write(dir.join("profile.json"), profile.to_string()).unwrap();
     let private = dir.join("private");
-    let mut args: Vec<String> = ["replay", "run", "corpus.jsonl", "--mode", "frozen", "--profile", "profile.json"]
-        .into_iter()
-        .map(String::from)
-        .collect();
+    let mut args: Vec<String> =
+        ["replay", "run", "corpus.jsonl", "--profile", "profile.json"].into_iter().map(String::from).collect();
     args.extend(["--base-url".into(), base.to_string(), "--private-dir".into(), s(&private)]);
-    for (flag, default) in [("--arm", "a"), ("--seed", "s"), ("--block", "0"), ("--cache", "cold")] {
-        if !extra.contains(&flag) {
+    let live = extra.contains(&"live");
+    let defaults = [("--mode", "frozen"), ("--arm", "a"), ("--seed", "s"), ("--block", "0"), ("--cache", "cold")];
+    for (flag, default) in defaults {
+        if !extra.contains(&flag) && !(live && flag == "--cache") {
             args.extend([flag.to_string(), default.to_string()]);
         }
     }
@@ -567,4 +567,307 @@ async fn reasoning_effort_a_token_arm_cannot_render_is_a_deviation() {
         assert_eq!(r["turns"][1]["request_deviation"], deviations);
         assert_eq!(r["input"]["reasoning_effort_rendered"], json!(rendered));
     }
+}
+
+const LIVE: [&str; 2] = ["--mode", "live"];
+
+/// `replay pair` of two records: (exit code, stdout + stderr).
+fn pair(base: &Path, candidate: &Path) -> (i32, String) {
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_sonde-llm"))
+        .args(["replay", "pair", "--base", &s(base), "--candidate", &s(candidate)])
+        .output()
+        .unwrap();
+    (
+        o.status.code().unwrap_or(-1),
+        format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr)),
+    )
+}
+
+/// A tool session: the first turn asks for a call; each later one adds a recorded reply (`call`, a tool call with id
+/// `call_9`, or `None` for text) and the messages after it (a tool result answering `call_9`, then `user` if any).
+fn tool_session(id: &str, ask: &str, replies: &[(Option<Value>, Option<&str>)], tools: Value) -> Vec<Value> {
+    let mut m = vec![json!({"role": "system", "content": words("sys", 40)}), json!({"role": "user", "content": ask})];
+    let request = json!({"tools": tools});
+    let mut out = vec![line(id, 0, json!(m), request.clone(), 24, json!([]))];
+    for (i, (call, user)) in replies.iter().enumerate() {
+        let calls = call.iter().map(|f| json!({"id": "call_9", "type": "function", "function": f})).collect::<Vec<_>>();
+        m.push(match call {
+            Some(_) => json!({"role": "assistant", "content": "", "reasoning_content": "r", "tool_calls": calls}),
+            None => json!({"role": "assistant", "content": "done", "reasoning_content": "r"}),
+        });
+        if call.is_some() {
+            m.push(json!({"role": "tool", "tool_call_id": "call_9", "content": words("res", 10)}));
+        }
+        m.extend(user.map(|u| json!({"role": "user", "content": u})));
+        out.push(line(id, i as u64 + 1, json!(m), request.clone(), 24, json!([])));
+    }
+    out
+}
+
+fn read_tools(required: Value) -> Value {
+    json!([{"type": "function", "function": {"name": "read_file", "parameters": {"type": "object", "required": required}}}])
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_second_request_differs_and_never_pairs() {
+    let lines = two_turns(json!({"temperature": 0.3}));
+    // The candidate's server answers differently by construction.
+    let (a, b) = (common::start(Mode::default()).await, common::start(Mode::with(&["sentinel"])).await);
+    let (da, db) = (arm_dir(true), arm_dir(true));
+    let (ca, all, ra) = replay(&a, da.path(), forced(), &lines, &LIVE).await;
+    let (cb, _, rb) = replay(&b, db.path(), forced(), &lines, &["--mode", "live", "--arm", "b"]).await;
+    assert_eq!((ca, cb), (0, 0), "{all}");
+    for r in [&ra, &rb] {
+        assert_eq!(
+            (&r["schema"], &r["mode"], &r["forcing"], &r["input"]["evidence"]),
+            (&json!("sonde-llm/session-replay-live/v1"), &json!("live"), &json!("none"), &json!("text"))
+        );
+        assert_eq!(status(r), ["completed", "completed"]);
+        assert_eq!((&r["turns"][0]["chain"], &r["turns"][1]["chain"]), (&json!("continued"), &json!("end")));
+        assert!(r["turns"].as_array().unwrap().iter().all(|t| t["fixed_work"] == json!(false)));
+    }
+    // One request per turn, no probe; the first ones are identical, each second one extends its arm's own first.
+    let (qa, qb) = (turn_requests(&a), turn_requests(&b));
+    assert_eq!((qa.len(), qb.len()), (2, 2));
+    assert_eq!(qa[0], qb[0]);
+    assert_ne!(qa[1]["messages"], qb[1]["messages"]);
+    for q in [&qa, &qb] {
+        let (first, second) = (q[0]["messages"].as_array().unwrap(), q[1]["messages"].as_array().unwrap());
+        assert_eq!((&second[..2], &second[2]["role"], second.len()), (&first[..], &json!("assistant"), 4));
+        assert_eq!(second[3], json!({"role": "user", "content": "go on"}));
+    }
+    let record = |d: &tempfile::TempDir, arm: &str| d.path().join(format!("private/replay-{arm}-b0.live.json"));
+    let (code, out) = pair(&record(&da, "a"), &record(&db, "b"));
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("not_fixed_work"), "{out}");
+    // Its schema alone refuses it, whatever its mode says.
+    let (mut forged, path) = (ra.clone(), da.path().join("forged.json"));
+    forged["mode"] = json!("frozen");
+    std::fs::write(&path, forged.to_string()).unwrap();
+    let (code, out) = pair(&path, &path);
+    assert!(code == 2 && out.contains("not_fixed_work"), "{out}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_turn_uses_the_cap_and_the_recorded_stop() {
+    let mut lines = two_turns(json!({"stop": ["STOP_HERE"], "max_tokens": 999, "seed": 7, "temperature": 0.2}));
+    lines[0]["budget"] = json!({"cap": 300, "frozen": 24});
+    rehash(&mut lines[0]);
+    // Both forcing mechanisms declared, and profile extras: none of them reaches a live request.
+    let profile = json!({"model": MODEL, "bench": {"length_field": "min_tokens"},
+        "cliff": {"request": {"ignore_eos": true, "top_k": 5}}});
+    let mock = common::start(Mode::default()).await;
+    let dir = arm_dir(true);
+    let (code, all, r) = replay(&mock, dir.path(), profile, &lines, &LIVE).await;
+    assert_eq!(code, 0, "{all}");
+    let sent = turn_requests(&mock);
+    assert_eq!(mock.state.requests.lock().unwrap().len(), 2, "no forcing probe in live mode");
+    for (q, cap) in sent.iter().zip([300, 256]) {
+        assert_eq!(
+            (&q["max_tokens"], &q["stop"], &q["temperature"]),
+            (&json!(cap), &json!(["STOP_HERE"]), &json!(0.2))
+        );
+        assert!(["min_tokens", "ignore_eos", "top_k"].iter().all(|k| q.get(*k).is_none()), "{q}");
+        assert_ne!(q["seed"], json!(7));
+    }
+    let t = &r["turns"][0];
+    assert_eq!(
+        (&t["not_forwarded"], &t["budget"]),
+        (&json!(["max_tokens", "seed"]), &json!({"cap": 300, "frozen": 24}))
+    );
+    assert!(t.get("request_deviation").is_none() && t.get("sent_request_sha256").is_none());
+    // A null cap leaves the turn unsent, and its chain ends there.
+    lines[1]["budget"] = json!({"cap": null, "frozen": null});
+    rehash(&mut lines[1]);
+    let dir = arm_dir(true);
+    let (code, _, r) = replay(&mock, dir.path(), forced(), &lines, &LIVE).await;
+    assert_eq!((code, status(&r)), (1, vec!["completed", "no_cap"]));
+    assert_eq!((&r["turns"][0]["chain"], &r["sessions"][0]["ended"]), (&json!("end"), &json!("no_cap")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_calling_another_tool_ends_the_chain_as_diverged() {
+    // The mock answers "Call read_file" with read_file({"path": "README.md"}) and anything else with text.
+    let readme = json!({"name": "read_file", "arguments": "{\"path\": \"README.md\"}"});
+    let write = json!({"name": "write_file", "arguments": "{\"path\": \"README.md\"}"});
+    let other_path = json!({"name": "read_file", "arguments": "{\"path\": \"b\"}"});
+    let tools = read_tools(json!(["path"]));
+    let mut lines =
+        tool_session("s0", "Call read_file", &[(Some(write), Some("go on")), (None, Some("ok"))], tools.clone());
+    lines.extend(tool_session("s1", "Call read_file", &[(Some(readme.clone()), None)], tools.clone()));
+    lines.extend(tool_session("s2", "hello", &[(Some(readme), Some("go on"))], tools.clone()));
+    lines.extend(tool_session("s3", "Call read_file", &[(Some(other_path), None)], tools.clone()));
+    // s4 has a helper turn between its two chained turns: not sent, and the chain goes on past it.
+    let mut s4 = tool_session("s4", "hello", &[(None, Some("go on"))], tools.clone());
+    s4[1]["turn_index"] = json!(2);
+    s4.insert(1, line("s4", 1, json!([{"role": "user", "content": "title this"}]), json!({}), 8, json!([])));
+    lines.extend(s4);
+    // s5's arm calls a tool where the recording replied with text.
+    lines.extend(tool_session("s5", "Call read_file", &[(None, Some("go on"))], tools.clone()));
+    // s6's side request extends the chain's last turn with a user message alone: off the chain, which goes on.
+    let mut s6 = tool_session("s6", "hello", &[(None, Some("go on"))], tools);
+    s6[1]["turn_index"] = json!(2);
+    let mut side = s6[0]["messages"].as_array().unwrap().clone();
+    side.push(json!({"role": "user", "content": "title this"}));
+    s6.insert(1, line("s6", 1, json!(side), s6[0]["request"].clone(), 8, json!([])));
+    lines.extend(s6);
+    let mock = common::start(Mode::default()).await;
+    let dir = arm_dir(true);
+    let (code, all, r) = replay(&mock, dir.path(), forced(), &lines, &LIVE).await;
+    assert_eq!(code, 0, "{all}");
+    let label = |v: &Value| v.as_str().unwrap_or("-").to_string();
+    let turns = r["turns"].as_array().unwrap().iter();
+    let chain: Vec<String> =
+        turns.map(|t| [&t["status"], &t["chain"], &t["divergence"]].map(label).join(" ")).collect();
+    assert_eq!(
+        chain.join(", "),
+        "completed diverged tool_name, not_sent - -, not_sent - -, completed continued -, completed end -, \
+         completed diverged no_tool_call, not_sent - -, completed diverged tool_arguments, not_sent - -, \
+         completed continued -, off_chain - -, completed end -, completed diverged unexpected_tool_call, not_sent - -, \
+         completed continued -, off_chain - -, completed end -"
+    );
+    let sessions = r["sessions"].as_array().unwrap().iter();
+    let ended: Vec<String> =
+        sessions.map(|s| format!("{} {}", label(&s["ended"]), s["turns_completed_before_divergence"])).collect();
+    assert_eq!(ended, ["diverged 1", "end 2", "diverged 1", "diverged 1", "end 2", "diverged 1", "end 2"]);
+    let why = json!({"no_tool_call": 1, "tool_arguments": 1, "tool_name": 1, "unexpected_tool_call": 1});
+    assert_eq!(r["divergences"], why);
+    let summary = "sessions 7: 4 diverged (no_tool_call 1, tool_arguments 1, tool_name 1, unexpected_tool_call 1)";
+    assert!(all.contains(summary), "{all}");
+    // Only the sessions that fit sent a second request: s1's carries the arm's call, its result relinked to it, and
+    // the arm's reasoning under the recorded field.
+    let sent = turn_requests(&mock);
+    assert_eq!(sent.len(), 10);
+    assert!(sent[9]["messages"].as_array().is_some_and(|m| m.len() == 4) && !sent[9].to_string().contains("title"));
+    let m = sent[2]["messages"].as_array().unwrap();
+    assert_eq!((&m[2]["tool_calls"][0]["id"], &m[3]["tool_call_id"]), (&json!("call_mock_1"), &json!("call_mock_1")));
+    assert!(
+        m[2]["reasoning_content"].as_str().is_some_and(|r| r.contains("step by step"))
+            && !sent[2].to_string().contains("call_9")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_validity_checks_name_arguments_and_required_keys() {
+    use sonde_llm::http::ToolCall;
+    use sonde_llm::replay::live::tool_validity;
+    let tools = read_tools(json!(["path"]));
+    let call = |name: &str, args: &str| ToolCall {
+        id: "c".into(),
+        kind: "function".into(),
+        name: name.into(),
+        arguments: args.into(),
+    };
+    for (tools, name, args, want) in [
+        (Some(&tools), "read_file", r#"{"path": "x", "n": 1}"#, "valid"),
+        (Some(&tools), "write_file", r#"{"path": "x"}"#, "undeclared_name"),
+        (None, "read_file", r#"{"path": "x"}"#, "undeclared_name"),
+        (Some(&tools), "read_file", r#"{"path": "#, "arguments_not_json_object"),
+        (Some(&tools), "read_file", r#"["path"]"#, "arguments_not_json_object"),
+        (Some(&tools), "read_file", r#"{"file": "x"}"#, "missing_required_key"),
+    ] {
+        assert_eq!(tool_validity(tools, &call(name, args)), want, "{name} {args}");
+    }
+    // End to end: the mock's read_file({"path": ...}) against three declarations, one turn each.
+    let write = json!([{"type": "function", "function": {"name": "write_file"}}]);
+    let mut lines = tool_session("s0", "Call read_file", &[], read_tools(json!(["path"])));
+    lines.extend(tool_session("s1", "Call read_file", &[], read_tools(json!(["path", "mode"]))));
+    lines.extend(tool_session("s2", "Call read_file", &[], write));
+    let mock = common::start(Mode::default()).await;
+    let dir = arm_dir(true);
+    let (code, all, r) = replay(&mock, dir.path(), forced(), &lines, &LIVE).await;
+    assert_eq!(code, 0, "{all}");
+    let labels: Vec<_> = r["turns"].as_array().unwrap().iter().map(|t| t["tool_validity"].clone()).collect();
+    assert_eq!(labels, [json!(["valid"]), json!(["missing_required_key"]), json!(["undeclared_name"])]);
+    let rates: Vec<_> = r["sessions"].as_array().unwrap().iter().map(|s| s["tool_validity_rate"].clone()).collect();
+    assert_eq!(rates, [json!(1.0), json!(0.0), json!(0.0)]);
+    assert_eq!(
+        (&r["tool_calls"], &r["tool_calls_valid"], &r["tool_validity_rate"]),
+        (&json!(3), &json!(1), &json!(0.333))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_no_usage_reply_s_calls_are_not_counted() {
+    let lines = tool_session("s0", "Call read_file", &[(None, Some("go on"))], read_tools(json!(["path"])));
+    let mock = common::start(Mode::with(&["no_stream_usage"])).await;
+    let dir = arm_dir(true);
+    let (code, all, r) = replay(&mock, dir.path(), forced(), &lines, &LIVE).await;
+    assert_eq!((code, status(&r)), (1, vec!["no_usage", "not_sent"]), "{all}");
+    let counts = [&r["turns"][0]["tool_validity"], &r["tool_calls"], &r["sessions"][0]["tool_calls"]];
+    assert_eq!((counts, &r["tool_validity_rate"]), ([&json!([]), &json!(0), &json!(0)], &Value::Null));
+    assert!(all.contains("tool calls 0: 0 valid"), "{all}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_neither_text_nor_a_placed_image_is_never_forwarded() {
+    let parts = [
+        json!({"type": "input_image", "image_url": "https://remote.example/shot.png"}),
+        json!({"type": "video_url", "video_url": {"url": "https://remote.example/clip.mp4"}}),
+    ];
+    let lines: Vec<Value> = (parts.iter().enumerate())
+        .map(|(k, p)| {
+            let user = json!([{"type": "text", "text": "What color is it?"}, p]);
+            let m = json!([{"role": "system", "content": words("sys", 30)}, {"role": "user", "content": user}]);
+            line(&format!("s{k}"), 0, m, json!({}), 24, json!([]))
+        })
+        .collect();
+    for mode in [&[][..], &LIVE] {
+        let mock = common::start(Mode::default()).await;
+        let dir = arm_dir(true);
+        let (code, all, r) = replay(&mock, dir.path(), forced(), &lines, mode).await;
+        assert_eq!((code, status(&r)), (1, vec!["unsupported_part", "unsupported_part"]), "{all}");
+        assert!(turn_requests(&mock).is_empty());
+        assert!(!mock.state.requests.lock().unwrap().iter().any(|q| q.to_string().contains("remote.example")));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_replies_never_reach_any_file_or_stream() {
+    // Every reply, reasoning and tool argument of this mock carries a sentinel, and an error body does too. The
+    // recorded call matches the mock's, so the chain runs through the tool turn.
+    let call = json!({"name": "read_file", "arguments": "{\"path\": \"SENTINEL-args\"}"});
+    let mut lines = tool_session(
+        "s0",
+        "Call read_file",
+        &[(Some(call), Some("go on")), (None, Some("thanks"))],
+        read_tools(json!(["path"])),
+    );
+    lines.extend(tool_session("s1", "hello", &[(None, Some("fail-me"))], json!([])));
+    // A sampler value and a key name are corpus strings too: recorded as a JSON type and a closed label.
+    lines[0]["request"]["temperature"] = json!("SENTINEL-sampler");
+    lines[0]["request"]["SENTINEL-key"] = json!(1);
+    rehash(&mut lines[0]);
+    let mock = common::start(Mode::with(&["sentinel"])).await;
+    let dir = arm_dir(true);
+    let (code, all, r) = replay(&mock, dir.path(), forced(), &lines, &LIVE).await;
+    assert_eq!((code, status(&r)), (1, vec!["completed", "completed", "completed", "completed", "error"]), "{all}");
+    assert_eq!(r["turns"][4]["error_category"], json!("HTTP 400 (request validation error)"));
+    let t = &r["turns"][0];
+    assert_eq!((&t["sampler"], &t["not_forwarded"]), (&json!({"temperature": "string"}), &json!(["unlisted_key"])));
+    // The replies did reach the next requests, in memory.
+    let sent: Vec<String> = turn_requests(&mock).iter().map(Value::to_string).collect();
+    assert!(sent[1].contains("SENTINEL-reasoning") && sent[2].contains("SENTINEL-content"), "{}", sent[2]);
+    assert!(!all.contains("SENTINEL"), "{all}");
+    for f in std::fs::read_dir(dir.path().join("private")).unwrap() {
+        let text = std::fs::read_to_string(f.unwrap().path()).unwrap();
+        assert!(!text.contains("SENTINEL") && !text.contains("hello") && !text.contains("go on"), "{text}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_live_record_outside_a_marked_directory_is_refused() {
+    let mock = common::start(Mode::default()).await;
+    let dir = arm_dir(false);
+    let (code, all, r) = replay(&mock, dir.path(), forced(), &two_turns(json!({})), &LIVE).await;
+    assert_eq!((code, &r), (2, &Value::Null), "{all}");
+    assert!(all.contains("marker"), "{all}");
+    // Neither does live mode take a cache mode or require token IDs, and nothing is sent.
+    let dir = arm_dir(true);
+    for extra in [["--cache", "cold"], ["--force-input-tokens", "require"]] {
+        let args = [LIVE[0], LIVE[1], extra[0], extra[1]];
+        let (code, all, r) = replay(&mock, dir.path(), forced(), &two_turns(json!({})), &args).await;
+        assert_eq!((code, &r), (2, &Value::Null), "{all}");
+    }
+    assert!(mock.state.requests.lock().unwrap().is_empty());
 }

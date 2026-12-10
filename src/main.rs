@@ -1166,20 +1166,31 @@ enum ReplayCmd {
     /// `untaggable`); `--cache append` prepares an extending turn by sending its previous turn's prompt under its own
     /// tag, then reads at most that prompt and misses no more than `measure` allows. A cache holding an earlier run of
     /// the seed and block reads warm, and only records of one seed and block pair: replay each arm on a fresh server
-    /// process, any disk cache tier cleared or off. A turn that stops short, fails its cache
-    /// check, or lacks an image is a gap, never fixed work. Writes `sonde-llm/session-replay-run/v1` to
-    /// --private-dir/replay-<arm>-b<block>.json: counts, timings, finish reasons, hashes and error categories, never
-    /// model output. A raw-tier corpus is sent only to the profile's `server_port` at a loopback host or its
-    /// `server_host`. Exits 0 when every turn completed, 1 with gaps (or when the server cannot be reached), 2 on an
-    /// invalid corpus or profile, an unmarked --private-dir, an existing record, no forcing mechanism, no cached-token
-    /// report, or a text fallback under `--force-input-tokens require`.
+    /// process, any disk cache tier cleared or off. A turn that stops short, fails its cache check, lacks an image or
+    /// holds a content part other than text and images (`unsupported_part`, never forwarded) is a gap, never fixed
+    /// work. Writes `sonde-llm/session-replay-run/v1` to --private-dir/replay-<arm>-b<block>.json: counts, timings,
+    /// finish reasons, hashes and error categories, never model output. A raw-tier corpus is sent only to the profile's
+    /// `server_port` at a loopback host or its `server_host`. Exits 0 when every turn completed, 1 with gaps (or when
+    /// the server cannot be reached), 2 on an invalid corpus or profile, an unmarked --private-dir, an existing record,
+    /// no forcing mechanism, no cached-token report, or a text fallback under `--force-input-tokens require`.
+    ///
+    /// `--mode live` instead runs each session as a chain on this arm's own replies: the first turn from the corpus,
+    /// each later one appending the corpus's next user and tool messages to the arm's previous request and reply, as
+    /// chat requests at `budget.cap` with the recorded `stop` and no forcing. A reply whose tool calls (names and
+    /// arguments) are not the recorded ones ends its session's chain as `diverged`; no tool result is attached to
+    /// another call. Replies stay in memory: the record (--private-dir/replay-<arm>-b<block>.live.json) holds counts,
+    /// timings, finish reasons, per-call tool validity and divergence labels, every turn `not_fixed_work`, under its
+    /// own schema `sonde-llm/session-replay-live/v1`, and `replay pair` refuses it. Exits 0 when no request failed and
+    /// no turn lacked what it needed, 1 otherwise, 2 on an invalid corpus, profile or flag (--cache,
+    /// `--force-input-tokens require`), an unmarked --private-dir, an existing record, or a raw-tier corpus off the
+    /// profile's endpoint.
     Run {
         #[command(flatten)]
         target: Target,
         /// The corpus (JSONL), checked as `session check` does.
         corpus: PathBuf,
-        /// `frozen`: fixed work from the recorded history (live mode is a later slice).
-        #[arg(long, value_parser = ["frozen"])]
+        /// `frozen`: fixed work from the recorded history; `live`: each turn follows this arm's own replies.
+        #[arg(long, value_parser = ["frozen", "live"])]
         mode: String,
         /// The arm's label, e.g. base or candidate: letters, digits, `.`, `_` and `-`.
         #[arg(long)]
@@ -1191,9 +1202,9 @@ enum ReplayCmd {
         #[arg(long)]
         block: u32,
         /// `cold`: every turn unprepared, nothing read past its tag; `append`: an extending turn's previous prompt
-        /// prefilled first under its tag, then read from the cache.
-        #[arg(long, value_parser = ["cold", "append"])]
-        cache: String,
+        /// prefilled first under its tag, then read from the cache. Frozen mode only.
+        #[arg(long, value_parser = ["cold", "append"], required_if_eq("mode", "frozen"))]
+        cache: Option<String>,
         /// A directory holding a `.sonde-private` marker: the run record is written there and image references
         /// resolve under it.
         #[arg(long)]
@@ -3674,6 +3685,7 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
     let ReplayCmd::Run {
         target,
         corpus,
+        mode,
         arm,
         seed,
         block,
@@ -3682,7 +3694,6 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
         force_input_tokens,
         serving_key,
         budget,
-        ..
     } = cmd
     else {
         unreachable!("replay pair is offline, handled before the runtime is needed")
@@ -3696,7 +3707,19 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
     if arm.is_empty() || arm.len() > 64 || !arm.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)) {
         return Err(config_err("--arm takes letters, digits, '.', '_' and '-' (64 at most): it names the record"));
     }
-    let out = private_dir.join(format!("replay-{arm}-b{block}.json"));
+    let live = mode == "live";
+    if live && (cache.is_some() || force_input_tokens == "require") {
+        return Err(config_err(
+            "live mode prepares no cache and sends chat requests, where replies are parsed to build the next turn: \
+             drop --cache and --force-input-tokens require",
+        ));
+    }
+    let out = private_dir.join(format!("replay-{arm}-b{block}{}.json", if live { ".live" } else { "" }));
+    if out.exists() && live {
+        return Err(config_err(
+            "--private-dir already holds this arm and block's live record: remove it to replace it",
+        ));
+    }
     if out.exists() {
         return Err(config_err(
             "--private-dir already holds this arm and block's run record: remove it only to replace it, replayed on a \
@@ -3722,7 +3745,7 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
         arm,
         seed,
         block,
-        cache: if cache == "append" { Cache::Append } else { Cache::Cold },
+        cache: if cache.as_deref() == Some("append") { Cache::Append } else { Cache::Cold },
         force_input: match force_input_tokens.as_str() {
             "require" => ForceInput::Require,
             "never" => ForceInput::Never,
@@ -3732,13 +3755,18 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
         corpus_sha256: format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()))),
         private_dir,
     };
-    let run = replay::run(&ctx, &corpus, &opts).await?;
-    let record = serde_json::to_string_pretty(&run)? + "\n";
-    hygiene::write_private(&out, record.as_bytes())
+    let (record, terminal, gaps) = if live {
+        let run = replay::live::run(&ctx, &corpus, &opts).await?;
+        (serde_json::to_string_pretty(&run)?, run.terminal(), run.gaps())
+    } else {
+        let run = replay::run(&ctx, &corpus, &opts).await?;
+        (serde_json::to_string_pretty(&run)?, run.terminal(), run.gaps())
+    };
+    hygiene::create_private(&out, (record + "\n").as_bytes())
         .map_err(|e| anyhow::anyhow!("cannot write the run record ({})", e.kind()))?;
-    print!("{}", run.terminal());
+    print!("{terminal}");
     println!("run record written into --private-dir");
-    Ok(if run.gaps() == 0 { 0 } else { 1 })
+    Ok(if gaps == 0 { 0 } else { 1 })
 }
 
 fn run_hygiene(root: PathBuf, deny_file: Option<PathBuf>, git_history: bool) -> anyhow::Result<i32> {

@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::live::LIVE_SCHEMA;
 use super::{Cache, Evidence, RUN_SCHEMA, Status};
 use crate::schema::TOOL_BUILD;
 use crate::session::{Floor, FloorCell, MIN_LINEAGE_GROUPS, MIN_TURNS, Tier, floor_partition};
@@ -20,7 +21,6 @@ pub const PAIR_SCHEMA: &str = "sonde-llm/replay-pair/v1";
 #[derive(Deserialize)]
 pub struct Record {
     schema: String,
-    mode: String,
     pub text_tier: Tier,
     corpus_sha256: String,
     seed: String,
@@ -57,6 +57,10 @@ struct RecordTurn {
 /// A frozen run record, or why not; the reason names no value from the file.
 pub fn parse(bytes: &[u8]) -> Result<Record, &'static str> {
     let v: Value = serde_json::from_slice(bytes).map_err(|_| "is not a replay run record")?;
+    // Before the typed parse: a live record's turns have another shape. Its schema alone refuses it.
+    if v["schema"] == LIVE_SCHEMA || (v["schema"] == RUN_SCHEMA && v["mode"] != "frozen") {
+        return Err("is not_fixed_work: only frozen records pair, since a live turn follows its own arm's replies");
+    }
     let mut turns = v["turns"].as_array().into_iter().flatten();
     if v["schema"] == RUN_SCHEMA && turns.any(|t| t.get("lineage_group").is_none()) {
         return Err("was written by an older build, without lineage_group: re-run `replay run`");
@@ -64,9 +68,6 @@ pub fn parse(bytes: &[u8]) -> Result<Record, &'static str> {
     let r: Record = serde_json::from_value(v).map_err(|_| "is not a replay run record")?;
     if r.schema != RUN_SCHEMA {
         return Err("is not a replay run record");
-    }
-    if r.mode != "frozen" {
-        return Err("is not_fixed_work: only frozen records pair, since a live turn follows its own arm's replies");
     }
     if r.forcing != "ignore_eos" && !r.forcing.starts_with("length_field:") {
         return Err("has an unknown forcing mechanism");

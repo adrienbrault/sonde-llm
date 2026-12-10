@@ -3,7 +3,7 @@
 //! history, never from the arm's own replies, with the corpus's sampler, its recorded output count forced through the
 //! mechanism a probe established, and a leading tag and seed fixed by (seed, block, turn): two arms send byte-identical
 //! requests. The record keeps counts, timings, finish reasons, hashes and error categories, never model output,
-//! reasoning, tool arguments or an error body.
+//! reasoning, tool arguments or an error body. Live mode ([`live`]) instead feeds each arm its own replies.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -20,6 +20,7 @@ use crate::kl::sampled::{canonical_json, sha256_hex};
 use crate::schema::{TOOL_BUILD, TargetProfile, config_err};
 use crate::session::{self, Corpus, History, Tier, Turn};
 
+pub mod live;
 pub mod pair;
 
 pub const RUN_SCHEMA: &str = "sonde-llm/session-replay-run/v1";
@@ -30,6 +31,14 @@ const SAMPLER: [&str; 7] =
 const THINKING: [&str; 4] =
     ["reasoning_effort", "chat_template_kwargs", "thinking_token_budget", "reasoning_budget_tokens"];
 const TOOLING: [&str; 4] = ["tools", "tool_choice", "parallel_tool_calls", "response_format"];
+/// Request keys recorded by name when not forwarded: OpenAI chat fields and common engine extras. Any other name is
+/// corpus text, counted as `unlisted_key` without it.
+const NAMED: &str = "model messages max_tokens max_completion_tokens seed stream stream_options n user metadata store \
+                     logprobs top_logprobs logit_bias modalities audio prediction service_tier functions function_call \
+                     web_search_options verbosity prompt_cache_key safety_identifier reasoning thinking \
+                     include_reasoning min_tokens ignore_eos stop_token_ids skip_special_tokens \
+                     include_stop_str_in_output add_generation_prompt continue_final_message structured_outputs \
+                     priority";
 /// Read by the chat template: a token-ID arm renders them into its IDs through `/tokenize`, and an append preparation
 /// sends them so its prompt renders as the measured turn's prefix.
 const TEMPLATE: [&str; 3] = ["tools", "chat_template_kwargs", "reasoning_effort"];
@@ -42,7 +51,7 @@ const PROBE_CAP: u64 = 1024;
 const APPEND_MISS: f64 = 0.1;
 const NO_FORCING: &str = "frozen mode refuses a server without a forcing mechanism it honours (bench.length_field, or \
                           cliff.request ignore_eos true): unforced, only turns where both arms ran long would pair. \
-                          Replay this corpus in live mode instead (`--mode live`, a later slice)";
+                          Replay this corpus in live mode instead (`--mode live`)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -155,12 +164,13 @@ pub enum Status {
     ImageOnTokenInput,
     NoFrozenBudget,
     Untaggable,
+    UnsupportedPart,
     NoUsage,
     Error,
 }
 
 impl Status {
-    pub const ALL: [Status; 9] = [
+    pub const ALL: [Status; 10] = [
         Status::Completed,
         Status::EarlyStop,
         Status::CachePrepViolated,
@@ -168,6 +178,7 @@ impl Status {
         Status::ImageOnTokenInput,
         Status::NoFrozenBudget,
         Status::Untaggable,
+        Status::UnsupportedPart,
         Status::NoUsage,
         Status::Error,
     ];
@@ -181,6 +192,7 @@ impl Status {
             Status::ImageOnTokenInput => "image_on_token_input",
             Status::NoFrozenBudget => "no_frozen_budget",
             Status::Untaggable => "untaggable",
+            Status::UnsupportedPart => "unsupported_part",
             Status::NoUsage => "no_usage",
             Status::Error => "error",
         }
@@ -467,7 +479,8 @@ fn derive(seed: &str, block: u32, t: &Turn) -> (String, u64) {
     (hex::encode(&d[..8]), n & 0x7fff_ffff)
 }
 
-/// A corpus request split by where each field goes; `stop` and anything off the closed lists are recorded only.
+/// A corpus request split by where each field goes; anything off the closed lists is recorded only, and so is `stop`
+/// in frozen mode (a stop would end a forced stream). Live mode sends it.
 #[derive(Default)]
 struct Split {
     template: Map<String, Value>,
@@ -477,12 +490,15 @@ struct Split {
     not_forwarded: Vec<String>,
 }
 
-fn split_request(req: &Map<String, Value>, token: bool, effort_rendered: bool) -> Split {
+fn split_request(req: &Map<String, Value>, token: bool, effort_rendered: bool, live: bool) -> Split {
     let mut s = Split::default();
     for (k, v) in req {
         let key = k.as_str();
         match key {
-            "stop" => s.deviations.push("stop_dropped"),
+            "stop" if !live => s.deviations.push("stop_dropped"),
+            "stop" => {
+                s.fields.insert(k.clone(), v.clone());
+            }
             // Chat-only fields `/completions` cannot honour from token IDs.
             "tool_choice" if token => s.deviations.push("tool_choice_dropped"),
             "response_format" if token => s.deviations.push("response_format_dropped"),
@@ -496,11 +512,19 @@ fn split_request(req: &Map<String, Value>, token: bool, effort_rendered: bool) -
             }
             _ if SAMPLER.contains(&key) || THINKING.contains(&key) || TOOLING.contains(&key) => {
                 if SAMPLER.contains(&key) {
-                    s.sampler.insert(k.clone(), v.clone());
+                    // A string, array or object may be corpus text: it is recorded as its JSON type only.
+                    let kept = match v {
+                        Value::String(_) => json!("string"),
+                        Value::Array(_) => json!("array"),
+                        Value::Object(_) => json!("object"),
+                        _ => v.clone(),
+                    };
+                    s.sampler.insert(k.clone(), kept);
                 }
                 s.fields.insert(k.clone(), v.clone());
             }
-            _ => s.not_forwarded.push(k.clone()),
+            _ if NAMED.split_whitespace().any(|n| n == key) => s.not_forwarded.push(k.clone()),
+            _ => s.not_forwarded.push("unlisted_key".into()),
         }
     }
     s.deviations.sort();
@@ -529,9 +553,8 @@ fn resolve_images(t: &Turn, dir: &Path) -> Result<BTreeMap<String, String>, Stat
     Ok(out)
 }
 
-/// The messages as sent: the tag leads the first message's content, and every `image_url` part whose URL is a listed
-/// image's `sha256:` reference carries that image inline. Any other image part is unavailable. With the distinct
-/// images placed.
+/// The messages as sent, the tag leading the first message's content and the images placed, and the count of
+/// distinct images placed.
 fn prepare(messages: &[Value], tag: &str, images: &BTreeMap<String, String>) -> Result<(Value, usize), Status> {
     let mut m = messages.to_vec();
     let lead = format!("[{tag}] ");
@@ -540,17 +563,27 @@ fn prepare(messages: &[Value], tag: &str, images: &BTreeMap<String, String>) -> 
         Some(Value::Array(parts)) => parts.insert(0, json!({"type": "text", "text": lead})),
         _ => return Err(Status::Untaggable),
     }
+    let placed = place_images(&mut m, images)?;
+    Ok((Value::Array(m), placed))
+}
+
+/// Every `image_url` part whose URL is a listed image's `sha256:` reference carries that image inline; any other image
+/// part is unavailable. A part neither text nor `image_url` is never forwarded (`unsupported_part`): an engine may
+/// fetch a media URL from another host. The distinct images placed.
+fn place_images(m: &mut [Value], images: &BTreeMap<String, String>) -> Result<usize, Status> {
     let mut placed = BTreeSet::new();
     for part in m.iter_mut().filter_map(|x| x.get_mut("content")).filter_map(Value::as_array_mut).flatten() {
-        if part.get("type").and_then(Value::as_str) != Some("image_url") {
-            continue;
+        match part.get("type").and_then(Value::as_str) {
+            Some("text") => continue,
+            Some("image_url") => {}
+            _ => return Err(Status::UnsupportedPart),
         }
         let key = part.pointer("/image_url/url").and_then(Value::as_str).filter(|u| images.contains_key(*u));
         let key = key.ok_or(Status::ImageUnavailable)?.to_string();
         part["image_url"]["url"] = json!(images[&key]);
         placed.insert(key);
     }
-    Ok((Value::Array(m), placed.len()))
+    Ok(placed.len())
 }
 
 fn history_label(h: History) -> &'static str {
@@ -573,7 +606,7 @@ async fn replay_turn(ctx: &Ctx, arm: &Arm<'_>, corpus: &Corpus, t: &Turn, lineag
         }
         _ => None,
     };
-    let split = split_request(&t.request, token, arm.effort_rendered);
+    let split = split_request(&t.request, token, arm.effort_rendered, false);
     let mut r = TurnRecord {
         line: t.line,
         turn_index: t.turn_index,
