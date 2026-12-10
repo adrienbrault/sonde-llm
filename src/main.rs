@@ -554,6 +554,12 @@ enum Command {
         /// Also write the JSON index here.
         #[arg(long)]
         json_out: Option<PathBuf>,
+        /// Write a compact release-history SVG and a 1600×900 SVG/PNG pair.
+        #[arg(long)]
+        chart_out: Option<PathBuf>,
+        /// Select and label chart inputs in chronological order (paths relative to DIR).
+        #[arg(long, requires = "chart_out")]
+        chart_spec: Option<PathBuf>,
     },
     /// A public recipe repository: scaffold one, or lint one before a commit.
     #[command(subcommand)]
@@ -2417,9 +2423,18 @@ fn run_recipe(cmd: RecipeCmd) -> anyhow::Result<i32> {
 }
 
 #[cfg(feature = "render")]
-fn run_history(dir: PathBuf, markdown_out: Option<PathBuf>, json_out: Option<PathBuf>) -> anyhow::Result<i32> {
+fn run_history(
+    dir: PathBuf,
+    markdown_out: Option<PathBuf>,
+    json_out: Option<PathBuf>,
+    chart_out: Option<PathBuf>,
+    chart_spec: Option<PathBuf>,
+) -> anyhow::Result<i32> {
     use sonde_llm::render::history;
     let h = history::scan(&dir).map_err(sonde_llm::schema::config_err)?;
+    if let Some(out) = chart_out {
+        sonde_llm::render::history_chart::write(&dir, &h, chart_spec.as_deref(), &out)?;
+    }
     let text = history::to_markdown(&h);
     print!("{text}");
     if let Some(path) = markdown_out {
@@ -2834,7 +2849,9 @@ fn main() -> ExitCode {
             }),
             Command::Recipe(cmd) => run_recipe(cmd),
             #[cfg(feature = "render")]
-            Command::History { dir, markdown_out, json_out } => run_history(dir, markdown_out, json_out),
+            Command::History { dir, markdown_out, json_out, chart_out, chart_spec } => {
+                run_history(dir, markdown_out, json_out, chart_out, chart_spec)
+            }
             Command::Release(cmd) => run_release(cmd).await,
             Command::Identity(cmd) => run_identity(cmd).await,
             Command::Kl(cmd) => run_kl(cmd).await,

@@ -8,6 +8,7 @@ pub mod card;
 pub mod card_data;
 pub mod charts;
 pub mod history;
+pub mod history_chart;
 pub mod markdown;
 pub mod readme;
 

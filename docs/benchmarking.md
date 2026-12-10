@@ -140,3 +140,32 @@ Two receipts of one crate version can come from different code, and two runs of 
 - **`workload`**: `{"sha256", "components"}`, the sha256 of the canonical JSON (keys sorted) of named components with the values in effect after the served window capped them: `mode`; `generator` (a hash of the prompt builders' output on fixed inputs long enough to draw every filler word, code identifier and operator, so a change to the synthetic text or a template changes it); `api`; `request` (the shared request settings: streaming, temperature, `cliff.request` and `bench.request` extras, without the per-request length; values hash as written, so `1` and `1.0` differ, as they do in the request); `length_field`; `prompts` (the categories, count and hash of the prompts kept after `bench.floor_categories`, grouped by category in file order within each, as every mode consumes them: reordering across categories keeps the hash); then per mode, for qualify `floor`, `floor_long`, `ceiling`, `prefill` (ramp depths or the cold length) and `vision`; for a sweep `prefix_tokens` and `sweep` (the whole `bench.sweep`); for a measure block `shapes`, `skip_steps`, `continuous_usage` and `class`. The per-run nonce that keeps prefixes uncached and the measured filler words per token are left out, so one profile run twice against one server gives one hash. A receipt whose hash does not match its components is refused.
 
 `history` groups receipts into progressions (same mode, model and variant, in time order). Where two consecutive receipts of a progression record different workloads, the Workload column names the components that changed, and the README progression (`render --readme --history-dir`) gets a row between them saying the numbers above and below do not compare. Where two consecutive receipts record different builds, the newer Build cell reads `<build> (changed)` and the JSON index sets `build_changed: true`; it stays a marker — no boundary row, and the README progression has no Build column. A receipt written before workloads were recorded shows `unknown` and claims no boundary; a new build alone is none.
+
+## Release-history charts
+
+```sh
+sonde-llm history bench/results --chart-out docs/img
+sonde-llm history bench/results --chart-spec bench/history-chart.json --chart-out docs/img
+```
+
+The first command draws every qualification run in chronological order for one model and variant, including repeats. For a recipe's served history, pass a spec that selects the exact runs. Both layouts use the same data. Embed `docs/img/release-history.svg` in the README and link `release-history-wide.png` for sharing. Each mark has an exact-value tooltip. The SVG root records input hashes.
+
+```json
+{
+  "title": "Serving history",
+  "aggregate_concurrency": 8,
+  "ttft_concurrency": 16,
+  "releases": [
+    {"label": "v1", "source": "initial/qualify.json", "floor_method": "Mixed prompts", "prefill_method": "Cold ramp"},
+    {"label": "v2", "source": "update/qualify.json", "floor_method": "Writing and reasoning"}
+  ]
+}
+```
+
+Paths resolve under the results directory. Rows are oldest first. An optional `sha256` (`sha256:<hex>`) pins the source bytes. Explicit method names apply from that row onward. Changed fingerprints, named method changes and cold/append transitions break the corresponding lines. Old receipts with unknown methods are isolated points unless the author supplies the method. A legacy-summary row requires `"legacy": true`, a label and its hash. Legacy values are hollow points. A new measurement of the same release can have its own row.
+
+Decode is floor per-stream p50 at each recorded concurrency. Aggregate is the measured floor aggregate. TTFT uses the recorded floor p50 and p99. Both small panels default to the highest floor concurrency in the selection. Prefill is the mean of cached-append rungs when present, otherwise the cold-rung mean. A missing measurement leaves a gap. Incomplete, short or preempted cells are excluded. A prefill point uses eligible rungs of the same cache method. KV capacity is reported in millions of GPU tokens. A selected run's optional `boot_log` supplies the exact pool from that boot when an older receipt omitted it.
+
+A row's optional `kl` identifies a comparison file. Both `kl` and `boot_log` use `{"path": "…", "sha256": "sha256:…"}` on a pinned receipt. The boot log belongs in its run directory. The KL candidate must match its model and image digest. Select one reference, corpus and method throughout a chart. The mean is plotted in nats. To draw a workload score, pin both chart rows, list each row's measured arm names in `arms`, and add `"score": {"path": "scores/change.json", "sha256": "sha256:<hex>", "base": 1, "pairs": [["sha256:<base block>", "sha256:<candidate block>"]]}` to the candidate. The one-based base index names its baseline. Scores share one profile and use covered seconds saved per baseline request-hour. Whiskers represent paired-only bounds. Hollow scores lack a decided gain. Tooltips show the score decision, pair count, coverage and modeled share. Arm names in the spec document the recipe author’s mapping from paired measure blocks to qualification runs. The renderer checks the exact set of original block hashes and number of pairs against the declaration, in addition to the score-file pin. Reviewed public labels belong in the spec. Private profiles and comparisons can live in a separate private results directory.
+
+Rebuild the synthetic example with `python3 scripts/example-history.py --out /tmp/history-example`.

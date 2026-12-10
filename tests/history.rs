@@ -666,3 +666,102 @@ fn a_waived_fail_of_another_attached_report_never_reads_as_pass() {
     let md = history::to_markdown(&h);
     assert!(md.contains("| PASS; live/chat-canberra FAIL, waived: accepted | with waiver |"), "{md}");
 }
+
+#[test]
+fn chart_keeps_missing_tails_and_excluded_cells_out_of_both_layouts() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let mut r = fixture("sample_receipt.json");
+    r["recipe"]["description"] = json!("private-description-sentinel");
+    let cells = r["cells"].as_array_mut().unwrap();
+    for c in cells.iter_mut().filter(|c| c["kind"] == "floor") {
+        c.as_object_mut().unwrap().remove("ttft_s_p99");
+        if c["concurrency"] == 4 {
+            c["errors"] = 1.into();
+            c["decode_tok_s_p50"] = 98765.0.into();
+        }
+    }
+    put_json(dir.path(), "internal-location.json", &r);
+    put_json(dir.path(), "previous.json", &fixture("render/previous_receipt.json"));
+    let spec = json!({"title":"History <example>","ttft_concurrency":8,"releases":[
+        {"source":"previous.json","label":"First","floor_method":"Short"},
+        {"source":"internal-location.json","label":"Last","floor_method":"Longer prompts"}
+    ]});
+    let config = dir.path().join("spec.json");
+    put_json(dir.path(), "spec.json", &spec);
+    let args = [
+        "history",
+        dir.path().to_str().unwrap(),
+        "--chart-spec",
+        config.to_str().unwrap(),
+        "--chart-out",
+        out.path().to_str().unwrap(),
+    ];
+    assert_eq!(sonde_llm(&args).0, Some(0));
+    for name in ["release-history.svg", "release-history-wide.svg"] {
+        let s = std::fs::read_to_string(out.path().join(name)).unwrap();
+        assert!(s.contains("History &lt;example&gt;") && s.contains("Longer prompts") && s.contains("excluded"));
+        for mark in [
+            "First · 2026-11-20 UTC · Time to first token p50: 1510",
+            "First · 2026-11-20 UTC · Time to first token p99: 5370",
+            "Last · 2026-12-03 UTC · Aggregate decode : 331.7",
+            "Last · 2026-12-03 UTC · Time to first token p50: 1420",
+        ] {
+            assert!(s.contains(mark), "{mark}");
+        }
+        for absent in [
+            "internal-location",
+            "private-description-sentinel",
+            "98765",
+            "Last · 2026-12-03 UTC · Time to first token p99",
+        ] {
+            assert!(!s.contains(absent), "{absent}");
+        }
+    }
+    let png = std::fs::read(out.path().join("release-history-wide.png")).unwrap();
+    assert_eq!(&png[16..24], &[0, 0, 6, 64, 0, 0, 3, 132]);
+    let mut stale = spec;
+    stale["releases"][0]["sha256"] = json!("sha256:stale");
+    put_json(dir.path(), "spec.json", &stale);
+    assert_ne!(sonde_llm(&args).0, Some(0));
+    assert_eq!(png, std::fs::read(out.path().join("release-history-wide.png")).unwrap());
+}
+
+#[test]
+fn chart_score_refuses_other_measure_blocks_with_the_same_arm_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    put_json(root, "a.json", &fixture("render/previous_receipt.json"));
+    put_json(root, "b.json", &fixture("sample_receipt.json"));
+    let hash = |path: &str| format!("sha256:{}", hex::encode(Sha256::digest(std::fs::read(root.join(path)).unwrap())));
+    let block = |c: char| format!("sha256:{}", c.to_string().repeat(64));
+    let score = json!({"schema":"sonde-llm/workload-score/v1","decision":"covered","insufficient":false,
+        "profile":{"sha256":block('f')},"inputs":{"base":"control","candidate":"change","pairs":1,"pairs_used":1,
+        "blocks":[{"sha256":block('a')},{"sha256":block('b')}]}, "coverage":{"share":0.25},"modeled":{"share":1.0},
+        "score":{"covered_saved_s_per_request_hour":7.5,"lower_bound":null,"upper_bound":null,"speed_only":true}});
+    put_json(root, "score.json", &score);
+    let mut spec = json!({"releases":[{"source":"a.json","sha256":hash("a.json"),"arms":["control"]},
+        {"source":"b.json","sha256":hash("b.json"),"arms":["change"],"score":{"path":"score.json",
+        "sha256":hash("score.json"),"base":1,"pairs":[[block('a'),block('c')]]}}]});
+    let config = root.join("spec.json");
+    let args = [
+        "history",
+        root.to_str().unwrap(),
+        "--chart-spec",
+        config.to_str().unwrap(),
+        "--chart-out",
+        out.path().to_str().unwrap(),
+    ];
+    put_json(root, "spec.json", &spec);
+    let (status, _, err) = sonde_llm(&args);
+    assert_ne!(status, Some(0));
+    assert!(err.contains("measure-block hashes"));
+    spec["releases"][1]["score"]["pairs"][0][1] = json!(block('b'));
+    put_json(root, "spec.json", &spec);
+    assert_eq!(sonde_llm(&args).0, Some(0));
+    for name in ["release-history.svg", "release-history-wide.svg"] {
+        let s = std::fs::read_to_string(out.path().join(name)).unwrap();
+        assert!(s.contains("Workload score : 7.5") && s.contains("25.00% coverage"));
+    }
+}

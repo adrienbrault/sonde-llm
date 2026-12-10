@@ -40,10 +40,15 @@ pub fn png(r: &Receipt) -> anyhow::Result<Vec<u8>> {
 
 /// [`png`] with the waivers that apply to the receipt (see [`svg_with`]).
 pub fn png_with(r: &Receipt, waivers: &[Waiver]) -> anyhow::Result<Vec<u8>> {
+    rasterize(&svg_with(r, waivers))
+}
+
+pub(super) fn rasterize(source: &str) -> anyhow::Result<Vec<u8>> {
     let mut opt = usvg::Options { font_family: FONT_FAMILY.into(), ..usvg::Options::default() };
     opt.fontdb_mut().load_font_data(FONT.to_vec());
-    let tree = usvg::Tree::from_str(&svg_with(r, waivers), &opt).context("parsing the card SVG")?;
-    let mut pixmap = tiny_skia::Pixmap::new(WIDTH, HEIGHT).context("allocating the card pixmap")?;
+    let tree = usvg::Tree::from_str(source, &opt).context("parsing the card SVG")?;
+    let mut pixmap = tiny_skia::Pixmap::new(tree.size().to_int_size().width(), tree.size().to_int_size().height())
+        .context("allocating the card pixmap")?;
     resvg::render(&tree, tiny_skia::Transform::default(), &mut pixmap.as_mut());
     pixmap.encode_png().context("encoding the card PNG")
 }
