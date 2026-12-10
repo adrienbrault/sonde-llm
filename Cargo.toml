@@ -62,6 +62,8 @@ regex = "1.13.2"
 percent-encoding = "2.3.2"
 reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# HMAC-SHA256 for opaque IDs and keyed hashes in shareable outputs (already in the tree through rustls).
+ring = { version = "0.17.14", default-features = false }
 # The shortest round-trip digits of a float, ties to even as Python's repr (already in the tree through serde_json).
 ryu = "1.0.23"
 serde = { version = "1.0.229", features = ["derive"] }

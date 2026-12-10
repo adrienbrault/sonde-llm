@@ -4,7 +4,8 @@
 //! (the reference compared with a rerun of itself) are controls whose KL is the floor the arms are read against. Only
 //! runs measured against the same reference (identity, model, image, harness) on the same corpus at the same k are
 //! ranked together, and two arms only when their runs separate them. A pure function of the files: no clock, and
-//! everything sorts, so two runs over one tree give the same bytes.
+//! everything sorts, so two runs over one tree give the same bytes, except on the raw tier, whose corpus hashes are
+//! keyed under a salt drawn per table.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use super::{CategoryStats, Comparison, Harness, Producer, corpus_sha256, io};
 use crate::schema::{Status, ToolInfo};
+use crate::session::{Tier, is_raw};
 
 pub const TABLE_SCHEMA: &str = "sonde-llm/kl-table/v1";
 
@@ -85,6 +87,8 @@ pub struct Loaded {
     /// Files under the directories that are not comparison reports: records, receipts, JSON that is no object.
     pub skipped: usize,
     pub unreadable: Vec<Unreadable>,
+    /// The reports' one text tier; absent: public.
+    pub text_tier: Option<Tier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -102,7 +106,9 @@ pub struct Unreadable {
 
 /// A file named must be a comparison report (Err: the caller exits 2). Under a directory, `*.json` and `*.json.gz`
 /// of another kind are skipped and files that cannot be read are listed, as `history` does; no report at all is an
-/// error. A report is read once however many paths reach its content.
+/// error. A report is read once however many paths reach its content. Reports of two tiers are an error; on the raw
+/// tier each corpus hash is replaced by its HMAC-SHA256 under a salt drawn now and kept nowhere, so the table still
+/// groups by corpus and names none.
 pub fn load(inputs: &[PathBuf]) -> Result<Loaded, String> {
     let mut l = Loaded::default();
     let mut found = Vec::new();
@@ -145,6 +151,16 @@ pub fn load(inputs: &[PathBuf]) -> Result<Loaded, String> {
     if l.reports.is_empty() {
         let names: Vec<String> = inputs.iter().map(|p| p.display().to_string()).collect();
         return Err(format!("no kl compare report in {}", names.join(", ")));
+    }
+    l.text_tier = l.reports[0].1.text_tier;
+    for (path, c) in &l.reports {
+        super::same_tier(l.text_tier, c.text_tier, path)?;
+    }
+    if is_raw(l.text_tier) {
+        let salt = crate::hygiene::fresh_salt().map_err(|e| e.to_string())?;
+        for (_, c) in &mut l.reports {
+            c.corpus_sha256 = format!("hmac-sha256:{}", crate::hygiene::keyed(&salt, c.corpus_sha256.as_bytes()));
+        }
     }
     l.unreadable.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(l)
@@ -309,6 +325,9 @@ pub struct Missing {
 pub struct Table {
     pub schema: String,
     pub tool: ToolInfo,
+    /// The reports' text tier; absent: public. A raw-tier table is lab-only and its corpus hashes are keyed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_tier: Option<Tier>,
     /// Comparison reports read, each once.
     pub reports: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -360,6 +379,7 @@ fn short(digest: &str) -> &str {
 /// against the controls and the next arm.
 pub fn build(l: Loaded, arms: &Arms) -> Table {
     let frozen = corpus_sha256();
+    let text_tier = l.text_tier;
     let reports = l.reports.len();
     let mut labels = BTreeSet::new();
     let mut groups: BTreeMap<(Reference, String), Acc> = BTreeMap::new();
@@ -474,6 +494,7 @@ pub fn build(l: Loaded, arms: &Arms) -> Table {
     Table {
         schema: TABLE_SCHEMA.into(),
         tool: ToolInfo::default(),
+        text_tier,
         reports,
         duplicates: l.duplicates,
         skipped: l.skipped,
@@ -655,6 +676,10 @@ fn reference_line(r: &Reference) -> String {
 /// ranges, the order and the notes; then what is missing, read twice or could not be read.
 pub fn to_markdown(t: &Table) -> String {
     let mut s = String::from("# KL table\n\n");
+    if is_raw(t.text_tier) {
+        // The tier as a JSON label, so hygiene flags a copy of this page as it flags the reports.
+        s += &format!("Lab-only: raw tier {}.\n\n", serde_json::json!({"text_tier": t.text_tier}));
+    }
     s += &format!("{} comparison report{}", t.reports, if t.reports == 1 { "" } else { "s" });
     if !t.duplicates.is_empty() {
         s += &format!(", {} duplicate{} read once", t.duplicates.len(), if t.duplicates.len() == 1 { "" } else { "s" });

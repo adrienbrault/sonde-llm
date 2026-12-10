@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use crate::check::Ctx;
 use crate::http::ApiError;
 use crate::schema::{Status, ToolInfo};
+use crate::session::Tier;
 pub use corpus::{CORPUS, corpus_sha256};
 
 pub const SCHEMA: &str = "sonde-llm/kl/v1";
@@ -130,7 +131,7 @@ impl Harness {
 }
 
 /// Top-level keys of a [`Record`] file, the ones this build reads.
-pub const RECORD_FIELDS: [&str; 11] = [
+pub const RECORD_FIELDS: [&str; 12] = [
     "schema",
     "tool",
     "created_utc",
@@ -142,6 +143,7 @@ pub const RECORD_FIELDS: [&str; 11] = [
     "top_logprobs",
     "items",
     "producer",
+    "text_tier",
 ];
 
 /// `kl record` output.
@@ -164,6 +166,9 @@ pub struct Record {
     /// Who computed these logprobs and how; absent in records written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub producer: Option<Producer>,
+    /// The scored corpus's text tier; absent: public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tier: Option<Tier>,
     /// Top-level keys of the file outside [`RECORD_FIELDS`], listed by [`io::read_record`] so a comparison says they
     /// were not read instead of dropping them unseen.
     #[serde(skip)]
@@ -382,6 +387,7 @@ pub async fn record(
         top_logprobs: k,
         items,
         producer: Some(producer(ctx, method).await),
+        text_tier: None,
         unknown_fields: Vec::new(),
     }))
 }
@@ -462,6 +468,7 @@ pub async fn record_sampled(
         top_logprobs: k,
         items,
         producer: Some(producer(ctx, PROMPT_LOGPROBS).await),
+        text_tier: corpus.text_tier,
         unknown_fields: Vec::new(),
     }))
 }
@@ -489,9 +496,9 @@ impl Thresholds {
     }
 }
 
-/// One token as shown in a report: its text, else its ID.
-fn shown(id: Option<u64>, text: Option<&str>) -> String {
-    match (text, id) {
+/// One token as shown in a report: its text, else its ID; on the raw tier its ID only, since the text is private.
+fn shown(id: Option<u64>, text: Option<&str>, raw: bool) -> String {
+    match (text.filter(|_| !raw), id) {
         (Some(t), _) => t.to_string(),
         (None, Some(i)) => format!("#{i}"),
         (None, None) => "?".into(),
@@ -512,9 +519,10 @@ pub struct Worst {
     pub category: String,
     pub position: usize,
     pub kl: f64,
-    /// The corpus token at this position, and the text of the tokens before it.
+    /// The corpus token at this position, and the text of the tokens before it (absent on the raw tier).
     pub token: String,
-    pub context: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
     pub reference_top: Vec<Shown>,
     pub candidate_top: Vec<Shown>,
 }
@@ -577,6 +585,9 @@ pub struct Comparison {
     pub breaches: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// The records' text tier; absent: public. A raw-tier report names tokens by ID only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tier: Option<Tier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -641,8 +652,21 @@ fn same_token(a: &Position, b: &Position) -> Option<bool> {
     }
 }
 
-/// Compares a candidate record with a reference. Records of another corpus, or tokenized differently (another token
-/// count, or another token at any position where both name it), are not comparable: an error.
+/// The tier two inputs share, or an error naming both: a public input never mixes with a private one.
+pub fn same_tier(a: Option<Tier>, b: Option<Tier>, what: &str) -> Result<Option<Tier>, String> {
+    let name = |t: Option<Tier>| match t {
+        None => "public",
+        Some(Tier::Raw) => "raw",
+        Some(Tier::Synthetic) => "synthetic",
+    };
+    match a == b {
+        true => Ok(a),
+        false => Err(format!("{what}: text tiers differ ({} vs {})", name(a), name(b))),
+    }
+}
+
+/// Compares a candidate record with a reference. Records of another corpus or tier, or tokenized differently
+/// (another token count, or another token at any position where both name it), are not comparable: an error.
 pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, String> {
     for (x, which) in [(r, "reference"), (c, "candidate")] {
         if !io::RECORD_SCHEMAS.contains(&x.schema.as_str()) {
@@ -650,8 +674,13 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         }
     }
     t.validate()?;
+    let tier = same_tier(r.text_tier, c.text_tier, "not comparable")?;
+    let raw = crate::session::is_raw(tier);
     if r.corpus_sha256 != c.corpus_sha256 {
-        return Err(format!("not comparable: corpus {} vs {}", r.corpus_sha256, c.corpus_sha256));
+        return Err(match raw {
+            true => "not comparable: the records scored two corpora".into(),
+            false => format!("not comparable: corpus {} vs {}", r.corpus_sha256, c.corpus_sha256),
+        });
     }
     let k = r.top_logprobs.min(c.top_logprobs) as usize;
     let by_id = |x: &Record| x.items.iter().flat_map(|i| &i.positions).flat_map(|p| &p.top).all(|a| a.id.is_some());
@@ -702,8 +731,8 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
                     return Err(format!(
                         "tokenized differently: {} token {pi} is {:?} in the reference and {:?} in the candidate",
                         ri.id,
-                        shown(a.id, a.text.as_deref()),
-                        shown(b.id, b.text.as_deref())
+                        shown(a.id, a.text.as_deref(), raw),
+                        shown(b.id, b.text.as_deref(), raw)
                     ));
                 }
                 None => unverified += 1,
@@ -749,16 +778,18 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         .map(|&(d, ii, pi)| {
             let (ri, ci) = (&r.items[ii], c.items.iter().find(|x| x.id == r.items[ii].id).expect("matched above"));
             let at = &ri.positions[pi];
-            let context: String = ri.positions[pi.saturating_sub(CONTEXT_TOKENS)..pi]
-                .iter()
-                .map(|p| p.text.as_deref().unwrap_or_default())
-                .collect();
+            let context: Option<String> = (!raw).then(|| {
+                ri.positions[pi.saturating_sub(CONTEXT_TOKENS)..pi]
+                    .iter()
+                    .map(|p| p.text.as_deref().unwrap_or_default())
+                    .collect()
+            });
             let top3 = |p: &Position| {
                 p.top
                     .iter()
                     .take(3)
                     .map(|a| Shown {
-                        token: shown(a.id, a.text.as_deref()),
+                        token: shown(a.id, a.text.as_deref(), raw),
                         prob: crate::http::round3(a.logprob.exp()),
                     })
                     .collect()
@@ -768,7 +799,7 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
                 category: ri.category.clone(),
                 position: pi,
                 kl: d,
-                token: shown(at.id, at.text.as_deref()),
+                token: shown(at.id, at.text.as_deref(), raw),
                 context,
                 reference_top: top3(at),
                 candidate_top: top3(&ci.positions[pi]),
@@ -836,6 +867,7 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         thresholds: t,
         breaches,
         notes,
+        text_tier: tier,
     })
 }
 
@@ -845,11 +877,11 @@ impl Comparison {
             Some(l) => format!("{m} ({l})"),
             None => m.to_string(),
         };
+        let corpus = if crate::session::is_raw(self.text_tier) { "not shown (raw tier)" } else { &self.corpus_sha256 };
         let mut s = format!(
-            "kl: candidate {} against reference {}, corpus {}, top-{} by {}\n",
+            "kl: candidate {} against reference {}, corpus {corpus}, top-{} by {}\n",
             side(&self.candidate_model, &self.candidate_label),
             side(&self.reference_model, &self.reference_label),
-            self.corpus_sha256,
             self.top_logprobs,
             self.matched_by
         );
@@ -883,13 +915,13 @@ impl Comparison {
         let list =
             |v: &[Shown]| v.iter().map(|a| format!("{:?} {:.3}", a.token, a.prob)).collect::<Vec<_>>().join(", ");
         for w in &self.worst {
+            let after = w.context.as_ref().map(|c| format!(" after {c:?}")).unwrap_or_default();
             s += &format!(
-                "  KL {:.4} at {} token {} {:?} after {:?}: reference {} | candidate {}\n",
+                "  KL {:.4} at {} token {} {:?}{after}: reference {} | candidate {}\n",
                 w.kl,
                 w.item,
                 w.position,
                 w.token,
-                w.context,
                 list(&w.reference_top),
                 list(&w.candidate_top)
             );
@@ -936,6 +968,10 @@ pub struct KlSummary {
     pub top5_agreement: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_abs_delta_logprob: Option<f64>,
+    /// The report's text tier; absent: public. On the raw tier `corpus_sha256` is keyed (`hmac-sha256:`), the salt
+    /// kept beside the report in its marked directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tier: Option<Tier>,
 }
 
 /// The name a bare `bench --kl-report PATH` gives its report, and a receipt's single legacy `kl` reads as.
@@ -968,6 +1004,7 @@ impl From<&Comparison> for KlSummary {
             top1_agreement: c.top1_agreement,
             top5_agreement: c.top5_agreement,
             mean_abs_delta_logprob: c.mean_abs_delta_logprob,
+            text_tier: c.text_tier,
         }
     }
 }
@@ -1092,9 +1129,9 @@ mod tests {
         assert!(c.mean_kl > 0.01 && c.breaches[0].contains("above --max-kl"), "{c:?}");
         assert_eq!(c.worst.len(), WORST);
         let w = &c.worst[0];
-        assert_eq!((w.token.clone(), w.context.as_str()), (format!("t{}", w.position), ""), "{w:?}");
+        assert_eq!((w.token.clone(), w.context.as_deref()), (format!("t{}", w.position), Some("")), "{w:?}");
         let later = c.worst.iter().find(|w| w.position == 5).unwrap();
-        assert_eq!(later.context, "t1t2t3t4");
+        assert_eq!(later.context.as_deref(), Some("t1t2t3t4"));
         // Without thresholds: measured, not judged.
         let c = compare(&r, &swapped, Thresholds::default()).unwrap();
         assert_eq!(c.status, Status::Pass);
@@ -1125,6 +1162,7 @@ mod tests {
     fn record_fields_lists_every_key_a_record_writes() {
         let mut r = record(0.0);
         (r.label, r.image_digest, r.producer) = (Some("l".into()), Some("sha256:00".into()), Some(Producer::default()));
+        r.text_tier = Some(Tier::Synthetic);
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v.as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>(), RECORD_FIELDS);
     }

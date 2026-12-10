@@ -351,6 +351,10 @@ pub struct Fidelity {
     pub thresholds: crate::kl::Thresholds,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub candidate_image_digest: Option<String>,
+    /// The report's text tier, so a verdict read on a raw-tier report is flagged by hygiene as the report is; the
+    /// kernel gate reads the same overall KL and top-1 on every tier.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text_tier: Option<crate::session::Tier>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -542,6 +546,7 @@ pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
             top1_agreement: ev.comparison.top1_agreement,
             thresholds: ev.comparison.thresholds,
             candidate_image_digest: ev.comparison.candidate_image_digest.clone(),
+            text_tier: ev.comparison.text_tier,
         });
     }
     // A kernel PASS additionally needs the judged report; a speed FAIL/VOID/MORE is not rewritten (the sequential
@@ -570,7 +575,8 @@ fn thresholds_label(t: &crate::kl::Thresholds) -> String {
     parts.join(", ")
 }
 
-/// The fidelity line beside the outcome: judged or not, the metrics and the report's candidate image.
+/// The fidelity line beside the outcome: judged or not, the metrics and the report's candidate image, and lab-only
+/// when the report is raw tier.
 fn fidelity_line(f: &Fidelity) -> String {
     let judged = if f.thresholds.max_kl.is_none() && f.thresholds.min_top1.is_none() {
         "measured, not judged".to_string()
@@ -578,7 +584,12 @@ fn fidelity_line(f: &Fidelity) -> String {
         format!("thresholds {}", thresholds_label(&f.thresholds))
     };
     let image = f.candidate_image_digest.as_deref().unwrap_or("no image digest");
-    format!("{judged}; mean KL {:.4} nats, top-1 {:.2} %; candidate image {image}", f.mean_kl, f.top1_agreement * 100.0)
+    let raw = if crate::session::is_raw(f.text_tier) { "; raw tier, lab-only" } else { "" };
+    format!(
+        "{judged}; mean KL {:.4} nats, top-1 {:.2} %; candidate image {image}{raw}",
+        f.mean_kl,
+        f.top1_agreement * 100.0
+    )
 }
 
 /// Why a kernel PASS is withheld for its KL evidence, or None when the report is judged (by its metrics and
@@ -3880,6 +3891,19 @@ mod tests {
         assert!(t.contains("speed: PASS") && t.contains("fidelity: kl.json: PASS"), "{t}");
         let j = serde_json::to_value(&v).unwrap();
         assert_eq!((j["speed"].as_str(), j["fidelity"]["path"].as_str()), (Some("pass"), Some("kl.json")));
+    }
+
+    #[test]
+    fn a_raw_tier_fidelity_line_reads_lab_only() {
+        let mut x = arms(&guard_rule(), &steps(3, 1.0), &steps(3, 1.0));
+        kernel_blocks(&mut x);
+        set_image(&mut x, "candidate", "sha256:b");
+        let mut ev = kl_evidence(crate::schema::Status::Pass, judged(), Some("sha256:b"));
+        ev.comparison.text_tier = Some(crate::session::Tier::Raw);
+        let v = verdict(&x, &Options { fidelity: Some(ev), ..Default::default() }).unwrap();
+        for text in [to_markdown(&v), terminal(&v)] {
+            assert!(text.contains("candidate image sha256:b; raw tier, lab-only"), "{text}");
+        }
     }
 
     #[test]

@@ -61,6 +61,12 @@ pub enum Tier {
     Synthetic,
 }
 
+/// Whether a file or figure of this tier (absent: public) is raw: lab-only, written only into a marked directory and
+/// never rendered onto a public page.
+pub fn is_raw(tier: Option<Tier>) -> bool {
+    tier == Some(Tier::Raw)
+}
+
 /// Whether a line's messages or request are the bytes the client sent, or rebuilt by the adapter (a system prompt or
 /// tool definitions the transcript left out).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

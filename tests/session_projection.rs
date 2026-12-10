@@ -1,6 +1,10 @@
 //! The boundary between the private session corpus and what may be shared: the hygiene marker rule, the
 //! private-directory writer and the summary's projection.
 
+mod common;
+
+use std::path::Path;
+
 use serde_json::{Value, json};
 use sonde_llm::hygiene;
 
@@ -35,8 +39,8 @@ fn the_marker_rule_flags_a_marked_tree_and_a_raw_tier_line_but_not_schema_string
     );
 }
 
-#[test]
-fn a_private_file_outside_a_marked_directory_is_refused() {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_private_file_outside_a_marked_directory_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     let (private, plain) = (dir.path().join("SENTINEL-private"), dir.path().join("SENTINEL-plain"));
     std::fs::create_dir_all(private.join("sub")).unwrap();
@@ -49,6 +53,55 @@ fn a_private_file_outside_a_marked_directory_is_refused() {
     }
     hygiene::write_private(&private.join("split.json"), b"{}").unwrap();
     assert_eq!(std::fs::read(private.join("split.json")).unwrap(), b"{}");
+
+    // A raw-tier manifest, sampled and recorded into the marked directory; each kl command refuses a raw-tier output
+    // outside one, naming the flag and not the path, before it sends anything.
+    let server = common::start(common::Mode::with(&["gen_token_ids"])).await;
+    let (inside, outside) = (|n: &str| s(&private.join(n)), |n: &str| s(&plain.join(n)));
+    let manifest = json!({"schema": "sonde-llm/kl-prompts/v1", "text_tier": RAW,
+        "prompts": [{"id": "e-0", "category": "prose", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4,
+            "text_tier": RAW}]});
+    std::fs::write(private.join("prompts.json"), manifest.to_string()).unwrap();
+    let base = server.base.clone();
+    let (prompts, corpus, r) = (inside("prompts.json"), inside("c.json"), inside("r.json"));
+    assert_eq!(run(&["kl", "sample", "--base-url", &base, "--prompts", &prompts, "--out", &corpus]).await.0, 0);
+    assert_eq!(run(&["kl", "record", "--base-url", &base, "--corpus", &corpus, "--out", &r]).await.0, 0);
+    let sent = server.state.auth_seen.lock().unwrap().len();
+    let refused: [Vec<String>; 6] = [
+        vec!["kl", "sample", "--base-url", &base, "--prompts", &prompts, "--out", &outside("c.json")],
+        vec!["kl", "record", "--base-url", &base, "--corpus", &corpus, "--out", &outside("r.json")],
+        vec!["kl", "export", "--ref", &r, "--corpus", &corpus, "--out", &outside("b.json")],
+        vec!["kl", "compare", &r, &r, "--json-out", &outside("cmp.json")],
+        vec!["kl", "score", "--ref", &r, "--corpus", &corpus, "--base-url", &base, "--out", &outside("x.json")],
+        vec!["kl", "score", "--ref", &r, "--corpus", &corpus, "--base-url", &base, "--json-out", &outside("y.json")],
+    ]
+    .map(|v| v.into_iter().map(String::from).collect());
+    for args in &refused {
+        let (code, all) = run(&args.iter().map(String::as_str).collect::<Vec<_>>()).await;
+        assert_eq!(code, 2, "{args:?}: {all}");
+        assert!(all.contains("a raw-tier kl file is private") && !all.contains("SENTINEL"), "{all}");
+    }
+    assert_eq!(server.state.auth_seen.lock().unwrap().len(), sent, "a refused command sent a request");
+    assert_eq!(std::fs::read_dir(&plain).unwrap().count(), 0);
+}
+
+/// The raw tier's label, kept out of a literal key-value pair so this file passes its own hygiene scan.
+const RAW: &str = "raw";
+
+fn s(p: &Path) -> String {
+    p.to_str().unwrap().to_string()
+}
+
+/// The binary on `args`, off the runtime the mock needs: (exit code, stdout + stderr).
+async fn run(args: &[&str]) -> (i32, String) {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let o = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(&args).output().unwrap()
+    })
+    .await
+    .unwrap();
+    let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    (o.status.code().unwrap_or(-1), all)
 }
 
 const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/session/corpus.jsonl");

@@ -974,6 +974,9 @@ impl Receipt {
         for c in self.cells.iter().filter(|c| c.errors > 0) {
             why.push(format!("cell {} has {} failed request(s)", c.id, c.errors));
         }
+        for (name, _) in self.named_kl().into_iter().filter(|(_, k)| crate::session::is_raw(k.text_tier)) {
+            why.push(format!("KL report {name} is raw tier (lab-only)"));
+        }
         if self.gates.is_empty() {
             why.push("no gate report attached".into());
         } else if !self.gates.iter().any(GateSummary::complete) {

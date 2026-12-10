@@ -494,7 +494,7 @@ pub(crate) fn md(s: &str) -> String {
 }
 
 /// One row per named KL report (`bench --kl-report NAME=PATH`): the reference, mean KL, top-1 agreement and how it was
-/// judged.
+/// judged; a raw-tier report's row is lab-only, without its numbers.
 fn kl_table(kls: &[(&str, &crate::kl::KlSummary)]) -> Vec<String> {
     let mut out = vec![
         table_row(&["KL report", "Reference", "Mean KL (nats)", "Top-1 agreement", "Status"].map(String::from)),
@@ -505,6 +505,10 @@ fn kl_table(kls: &[(&str, &crate::kl::KlSummary)]) -> Vec<String> {
             Some(l) => format!("{} ({})", md(&k.reference_model), md(l)),
             None => md(&k.reference_model),
         };
+        if crate::session::is_raw(k.text_tier) {
+            out.push(table_row(&[md(name), reference, "—".into(), "—".into(), RAW_KL.into()]));
+            continue;
+        }
         let judged = k.thresholds.max_kl.is_some() || k.thresholds.min_top1.is_some();
         let status = match (judged, k.status) {
             (true, s) => s.to_string(),
@@ -522,12 +526,21 @@ fn kl_table(kls: &[(&str, &crate::kl::KlSummary)]) -> Vec<String> {
     out
 }
 
+/// How a raw-tier KL report reads on a rendered page: KL measured on a private corpus is never published.
+const RAW_KL: &str = "lab-only (raw tier)";
+
 /// `bench --kl-report`: the served model's teacher-forced divergence from its reference.
 fn kl(k: &crate::kl::KlSummary) -> String {
     let side = |m: &str, l: &Option<String>| match l {
         Some(l) => format!("{} ({})", code(m), md(l)),
         None => code(m),
     };
+    if crate::session::is_raw(k.text_tier) {
+        return format!(
+            "Teacher-forced against {} on a private corpus: {RAW_KL}, no number is rendered.",
+            side(&k.reference_model, &k.reference_label)
+        );
+    }
     let delta = k.mean_abs_delta_logprob.map_or_else(String::new, |d| format!(", mean |Δ logprob| {d:.4}"));
     let limits: Vec<String> = [
         k.thresholds.max_kl.map(|m| format!("mean KL at most {m}")),
@@ -604,6 +617,7 @@ mod tests {
             top1_agreement: 0.971,
             top5_agreement: 0.93,
             mean_abs_delta_logprob: Some(0.04),
+            text_tier: None,
         };
         let text = kl(&k);
         assert!(text.contains("mean KL 0.0123 nats (p95 0.0500), top-1 agreement 97.10 %"), "{text}");

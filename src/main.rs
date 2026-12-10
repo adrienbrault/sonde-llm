@@ -274,7 +274,8 @@ enum Command {
         /// A `kl compare` or `kl score` report (--json-out) of the same image, attached to the receipt so its
         /// divergence from a reference travels with its speed; repeatable. `NAME=PATH` names it (letters, digits,
         /// `.`, `_`, `+`, `-`; e.g. `bf16=kl-bf16.json`), a bare PATH is named `kl`. An invalid name or one given twice
-        /// exits 2.
+        /// exits 2. A raw-tier report is read only from a directory holding `.sonde-private` (else exit 2), keeps its
+        /// tier, and attaches its corpus hash keyed by HMAC-SHA256 under a salt kept beside it.
         #[arg(long, value_name = "[NAME=]PATH")]
         kl_report: Vec<String>,
         /// Served GPU KV pool size in tokens (recorded in the receipt and shown in `history`).
@@ -1058,7 +1059,9 @@ enum KlCmd {
     /// depths (e.g. 16K, 64K) to test KV-cache quantization and sparse attention at depth, or from a `--prompts`
     /// manifest (chat messages, OpenAI tools, request extras such as thinking on/off). Saves exact prompt and
     /// completion token IDs with a canonical `corpus_sha256` (covering each prompt as sent) for `kl record --corpus`
-    /// and `kl score --corpus`. A malformed manifest exits 2 naming the entry.
+    /// and `kl score --corpus`. A malformed manifest exits 2 naming the entry. The manifest's `text_tier`, which each
+    /// entry repeats, goes into the corpus and its hash; on the raw tier --out must be in a directory holding
+    /// `.sonde-private`, else exit 2 before any request.
     Sample {
         #[command(flatten)]
         target: Target,
@@ -1095,7 +1098,8 @@ enum KlCmd {
     },
     /// Score the frozen corpus (or a `--corpus` from `kl sample`) on /v1/completions with teacher-forced prompt
     /// logprobs (vLLM's prompt_logprobs, else echo with logprobs), one item at a time, and write every scored token,
-    /// its logprob and the top-k next tokens there. Exits 1 when the server offers no prompt logprobs.
+    /// its logprob and the top-k next tokens there. Exits 1 when the server offers no prompt logprobs. The corpus's text
+    /// tier goes into the record; on the raw tier --out must be in a directory holding `.sonde-private` (exit 2).
     Record {
         #[command(flatten)]
         target: Target,
@@ -1118,7 +1122,9 @@ enum KlCmd {
     /// Measure a candidate record against a reference: mean and p95 forward KL(P_ref || P_cand) over each position's
     /// top-k (the rest of each distribution as one bucket), top-1 and top-5 agreement, the mean |Δ logprob| of the
     /// corpus tokens, and the five positions diverging most with the text before them. Exits 1 on a breached
-    /// threshold (and on WARN under --strict), 2 when the records are not comparable (another corpus or tokenization).
+    /// threshold (and on WARN under --strict), 2 when the records are not comparable (another corpus, tokenization or
+    /// text tier). A raw-tier comparison names tokens by ID without the text before them, and its --json-out goes only
+    /// into a directory holding `.sonde-private`.
     Compare {
         /// The reference record (plain or gzip, current or pre-rename schema).
         reference: PathBuf,
@@ -1136,7 +1142,8 @@ enum KlCmd {
     /// outside sonde-llm: per item the prompt as given and its sha256, the token IDs to teacher-force, where the
     /// scored positions start, and the reference's token, logprob and top-k there, plus the corpus sha256 and a
     /// `bundle_sha256` over the whole bundle. Exits 2 when the record is of another corpus, misses an item, or names
-    /// no token IDs (an `echo` record).
+    /// no token IDs (an `echo` record), and when the record and its corpus differ in text tier; a raw-tier bundle goes
+    /// only into a directory holding `.sonde-private`.
     Export {
         /// The reference record.
         #[arg(long = "ref")]
@@ -1179,7 +1186,9 @@ enum KlCmd {
     /// table per reference, corpus and k: every run of every arm (mean KL, p95, top-1), its boot spread,
     /// per-category min-max and run count, single runs marked, reference repeats as controls (the floor), whether
     /// each arm's order against the next is resolved, and the arms missing on a corpus. A file reached twice is read
-    /// once. Prints Markdown; the rules are in its legend. Exits 2 when a file named is not a report or none is found.
+    /// once. Prints Markdown; the rules are in its legend. Exits 2 when a file named is not a report, none is found or
+    /// two text tiers mix. Raw-tier reports give a lab-only table: written only into a directory holding
+    /// `.sonde-private`, its corpus hashes keyed, and not printed.
     Table {
         /// Comparison reports (plain or gzip), or directories searched for `*.json` and `*.json.gz`.
         #[arg(required = true)]
@@ -1829,6 +1838,26 @@ fn build_manifest(
     Manifest::new(digest, checkpoint, flags).map(Some).map_err(config_err)
 }
 
+/// A raw-tier report's corpus hash as a receipt carries it: HMAC-SHA256 under a salt drawn now and kept, with the hash
+/// it keys, beside the report in its marked directory (`kl-attach-<keyed prefix>.json`). Refused outside one.
+fn key_raw_attachment(name: &str, report: &Path, corpus_sha256: &str) -> anyhow::Result<String> {
+    use sonde_llm::schema::config_err;
+    if !hygiene::marked(report) {
+        return Err(config_err(format!(
+            "--kl-report {name}: a raw-tier report is read only from a directory holding {}",
+            hygiene::PRIVATE_MARKER
+        )));
+    }
+    let salt = hygiene::fresh_salt()?;
+    let keyed = hygiene::keyed(&salt, corpus_sha256.as_bytes());
+    let kept = json!({"schema": "sonde-llm/kl-attach-salt/v1", "text_tier": sonde_llm::session::Tier::Raw,
+        "salt": hex::encode(salt), "corpus_sha256": corpus_sha256, "keyed_corpus_sha256": format!("hmac-sha256:{keyed}")});
+    let path = report.with_file_name(format!("kl-attach-{}.json", &keyed[..16]));
+    hygiene::write_private(&path, (serde_json::to_string_pretty(&kept)? + "\n").as_bytes())
+        .map_err(|e| anyhow::anyhow!("--kl-report {name}: cannot keep the attachment salt ({})", e.kind()))?;
+    Ok(format!("hmac-sha256:{keyed}"))
+}
+
 /// `bench --kl-report [NAME=]PATH`: an argument naming an existing file, or without `=`, is a bare path named
 /// [`sonde_llm::kl::DEFAULT_KL_NAME`]; any other argument must start with a valid name.
 fn kl_report_arg(arg: &str) -> anyhow::Result<(String, PathBuf)> {
@@ -1896,7 +1925,11 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
                 p.display()
             )));
         }
-        kl_reports.push(sonde_llm::kl::NamedKl { name, summary: sonde_llm::kl::KlSummary::from(&c) });
+        let mut summary = sonde_llm::kl::KlSummary::from(&c);
+        if sonde_llm::session::is_raw(c.text_tier) {
+            summary.corpus_sha256 = key_raw_attachment(&name, &p, &c.corpus_sha256)?;
+        }
+        kl_reports.push(sonde_llm::kl::NamedKl { name, summary });
     }
     let kv_pool_tokens = match (kv_pool, &boot_audit) {
         (Some(n), _) => Some(n),
@@ -2615,6 +2648,30 @@ async fn kl_record(
     }
 }
 
+/// A raw-tier `kl` output goes only into a directory holding the private marker: checked before any request is sent.
+/// The error names the flag, not the path.
+fn kl_private_outputs(tier: Option<sonde_llm::session::Tier>, outputs: &[(&str, Option<&Path>)]) -> anyhow::Result<()> {
+    if !sonde_llm::session::is_raw(tier) {
+        return Ok(());
+    }
+    match outputs.iter().find(|(_, p)| p.is_some_and(|p| !hygiene::marked(p))) {
+        Some((flag, _)) => Err(sonde_llm::schema::config_err(format!(
+            "{flag} is outside a directory holding {}: a raw-tier kl file is private",
+            hygiene::PRIVATE_MARKER
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// How a `kl` console line names the file it wrote and its corpus hash: on the raw tier by the flag alone, without the
+/// hash, so a captured log holds neither a private directory's name nor a hash of private text.
+fn kl_shown(tier: Option<sonde_llm::session::Tier>, flag: &str, path: &Path, corpus: &str) -> (String, String) {
+    match sonde_llm::session::is_raw(tier) {
+        true => (format!("the {flag} file"), "not shown (raw tier)".into()),
+        false => (path.display().to_string(), corpus.into()),
+    }
+}
+
 fn kl_finish(cmp: &sonde_llm::kl::Comparison, json_out: Option<PathBuf>, strict: bool) -> anyhow::Result<i32> {
     print!("{}", cmp.terminal());
     if let Some(path) = json_out {
@@ -2633,7 +2690,11 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
     use sonde_llm::schema::config_err;
     match cmd {
         KlCmd::Sample { target, out, prompts, depths, per, max_tokens, thinking, code_files, prose_files, budget } => {
-            let prompts = prompts.as_deref().map(sampled::load_prompts).transpose().map_err(config_err)?;
+            let (tier, prompts) = match prompts.as_deref().map(sampled::load_prompts).transpose().map_err(config_err)? {
+                Some((tier, prompts)) => (tier, prompts),
+                None => (None, Vec::new()),
+            };
+            kl_private_outputs(tier, &[("--out", Some(&out))])?;
             let started = Instant::now();
             let profile = load_profile(&target.profile, target.model.as_deref())?;
             let (ctx, discovery) = context(&target, profile, Deadline::after(budget.unwrap_or(1800.0))).await?;
@@ -2643,8 +2704,8 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                 print!("{}", report.terminal());
                 return Ok(1);
             };
-            let prompts = prompts.unwrap_or_default();
-            let opts = sampled::SampleOptions { depths, per, max_tokens, thinking, code_files, prose_files, prompts };
+            let opts =
+                sampled::SampleOptions { depths, per, max_tokens, thinking, code_files, prose_files, prompts, tier };
             match sampled::sample(&ctx, &opts).await? {
                 Ok(c) => {
                     write(&out, &c)?;
@@ -2658,12 +2719,9 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                             item.completion_token_ids.len()
                         );
                     }
-                    println!(
-                        "sampled {} items, {total_comp} completion tokens, corpus {}",
-                        c.items.len(),
-                        c.corpus_sha256
-                    );
-                    println!("corpus: {}", out.display());
+                    let (file, corpus) = kl_shown(c.text_tier, "--out", &out, &c.corpus_sha256);
+                    println!("sampled {} items, {total_comp} completion tokens, corpus {corpus}", c.items.len());
+                    println!("corpus: {file}");
                     Ok(0)
                 }
                 Err(reason) => {
@@ -2674,6 +2732,7 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
         }
         KlCmd::Record { target, out, corpus, top_logprobs, tags, budget } => {
             let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
+            kl_private_outputs(loaded.as_ref().and_then(|c| c.text_tier), &[("--out", Some(&out))])?;
             let r = match kl_record(&target, loaded.as_ref(), top_logprobs, tags, budget, None).await? {
                 Ok(r) => r,
                 Err(code) => return Ok(code),
@@ -2682,8 +2741,9 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             for item in &r.items {
                 println!("{:16} {:10} {:>5} tokens", item.id, item.category, item.positions.len());
             }
-            println!("method {}, top-{}, corpus {}", r.method, r.top_logprobs, r.corpus_sha256);
-            println!("record: {}", out.display());
+            let (file, corpus) = kl_shown(r.text_tier, "--out", &out, &r.corpus_sha256);
+            println!("method {}, top-{}, corpus {corpus}", r.method, r.top_logprobs);
+            println!("record: {file}");
             Ok(0)
         }
         KlCmd::Export { reference, corpus, out } => {
@@ -2691,6 +2751,7 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
             let b = sonde_llm::kl::export::export(&r, loaded.as_ref())
                 .map_err(|e| config_err(format!("{}: {e}", reference.display())))?;
+            kl_private_outputs(b.text_tier, &[("--out", Some(&out))])?;
             write_json(&out, &b)?;
             for it in &b.items {
                 println!(
@@ -2701,28 +2762,37 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                     it.positions.len()
                 );
             }
-            println!("{} items, corpus {} ({}), {}", b.items.len(), b.corpus_sha256, b.corpus_hash, b.schema);
-            println!("bundle: {}", out.display());
+            let (file, corpus) = kl_shown(b.text_tier, "--out", &out, &b.corpus_sha256);
+            println!("{} items, corpus {corpus} ({}), {}", b.items.len(), b.corpus_hash, b.schema);
+            println!("bundle: {file}");
             Ok(0)
         }
         KlCmd::Compare { reference, candidate, limits, json_out, strict } => {
             let (r, c) = (read_record(&reference).map_err(config_err)?, read_record(&candidate).map_err(config_err)?);
             let cmp = compare(&r, &c, limits.into()).map_err(config_err)?;
+            kl_private_outputs(cmp.text_tier, &[("--json-out", json_out.as_deref())])?;
             kl_finish(&cmp, json_out, strict)
         }
         KlCmd::Score { reference, target, corpus, out, tags, limits, json_out, strict, budget } => {
             let r = read_record(&reference).map_err(config_err)?;
             let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
             let expected_sha = loaded.as_ref().map_or_else(sonde_llm::kl::corpus_sha256, |c| c.corpus_sha256.clone());
+            let tier = sonde_llm::kl::same_tier(
+                r.text_tier,
+                loaded.as_ref().and_then(|c| c.text_tier),
+                "--ref and its corpus",
+            )
+            .map_err(config_err)?;
             // Before recording: a reference of another corpus could never compare.
             if r.corpus_sha256 != expected_sha {
-                return Err(config_err(format!(
-                    "{}: corpus {} does not match {}",
-                    reference.display(),
-                    r.corpus_sha256,
-                    expected_sha
-                )));
+                return Err(config_err(match sonde_llm::session::is_raw(tier) {
+                    true => "--ref scored another corpus than --corpus".to_string(),
+                    false => {
+                        format!("{}: corpus {} does not match {}", reference.display(), r.corpus_sha256, expected_sha)
+                    }
+                }));
             }
+            kl_private_outputs(tier, &[("--out", out.as_deref()), ("--json-out", json_out.as_deref())])?;
             let t: Thresholds = limits.into();
             t.validate().map_err(config_err)?;
             let c = match kl_record(&target, loaded.as_ref(), r.top_logprobs, tags, budget, Some(&r.method)).await? {
@@ -2738,9 +2808,19 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
         KlCmd::Table { inputs, arms, markdown_out, json_out } => {
             use sonde_llm::kl::table;
             let arms = table::Arms::parse(&arms).map_err(config_err)?;
-            let t = table::build(table::load(&inputs).map_err(config_err)?, &arms);
+            let loaded = table::load(&inputs).map_err(config_err)?;
+            let tier = loaded.text_tier;
+            kl_private_outputs(
+                tier,
+                &[("--markdown-out", markdown_out.as_deref()), ("--json-out", json_out.as_deref())],
+            )?;
+            let t = table::build(loaded, &arms);
             let text = table::to_markdown(&t);
-            print!("{text}");
+            match sonde_llm::session::is_raw(tier) {
+                // The table names report paths and figures of a private corpus: on the raw tier, only its files do.
+                true => println!("kl table: {} reports, raw tier: the table goes only to its output files", t.reports),
+                false => print!("{text}"),
+            }
             if let Some(path) = markdown_out {
                 if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                     std::fs::create_dir_all(dir)?;

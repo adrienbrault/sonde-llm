@@ -59,6 +59,7 @@ fn reference() -> Record {
         top_logprobs: 5,
         items,
         producer: None,
+        text_tier: None,
         unknown_fields: Vec::new(),
     }
 }

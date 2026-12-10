@@ -334,6 +334,7 @@ pub fn write(dir: &Path, history: &history::History, spec_path: Option<&Path>, o
             if let Some(kl) = &pick.kl {
                 let file = within(&root, &kl.path)?;
                 let k = crate::kl::io::read_comparison(&file).map_err(config_err)?;
+                ensure!(!crate::session::is_raw(k.text_tier), "a raw-tier KL report is lab-only: it is never charted");
                 ensure!(
                     k.candidate_model == e.model
                         && k.candidate_image_digest.as_ref().zip(e.image_digest.as_ref()).is_some_and(|(a, b)| a == b),

@@ -9,8 +9,9 @@ use serde_json::{Value, json};
 
 use super::corpus::{CORPUS, frozen_sha256};
 use super::sampled::{SAMPLED_CORPUS_SCHEMA, SampledCorpus, canonical_json, prompt_sha256, sha256_hex};
-use super::{Position, Record, SCHEMA, io};
+use super::{Position, Record, SCHEMA, io, same_tier};
 use crate::schema::ToolInfo;
+use crate::session::Tier;
 
 pub const EXPORT_SCHEMA: &str = "sonde-llm/kl-export/v1";
 /// `corpus_hash` values: the rule that recomputes `corpus_sha256` from the items.
@@ -72,18 +73,25 @@ pub struct Bundle {
     pub bundle_sha256: String,
     pub reference: Reference,
     pub items: Vec<ExportItem>,
+    /// The reference's text tier; absent: public. `bundle_sha256` covers it, so a raw bundle cannot pass for public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tier: Option<Tier>,
 }
 
 /// Bundles reference `r` with its corpus: the built-in frozen corpus when `corpus` is absent, else that sampled one.
-/// Refused when the record is of another corpus, misses an item, tokenized differently, or names no token IDs (an
-/// `echo` record of the frozen corpus).
+/// Refused when the record is of another corpus or tier, misses an item, tokenized differently, or names no token IDs
+/// (an `echo` record of the frozen corpus).
 pub fn export(r: &Record, corpus: Option<&SampledCorpus>) -> Result<Bundle, String> {
     if !io::RECORD_SCHEMAS.contains(&r.schema.as_str()) {
         return Err(format!("the reference is not a {SCHEMA} record (schema {:?})", r.schema));
     }
+    let text_tier = same_tier(r.text_tier, corpus.and_then(|c| c.text_tier), "the reference and its corpus")?;
     let expected = corpus.map_or_else(super::corpus_sha256, |c| c.corpus_sha256.clone());
     if r.corpus_sha256 != expected {
         let what = if corpus.is_some() { "the --corpus file" } else { "the built-in corpus (pass its --corpus)" };
+        if crate::session::is_raw(text_tier) {
+            return Err(format!("the reference scored another corpus than {what}"));
+        }
         return Err(format!("the reference scored corpus {}, not {what} {expected}", r.corpus_sha256));
     }
     let find = |id: &str| r.items.iter().find(|i| i.id == id).ok_or_else(|| format!("the reference has no item {id}"));
@@ -161,6 +169,7 @@ pub fn export(r: &Record, corpus: Option<&SampledCorpus>) -> Result<Bundle, Stri
             created_utc: r.created_utc.clone(),
         },
         items,
+        text_tier,
     };
     bundle.bundle_sha256 = bundle.content_sha256();
     // What a reader of the bundle will check holds before it is written.
@@ -235,6 +244,7 @@ impl Bundle {
             HASH_SAMPLED_V2 => sha256_hex(&serde_json::to_vec(&rows(true)).expect("JSON")),
             other => return Err(format!("corpus_hash {other:?} is none of frozen, sampled/v1, sampled/v2")),
         };
+        let hashed = super::sampled::tiered_sha256(hashed, self.text_tier);
         if hashed != self.corpus_sha256 {
             return Err(format!("corpus_sha256 {} but the items hash to {hashed}", self.corpus_sha256));
         }
@@ -277,6 +287,7 @@ mod tests {
             top_logprobs: 2,
             items,
             producer: None,
+            text_tier: None,
             unknown_fields: Vec::new(),
         }
     }
@@ -310,6 +321,7 @@ mod tests {
                 item("chat-0", false, json!({"chat_template_kwargs": {"enable_thinking": false}}), vec![21, 22]),
                 item("chat-1", true, json!({"chat_template_kwargs": {"enable_thinking": true}}), vec![31, 32, 33]),
             ],
+            text_tier: None,
         };
         c.corpus_sha256 = c.expected_sha256();
         c

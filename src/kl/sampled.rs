@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 
 use crate::check::Ctx;
 use crate::http::ApiError;
+use crate::session::Tier;
 
 /// What `kl sample` writes: the hash covers each item's prompt as sent ([`prompt_sha256`]) and its token IDs.
 pub const SAMPLED_CORPUS_SCHEMA: &str = "sonde-llm/kl-corpus/v2";
@@ -26,7 +27,7 @@ pub const SAMPLED_CORPUS_SCHEMA_V1: &str = "sonde-llm/kl-corpus/v1";
 pub const PROMPTS_SCHEMA: &str = "sonde-llm/kl-prompts/v1";
 /// Request fields `kl sample` sets itself, and their aliases (`max_completion_tokens` wins over `max_tokens` on
 /// vLLM; `n` would sample choices the corpus never keeps); an entry's `extra_body` may not set them.
-const RESERVED: [&str; 11] = [
+pub const RESERVED: [&str; 11] = [
     "model",
     "messages",
     "tools",
@@ -118,16 +119,30 @@ pub struct SampledCorpus {
     pub max_tokens: Option<u64>,
     pub corpus_sha256: String,
     pub items: Vec<SampledItem>,
+    /// The manifest's text tier; absent: public. A raw-tier corpus holds private text and is written only into a
+    /// marked directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tier: Option<Tier>,
 }
 
 impl SampledCorpus {
-    /// The hash its items give under its schema's rule.
+    /// The hash its items give under its schema's rule, its tier folded in ([`tiered_sha256`]).
     pub fn expected_sha256(&self) -> String {
-        if self.schema == SAMPLED_CORPUS_SCHEMA {
+        let items = if self.schema == SAMPLED_CORPUS_SCHEMA {
             sampled_corpus_sha256_v2(&self.items)
         } else {
             sampled_corpus_sha256(&self.items)
-        }
+        };
+        tiered_sha256(items, self.text_tier)
+    }
+}
+
+/// A corpus hash with its text tier: the items' hash alone when public (as before the tier), else the hash of
+/// `[items, tier]`. A copy that drops the tier then fails its hash, so no build reads private text as public.
+pub fn tiered_sha256(items: String, tier: Option<Tier>) -> String {
+    match tier {
+        None => items,
+        Some(t) => sha256_hex(&serde_json::to_vec(&json!([items, t])).expect("canonical JSON serialization")),
     }
 }
 
@@ -315,20 +330,29 @@ pub struct PromptEntry {
     /// Completion tokens for this entry; default `--max-tokens`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u64>,
+    /// The manifest's text tier, repeated on each entry: a build that predates the tier refuses the entry (an unknown
+    /// field) rather than sample private text as public.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tier: Option<Tier>,
 }
 
-/// Reads a `--prompts` manifest (`{"schema": PROMPTS_SCHEMA, "prompts": [...]}`); an error names the entry.
-pub fn load_prompts(path: &Path) -> Result<Vec<PromptEntry>, String> {
+/// Reads a `--prompts` manifest (`{"schema": PROMPTS_SCHEMA, "text_tier"?, "prompts": [...]}`) and its text tier
+/// (absent: public), which each entry repeats; an error names the entry.
+pub fn load_prompts(path: &Path) -> Result<(Option<Tier>, Vec<PromptEntry>), String> {
     let raw = std::fs::read_to_string(path).map_err(|e| format!("cannot read prompts {}: {e}", path.display()))?;
     let value = parse_json(&raw).map_err(|e| format!("prompts {}: {e}", path.display()))?;
     parse_prompts(&value).map_err(|e| format!("prompts {}: {e}", path.display()))
 }
 
-fn parse_prompts(value: &Value) -> Result<Vec<PromptEntry>, String> {
+pub fn parse_prompts(value: &Value) -> Result<(Option<Tier>, Vec<PromptEntry>), String> {
     let schema = value.get("schema").and_then(Value::as_str);
     if schema != Some(PROMPTS_SCHEMA) {
         return Err(format!("schema {schema:?}, expected {PROMPTS_SCHEMA:?}"));
     }
+    let tier = match value.get("text_tier") {
+        None => None,
+        Some(t) => Some(Tier::deserialize(t).map_err(|_| "`text_tier` is neither raw nor synthetic".to_string())?),
+    };
     let list = value.get("prompts").and_then(Value::as_array).ok_or("no `prompts` array")?;
     if list.is_empty() {
         return Err("`prompts` is empty".into());
@@ -356,6 +380,8 @@ fn parse_prompts(value: &Value) -> Result<Vec<PromptEntry>, String> {
             Some(format!("`extra_body` sets `{k}`, which kl sample sets itself"))
         } else if e.max_tokens == Some(0) {
             Some("`max_tokens` must be at least 1".into())
+        } else if e.text_tier != tier {
+            Some("its `text_tier` is not the manifest's text tier".into())
         } else {
             None
         };
@@ -366,7 +392,7 @@ fn parse_prompts(value: &Value) -> Result<Vec<PromptEntry>, String> {
         e.extra_body = e.extra_body.filter(|m| !m.is_empty());
         out.push(e);
     }
-    Ok(out)
+    Ok((tier, out))
 }
 
 #[derive(Debug, Clone)]
@@ -385,6 +411,8 @@ pub struct SampleOptions {
     pub prose_files: Vec<PathBuf>,
     /// A `--prompts` manifest: when given, its entries are sampled instead of the depth plan.
     pub prompts: Vec<PromptEntry>,
+    /// The manifest's text tier, which the corpus carries.
+    pub tier: Option<Tier>,
 }
 
 impl Default for SampleOptions {
@@ -397,6 +425,7 @@ impl Default for SampleOptions {
             code_files: Vec::new(),
             prose_files: Vec::new(),
             prompts: Vec::new(),
+            tier: None,
         }
     }
 }
@@ -740,6 +769,7 @@ pub async fn sample(ctx: &Ctx, opts: &SampleOptions) -> Result<Result<SampledCor
         max_tokens: Some(opts.max_tokens),
         corpus_sha256: String::new(),
         items,
+        text_tier: opts.tier,
     };
     corpus.corpus_sha256 = corpus.expected_sha256();
     Ok(Ok(corpus))
@@ -777,6 +807,7 @@ mod tests {
             max_tokens: Some(512),
             corpus_sha256: String::new(),
             items,
+            text_tier: None,
         };
         c.corpus_sha256 = c.expected_sha256();
         c
@@ -906,7 +937,8 @@ mod tests {
                            "extra_body": {"chat_template_kwargs": {"enable_thinking": false}}, "max_tokens": 64});
         let ok = parse_prompts(&json!({"schema": PROMPTS_SCHEMA, "prompts": [entry.clone(), {"id": "chat-0",
             "category": "chat", "messages": [{"role": "user", "content": "hi"}], "extra_body": {}}]}))
-        .unwrap();
+        .unwrap()
+        .1;
         assert_eq!((ok.len(), ok[0].max_tokens, ok[1].extra_body.is_none()), (2, Some(64), true));
         let bad = |patch: Value| {
             let mut e = entry.clone();

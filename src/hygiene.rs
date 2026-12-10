@@ -72,8 +72,20 @@ pub fn deny_rules(deny: &str) -> Result<Vec<Rule>, regex::Error> {
     Ok(out)
 }
 
-/// Every path and text line under `root` that matches a rule; binary files are checked by name only.
+/// Inflated gzip bytes read per file: past this, the file is a hit of its own, so an archive that inflates without end
+/// neither exhausts memory nor passes unread.
+const INFLATE_LIMIT: u64 = 256 << 20;
+
+/// Every path and text line under `root` that matches a rule; gzip files are read inflated, other binary files are
+/// checked by name only.
 pub fn scan(root: &Path, rules: &[Rule]) -> std::io::Result<Vec<Hit>> {
+    scan_limited(root, rules, INFLATE_LIMIT)
+}
+
+/// [`scan`], reading at most `limit` inflated bytes of a gzip file: as far as it inflates when truncated, its NULs
+/// (an archive's headers) read as line breaks.
+fn scan_limited(root: &Path, rules: &[Rule], limit: u64) -> std::io::Result<Vec<Hit>> {
+    use std::io::Read;
     let mut hits = Vec::new();
     let walk = ignore::WalkBuilder::new(root)
         .standard_filters(false)
@@ -93,8 +105,19 @@ pub fn scan(root: &Path, rules: &[Rule]) -> std::io::Result<Vec<Hit>> {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let bytes = std::fs::read(path)?;
-        if bytes.contains(&0) {
+        let mut bytes = std::fs::read(path)?;
+        // A gzipped KL file is read as it decompresses, so a raw-tier copy cannot hide in an archive.
+        if bytes.starts_with(&[0x1f, 0x8b]) {
+            let mut inflated = Vec::new();
+            // An error keeps what inflated before it: a truncated stream is read that far.
+            let _ = flate2::read::MultiGzDecoder::new(bytes.as_slice()).take(limit + 1).read_to_end(&mut inflated);
+            if inflated.len() as u64 > limit {
+                hits.push(Hit { path: rel.to_path_buf(), line: 0, label: "gzip inflates past the scan limit".into() });
+                inflated.truncate(limit as usize);
+            }
+            inflated.iter_mut().filter(|b| **b == 0).for_each(|b| *b = b'\n');
+            bytes = inflated;
+        } else if bytes.contains(&0) {
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
@@ -135,14 +158,33 @@ pub fn shareable_json(v: &impl serde::Serialize, rules: &[Rule]) -> Result<Vec<u
     }
 }
 
+/// The directory `path` is written into holds [`PRIVATE_MARKER`], and `path` is no link out of it: a private-tier
+/// file may go there.
+pub fn marked(path: &Path) -> bool {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    dir.join(PRIVATE_MARKER).is_file() && !path.is_symlink()
+}
+
 /// Writes a private-tier file, only into a directory that holds [`PRIVATE_MARKER`]; the error names no path.
 pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    if !dir.join(PRIVATE_MARKER).is_file() {
+    if !marked(path) {
         let why = format!("a private-tier file is written only into a directory holding {PRIVATE_MARKER}");
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why));
     }
     std::fs::write(path, bytes)
+}
+
+/// 32 random bytes from the operating system: the salt of one export or one attachment, never reused.
+pub fn fresh_salt() -> std::io::Result<[u8; 32]> {
+    let mut salt = [0u8; 32];
+    getrandom::fill(&mut salt).map_err(|_| std::io::Error::other("no system randomness for a salt"))?;
+    Ok(salt)
+}
+
+/// HMAC-SHA256 of `value` under `salt`, hex: how a hash over raw text, or a private ID, reaches a shared file.
+pub fn keyed(salt: &[u8], value: &[u8]) -> String {
+    let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, salt);
+    hex::encode(ring::hmac::sign(&key, value).as_ref())
 }
 
 /// `@acknowledged-commit <sha> [why]` lines of the deny file: commits already pushed whose messages match a pattern
@@ -301,5 +343,47 @@ mod tests {
         let hits = scan(dir.path(), &rules(Some("example-internal")).unwrap()).unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].line, 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_marked_directory_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let (private, outside) = (dir.path().join("private"), dir.path().join("outside.json"));
+        std::fs::create_dir(&private).unwrap();
+        std::fs::write(private.join(PRIVATE_MARKER), "").unwrap();
+        std::os::unix::fs::symlink(&outside, private.join("out.json")).unwrap();
+        assert!(marked(&private.join("plain.json")) && !marked(&private.join("out.json")));
+        assert!(write_private(&private.join("out.json"), b"{}").is_err() && !outside.exists());
+    }
+
+    #[test]
+    fn gzip_is_read_as_far_as_it_inflates_and_no_further_than_the_limit() {
+        use std::io::Write;
+        let gz = |bytes: &[u8]| {
+            let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            e.write_all(bytes).unwrap();
+            e.finish().unwrap()
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let line = format!("{{\"text_tier\": \"{}\"}}\n", "raw");
+        // A tar member: its text between NUL-padded headers.
+        let tar = [&[0u8; 512][..], line.as_bytes(), &[0u8; 512]].concat();
+        std::fs::write(dir.path().join("a.tar.gz"), gz(&tar)).unwrap();
+        // A truncated stream, scanned as far as it inflates.
+        let whole = gz(line.repeat(400).as_bytes());
+        std::fs::write(dir.path().join("cut.json.gz"), &whole[..whole.len() * 3 / 4]).unwrap();
+        // Past the limit: a hit of its own, the part read still scanned.
+        let big = [line.as_bytes(), &[b' '; 4096]].concat();
+        std::fs::write(dir.path().join("big.gz"), gz(&big)).unwrap();
+        let hits = scan_limited(dir.path(), &rules(None).unwrap(), 1024).unwrap();
+        for (file, label) in [
+            ("a.tar.gz", "raw-tier line"),
+            ("cut.json.gz", "raw-tier line"),
+            ("big.gz", "raw-tier line"),
+            ("big.gz", "gzip inflates past the scan limit"),
+        ] {
+            assert!(hits.iter().any(|h| h.path == Path::new(file) && h.label == label), "{file} {label}: {hits:?}");
+        }
     }
 }
