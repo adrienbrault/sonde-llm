@@ -1,7 +1,8 @@
 //! Publication hygiene: no file in a tree, and no commit message that touched it, may match a private pattern or
 //! look like a credential. Private patterns come from a deny file that the owner keeps outside the tree being
 //! scanned, so the list itself never ships. Ignore files are not trusted (a force-added ignored file still ships);
-//! only build output (`target/`) and `.git/` are skipped.
+//! only build output (`target/`) and `.git/` are skipped. Private-tier data is a hit too: a directory marked
+//! [`PRIVATE_MARKER`] and a line labelled `text_tier` raw, but not a schema string, which sources and fixtures carry.
 
 use std::path::{Path, PathBuf};
 
@@ -15,7 +16,18 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
     ("API secret key", r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}\b"),
     ("Slack token", r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),
     ("bearer credential", r"(?i)authorization:\s*bearer\s+[A-Za-z0-9._~+/-]{20,}"),
+    ("GitHub fine-grained token", r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
+    ("Hugging Face token", r"\bhf_[A-Za-z0-9]{34,}\b"),
+    ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    ("JSON web token", r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"),
 ];
+
+/// The file that marks a directory as private: only there may a private-tier file be written, and a tree that holds
+/// one is never published.
+pub const PRIVATE_MARKER: &str = ".sonde-private";
+
+/// A JSON line of the private tier. Matching the label, not a schema name, keeps sonde-llm's own sources clean.
+const RAW_TIER_PATTERN: &str = r#""text_tier"\s*:\s*"raw""#;
 
 pub struct Rule {
     /// Shown instead of the pattern text, so a report never repeats a private word.
@@ -31,14 +43,19 @@ pub struct Hit {
     pub label: String,
 }
 
-/// Built-in secret rules plus one case-insensitive rule per pattern line of the deny file (not empty, `#` or `@`).
+/// Built-in secret rules, the raw-tier line rule, plus one case-insensitive rule per pattern line of the deny file
+/// (not empty, `#` or `@`).
 pub fn rules(deny: Option<&str>) -> Result<Vec<Rule>, regex::Error> {
-    let mut out: Vec<Rule> = SECRET_PATTERNS
-        .iter()
-        .map(|(label, p)| Ok(Rule { label: (*label).to_string(), re: Regex::new(p)? }))
-        .collect::<Result<_, regex::Error>>()?;
+    let mut out = credential_rules();
+    out.push(Rule { label: "raw-tier line".into(), re: Regex::new(RAW_TIER_PATTERN)? });
     out.extend(deny_rules(deny.unwrap_or_default())?);
     Ok(out)
+}
+
+/// The generic credential shapes alone: what a private corpus is held to on every tier.
+pub fn credential_rules() -> Vec<Rule> {
+    let rule = |(label, p): &(&str, &str)| Rule { label: (*label).to_string(), re: Regex::new(p).expect("built-in") };
+    SECRET_PATTERNS.iter().map(rule).collect()
 }
 
 /// The deny file's own patterns, one case-insensitive rule per pattern line, labelled by line number.
@@ -69,6 +86,9 @@ pub fn scan(root: &Path, rules: &[Rule]) -> std::io::Result<Vec<Hit>> {
         let name = rel.to_string_lossy();
         for r in rules.iter().filter(|r| r.re.is_match(&name)) {
             hits.push(Hit { path: rel.to_path_buf(), line: 0, label: r.label.clone() });
+        }
+        if entry.file_name() == PRIVATE_MARKER {
+            hits.push(Hit { path: rel.to_path_buf(), line: 0, label: "private-tier marker".into() });
         }
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
@@ -211,6 +231,30 @@ mod tests {
         assert_eq!((h.hits.len(), h.acknowledged.len()), (0, 1), "{h:?}");
         assert!(acknowledged_commits(Some("@acknowledge-commit abcdef1")).is_err());
         assert!(acknowledged_commits(Some("@acknowledged-commit xyz")).is_err());
+    }
+
+    #[test]
+    fn the_newer_credential_shapes_match_tokens_but_not_hashes_or_base64() {
+        let rules = credential_rules();
+        let label = |s: &str| rules.iter().find(|r| r.re.is_match(s)).map(|r| r.label.clone());
+        // Assembled at run time so this source file does not trip its own scan.
+        let jwt =
+            format!("eyJ{}.eyJ{}.{}", "hbGciOiJIUzI1NiJ9", "zdWIiOiIxMjM0NTY3ODkwIn0", "dozjgNryP4J3jVmNHl0w5N_X");
+        let tokens = [
+            (format!("github_pat_{}", "11ABCDEFG0".repeat(3)), "GitHub fine-grained token"),
+            (format!("hf_{}", "aBcD3fGh1j".repeat(4)), "Hugging Face token"),
+            (format!("AIza{}abc", "SyB-x_7Q".repeat(4)), "Google API key"),
+            (jwt, "JSON web token"),
+        ];
+        for (token, want) in tokens {
+            assert_eq!(label(&format!("key: {token} end")).as_deref(), Some(want), "{token}");
+        }
+        let hex = "0123456789abcdef".repeat(4);
+        let base64 = "U29uZGUgYmFzZTY0IGJsb2IgZm9yIGEgbmVnYXRpdmUgdGVzdCE+/w==";
+        let two_segments = format!("eyJ{}.eyJ{}", "a".repeat(12), "b".repeat(12));
+        for clean in [hex.clone(), format!("sha256:{hex}"), base64.into(), "hf_hub_download".into(), two_segments] {
+            assert_eq!(label(&clean), None, "{clean}");
+        }
     }
 
     #[test]
