@@ -1,8 +1,8 @@
 # Frozen-turn replay for serving screens (follow-up design)
 
 Status: the corpus schema and `session check` are implemented ([session-corpus.md](session-corpus.md), which
-supersedes the provisional field list below), and so are frozen replay, live replay and `replay pair`
-([replay.md](replay.md)). Recorded 2026-12-10 after a serving screen exposed the
+supersedes the provisional field list below), and so are frozen replay, live replay, the steady cohort and
+`replay pair` ([replay.md](replay.md)). Recorded 2026-12-10 after a serving screen exposed the
 need for a reusable, sanitized session corpus that can be replayed as fixed work. This is separate from
 `check --replay`'s synthetic session and from `identity`/`measure`'s built-in prompts.
 
