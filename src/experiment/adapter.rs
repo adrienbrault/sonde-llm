@@ -2,6 +2,7 @@
 //! the request JSON on stdin, one reply JSON on stdout, stderr kept as a private log, all three files under
 //! `RUN/adapter/`. The sonde never learns how a host boots.
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -110,6 +111,18 @@ pub struct Request {
     pub boot: Option<BootRequest>,
 }
 
+/// One itemized check of a `verify` reply, judged on its own. `ok` is required: null says the check does not apply
+/// to what serves now (the adapter scopes its checks by `serving.kind`). `detail` is private.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Check {
+    pub id: String,
+    #[serde(deserialize_with = "Option::deserialize")]
+    pub ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
 /// One reply: the envelope every verb carries, then the boot's identity or the restore's status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,6 +147,9 @@ pub struct Reply {
     pub boot_log: Option<String>,
     pub waited_s: Option<f64>,
     pub status: Option<RestoreStatus>,
+    /// `verify` only: the host's checks, each judged on its own, and the adapter's own verdict over them.
+    pub checks: Option<Vec<Check>>,
+    pub ok: Option<bool>,
 }
 
 /// A boot's identity, as a dry run promises it and a real boot must deliver it.
@@ -162,6 +178,16 @@ impl Reply {
         }
         if !digest(s.image_digest.as_deref()) || !is_digest(&self.route_target.image_digest) {
             return Err("an image_digest is not sha256:<64 hex>".into());
+        }
+        if req.verb != Verb::Verify && (self.checks.is_some() || self.ok.is_some()) {
+            return Err("checks and ok belong to a verify reply".into());
+        }
+        if self.ok.is_some() && self.checks.is_none() {
+            return Err("ok needs the checks it sums up".into());
+        }
+        let ids = self.checks.iter().flatten().map(|c| c.id.as_str());
+        if ids.clone().any(str::is_empty) || ids.clone().collect::<BTreeSet<_>>().len() != ids.count() {
+            return Err("each check needs its own non-empty id".into());
         }
         match &req.boot {
             Some(b) if b.dry_run || self.state == LeaseState::Held => {
@@ -220,6 +246,8 @@ pub struct Called {
     pub wall_s: f64,
     /// Private: the unknown's cause.
     pub detail: Option<String>,
+    /// A valid reply that itemizes checks beside a non-zero exit: the effect stays unknown, the items are still read.
+    pub exited: Option<Reply>,
 }
 
 /// SIGINT, SIGTERM and SIGHUP, caught for the whole run: each ends it through a restore.
@@ -267,6 +295,7 @@ impl Adapter {
             reply: Err(why),
             wall_s: started.elapsed().as_secs_f64(),
             detail: Some(detail),
+            exited: None,
         };
         let files = (|| -> std::io::Result<_> {
             std::fs::write(stem.with_extension("in.json"), serde_json::to_vec(req)?)?;
@@ -310,15 +339,20 @@ impl Adapter {
                 }
             }
         };
-        match status {
-            Ok(s) if s.success() => {}
-            Ok(s) => return unknown(Unknown::Exit, format!("adapter exited with {s}")),
-            Err(e) => return unknown(Unknown::Spawn, format!("cannot wait for the adapter: {e}")),
-        }
         let text = std::fs::read(stem.with_extension("out.json")).unwrap_or_default();
         let reply = serde_json::from_slice::<Reply>(&text).map_err(|e| e.to_string());
-        match reply.and_then(|r| r.check(req).map(|()| r)) {
-            Ok(r) => Called { reply: Ok(r), wall_s: started.elapsed().as_secs_f64(), detail: None },
+        let reply = reply.and_then(|r| r.check(req).map(|()| r));
+        match status {
+            Ok(s) if s.success() => {}
+            Ok(s) => {
+                let exited = reply.ok().filter(|r| r.checks.is_some());
+                let why = if exited.is_some() { " beside its reply: exit 0 whenever a reply is printed" } else { "" };
+                return Called { exited, ..unknown(Unknown::Exit, format!("adapter exited with {s}{why}")) };
+            }
+            Err(e) => return unknown(Unknown::Spawn, format!("cannot wait for the adapter: {e}")),
+        }
+        match reply {
+            Ok(r) => Called { reply: Ok(r), wall_s: started.elapsed().as_secs_f64(), detail: None, exited: None },
             Err(e) => unknown(Unknown::Invalid, format!("invalid reply: {e}")),
         }
     }

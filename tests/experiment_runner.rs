@@ -1245,7 +1245,10 @@ fn unknown_estimate_is_never_a_delta() {
 fn report_carries_no_adapter_or_host_string() {
     // A deciding run whose base URL (the mock behind a path prefix), boot ids, boot log, route, holder name and
     // adapter stderr carry the sentinel; its restore defers to a named holder.
-    let lab = deciding(json!({"same_boot": true, "sentinel": SENTINEL, "defer_to": "next-holder"}), &[]);
+    // Its checks' ids and details carry it too.
+    let checks = json!({"route": [format!("route-{SENTINEL}")], "arm": [format!("arm-{SENTINEL}")]});
+    let lab =
+        deciding(json!({"same_boot": true, "sentinel": SENTINEL, "defer_to": "next-holder", "checks": checks}), &[]);
     let prefixed = |url: &Value| url.as_str().unwrap().replace("/v1", &format!("/{SENTINEL}/v1"));
     lab.script(|sc| {
         (sc["base_url"], sc["base_urls"]["candidate"]) =
@@ -1508,4 +1511,292 @@ fn exit_codes_keep_measurement_verdict_and_restore_apart() {
     // 0: PASS on a decidable plan, measurement complete, qualification not run.
     let lab = deciding(json!({"same_boot": true}), &[]);
     row(&lab, 0, json!({"measurement": "complete", "verdict": "PASS", "qualification": "not_run"}));
+}
+
+/// Checks the fake itemizes in every verify: the route's while it serves, the arms' while one does, null otherwise.
+fn checks() -> Value {
+    json!({"route": ["route-up", "power"], "arm": ["clocks", "flags", "memory"]})
+}
+
+/// A conformance run on one boot per arm calls verify before the lease (1), after each boot (2, 3) and after the
+/// restore (4).
+fn conformance(steps: Value) -> Lab {
+    Lab::new("one-boot-per-arm", json!({"checks": checks(), "steps": steps}))
+}
+
+/// The first failure's phase, kind and failed checks.
+fn failure(j: &[Value]) -> Value {
+    let f = first(j, "failure");
+    json!([f["phase"], f["failure"], f["checks"]])
+}
+
+/// Kills the runner during its verify `n`, which the scenario delays, and lets that orphaned verify end.
+fn kill_during_verify(lab: &Lab, n: u64) {
+    let mut child = lab.command(HOLD).spawn().unwrap();
+    lab.wait_log(|e| e["phase"] == "start" && e["verb"] == "verify" && e["n"] == n);
+    child.kill().unwrap();
+    child.wait().unwrap();
+    lab.wait_log(|e| e["phase"] == "end" && e["verb"] == "verify" && e["n"] == n);
+}
+
+#[test]
+fn one_failing_check_among_passing_ones_is_named_by_its_id() {
+    // After the base's boot, one arm check of three fails while the adapter exits 0 with a valid reply.
+    let lab = conformance(json!([{"verb": "verify", "n": 2, "fail_checks": ["flags"]}]));
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 2, "{o}{e}");
+    let j = lab.journal();
+    assert_eq!(failure(&j), json!(["verify", "check_failed", ["flags"]]));
+    assert!(e.contains("flags (flags detail)") && !o.contains("flags"), "the id on stderr only: {o}{e}");
+    assert_eq!(all(&j, "verify_finished")[1]["result"], "reply", "exit 0: judged by its items, not its exit");
+    // The restore is judged by a verify after it, whose route checks pass; the candidate never booted.
+    assert!(seq(&j, "restore_finished") < all(&j, "verify_started").last().unwrap()["seq"].as_u64().unwrap());
+    assert_eq!((lab.started("boot"), &first(&j, "attempt_closed")["outcome"]), (1, &json!("restored")));
+    // Before the lease, a failing route check refuses with zero boots.
+    let lab = conformance(json!([{"verb": "verify", "n": 1, "fail_checks": ["power"]}]));
+    assert_eq!(lab.run(HOLD).0, 2);
+    assert_eq!((failure(&lab.journal()), lab.started("boot")), (json!(["verify", "check_failed", ["power"]]), 0));
+    // An adapter without checks runs as today: no verify after its restore.
+    let lab = Lab::new("one-boot-per-arm", json!({}));
+    assert_eq!((lab.run(HOLD).0, lab.started("verify")), (0, 3));
+    // A verify that exits 1 beside its reply stays unknown (4), and still names the failing check.
+    let lab = conformance(json!([{"verb": "verify", "n": 2, "fail_checks": ["flags"], "exit": 1}]));
+    let (code, o, e) = lab.run(HOLD);
+    assert!(code == 4 && e.contains("flags (flags detail)") && !o.contains("flags"), "{o}{e}");
+    assert_eq!(failure(&lab.journal()), json!(["verify", "adapter_unknown", ["flags"]]));
+    // Beside the wrong arm, the failing check refuses and its record keeps the wrong arm.
+    let other = json!({"kind": "arm", "id": "candidate", "boot_id": "elsewhere", "image_digest": format!("sha256:{}", "1".repeat(64))});
+    let lab = conformance(json!([{"verb": "verify", "n": 2, "fail_checks": ["flags"], "reply": {"serving": other}}]));
+    assert_eq!(lab.run(HOLD).0, 2);
+    let j = lab.journal();
+    assert_eq!(failure(&j), json!(["verify", "check_failed", ["flags"]]));
+    let detail = first(&j, "failure")["detail"].as_str().unwrap().to_string();
+    assert!(detail.contains("(flags detail); verify shows Arm Some(\"candidate\")"), "{detail}");
+}
+
+#[test]
+fn an_aggregate_that_contradicts_its_items_fails() {
+    let says_ok = json!([{"verb": "verify", "n": 3, "fail_checks": ["memory"], "reply": {"ok": true}}]);
+    // Failed beside items that all pass: the failing line was never itemized.
+    let says_failed = json!([{"verb": "verify", "n": 2, "reply": {"ok": false}}]);
+    for (steps, failed) in [(says_ok, json!(["memory"])), (says_failed, Value::Null)] {
+        let lab = Lab::new("one-boot-per-arm", json!({"checks": checks(), "aggregate": true, "steps": steps}));
+        assert_eq!(lab.run(HOLD).0, 2);
+        assert_eq!(failure(&lab.journal()), json!(["verify", "checks_contradict", failed]));
+    }
+    // Once the adapter itemizes, a verify without its checks fails.
+    let lab = conformance(json!([{"verb": "verify", "n": 2, "reply": {"checks": null}}]));
+    assert_eq!(lab.run(HOLD).0, 2);
+    assert_eq!(failure(&lab.journal())[1], "checks_missing");
+}
+
+#[test]
+fn a_failed_check_after_the_restore_is_outstanding_until_it_passes() {
+    let lab = conformance(json!([{"verb": "verify", "n": 4, "fail_checks": ["power"]}]));
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 5, "{o}{e}");
+    let j = lab.journal();
+    let out = first(&j, "attempt_outstanding");
+    let got = json!([out["reason"], out["verify_failure"], out["checks"]]);
+    assert_eq!(got, json!(["restore_check_failed", "check_failed", ["power"]]));
+    assert!(all(&j, "failure").is_empty() && all(&j, "attempt_closed").is_empty(), "{j:#?}");
+    let (code, o, _) = lab.status();
+    assert!(code == 5 && o.contains("outstanding(restore_check_failed)"), "{o}");
+    // The check fixed by hand: the next reconcile's verify after the idempotent restore passes, then the run goes on.
+    assert_eq!(lab.run(HOLD).0, 0);
+    let j = lab.journal();
+    let closed: Vec<&Value> = all(&j, "attempt_closed").iter().map(|r| &r["attempt"]).collect();
+    assert_eq!(closed, [&json!(1), &json!(2)]);
+}
+
+#[test]
+fn a_failed_restore_check_stays_outstanding_while_a_reconcile_verify_cannot_be_read() {
+    // Same boot, one pair: verify 6 judges the restore and fails a route check, which fails at every later verify;
+    // run 2's reconcile verify (7) exits 1 besides.
+    let fails = |n: u64, exit: i32| json!({"verb": "verify", "n": n, "fail_checks": ["power"], "exit": exit});
+    let steps = json!([fails(6, 0), fails(7, 1), fails(8, 0)]);
+    let lab = Lab::measuring("same-boot", json!({"same_boot": true, "checks": checks(), "steps": steps}), engine(2.0));
+    assert_eq!(lab.run(HOLD).0, 5);
+    let (code, o, e) = lab.run(HOLD);
+    assert!(code == 5 && e.contains("power (power detail)"), "{o}{e}");
+    let j = lab.journal();
+    assert!(all(&j, "attempt_closed").is_empty(), "{j:#?}");
+    // The journal says the attempt itemized: its restore is judged again, by a verify after it.
+    let (restored, out) = (all(&j, "restore_finished")[1]["seq"].clone(), all(&j, "attempt_outstanding")[1].clone());
+    assert!(out["seq"].as_u64() > restored.as_u64() && out["checks"] == json!(["power"]), "{out}");
+    assert_eq!(lab.started("verify"), 8);
+}
+
+#[test]
+fn a_failed_restore_check_never_clears_while_another_holder_has_the_host() {
+    // Run 1: the lease expires as the restore arrives (call 8), the route back; the verify after it fails `power`.
+    let steps = json!([{"verb": "verify", "n": 4, "fail_checks": ["power"]}]);
+    let lab = Lab::new("one-boot-per-arm", json!({"checks": checks(), "expire_on_call": 8, "steps": steps}));
+    assert_eq!(lab.run(HOLD).0, 5);
+    // Run 2: another holder serves its arm, so every route check reads null.
+    let other = json!({"kind": "arm", "id": "next", "boot_id": "next-boot", "image_digest": format!("sha256:{}", "a".repeat(64))});
+    let nulls = json!(["route-up", "power", "clocks", "flags", "memory"].map(|i| json!({"id": i, "ok": null})));
+    let verify = |n: u64| json!({"verb": "verify", "n": n, "reply": {"serving": other, "checks": nulls}});
+    let held = json!({"holder": "other", "holder_name": "next-holder", "serving": other});
+    lab.script(|sc| {
+        sc["expire_on_call"] = Value::Null;
+        sc["steps"] = json!([verify(5), {"verb": "restore", "n": 2, "reply": held}, verify(6)]);
+    });
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 5, "{o}{e}");
+    let j = lab.journal();
+    assert!(all(&j, "attempt_closed").is_empty(), "{j:#?}");
+    let out = all(&j, "attempt_outstanding").last().unwrap()["verify_failure"].clone();
+    assert_eq!(out, "route_not_shown");
+    // Run 3: the route is back and `power` passes; the cleanup clears.
+    lab.script(|sc| sc["steps"] = json!([]));
+    assert_eq!(lab.run(HOLD).0, 0);
+    assert_eq!(first(&lab.journal(), "attempt_closed")["attempt"], 1);
+}
+
+#[test]
+fn a_lost_lease_beside_a_failing_check_is_lease_lost_and_names_it() {
+    // The lease expires as the verify after the base boot (call 5) arrives: the route is back, a check of it fails.
+    let steps = json!([{"verb": "verify", "n": 2, "fail_checks": ["power"]}]);
+    let lab = Lab::new("one-boot-per-arm", json!({"checks": checks(), "expire_on_call": 5, "steps": steps}));
+    let (code, o, e) = lab.run(HOLD);
+    assert!(code == 4 && e.contains("power (power detail)"), "{o}{e}");
+    assert_eq!(failure(&lab.journal()), json!(["verify", "lease_lost", ["power"]]));
+}
+
+#[test]
+fn a_lost_lease_comes_first_at_reconcile_and_at_a_continued_attempt() {
+    // Killed after the last block; in run 2 the lease expires as the reconcile verify (6th) or the continued attempt's
+    // pre-run verify (7th) arrives, and `power` fails there with the route back.
+    let lost =
+        [(6, 3, json!(["reconcile", "runner_lost", ["power"]])), (7, 4, json!(["verify", "lease_lost", ["power"]]))];
+    for (n, exit, want) in lost {
+        let lab = killed_after_the_last_block();
+        let calls = lab.calls().iter().filter(|e| e["phase"] == "start").count() as u64;
+        let steps = json!([{"verb": "verify", "n": n, "fail_checks": ["power"]}]);
+        lab.script(|sc| (sc["checks"], sc["expire_on_call"], sc["steps"]) = (checks(), (calls + n - 5).into(), steps));
+        let (code, o, e) = lab.run(HOLD);
+        assert!(code == exit && e.contains("power (power detail)") && !o.contains("power"), "{o}{e}");
+        assert_eq!(failure(&lab.journal()), want);
+    }
+}
+
+#[test]
+fn a_failing_check_in_a_qualify_attempt_refuses_as_in_a_measuring_one() {
+    let lab = deciding_per_arm(json!({"checks": checks()}), 1000.0);
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 0, "{o}{e}");
+    // The qualify attempt's pre-run verify, then the one after the candidate's boot, which fails an arm check.
+    let n = lab.started("verify") + 2;
+    let lab = lab.qualify();
+    lab.script(|sc| sc["steps"] = json!([{"verb": "verify", "n": n, "fail_checks": ["clocks"]}]));
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 2, "{o}{e}");
+    let j = lab.journal();
+    let f = j.iter().find(|r| r["kind"] == "failure" && r["attempt"] == 2).unwrap();
+    assert_eq!(json!([f["failure"], f["checks"]]), json!(["check_failed", ["clocks"]]));
+    assert_eq!(lab.report().0["qualification"]["reason"], "check_failed");
+}
+
+#[test]
+fn a_verify_that_leaves_out_a_check_never_passes() {
+    // The verify after the restore lists two of the five ids, the failing one left out; then none at all.
+    let two = json!([{"id": "route-up", "ok": true}, {"id": "clocks", "ok": null}]);
+    for listed in [two, json!([])] {
+        let lab =
+            conformance(json!([{"verb": "verify", "n": 4, "fail_checks": ["power"], "reply": {"checks": listed}}]));
+        assert_eq!(lab.run(HOLD).0, 5);
+        let out = first(&lab.journal(), "attempt_outstanding").clone();
+        assert_eq!(out["verify_failure"], "checks_missing");
+        assert!(out["checks"].as_array().unwrap().contains(&json!("power")), "{out}");
+    }
+}
+
+#[test]
+fn a_new_attempt_that_never_itemizes_is_held_to_the_runs_checks() {
+    // Attempt 1 itemizes and is killed during the verify after the base boot; run 2 reconciles it (verifies 3 and 4),
+    // then attempt 2's pre-run verify (5) sends no checks, or none at all, while `power` fails on the host.
+    for listed in [Value::Null, json!([])] {
+        let lab = conformance(json!([{"verb": "verify", "n": 2, "delay_s": 5}]));
+        kill_during_verify(&lab, 2);
+        let steps = json!([{"verb": "verify", "n": 5, "fail_checks": ["power"], "reply": {"checks": listed}}]);
+        lab.script(|sc| sc["steps"] = steps);
+        let (code, o, e) = lab.run(HOLD);
+        assert_eq!((code, lab.started("boot")), (2, 1), "refused before attempt 2's lease: {o}{e}");
+        let j = lab.journal();
+        let f = j.iter().find(|r| r["kind"] == "failure" && r["attempt"] == 2).unwrap();
+        let ids = json!(["route-up", "power", "clocks", "flags", "memory"]);
+        assert_eq!(json!([f["phase"], f["failure"], f["checks"]]), json!(["verify", "checks_missing", ids]));
+    }
+}
+
+#[test]
+fn a_failing_check_at_a_reconcile_that_cannot_continue_is_named() {
+    // A conformance run killed during the verify after the base boot; run 2's reconcile verify fails an arm check.
+    let steps =
+        json!([{"verb": "verify", "n": 2, "delay_s": 5}, {"verb": "verify", "n": 3, "fail_checks": ["clocks"]}]);
+    let lab = conformance(steps);
+    kill_during_verify(&lab, 2);
+    let (code, o, e) = lab.run(HOLD);
+    assert!(code == 0 && e.contains("clocks (clocks detail)") && !o.contains("clocks"), "{o}{e}");
+    assert_eq!(failure(&lab.journal()), json!(["reconcile", "runner_lost", ["clocks"]]));
+}
+
+#[test]
+fn check_ids_and_details_reach_stderr_escaped_and_capped() {
+    let item = json!({"id": "\u{1b}[2J", "ok": false, "detail": format!("\u{1b}[31m{}", "x".repeat(500))});
+    let lab = Lab::new("one-boot-per-arm", json!({"steps": [{"verb": "verify", "n": 1, "reply": {"checks": [item]}}]}));
+    let (code, o, e) = lab.run(HOLD);
+    assert!(code == 2 && !e.contains('\u{1b}') && e.contains(r"\u{1b}[2J (\u{1b}[31mxxx"), "{o}{e}");
+    assert!(e.contains(&"x".repeat(195)) && !e.contains(&"x".repeat(196)), "the detail cut at 200 characters: {e}");
+}
+
+#[test]
+fn a_failing_check_at_reconcile_ends_the_attempt_it_would_continue() {
+    let lab = killed_after_the_last_block();
+    // The candidate still serves on its boot, but its reconcile verify (the 6th) fails an arm check.
+    let steps = json!([{"verb": "verify", "n": 6, "fail_checks": ["clocks"]}]);
+    lab.script(|sc| (sc["checks"], sc["steps"]) = (checks(), steps));
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 3, "{o}{e}");
+    let j = lab.journal();
+    assert!(all(&j, "attempt_continued").is_empty(), "{j:#?}");
+    assert_eq!(failure(&j), json!(["reconcile", "check_failed", ["clocks"]]));
+    assert_eq!((lab.started("verify"), &first(&j, "attempt_closed")["outcome"]), (7, &json!("restored")));
+}
+
+#[test]
+fn a_restore_failing_after_a_measurement_failure_keeps_both() {
+    // Unmeasured twice (verifies 1 to 3), then the verify after the restore (4) fails a route check.
+    let steps = json!([{"verb": "verify", "n": 4, "fail_checks": ["route-up"]}]);
+    let load = Load { fail_first: 1 << 20, ..engine(2.0) };
+    let lab = Lab::measuring("same-boot", json!({"same_boot": true, "checks": checks(), "steps": steps}), load);
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 5, "{o}{e}");
+    let j = lab.journal();
+    assert_eq!((all(&j, "failure").len(), &first(&j, "failure")["failure"]), (1, &json!("unmeasured")));
+    let out = first(&j, "attempt_outstanding");
+    assert_eq!(json!([out["reason"], out["checks"]]), json!(["restore_check_failed", ["route-up"]]));
+    assert!(
+        seq(&j, "failure") < seq(&j, "restore_started") && seq(&j, "restore_started") < out["seq"].as_u64().unwrap()
+    );
+    let a = &lab.report().0["attempts"][0];
+    assert_eq!(
+        json!([a["failure"]["kind"], a["outstanding"]["reason"]]),
+        json!(["unmeasured", "restore_check_failed"])
+    );
+}
+
+#[test]
+fn interrupt_during_the_verify_after_the_restore_still_judges_it() {
+    let lab = conformance(json!([{"verb": "verify", "n": 4, "delay_s": 3}]));
+    let child = lab.command(HOLD).spawn().unwrap();
+    lab.wait_log(|e| e["phase"] == "start" && e["verb"] == "verify" && e["n"] == 4);
+    signal(&child, libc::SIGINT);
+    let (code, o, e) = out(child.wait_with_output().unwrap());
+    assert_eq!(code, 0, "nothing left to stop: {o}{e}");
+    let j = lab.journal();
+    let (ignored, verified) = (first(&j, "signal_ignored"), all(&j, "verify_finished").last().unwrap()["call"].clone());
+    assert_eq!((&ignored["signal"], &ignored["call"]), (&json!("SIGINT"), &verified));
+    assert_eq!(first(&j, "attempt_closed")["outcome"], "restored");
 }

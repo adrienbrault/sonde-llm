@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::adapter::{Verb, kill_group};
+use super::adapter::kill_group;
 use super::blocks::write_synced;
 use super::{Attempt, Fail, Runner, Setup, fail};
 use crate::bench::receipt::Receipt;
@@ -121,7 +121,7 @@ impl Runner {
         let Ok(a) = self.open(s, "qualify") else { return self.aborted = Some("not_opened") };
         let cand = s.plan.inputs.candidate.clone();
         let r = async {
-            self.call(&a, Verb::Verify, None).await?;
+            self.verify(&a, false).await?;
             let want = self.dry_run(&a, s, &cand).await?;
             self.stale(&cand, &want)?;
             self.promised = vec![(cand.clone(), want.clone())];

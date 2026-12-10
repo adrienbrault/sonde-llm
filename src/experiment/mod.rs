@@ -2,7 +2,8 @@
 //! attempt journal, reconcile, the conformance run (`--pairs 0`: lease, boot each arm, verify, restore, check the
 //! route, zero requests), block measurement under the lease ([`blocks`]) with a verdict look after each pair and score
 //! on a PASS ([`looks`]), qualification under `--qualify` ([`qualify`]), the shareable report ([`report`]) and
-//! `status`. The runner sequences and journals; verdict and score decide, and it computes no statistic of its own.
+//! `status`. Each itemized check of a verify is judged on its own, a restore's by a verify after it. The runner
+//! sequences and journals; verdict and score decide, and it computes no statistic of its own.
 //! Stdout carries labels, enums, numbers and journal seqs only; adapter free text stays in the private journal,
 //! `RUN/adapter/` and stderr.
 
@@ -29,7 +30,7 @@ pub mod looks;
 pub mod qualify;
 pub mod report;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -37,7 +38,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use adapter::{ADAPTER_SCHEMA, Adapter, BootRequest, Holder, Interrupts, LeaseState, Reply, RestoreStatus};
-use adapter::{Identity, Request, ServingKind, Unknown, Verb, argv_sha256};
+use adapter::{Check, Identity, Request, ServingKind, Unknown, Verb, argv_sha256};
 use journal::{Attempt, JOURNAL_SCHEMA, Journal, State};
 
 use crate::bench::plan::{Layout, PLAN_SCHEMA};
@@ -377,19 +378,58 @@ fn pins(old: &Value, new: &Value) -> Result<(), String> {
     }
 }
 
-/// The attempt's first failure: `phase` and `kind` are enums, `detail` private free text.
-#[derive(Debug)]
+/// The attempt's first failure: `phase` and `kind` are enums, `detail` and the failed `checks`' ids private free text.
+#[derive(Debug, Clone)]
 struct Fail {
     phase: &'static str,
     kind: &'static str,
     detail: String,
+    checks: Vec<String>,
 }
 
 fn fail(phase: &'static str, kind: &'static str, detail: impl Into<String>) -> Fail {
-    Fail { phase, kind, detail: detail.into() }
+    Fail { phase, kind, detail: detail.into(), checks: Vec::new() }
 }
 
+/// A verify reply's itemized checks, each judged on its own: every `ok: false` fails, named by id, and an aggregate
+/// `ok` that disagrees with the items is a contradiction. A null check does not apply to what serves, and passes.
+fn checked(r: &Reply, phase: &'static str) -> Result<(), Fail> {
+    let failed: Vec<&Check> = r.checks.iter().flatten().filter(|c| c.ok == Some(false)).collect();
+    let detail = |c: &Check| shown(&c.detail.as_deref().unwrap_or("no detail").chars().take(200).collect::<String>());
+    let named = failed.iter().map(|c| format!("{} ({})", shown(&c.id), detail(c)));
+    let named = named.collect::<Vec<_>>().join(", ");
+    let (kind, detail) = match r.ok {
+        Some(ok) if ok != failed.is_empty() => {
+            ("checks_contradict", format!("the reply says ok: {ok}; failed: [{named}]"))
+        }
+        _ if !failed.is_empty() => ("check_failed", format!("failed checks: {named}")),
+        _ => return Ok(()),
+    };
+    Err(Fail { phase, kind, detail, checks: failed.iter().map(|c| c.id.clone()).collect() })
+}
+
+/// An adapter's check id or detail as stderr and the journal's detail show it: control characters escaped.
+fn shown(s: &str) -> String {
+    s.escape_debug().to_string()
+}
+
+/// What the host's own checks raise: a refusal (exit 2) before or after the lease, in a measuring or a qualify
+/// attempt alike, since the host must be fixed before any retry.
+const HOST_REFUSALS: [&str; 3] = ["check_failed", "checks_contradict", "checks_missing"];
+
 impl Fail {
+    /// A failure that takes precedence over a verify's failing checks (a lost lease, an unknown effect, a reconcile's
+    /// lost runner) still names them.
+    fn with_checks(mut self, items: Result<(), Fail>) -> Fail {
+        if let Err(c) = items
+            && !c.checks.is_empty()
+        {
+            self.detail = format!("{}; {}", self.detail, c.detail);
+            self.checks.extend(c.checks);
+        }
+        self
+    }
+
     /// A refusal (exit 2 once restored), as opposed to an incomplete run (exit 4).
     fn refused(&self) -> bool {
         matches!(
@@ -407,6 +447,9 @@ impl Fail {
                 | "not_comparable"
                 | "floor_missing"
                 | "next_mismatch"
+                | "check_failed"
+                | "checks_contradict"
+                | "checks_missing"
         )
     }
 }
@@ -475,6 +518,8 @@ struct Runner {
     verified: bool,
     /// Each arm's dry-run identity in this attempt: what its boot delivers, its argv the qualification's launcher.
     promised: Vec<(String, Identity)>,
+    /// A verify in this invocation itemized checks: every later one must, and each restore is judged by one.
+    itemized: bool,
     /// The last look, and the blocks it read with their audit records.
     look: Option<Verdict>,
     inputs: Vec<Input>,
@@ -502,10 +547,20 @@ impl Runner {
         self.hold.map_or(hold_s, |(left, at)| left - at.elapsed().as_secs_f64())
     }
 
+    async fn call(&mut self, a: &Attempt, verb: Verb, boot: Option<BootRequest>) -> Result<Reply, Fail> {
+        self.call_as(a, verb, boot, verb == Verb::Restore).await
+    }
+
     /// One verb: its intent journaled first (a restore runs even when that write fails), the call, the result. An
-    /// unknown effect becomes the attempt's failure, which always leads to a restore.
-    async fn call(&mut self, a: &Attempt, verb: Verb, mut boot: Option<BootRequest>) -> Result<Reply, Fail> {
-        let shield = verb == Verb::Restore;
+    /// unknown effect becomes the attempt's failure, which always leads to a restore. A `shield`ed verb (a restore,
+    /// and the verify that judges it) is not cut short by a signal.
+    async fn call_as(
+        &mut self,
+        a: &Attempt,
+        verb: Verb,
+        mut boot: Option<BootRequest>,
+        shield: bool,
+    ) -> Result<Reply, Fail> {
         let phase = if boot.as_ref().is_some_and(|b| b.dry_run) { "dry_run" } else { verb.as_str() };
         if !shield && let Some(s) = self.sig.pending() {
             self.interrupted = true;
@@ -542,6 +597,9 @@ impl Runner {
                 done["result"] = "unknown".into();
                 done["reason"] = json!(u);
                 done["detail"] = c.detail.clone().into();
+                if let Some(r) = &c.exited {
+                    done["reply"] = r.summary();
+                }
             }
         }
         self.note(&format!("{}_finished", verb.as_str()), done);
@@ -555,20 +613,82 @@ impl Runner {
                 if let (LeaseState::Held, Some(left)) = (r.state, r.lease_remaining_s) {
                     self.hold = Some((left, Instant::now()));
                 }
+                self.itemized |= r.checks.is_some();
                 Ok(r)
             }
             Err(Unknown::Interrupted) => {
                 self.interrupted = true;
                 Err(fail(phase, "interrupted", c.detail.unwrap_or_default()))
             }
-            Err(_) => Err(fail(phase, "adapter_unknown", c.detail.unwrap_or_default())),
+            Err(_) => {
+                let items = c.exited.as_ref().map_or(Ok(()), |r| checked(r, phase));
+                Err(fail(phase, "adapter_unknown", c.detail.unwrap_or_default()).with_checks(items))
+            }
         }
     }
 
-    /// Restores the attempt's lease and journals it closed or outstanding; true when closed clean.
+    /// A verify whose itemized checks are judged ([`Runner::items`]).
+    async fn verify(&mut self, a: &Attempt, shield: bool) -> Result<Reply, Fail> {
+        let v = self.call_as(a, Verb::Verify, None, shield).await?;
+        self.items(a.n, &v, "verify").map(|()| v)
+    }
+
+    /// The check ids of attempt `n`'s first itemized verify, as journaled: a later invocation reads them too. Until it
+    /// has one, the run's last itemized set: an attempt that never itemizes is still held to it.
+    fn ids(&self, n: u64) -> Option<Vec<String>> {
+        let verified = self.j.records.iter().filter(|r| r["kind"] == "verify_finished");
+        let mut itemized =
+            verified.filter_map(|r| Some((r, r["reply"]["checks"].as_array().filter(|c| !c.is_empty())?)));
+        let (_, set) = itemized.clone().find(|(r, _)| r["attempt"] == n).or_else(|| itemized.next_back())?;
+        Some(set.iter().filter_map(|c| c["id"].as_str().map(str::to_string)).collect())
+    }
+
+    /// A verify's checks, each judged ([`checked`]), against the ids its attempt's first itemized verify fixed: one
+    /// left out never passes (`checks_missing`), `checks: []` and no `checks` included.
+    fn items(&self, n: u64, v: &Reply, phase: &'static str) -> Result<(), Fail> {
+        let got: BTreeSet<&str> = v.checks.iter().flatten().map(|c| c.id.as_str()).collect();
+        let missing: Vec<String> = self.ids(n).into_iter().flatten().filter(|i| !got.contains(i.as_str())).collect();
+        if missing.is_empty() {
+            return checked(v, phase);
+        }
+        let detail =
+            format!("the verify leaves out {}", missing.iter().map(|i| shown(i)).collect::<Vec<_>>().join(", "));
+        Err(Fail { phase, kind: "checks_missing", detail, checks: missing }.with_checks(checked(v, phase)))
+    }
+
+    /// A verify while the attempt holds its lease: a lost lease first, incomplete (4) even beside a failing check,
+    /// which it still names; then [`Runner::items`].
+    fn held(&self, n: u64, v: &Reply, phase: &'static str) -> Result<(), Fail> {
+        let items = self.items(n, v, phase);
+        if matches!(v.state, LeaseState::Expired | LeaseState::Released) {
+            return Err(fail(phase, "lease_lost", format!("lease {:?} at a verify", v.state)).with_checks(items));
+        }
+        items
+    }
+
+    /// Restores the attempt's lease and journals it closed or outstanding; true when closed clean. A restore that
+    /// shows the route, or one left `restore_check_failed`, of an attempt the journal shows itemized, is judged by its
+    /// post-conditions too: a shielded verify after it, whose every check must pass, so a check fixed by hand clears
+    /// at a later reconcile, and only then. One left so clears only with the route shown: under another holder its
+    /// check reads null, never judged.
     async fn restore(&mut self, a: &Attempt) -> bool {
         let reply = self.call(a, Verb::Restore, None).await;
-        match reply.as_ref().map_err(|_| "restore_unknown").and_then(judge) {
+        let judged = reply.as_ref().map_err(|_| "restore_unknown").and_then(judge);
+        let left = a.state == State::Outstanding("restore_check_failed".into());
+        let unjudged =
+            || fail("restore", "route_not_shown", "the restore shows no route: a check left failing is unjudged");
+        if let Ok((_, route)) = judged
+            && (route || left)
+            && self.ids(a.n).is_some()
+            && let Err(f) = self.verify(a, true).await.and_then(|_| if route { Ok(()) } else { Err(unjudged()) })
+        {
+            tell!("attempt {}: the verify after the restore: {} {}: {}", a.n, f.phase, f.kind, f.detail);
+            let rec = json!({"attempt": a.n, "reason": "restore_check_failed", "verify_failure": f.kind,
+                "checks": f.checks, "detail": f.detail});
+            self.note("attempt_outstanding", rec);
+            return false;
+        }
+        match judged {
             Ok((outcome, route_verified)) => {
                 let holder = reply.ok().and_then(|r| r.holder_name).filter(|_| outcome != "restored");
                 if let Some(h) = &holder {
@@ -596,10 +716,16 @@ impl Runner {
         for a in journal::attempts(&self.j.records)?.into_iter().filter(open) {
             tell!("reconcile: attempt {} was left {}", a.n, a.state.label());
             let v = self.call(&a, Verb::Verify, None).await;
+            let judged = v.as_ref().map_err(Fail::clone).and_then(|r| self.items(a.n, r, "reconcile"));
+            if let Err(f) = &judged
+                && !f.checks.is_empty()
+            {
+                tell!("reconcile: attempt {}: {} {}: {}", a.n, f.phase, f.kind, f.detail);
+            }
             let ready = journal::ready(&self.j.records, a.n, None).cloned();
             let qualifying = self.j.records.iter().any(|r| r["attempt"] == a.n && r["purpose"] == "qualify");
             let resumable = resume && continued.is_none() && !qualifying && matches!(a.state, State::Serving(_));
-            if let (true, Ok(v), Some(r)) = (resumable, &v, &ready)
+            if let (true, Ok(v), Some(r), Ok(())) = (resumable, &v, &ready, &judged)
                 && serves(v, r)
             {
                 say!("reconcile: attempt {} continues: its arm still serves on its boot", a.n);
@@ -609,11 +735,17 @@ impl Runner {
                 continue;
             }
             if a.failure.is_none() && !matches!(a.state, State::Outstanding(_)) {
-                let detail = format!("the runner stopped with the attempt {}", a.state.label());
-                self.note(
-                    "failure",
-                    json!({"attempt": a.n, "phase": "reconcile", "failure": "runner_lost", "detail": detail}),
+                // A failing check is why an attempt that could continue does not; any other still names it.
+                let lost = fail(
+                    "reconcile",
+                    "runner_lost",
+                    format!("the runner stopped with the attempt {}", a.state.label()),
                 );
+                let f = match (&v, judged) {
+                    (Ok(v), Err(f)) if resumable && ready.as_ref().is_some_and(|r| serves(v, r)) => f,
+                    (_, judged) => lost.with_checks(judged),
+                };
+                self.record(&a, &f);
             }
             self.restore(&a).await;
         }
@@ -648,7 +780,9 @@ impl Runner {
     /// The pre-run `serving` as evidence, then each arm's dry run. On one boot both arms must report one image, as
     /// verdict reads a boot id: refused before the lease otherwise.
     async fn dry_runs(&mut self, a: &Attempt, s: &Setup) -> Result<Vec<(String, Identity)>, Fail> {
-        self.call(a, Verb::Verify, None).await?;
+        // A continued attempt's lease may be lost by now.
+        let v = self.call(a, Verb::Verify, None).await?;
+        self.held(a.n, &v, "verify")?;
         let mut promised = Vec::new();
         for arm in [&s.plan.inputs.base, &s.plan.inputs.candidate] {
             promised.push((arm.clone(), self.dry_run(a, s, arm).await?));
@@ -718,16 +852,18 @@ impl Runner {
     }
 
     /// The attempt still serves its journaled arm on its journaled boot: checked after each boot, before each block
-    /// and after the last. A lease expired or released is lost; anything else is the wrong arm, refused.
+    /// and after the last. A lease expired or released is lost ([`Runner::held`]), then a failing check refuses, which
+    /// keeps a wrong arm beside it in its detail; then any other arm is the wrong arm, refused.
     async fn verify_arm(&mut self, a: &Attempt) -> Result<(), Fail> {
         let Some(ready) = self.serving.clone() else { return Ok(()) };
         let v = self.call(a, Verb::Verify, None).await?;
-        if matches!(v.state, LeaseState::Expired | LeaseState::Released) {
-            return Err(fail("verify", "lease_lost", format!("lease {:?} at a verify", v.state)));
-        }
+        let (s, arm, boot) = (&v.serving, &ready["arm"], &ready["boot_id"]);
+        let detail = format!("verify shows {:?} {:?} on {:?}, not {arm} on {boot}", s.kind, s.id, s.boot_id);
+        self.held(a.n, &v, "verify").map_err(|f| match serves(&v, &ready) || f.kind == "lease_lost" {
+            true => f,
+            false => Fail { detail: format!("{}; {detail}", f.detail), ..f },
+        })?;
         if !serves(&v, &ready) {
-            let (s, arm, boot) = (&v.serving, &ready["arm"], &ready["boot_id"]);
-            let detail = format!("verify shows {:?} {:?} on {:?}, not {arm} on {boot}", s.kind, s.id, s.boot_id);
             return Err(fail("verify", "wrong_arm", detail));
         }
         self.verified = true;
@@ -775,7 +911,16 @@ impl Runner {
     fn failed(&mut self, a: &Attempt, f: &Fail) {
         tell!("attempt {}: {} {}: {}", a.n, f.phase, f.kind, f.detail);
         say!("attempt {}: failure {} {}", a.n, f.phase, f.kind);
-        self.note("failure", json!({"attempt": a.n, "phase": f.phase, "failure": f.kind, "detail": f.detail}));
+        self.record(a, f);
+    }
+
+    /// The failure record, with the ids of the checks that failed.
+    fn record(&mut self, a: &Attempt, f: &Fail) {
+        let mut rec = json!({"attempt": a.n, "phase": f.phase, "failure": f.kind, "detail": f.detail});
+        if !f.checks.is_empty() {
+            rec["checks"] = json!(f.checks);
+        }
+        self.note("failure", rec);
     }
 
     /// One attempt, new or the one reconcile continued: the conformance run or the blocks, score on a PASS and, one
@@ -851,6 +996,7 @@ impl Runner {
         let code = match (m, self.qualification, verdict) {
             _ if !self.clean() => EXIT_OUTSTANDING,
             (Measured::Incomplete, ..) => EXIT_INCOMPLETE,
+            _ if self.aborted.is_some_and(|k| HOST_REFUSALS.contains(&k)) => EXIT_REFUSED,
             _ if self.aborted.is_some() => EXIT_INCOMPLETE,
             (Measured::Refused, ..) => EXIT_REFUSED,
             (_, Some(false), _) => EXIT_QUALIFY_FAILED,
@@ -971,6 +1117,7 @@ pub async fn run(a: RunArgs) -> i32 {
         serving: None,
         verified: false,
         promised: Vec::new(),
+        itemized: false,
         look: None,
         inputs: Vec::new(),
         files: Vec::new(),

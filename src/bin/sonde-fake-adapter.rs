@@ -3,6 +3,9 @@
 //! (merged over the computed one), a delay, an exit code, a hang or no effect, and can plant a sentinel in every
 //! free-text field, and can name the listener's `model`, each arm's listener and the `argv` every boot reports.
 //! `SONDE_FAKE_STATE` is the host across invocations, hold clock included; every call is logged to `<state>.log`.
+//! `checks` (`{kind: [id, ...]}`) itemizes every verify: each id true where its kind serves, else null; false when
+//! injected or in the step's `fail_checks`; `mask` keeps only the last id's failure (a `set -e` in a subshell), and
+//! `aggregate` adds the reply's own `ok`.
 //! Called as `gate ...` or `bench ...` (the runner's `SONDE_FAKE_QUALIFY`), it stands in for a qualification child.
 
 use std::io::{Read as _, Write as _};
@@ -206,6 +209,35 @@ fn main() {
         "route_target": {"id": tag("route"), "image_digest": digest("route")}});
     merge(&mut out, &holder);
     merge(&mut out, &reply);
+    if key == "verify"
+        && let Some(scoped) = sc["checks"].as_object()
+    {
+        let kind = st["serving"]["kind"].as_str().unwrap_or("none");
+        let ids: Vec<(&str, &str)> = scoped
+            .iter()
+            .flat_map(|(k, ids)| {
+                ids.as_array().into_iter().flatten().filter_map(|i| i.as_str().map(|i| (k.as_str(), i)))
+            })
+            .collect();
+        let failing =
+            |id: &str| req["inject"] == id || step["fail_checks"].as_array().is_some_and(|f| f.contains(&id.into()));
+        let last = ids.last().map(|x| x.1);
+        let items: Vec<Value> = ids
+            .iter()
+            .map(|(k, id)| {
+                let ok = match failing(id) && (sc["mask"] != true || Some(*id) == last) {
+                    true => json!(false),
+                    false if *k == kind => json!(true),
+                    false => Value::Null,
+                };
+                json!({"id": id, "ok": ok, "detail": tag(&format!("{id} detail"))})
+            })
+            .collect();
+        if sc["aggregate"] == true {
+            out["ok"] = (!items.iter().any(|c| c["ok"] == false)).into();
+        }
+        out["checks"] = items.into();
+    }
     merge(&mut out, &step["reply"]);
     save(&path, &st);
     log(&path, json!({"phase": "end", "verb": key, "n": n, "lease": lease, "arm": arm, "effect": effect}));
