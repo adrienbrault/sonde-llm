@@ -21,7 +21,7 @@ use super::receipt::PassStats;
 use super::runner::{self, Stream, causes, decode_aggregate};
 use super::{EARLY_STOP_FIX, patient};
 use crate::check::Ctx;
-use crate::http::{ApiError, ApiResult, Completion, now_s, round3};
+use crate::http::{ApiError, ApiResult, Completion, SendOpts, now_s, round3};
 use crate::stats::{mean, median};
 
 /// A step gap over this many times the pass median is a stall.
@@ -45,6 +45,22 @@ pub(crate) struct Sent {
     pub t0: f64,
     pub started_unix_s: f64,
     pub ended_unix_s: f64,
+    /// Each request's `X-Request-Id`, when its caller numbered them.
+    pub ids: Vec<Option<String>>,
+}
+
+/// `X-Request-Id`s for one block: 16 random hex digits drawn once, then a counter, so no id is derived from a prompt
+/// and none repeats between a block's prefills, warm-ups and timed passes.
+pub(crate) struct RequestIds(String, std::sync::atomic::AtomicU64);
+
+impl RequestIds {
+    pub(crate) fn new() -> RequestIds {
+        RequestIds(crate::workload::nonce(), Default::default())
+    }
+
+    fn next(&self) -> String {
+        format!("{}-{}", self.0, self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
 }
 
 pub(crate) fn unix_now() -> f64 {
@@ -53,21 +69,24 @@ pub(crate) fn unix_now() -> f64 {
 }
 
 /// Submits one request per prompt at once, each on its own task so a frame is timed when it arrives, and waits for
-/// all of them.
-pub(crate) async fn send(ctx: &Ctx, prompts: Vec<Value>, extra: &Map<String, Value>) -> Sent {
+/// all of them; each with its own id when `ids` numbers them.
+pub(crate) async fn send(ctx: &Ctx, prompts: Vec<Value>, extra: &Map<String, Value>, ids: Option<&RequestIds>) -> Sent {
+    let ids: Vec<Option<String>> = prompts.iter().map(|_| ids.map(RequestIds::next)).collect();
     let (started_unix_s, t0) = (unix_now(), now_s());
     let tasks: Vec<_> = prompts
         .into_iter()
-        .map(|p| {
+        .zip(ids.clone())
+        .map(|(p, request_id)| {
             let (ctx, extra) = (ctx.clone(), extra.clone());
-            tokio::spawn(async move { ctx.client.chat_opts(p, extra, patient(&ctx)).await })
+            let opts = SendOpts { request_id, ..patient(&ctx) };
+            tokio::spawn(async move { ctx.client.chat_opts(p, extra, opts).await })
         })
         .collect();
     let mut done = Vec::with_capacity(tasks.len());
     for t in tasks {
         done.push(t.await.unwrap_or_else(|e| Err(ApiError::Transport(format!("stream task failed ({e})")))));
     }
-    Sent { done, t0, started_unix_s, ended_unix_s: unix_now() }
+    Sent { done, t0, started_unix_s, ended_unix_s: unix_now(), ids }
 }
 
 /// Every stream finished on its own terms with usage and exactly `max_tokens` generated; otherwise why not, for the

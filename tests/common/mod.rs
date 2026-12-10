@@ -124,6 +124,13 @@ pub struct Load {
     /// These sights of one chat prompt (1 is its first) read 160 fewer cached tokens: a probe that re-prefilled an
     /// evicted tail.
     pub short_sights: Vec<usize>,
+    /// These requests, counted as `miss_requests`, are refused with HTTP 400 and no reason ([`refusal`]).
+    pub refuse_requests: Vec<usize>,
+}
+
+/// The body of a `refuse_requests` refusal: no reason, and a credential-shaped token a private copy must redact.
+pub fn refusal() -> Value {
+    json!({"object": "error", "message": "", "code": 400, "trace": format!("sk-{}", "a1".repeat(20))})
 }
 
 impl Default for Load {
@@ -151,6 +158,7 @@ impl Default for Load {
             miss_requests: Vec::new(),
             accept_requests: Vec::new(),
             short_sights: Vec::new(),
+            refuse_requests: Vec::new(),
         }
     }
 }
@@ -283,6 +291,8 @@ pub struct St {
     followups: std::sync::atomic::AtomicU64,
     /// Authorization header of every request received (None when absent), to prove where a key went.
     pub auth_seen: Mutex<Vec<Option<String>>>,
+    /// Every request answered: its path, its `X-Request-Id` (None when absent) and the status it got.
+    pub request_ids: Mutex<Vec<(String, Option<String>, u16)>>,
     /// /metrics requests answered.
     pub scrapes: std::sync::atomic::AtomicU64,
     /// Load model: streamed chat requests in flight, those decoding, and the decode slots.
@@ -334,6 +344,7 @@ pub async fn start(mode: Mode) -> Mock {
         served: std::sync::atomic::AtomicU64::new(0),
         followups: std::sync::atomic::AtomicU64::new(0),
         auth_seen: Mutex::new(Vec::new()),
+        request_ids: Mutex::new(Vec::new()),
         scrapes: std::sync::atomic::AtomicU64::new(0),
         in_flight: Arc::new(AtomicUsize::new(0)),
         decoding: Arc::new(AtomicUsize::new(0)),
@@ -454,10 +465,16 @@ async fn messages(
     ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body).into_response()
 }
 
+fn header(req: &axum::extract::Request, name: &str) -> Option<String> {
+    req.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string)
+}
+
 async fn record_auth(State(st): State<Arc<St>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    let auth = req.headers().get("authorization").and_then(|v| v.to_str().ok()).map(str::to_string);
+    let (auth, id, path) = (header(&req, "authorization"), header(&req, "x-request-id"), req.uri().path().to_string());
     st.auth_seen.lock().unwrap().push(auth);
-    next.run(req).await
+    let resp = next.run(req).await;
+    st.request_ids.lock().unwrap().push((path, id, resp.status().as_u16()));
+    resp
 }
 
 fn tok(word: &str, salt: u64) -> u64 {
@@ -1131,6 +1148,11 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
         && asked.is_some_and(|k| load.miss_requests.contains(&k))
     {
         cached = 0;
+    }
+    if let (Some(load), Some(k)) = (&mode.load, asked)
+        && load.refuse_requests.contains(&k)
+    {
+        return (StatusCode::BAD_REQUEST, axum::Json(refusal())).into_response();
     }
     if let Some(load) = mode.load.as_ref().filter(|l| chat && !l.short_sights.is_empty()) {
         let mut sights = st.sights.lock().unwrap();

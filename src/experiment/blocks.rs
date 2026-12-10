@@ -395,6 +395,7 @@ impl Runner {
                         return Err(self.aside_then(a, (arm, *k), Some(&landed), "verify_failed", f));
                     }
                     self.unconfirmed(a, arm);
+                    self.requests_failed(a.n, (arm, *k))?;
                     if self.paired_at(s, *k) {
                         self.look(s)?;
                     }
@@ -403,6 +404,7 @@ impl Runner {
                 if std::mem::replace(&mut retried, true) {
                     return Err(fail("measure", "unmeasured", format!("{arm} b{k}: unmeasured again on its retry")));
                 }
+                self.requests_failed(a.n, (arm, *k))?;
             }
         }
         match self.verified {
@@ -421,19 +423,30 @@ impl Runner {
             "image_digest": ready["image_digest"]});
         let opts =
             options(s, &self.dir, &self.run, (arm, k)).map_err(|e| fail("measure", "measure_error", e.to_string()))?;
+        let seq = self.j.records.len() as u64;
         self.note("block_started", started).ok_or_else(|| fail("measure", "journal_unwritable", "block_started"))?;
         self.verified = false;
         let t0 = Instant::now();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let opts = MeasureOptions { failures: Some(tx), ..opts };
         // Its own task: a panic in the library comes back as a JoinError, and the restore still runs.
-        let task = tokio::spawn(measure_block(s.profile.clone(), opts, ready, budget_s));
+        let mut task = tokio::spawn(measure_block(s.profile.clone(), opts, ready, budget_s));
         let abort = task.abort_handle();
-        let measured = tokio::select! {
-            r = task => joined(r),
-            sig = self.sig.recv() => {
-                abort.abort();
-                Err(("interrupted", format!("{sig} during block {arm} b{k}")))
-            }
+        // Each failed request is journaled as it comes, and any still queued once the block ends.
+        let measured = loop {
+            let f = tokio::select! {
+                r = &mut task => break joined(r),
+                sig = self.sig.recv() => {
+                    abort.abort();
+                    break Err(("interrupted", format!("{sig} during block {arm} b{k}")));
+                }
+                Some(f) = rx.recv() => f,
+            };
+            self.request_failed(a.n, (arm, k), seq, f);
         };
+        while let Ok(f) = rx.try_recv() {
+            self.request_failed(a.n, (arm, k), seq, f);
+        }
         let run = match measured {
             Ok(run) => run,
             Err((kind, detail)) => {
@@ -473,6 +486,28 @@ impl Runner {
             "wall_s": round3(wall), "void": void});
         self.note("block_measured", rec);
         Ok(true)
+    }
+
+    /// A failed measure request of block `started` (its `block_started` seq): whole in the private journal, its reply
+    /// text included; on stdout its enums only.
+    fn request_failed(&mut self, n: u64, (arm, k): (&str, u64), started: u64, mut f: Value) {
+        say!(
+            "block {arm} b{k}: request failed {}",
+            json!([f["phase"], f["error_kind"], f["status"], f["error_category"]])
+        );
+        (f["attempt"], f["arm"], f["block"], f["started"]) = (n.into(), arm.into(), k.into(), started.into());
+        self.note("request_failed", f);
+    }
+
+    /// A second block (any start, a retry's included) with a failed request in attempt `n` stops the run: incomplete,
+    /// exit 4. An earlier invocation's attempts never count.
+    fn requests_failed(&self, n: u64, (arm, k): (&str, u64)) -> Result<(), Fail> {
+        let failed = self.j.records.iter().filter(|r| r["kind"] == "request_failed" && r["attempt"] == n);
+        let blocks: std::collections::BTreeSet<u64> = failed.filter_map(|r| r["started"].as_u64()).collect();
+        match blocks.len() {
+            ..2 => Ok(()),
+            n => Err(fail("measure", "requests_failed", format!("{arm} b{k}: {n} blocks with a failed request"))),
+        }
     }
 }
 

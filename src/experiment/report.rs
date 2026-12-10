@@ -14,6 +14,8 @@ use crate::bench::score::sha256_bytes;
 use crate::http::round3;
 
 pub const REPORT_SCHEMA: &str = "sonde-llm/experiment-report/v1";
+/// A `request_failed` record's shareable fields: its position, the error's enums, the reply's size and sha256.
+const FAILED: &str = "arm block shape phase pass batch stream error_kind status error_category reply_bytes reply_sha256 engine_alive seq";
 
 /// How the run ended, as the report's `status` states it.
 pub(super) struct Status {
@@ -171,10 +173,14 @@ impl Runner {
                 let aside: Vec<Value> = mine("block_set_aside")
                     .map(|r| json!({"arm": r["arm"], "block": r["block"], "reason": r["reason"], "seq": r["seq"]}))
                     .collect();
+                // Named fields only: the reply's text and the request id stay in the journal.
+                let failed: Vec<Value> = mine("request_failed")
+                    .map(|r| Value::Object(FAILED.split(' ').map(|k| (k.to_string(), r[k].clone())).collect()))
+                    .collect();
                 json!({"attempt": a.n, "purpose": self.purpose(&a.n.into()), "failure": failure, "restore": restore,
                     "route_verified": mine("attempt_closed").last().map(|r| &r["route_verified"]),
                     "target_image_digest": mine("restore_finished").last().map(|r| &r["reply"]["route_target"]["image_digest"]),
-                    "outstanding": out, "set_aside": aside})
+                    "outstanding": out, "set_aside": aside, "request_failed": failed})
             })
             .collect();
         // The first judgement, which is final; else why this run stopped before one.
@@ -272,6 +278,10 @@ fn markdown(r: &Value) -> String {
     let open: Vec<String> = open.into_iter().flatten().collect();
     if !open.is_empty() {
         md.push(format!("\nforced values unconfirmed: {}", open.join(", ")));
+    }
+    for f in each(&r["attempts"]).iter().flat_map(|a| each(&a["request_failed"])) {
+        let fields: Vec<String> = FAILED.split(' ').map(|k| format!("{k} {}", t(&f[k]))).collect();
+        md.push(format!("\nrequest failed: {}", fields.join(", ")));
     }
     if let Some(v) = r["verdict"].as_object() {
         md.push(format!("\n## Verdict: {} ({}, {} pairs)\n", t(&v["outcome"]), t(&v["design"]), t(&v["pairs"])));

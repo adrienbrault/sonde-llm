@@ -968,6 +968,98 @@ fn unmeasured_retry_keeps_the_seed_order() {
     assert_eq!((lab.files("blocks").len(), lab.files("set-aside").len()), (0, 2));
 }
 
+fn sha256(text: &str) -> String {
+    use sha2::Digest as _;
+    format!("sha256:{}", hex::encode(sha2::Sha256::digest(text.as_bytes())))
+}
+
+/// A same-boot run whose mock refuses these requests (counted past one token from the base block's warm-up: 0 and 1
+/// are its warm-up, 2 and 3 its first timed pass) with HTTP 400, no reason, and a credential-shaped token.
+fn refusing(requests: Vec<usize>) -> Lab {
+    Lab::measuring("same-boot", json!({"same_boot": true}), Load { refuse_requests: requests, ..engine(2.0) })
+}
+
+#[test]
+fn a_refused_request_keeps_its_identity_and_reply_in_the_journal_only() {
+    // The base block's first timed request: the block is unmeasured, set aside and measured again, as before.
+    let lab = refusing(vec![2]);
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 3, "{o}{e}");
+    let j = lab.journal();
+    assert_eq!(started_blocks(&j), ["base-b0", "base-b0", "candidate-b0"]);
+    let failed = all(&j, "request_failed");
+    assert_eq!(failed.len(), 1, "{failed:#?}");
+    let f = failed[0];
+    let want = json!({"arm": "base", "block": 0, "shape": "decode@c2", "phase": "timed", "pass": 0, "batch": 0,
+        "error_kind": "http", "status": 400, "error_category": "error (body not kept)", "engine_alive": true,
+        "started": first(&j, "block_started")["seq"]});
+    for (k, v) in want.as_object().unwrap() {
+        assert_eq!(&f[k], v, "{k}: {f}");
+    }
+    assert!(f["stream"] == 0 || f["stream"] == 1, "{f}");
+    // The reply the server sent, its token redacted; its size and sha256 are the original's.
+    let (body, key) = (common::refusal().to_string(), common::refusal()["trace"].as_str().unwrap().to_string());
+    let reply = f["reply"].as_str().unwrap();
+    assert!(reply.contains("[API secret key]") && !reply.contains(&key), "{reply}");
+    assert_eq!((&f["reply_bytes"], &f["reply_sha256"]), (&json!(body.len()), &json!(sha256(&body))));
+    // Every measure request carried its own id, the refused one the journal's; no other request carried any.
+    let seen = lab.server.as_ref().unwrap().0.state.request_ids.lock().unwrap().clone();
+    let chat: Vec<&(String, Option<String>, u16)> =
+        seen.iter().filter(|r| r.0.ends_with("/chat/completions")).collect();
+    let ids: BTreeSet<&str> = chat.iter().filter_map(|r| r.1.as_deref()).collect();
+    assert!(chat.len() > 12 && ids.len() == chat.len(), "{seen:#?}");
+    assert!(seen.iter().all(|r| r.1.is_some() == r.0.ends_with("/chat/completions")), "{seen:#?}");
+    let refused: Vec<&str> = chat.iter().filter(|r| r.2 == 400).filter_map(|r| r.1.as_deref()).collect();
+    assert_eq!(refused, [f["request_id"].as_str().unwrap()]);
+    // Stdout and the shareable report: enums, numbers and the sha256, never the reply, the id, a path or a URL.
+    let (report, md) = lab.report();
+    let shared = &report["attempts"][0]["request_failed"][0];
+    for k in ["error_kind", "status", "error_category", "reply_bytes", "reply_sha256", "pass", "stream"] {
+        assert_eq!(shared[k], f[k], "{k}: {report}");
+    }
+    assert!(shared.get("reply").is_none() && shared.get("request_id").is_none(), "{shared}");
+    assert!(md.contains("request failed: arm base, block 0, shape decode@c2, phase timed, pass 0"), "{md}");
+    assert!(o.contains("block base b0: request failed [\"timed\",\"http\",400,"), "{o}");
+    for text in [o, report.to_string(), md] {
+        for private in [f["request_id"].as_str().unwrap(), &key, "API secret key", "completions", "127.0.0.1"] {
+            assert!(!text.contains(private), "{private}: {text}");
+        }
+    }
+}
+
+#[test]
+fn a_second_block_with_a_failed_request_stops_the_run() {
+    // The base block's first timed request, then every request from 12 on (the candidate's warm-up, or a retry of the
+    // base block's measured attempt): two blocks with a failed request, exit 4, and no retry of the second.
+    let lab = refusing([2].into_iter().chain(12..10_000).collect());
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 4, "{o}{e}");
+    let j = lab.journal();
+    let failure = first(&j, "failure");
+    assert_eq!((&failure["phase"], &failure["failure"]), (&json!("measure"), &json!("requests_failed")));
+    let blocks: BTreeSet<u64> = all(&j, "request_failed").iter().map(|r| r["started"].as_u64().unwrap()).collect();
+    assert_eq!(blocks.len(), 2, "{j:#?}");
+    let last = all(&j, "block_started").last().unwrap()["seq"].as_u64().unwrap();
+    assert_eq!(blocks.last(), Some(&last), "no block starts after the second: {j:#?}");
+    assert_eq!(first(&j, "attempt_closed")["outcome"], "restored");
+    assert_eq!(lab.report().0["status"]["measurement"], "incomplete");
+}
+
+#[test]
+fn the_second_failure_stop_counts_one_attempt_never_an_earlier_invocation() {
+    // Run 1: base b0's first timed request is refused, then its retry's: unmeasured again, exit 4, the run left open.
+    let lab = refusing(vec![2, 6]);
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 4, "{o}{e}");
+    let j = lab.journal();
+    assert_eq!((&first(&j, "failure")["failure"], all(&j, "request_failed").len()), (&json!("unmeasured"), 2));
+    // Run 2, every request answered: its attempt has no failed request, so it measures on (MORE).
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 3, "{o}{e}");
+    let j = lab.journal();
+    assert_eq!((all(&j, "failure").len(), all(&j, "request_failed").len()), (1, 2), "{j:#?}");
+}
+
 #[test]
 fn preflight_fail_refuses_before_the_lease() {
     let bare = json!([{"verb": "dry_run", "n": 1, "reply": {"argv": ["vllm", "serve", "m"]}}]);

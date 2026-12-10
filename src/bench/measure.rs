@@ -8,6 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
+use regex::NoExpand;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -19,11 +20,12 @@ use super::receipt::{
     pooled_double_share, valid_variant,
 };
 use super::runner;
+use super::score::sha256_bytes;
 use super::specbench::{self, BenchPrompt, PREFIX_LEAD, Strata};
 use super::{bench_request, code_ctx, now_utc, prompt_set_id, prompts, receipt_for};
 use crate::check::Ctx;
 use crate::cliff::{self, telemetry};
-use crate::http::round3;
+use crate::http::{error_category, round3};
 use crate::schema::{ContentKind, GUARD_MARGIN, ShapeConfig, TOOL_BUILD, TargetProfile, config_err};
 use crate::stats::{cv, mean, median};
 use crate::workload::{code_text, filler};
@@ -47,6 +49,8 @@ const GPU_STATE_QUERY: &str = "--query-gpu=index,name,memory.total,power.limit,p
 const GPU_LINK_QUERY: &str =
     "--query-gpu=index,uuid,pci.bus_id,driver_version,pstate,pcie.link.gen.current,pcie.link.width.current";
 const SMI_CSV: &str = "--format=csv,noheader,nounits";
+/// The longest wait for `/v1/models` after a failed request.
+const ALIVE_S: f64 = 10.0;
 
 #[derive(Debug, Clone, Default)]
 pub struct MeasureOptions {
@@ -65,6 +69,8 @@ pub struct MeasureOptions {
     pub run: Option<String>,
     /// Replace an existing block file in the run directory (it is not compared with itself).
     pub force: bool,
+    /// Receives each failed request as it fails: private, since its `reply` is the server's.
+    pub failures: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
 }
 
 /// Every output frame of one timed request, in seconds from its pass's submission (`--raw-out`, one JSON line each).
@@ -339,8 +345,9 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
     let started_unix_s = pass::unix_now();
     let mut shapes = Vec::new();
     let mut raw = Vec::new();
+    let ids = pass::RequestIds::new();
     for shape in &cfg.shapes {
-        let job = Job { opts, dataset: &dataset, shape, counters_on };
+        let job = Job { opts, dataset: &dataset, shape, counters_on, ids: &ids };
         shapes.push(measure_shape(ctx, &job, sizing.units(shape), &mut raw, &mut notes).await);
     }
     let ended_unix_s = pass::unix_now();
@@ -448,6 +455,42 @@ struct Job<'a> {
     dataset: &'a [BenchPrompt],
     shape: &'a ShapeConfig,
     counters_on: bool,
+    ids: &'a pass::RequestIds,
+}
+
+/// Each failed request of a pass to the caller's sink, after one `/v1/models` read: `engine_alive` true when it lists
+/// models, false otherwise, null when no time was left to ask. Its position, id, error kind, status and category, and
+/// the reply the error kept (at most 400 bytes): its size and sha256, and its text with credential shapes redacted.
+/// Whether a failed request is reported: a time budget that ran out says nothing of the host, so its own timeouts
+/// are no failed request; any other error (an HTTP reply, a broken stream) still is.
+fn reported(budget_expired: bool, e: &crate::http::ApiError) -> bool {
+    !(budget_expired && e.is_timeout())
+}
+
+async fn failed(ctx: &Ctx, job: &Job<'_>, sent: &Sent, (phase, at, batch): (&str, Option<usize>, usize)) {
+    let expired = ctx.client.deadline.left().is_err();
+    let errors: Vec<(usize, &crate::http::ApiError)> = sent
+        .done
+        .iter()
+        .enumerate()
+        .filter_map(|(i, r)| r.as_ref().err().filter(|e| reported(expired, e)).map(|e| (i, e)))
+        .collect();
+    let Some(sink) = job.opts.failures.as_ref().filter(|_| !errors.is_empty()) else { return };
+    let alive = match expired {
+        true => None,
+        false => Some(ctx.client.scoped(ctx.client.deadline.capped(ALIVE_S)).models().await.is_ok()),
+    };
+    for (stream, e) in errors {
+        let reply = e.status().map(|_| e.body());
+        let redacted = reply.map(|r| {
+            let rules = crate::hygiene::credential_rules();
+            rules.iter().fold(r.to_string(), |t, x| x.re.replace_all(&t, NoExpand(&format!("[{}]", x.label))).into())
+        });
+        let _ = sink.send(json!({"shape": job.shape.id, "phase": phase, "pass": at, "batch": batch, "stream": stream,
+            "request_id": sent.ids[stream], "error_kind": e.kind(), "status": e.status(),
+            "error_category": reply.map(error_category), "reply_bytes": reply.map(str::len),
+            "reply_sha256": reply.map(|r| sha256_bytes(r.as_bytes())), "engine_alive": alive, "reply": redacted}));
+    }
 }
 
 async fn measure_shape(
@@ -510,14 +553,16 @@ async fn measure_shape(
     // Every prompt set is prefilled before the warm-up, so what runs just before each timed pass is the same in both
     // arms of a same-boot pair, whichever ran first (the second one's prefills hit the cache the first one filled).
     for (set, prompts) in &sets {
-        let pre = pass::send(ctx, prompts.clone(), &request(ctx, shape, 1)).await;
+        let pre = pass::send(ctx, prompts.clone(), &request(ctx, shape, 1), Some(job.ids)).await;
+        failed(ctx, job, &pre, ("prefill", None, *set)).await;
         if let Err(why) = pass::complete(&pre.done, 1) {
             m.unmeasured = Some(format!("prefill of prompt set {set}: {why}"));
             return m;
         }
     }
     let warm_tokens = WARMUP_TOKENS.min(shape.answer_tokens);
-    let warm = pass::send(ctx, sets[&set_of(0)].clone(), &request(ctx, shape, warm_tokens)).await;
+    let warm = pass::send(ctx, sets[&set_of(0)].clone(), &request(ctx, shape, warm_tokens), Some(job.ids)).await;
+    failed(ctx, job, &warm, ("warmup", None, set_of(0))).await;
     if let Err(why) = pass::complete(&warm.done, warm_tokens) {
         m.unmeasured = Some(format!("warm-up pass: {why}"));
         return m;
@@ -647,11 +692,12 @@ async fn timed_attempt(
             Some(_) => Some(telemetry::scrape(ctx).await),
             None => None,
         };
-        let sent = pass::send(ctx, sets[&set].clone(), extra).await;
+        let sent = pass::send(ctx, sets[&set].clone(), extra, Some(job.ids)).await;
         let after = match before {
             Some(_) => Some(telemetry::scrape(ctx).await),
             None => None,
         };
+        failed(ctx, job, &sent, ("timed", Some(p), set)).await;
         raw.extend(raw_streams(&shape.id, p, &sent));
         let mut record = PassRecord {
             index: p,
@@ -1074,6 +1120,16 @@ pub fn terminal(b: &Block) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_expired_budget_drops_only_its_own_timeouts() {
+        use crate::http::ApiError;
+        let http = ApiError::Http { path: "/v1/x".into(), status: 400, category: "c".into(), body: String::new() };
+        let (timeout, protocol) = (ApiError::Timeout("t".into()), ApiError::Protocol("p".into()));
+        assert!(reported(false, &timeout) && reported(false, &http));
+        assert!(!reported(true, &timeout));
+        assert!(reported(true, &http) && reported(true, &protocol));
+    }
+
     use super::*;
 
     #[test]

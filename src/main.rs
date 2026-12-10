@@ -2559,6 +2559,7 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
         run_dir: a.run_dir,
         run: a.run,
         force: a.force,
+        failures: None,
     };
     let run = sonde_llm::bench::measure::run(&ctx, &opts).await?;
     run.receipt.validate().map_err(|e| anyhow::anyhow!("measure produced an invalid receipt: {e}"))?;

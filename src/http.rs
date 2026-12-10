@@ -79,6 +79,16 @@ impl ApiError {
     pub fn is_timeout(&self) -> bool {
         matches!(self, ApiError::Timeout(_))
     }
+    /// The variant, as an enum label.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            ApiError::Http { .. } => "http",
+            ApiError::Timeout(_) => "timeout",
+            ApiError::Transport(_) => "transport",
+            ApiError::Protocol(_) => "protocol",
+            ApiError::Config(_) => "config",
+        }
+    }
     /// The first 400 bytes of an error body: only for synthetic-request parsing, never printed.
     pub fn body(&self) -> &str {
         match self {
@@ -282,6 +292,8 @@ pub struct SendOpts {
     /// Receives the time of every output step ([`Completion::step_times`]) as it arrives, so a caller can measure a
     /// request that is still streaming.
     pub steps: Option<tokio::sync::mpsc::UnboundedSender<f64>>,
+    /// Sent as this request's own `X-Request-Id`, never as a client default.
+    pub request_id: Option<String>,
 }
 
 /// `gate --only`'s hook on one repeat's client: every completion request the probe sends goes out with its
@@ -692,6 +704,7 @@ impl Client {
         let stream = body.get("stream") == Some(&Value::Bool(true));
         let start = now_s();
         let mut out = Completion { t_submit: start, ..Default::default() };
+        let id: Vec<(&'static str, &str)> = opts.request_id.iter().map(|v| ("x-request-id", v.as_str())).collect();
         // A stop also ends the wait for the response headers (a request the server still queues): the request is
         // dropped and comes back cancelled, as a stream closed between frames does.
         let resp = tokio::select! {
@@ -701,7 +714,7 @@ impl Client {
                 out.wall_s = now_s() - start;
                 return Ok(out);
             }
-            resp = self.open(path, &body, false, opts.idle) => resp?,
+            resp = self.open_with(path, &body, false, opts.idle, &id) => resp?,
         };
         if !stream {
             let raw = read_capped(resp, 64 << 20, self.idle(opts.idle)?).await?;

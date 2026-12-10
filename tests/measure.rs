@@ -241,6 +241,25 @@ async fn an_engine_stall_is_one_stall_and_is_excluded() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_time_budget_that_runs_out_leaves_its_shapes_unmeasured_and_no_failed_request() {
+    // Eight passes of at least 64 x 20 ms each against a 5 s budget: it runs out inside the first shape's timed passes
+    // (a slower host only sooner), and the second shape gets none.
+    let server = load_mock(Load { token_ms: 20.0, ..Default::default() }).await;
+    let shapes = json!([shape("a@c1", 1, "prose", 64, 8), shape("b@c1", 1, "prose", 64, 8)]);
+    let p = profile(measure_profile(shapes, json!({})));
+    let ctx = Ctx::new(common::client(&server, 5.0), p, false, Some(server.state.mode.max_model_len));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let opts =
+        MeasureOptions { seed: "s".into(), block: 1, arm: "base".into(), failures: Some(tx), ..Default::default() };
+    let run = run(&ctx, &opts).await.unwrap();
+    for m in &run.block().shapes {
+        assert!(m.summary.is_none() && m.void.is_none() && m.unmeasured.is_some(), "{m:#?}");
+    }
+    drop(opts);
+    assert!(rx.recv().await.is_none(), "a budget's timeout is no failed request");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn frames_that_are_not_steps_raise_a_flag() {
     let p = measure_profile(json!([shape("decode@c2", 2, "prose", 160, 2)]), json!({}));
     // Two engine steps per frame for every stream: the engine counts twice the outputs the step clock holds.

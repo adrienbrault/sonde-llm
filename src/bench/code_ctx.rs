@@ -70,7 +70,7 @@ pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String
     });
     // Cold prefill once, outside every timed pass, so the measured requests decode from their cached prefixes.
     let warm = match &prompts {
-        Ok(p) => Some(pass::send(ctx, p.clone(), &bench_request(ctx, 1)).await),
+        Ok(p) => Some(pass::send(ctx, p.clone(), &bench_request(ctx, 1), None).await),
         Err(_) => None,
     };
     let mut levels = vec![1];
@@ -94,7 +94,7 @@ pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String
                     wall_s: 0.0,
                 };
                 for _ in 0..cfg.ceiling_rounds {
-                    let sent = pass::send(ctx, p[..c as usize].to_vec(), &bench_request(ctx, gen_tokens)).await;
+                    let sent = pass::send(ctx, p[..c as usize].to_vec(), &bench_request(ctx, gen_tokens), None).await;
                     run.wall_s += sent.ended_unix_s - sent.started_unix_s;
                     runner::keep(sent.done, &mut run.done, &mut run.failures);
                 }
