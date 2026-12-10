@@ -480,6 +480,14 @@ enum Command {
     /// `--created-utc` the same inputs give byte-identical output. Exits 0 decidable, 1 descriptive or blocked, 2
     /// invalid input.
     Plan(PlanArgs),
+    /// Run a saved plan against a host through its adapter, resumably, or read a run directory's state.
+    ///
+    /// The host adapter (`sonde-llm/host-adapter/v1`, docs/experiment-runner.md) is an executable run once per verb
+    /// (`boot`, `verify`, `restore`): request JSON on stdin, one reply JSON on stdout. Every step is journaled in
+    /// RUN/journal.jsonl before it happens, so a later invocation reconciles the host first.
+    #[cfg(unix)]
+    #[command(subcommand)]
+    Experiment(ExperimentCmd),
     /// Compare two receipts cell by cell; exits 1 on a regression beyond the threshold.
     ///
     /// Under the header, a note when the receipts measured different workloads (naming each differing component with
@@ -826,6 +834,66 @@ struct ManifestArgs {
     /// engine's args line (with the profile's env).
     #[arg(long)]
     launcher: Option<PathBuf>,
+}
+
+#[cfg(unix)]
+#[derive(Subcommand)]
+enum ExperimentCmd {
+    /// Run a plan through a host adapter: reconcile any attempt the journal leaves open, then one attempt.
+    ///
+    /// `--pairs 0` is the adapter conformance run: take a lease for the hold, boot each arm (its argv byte for byte
+    /// its dry run's, without preflight), verify it serves, restore and check the route; zero requests. Restore runs on
+    /// every path, SIGINT, SIGTERM and SIGHUP included; a signal during reconcile ends the run before a new lease.
+    /// Exits 0 conformance passed; 2 refused (inputs, pins, an unusable plan, an unknown hold, an argv, identity or
+    /// layout mismatch); 4 incomplete (a boot error or timeout, an interrupt, the host not acquired, the lease lost,
+    /// the hold exhausted); 5 restoration failed or unknown, or cleanup outstanding from an earlier attempt (no boot
+    /// until a later run clears it).
+    Run {
+        /// The plan (`sonde-llm plan`'s plan.json): copied to RUN/plan.json and pinned by sha256.
+        #[arg(long)]
+        plan: PathBuf,
+        /// The profile the plan was made from (pinned by sha256).
+        #[arg(long)]
+        profile: PathBuf,
+        /// The workload profile the plan was made from (pinned by sha256).
+        #[arg(long)]
+        workload: PathBuf,
+        /// The host adapter executable.
+        #[arg(long)]
+        adapter: PathBuf,
+        /// The run directory; its name is the run id, and with the journal's nonce prefixes every lease key
+        /// (`<run>.<nonce>.<attempt>`).
+        #[arg(long, value_name = "RUN")]
+        run_dir: PathBuf,
+        /// Pairs to measure. This build runs 0 only: the adapter conformance run.
+        #[arg(long)]
+        pairs: Option<usize>,
+        /// Seconds the lease holds the host, enforced host-side. Default: the conformance run's own steps (both boots
+        /// or a boot and a switch, two verifies at --verify-timeout, the restore) +25 %, when the plan prices each;
+        /// else required. No step starts that the remaining hold and the restore cannot cover.
+        #[arg(long, value_name = "S")]
+        hold: Option<f64>,
+        /// Seconds a boot may wait in the host's queue before it starts.
+        #[arg(long, value_name = "S", default_value_t = 600.0)]
+        acquire_timeout: f64,
+        /// Seconds a boot may take once the host is acquired.
+        #[arg(long, value_name = "S", default_value_t = 1800.0)]
+        boot_timeout: f64,
+        /// Seconds a verify or a dry run may take.
+        #[arg(long, value_name = "S", default_value_t = 60.0)]
+        verify_timeout: f64,
+        /// Seconds a restore may take; past it the restore is unknown and the cleanup outstanding.
+        #[arg(long, value_name = "S", default_value_t = 600.0)]
+        restore_timeout: f64,
+    },
+    /// Offline and read-only: each attempt's state, outstanding cleanup and the next action. Exits 0; 5 with cleanup
+    /// outstanding, or an attempt left open by a runner that is gone (reconcile needed); 2 when the journal cannot be
+    /// read.
+    Status {
+        /// The run directory.
+        #[arg(long, value_name = "RUN")]
+        run_dir: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3136,6 +3204,37 @@ fn run_hygiene(root: PathBuf, deny_file: Option<PathBuf>, git_history: bool) -> 
     }
 }
 
+/// The runner maps every error to its own exit code: none reaches `main`'s generic 1.
+#[cfg(unix)]
+async fn run_experiment(cmd: ExperimentCmd) -> i32 {
+    use sonde_llm::experiment;
+    match cmd {
+        ExperimentCmd::Run {
+            plan,
+            profile,
+            workload,
+            adapter,
+            run_dir,
+            pairs,
+            hold,
+            acquire_timeout,
+            boot_timeout,
+            verify_timeout,
+            restore_timeout,
+        } => {
+            let timeouts = experiment::Timeouts {
+                acquire_s: acquire_timeout,
+                boot_s: boot_timeout,
+                verify_s: verify_timeout,
+                restore_s: restore_timeout,
+            };
+            let args = experiment::RunArgs { plan, profile, workload, adapter, run_dir, pairs, hold_s: hold, timeouts };
+            experiment::run(args).await
+        }
+        ExperimentCmd::Status { run_dir } => experiment::status(&run_dir),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     if let Command::JudgePython { function, inputs, timeout_s } = &cli.command {
@@ -3335,6 +3434,8 @@ fn main() -> ExitCode {
                 })
             }
             Command::Plan(args) => run_plan(args),
+            #[cfg(unix)]
+            Command::Experiment(cmd) => Ok(run_experiment(cmd).await),
             Command::Diff { base, new, threshold_pct, markdown_out } => {
                 run_diff(base, new, threshold_pct, markdown_out)
             }
