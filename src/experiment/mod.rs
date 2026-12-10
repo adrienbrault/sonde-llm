@@ -477,14 +477,19 @@ impl Measured {
     }
 }
 
+/// The route target serves: its id and image digest.
+fn routed(r: &Reply) -> bool {
+    let s = &r.serving;
+    s.kind == ServingKind::Route
+        && s.id.as_deref() == Some(r.route_target.id.as_str())
+        && s.image_digest.as_deref() == Some(r.route_target.image_digest.as_str())
+}
+
 /// A restore's outcome from its reply: `restored` only with the route serving as declared, `deferred` only to a named
 /// other holder (no route check: the route is down by design), both only for a lease that held; `not_held` only for
 /// one that never did; an expired lease judged from the envelope; a lease still held or queued is never clean.
 fn judge(r: &Reply) -> Result<(&'static str, bool), &'static str> {
-    let s = &r.serving;
-    let route = s.kind == ServingKind::Route
-        && s.id.as_deref() == Some(r.route_target.id.as_str())
-        && s.image_digest.as_deref() == Some(r.route_target.image_digest.as_str());
+    let route = routed(r);
     let other = r.holder == Holder::Other && r.holder_name.as_deref().is_some_and(|n| !n.trim().is_empty());
     match (r.state, r.status) {
         (LeaseState::Held | LeaseState::Queued, _) => Err("restore_failed"),
@@ -676,6 +681,15 @@ impl Runner {
         let reply = self.call(a, Verb::Restore, None).await;
         let judged = reply.as_ref().map_err(|_| "restore_unknown").and_then(judge);
         let left = a.state == State::Outstanding("restore_check_failed".into());
+        // An attempt a `failed` restore left outstanding, its route then fixed by hand: a later reconcile that sees the
+        // lease held and released and the route target serving calls it `recovered`, verified below as `restored` is,
+        // so only for an adapter that itemizes checks. (An expired lease with the route is `expired` already.)
+        let later = (left || a.state == State::Outstanding("restore_failed".into())) && self.ids(a.n).is_some();
+        let fixed = |r: &Reply| later && r.held && matches!(r.state, LeaseState::Released) && routed(r);
+        let judged = match (&reply, judged) {
+            (Ok(r), Err("restore_failed")) if fixed(r) => Ok(("recovered", true)),
+            (_, judged) => judged,
+        };
         let unjudged =
             || fail("restore", "route_not_shown", "the restore shows no route: a check left failing is unjudged");
         if let Ok((_, route)) = judged
@@ -691,7 +705,8 @@ impl Runner {
         }
         match judged {
             Ok((outcome, route_verified)) => {
-                let holder = reply.ok().and_then(|r| r.holder_name).filter(|_| outcome != "restored");
+                let holder =
+                    reply.ok().and_then(|r| r.holder_name).filter(|_| !matches!(outcome, "restored" | "recovered"));
                 if let Some(h) = &holder {
                     tell!("attempt {}: {outcome}, the host passed to {h}", a.n);
                 }

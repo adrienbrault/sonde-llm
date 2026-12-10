@@ -1742,6 +1742,112 @@ fn a_failed_check_after_the_restore_is_outstanding_until_it_passes() {
     assert_eq!(closed, [&json!(1), &json!(2)]);
 }
 
+/// A restore that has no effect and says `failed`.
+fn noop_restore() -> Value {
+    json!([{"verb": "restore", "n": 1, "noop": true}])
+}
+
+/// A run whose restore says `failed` (exit 5), then the host fixed by hand: the lease released, with `held` as given,
+/// and the route target's id served with `digest` (the target's own when None).
+fn fixed_by_hand(lab: Lab, held: bool, digest: Option<&str>) -> Lab {
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 5, "{o}{e}");
+    let j = lab.journal();
+    assert_eq!(first(&j, "attempt_outstanding")["reason"], "restore_failed");
+    let target = &first(&j, "restore_finished")["reply"]["route_target"];
+    let digest = digest.map_or(target["image_digest"].clone(), Value::from);
+    let mut host = lab.host();
+    assert_eq!(host["leases"][&lab.lease(1)]["state"], "held");
+    host["leases"][&lab.lease(1)]["state"] = "released".into();
+    host["leases"][&lab.lease(1)]["held"] = held.into();
+    host["serving"] = json!({"kind": "route", "id": target["id"], "boot_id": "by-hand", "image_digest": digest});
+    std::fs::write(lab.root.join("host.json"), host.to_string()).unwrap();
+    lab
+}
+
+#[test]
+fn a_failed_restore_recovers_once_the_route_is_fixed_by_hand() {
+    let lab = fixed_by_hand(conformance(noop_restore()), true, None);
+    // The restore still says `failed` (idempotent); the envelope shows the route, and the verify after it passes.
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 0, "{o}{e}");
+    let j = lab.journal();
+    let restores = all(&j, "restore_finished");
+    assert_eq!(
+        (&restores[0]["reply"]["status"], &restores[1]["reply"]["status"]),
+        (&json!("failed"), &json!("failed"))
+    );
+    assert_eq!(first(&j, "attempt_outstanding")["reason"], "restore_failed", "the first failure stays");
+    let closed = first(&j, "attempt_closed");
+    let got = json!([closed["attempt"], closed["outcome"], closed["route_verified"], closed["holder_name"]]);
+    assert_eq!(got, json!([1, "recovered", true, null]));
+    let (after, at) = (restores[1]["seq"].as_u64(), closed["seq"].as_u64());
+    assert!(all(&j, "verify_finished").iter().any(|v| v["seq"].as_u64() > after && v["seq"].as_u64() < at));
+    // The run goes on: the next attempt restores as usual.
+    assert_eq!(all(&j, "attempt_closed")[1]["outcome"], "restored");
+}
+
+#[test]
+fn a_recovered_restore_with_a_failing_check_stays_outstanding_until_it_passes() {
+    let lab = fixed_by_hand(conformance(noop_restore()), true, None);
+    // Run 2 verifies at reconcile, restores, then verifies after the restore: that one fails `power`.
+    let n = lab.started("verify") + 2;
+    lab.script(|sc| {
+        sc["steps"].as_array_mut().unwrap().push(json!({"verb": "verify", "n": n, "fail_checks": ["power"]}))
+    });
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 5, "{o}{e}");
+    let j = lab.journal();
+    let out = all(&j, "attempt_outstanding")[1];
+    let got = json!([out["reason"], out["verify_failure"], out["checks"]]);
+    assert_eq!(got, json!(["restore_check_failed", "check_failed", ["power"]]));
+    assert!(all(&j, "attempt_closed").is_empty(), "{j:#?}");
+    // The check fixed by hand: the next reconcile clears it.
+    assert_eq!(lab.run(HOLD).0, 0);
+    assert_eq!(first(&lab.journal(), "attempt_closed")["outcome"], "recovered");
+}
+
+#[test]
+fn a_failed_restore_never_recovers_on_another_digest_or_a_lease_that_did_not_hold() {
+    let other = format!("sha256:{}", "b".repeat(64));
+    for lab in [
+        fixed_by_hand(conformance(noop_restore()), true, Some(&other)),
+        fixed_by_hand(conformance(noop_restore()), false, None),
+    ] {
+        let (code, o, e) = lab.run(HOLD);
+        assert_eq!(code, 5, "{o}{e}");
+        let j = lab.journal();
+        assert!(all(&j, "attempt_closed").is_empty(), "{j:#?}");
+        assert_eq!(all(&j, "attempt_outstanding")[1]["reason"], "restore_failed");
+        assert_eq!(lab.started("boot"), 2, "no boot while it is outstanding");
+    }
+}
+
+#[test]
+fn a_failed_restore_never_recovers_without_itemized_checks() {
+    // No verify after the restore can judge it: the adapter's `failed` stands.
+    let lab = fixed_by_hand(Lab::new("one-boot-per-arm", json!({"steps": noop_restore()})), true, None);
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 5, "{o}{e}");
+    let j = lab.journal();
+    assert!(all(&j, "attempt_closed").is_empty(), "{j:#?}");
+    assert_eq!(all(&j, "attempt_outstanding")[1]["reason"], "restore_failed");
+}
+
+#[test]
+fn a_first_restore_that_says_failed_is_outstanding_even_beside_the_route() {
+    // The restore takes effect (the lease released, the route target serving) but its reply says `failed`.
+    let lab = conformance(json!([{"verb": "restore", "n": 1, "reply": {"status": "failed"}}]));
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 5, "{o}{e}");
+    let j = lab.journal();
+    let reply = &first(&j, "restore_finished")["reply"];
+    let shown = json!([reply["status"], reply["state"], reply["held"], reply["serving"]["kind"]]);
+    assert_eq!(shown, json!(["failed", "released", true, "route"]));
+    assert!(all(&j, "attempt_closed").is_empty(), "{j:#?}");
+    assert_eq!(first(&j, "attempt_outstanding")["reason"], "restore_failed");
+}
+
 #[test]
 fn a_failed_restore_check_stays_outstanding_while_a_reconcile_verify_cannot_be_read() {
     // Same boot, one pair: verify 6 judges the restore and fails a route check, which fails at every later verify;
