@@ -2,11 +2,12 @@
 
 `sonde-llm session weights CORPUS --blend personal=0.7,trial=0.3 --baseline-serving KEY --baseline-receipt R… --map MAP.json --private-dir D --out DIR` turns a [session corpus](session-corpus.md) into the weights `score` reads: baseline model-request seconds per busy server-hour, per cell. It reads the corpus through the same validator as `session check`, runs offline and opens no socket. Two runs on the same inputs write the same bytes, and so do two orders of the corpus's lines.
 
-It writes two files, both or neither:
+It writes two files, both or neither, and a third with `--strata`:
 - `DIR/session-weights.json` (`sonde-llm/session-weights/v1`), floored and shareable: the measured, `modeled_seconds` and uncovered rows behind the weights. It is scanned, then written first.
 - `D/workload.json`, the unchanged `sonde-llm/workload/v1` that `score --workload` reads. It is private and unfloored, so `D` must hold a `.sonde-private` marker.
+- With `--strata`, `D/workload-strata.json` (`sonde-llm/workload-strata/v1`), private: decode seconds per stratum, the uncovered turns and the denominators that [`session coverage`](session-coverage.md#strata-sonde-llmworkload-stratav1) reads, bound to the corpus bytes' sha256.
 
-Both or neither holds across runs too. An earlier `workload.json` is removed before anything is written; if it cannot be, nothing changes. A write that fails removes what the run wrote, so no `workload.json` is left without the `session-weights.json` of its own run.
+All or none holds across runs too. An earlier `workload.json` and `workload-strata.json` are removed before anything is written; if one cannot be, nothing changes. A write that fails removes what the run wrote, so no private file is left without the `session-weights.json` of its own run.
 
 ## The map
 
@@ -138,8 +139,8 @@ It holds **no token sum**. The `session check` summary of the same corpus writes
 
 ## Exit codes
 
-- 0: both files were written.
-- 1: `session-weights.json` matched a hygiene rule (nothing written), an earlier `workload.json` could not be removed (nothing written), or a write failed (neither file is left).
+- 0: every file was written.
+- 1: `session-weights.json` matched a hygiene rule (nothing written), an earlier `workload.json` or `workload-strata.json` could not be removed (nothing written), or a write failed (no file is left).
 - 2: an invalid input: the corpus, deny file, map, a receipt or the blend. Also exit 2: a receipt of another build, an ambiguous shape, a blend kind without busy time, a corpus kind missing from `--blend`, a derived workload `score` would refuse, or a private directory without its marker.
 
 Errors name a field, a line or an argument position, never a corpus value or an input path. The one exception: the ambiguity and duplicate-shape errors name the receipts' shape IDs, which are the lab's, not the corpus's.
