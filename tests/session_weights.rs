@@ -408,6 +408,10 @@ struct Run {
 
 /// The CLI on `turns` with the default map and receipts, in `dir`; `marked` puts the private marker in place.
 fn cli(dir: &Path, turns: &[T], marked: bool) -> Run {
+    cli_with(dir, turns, marked, &[])
+}
+
+fn cli_with(dir: &Path, turns: &[T], marked: bool, extra: &[&str]) -> Run {
     let (private, out) = (dir.join("private"), dir.join("out"));
     std::fs::create_dir_all(&private).unwrap();
     if marked {
@@ -424,6 +428,7 @@ fn cli(dir: &Path, turns: &[T], marked: bool) -> Run {
     args.extend(["--blend".into(), "pooled".into(), "--baseline-serving".into(), BASE.into()]);
     args.extend(["--map".into(), dir.join("map.json").into(), "--private-dir".into(), private.clone().into()]);
     args.extend(["--out".into(), out.clone().into()]);
+    args.extend(extra.iter().map(Into::into));
     let o = Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(&args).output().unwrap();
     Run {
         code: o.status.code().unwrap_or(-1),
@@ -800,4 +805,62 @@ fn a_rerun_never_leaves_a_stale_private_file() {
     std::fs::create_dir(&shared).unwrap();
     let third = cli(dir.path(), &solo(6, OTHER, |t| t), true);
     assert_eq!((third.code, third.workload.is_some()), (1, false), "{}", third.stderr);
+}
+
+#[test]
+fn strata_hold_decode_seconds_and_every_turn_with_known_seconds() {
+    // Two modeled turns of 1 s prefill and 19 s decode, on [0,20] and [21,41]; past the depth edges, a measured turn
+    // of 10 s decode on [100,110] (uncovered, its seconds known) and a modeled one (uncovered, no seconds).
+    let deep = |t: T| T { input: 70_000, ..t };
+    let turns =
+        [t(0, OTHER, 0.0, 5.0), t(0, OTHER, 6.0, 11.0), deep(t(1, BASE, 100.0, 110.0)), deep(t(2, OTHER, 9.0, 9.5))];
+    let s = serde_json::to_value(derive(&turns, &[]).strata).unwrap();
+    assert_eq!(s["strata"], json!({"d0-4096/c1": {"measured_s": 0.0, "modeled_s": 38.0}}));
+    assert_eq!(s["uncovered"], json!({"depth_outside_buckets": {"turns": 2, "timed_turns": 1, "decode_s": 10.0}}));
+    // Busy: 40 s on one pool and the measured uncovered turn's 10 s on its own; the span runs from 0 to 110.
+    let den = json!({"request_s": 50.0, "decode_s": 48.0, "busy_s": 50.0, "clock_span_s": 110.0});
+    assert_eq!((&s["denominators"], &s["source"]), (&den, &json!("session_weights")));
+}
+
+#[test]
+fn strata_are_written_on_request_bound_to_the_corpus_and_read_by_session_coverage() {
+    use sonde_llm::bench::score::sha256_bytes;
+    let dir = tempfile::tempdir().unwrap();
+    let turns = solo(6, OTHER, |t| t);
+    let path = dir.path().join("private").join("workload-strata.json");
+    let run = cli_with(dir.path(), &turns, true, &["--strata"]);
+    assert_eq!(run.code, 0, "{}", run.stderr);
+    let strata: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(strata["workload_sha256"], sha256_bytes(corpus(&turns, &[]).as_bytes()));
+    assert_eq!(strata["map_sha256"], sha256_bytes(&serde_json::to_vec(&map()).unwrap()));
+    // One class over the b=1 rows, on a log sampled on this corpus: its 6 × 19 modeled seconds save a tenth.
+    let receipt = json!({"measured": format!("sha256:{}", "e".repeat(64))});
+    let coverage = json!({"schema": "sonde-llm/engine-coverage/v1", "map_sha256": strata["map_sha256"],
+        "baseline": {"image_digest": digest()}, "min_samples": 1, "attrs": ["b"],
+        "samples": {"x": {"provenance": "log", "observed_on": strata["workload_sha256"],
+            "rows": [{"attrs": {"b": 1}, "steps": 10}]}},
+        "strata": {"d0-4096/c1": {"samples": ["x"], "step_ms": [{"attrs": {"b": 1}, "ms": 10, "basis": receipt}]}}});
+    let patches = json!({"schema": "sonde-llm/coverage-patches/v1", "baseline": {"image_digest": digest()},
+        "patches": ["p"], "attr": "b", "unchanged": [], "classes": [{"id": "all", "requires": ["p"], "values": [1],
+            "savings": [{"stratum": "d0-4096/c1", "value": 1, "ms": 1, "basis": receipt}]}]});
+    for (name, v) in [("coverage.json", &coverage), ("patches.json", &patches)] {
+        std::fs::write(dir.path().join(name), serde_json::to_vec(v).unwrap()).unwrap();
+    }
+    let private = dir.path().join("private");
+    let args = ["--strata", "--coverage", "--patches", "--private-dir"];
+    let paths = [path.clone(), dir.path().join("coverage.json"), dir.path().join("patches.json"), private.clone()];
+    let mut command = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+    command.args(["session", "coverage"]);
+    for (a, p) in args.iter().zip(&paths) {
+        command.arg(a).arg(p);
+    }
+    let o = command.output().unwrap();
+    assert_eq!(o.status.code(), Some(1), "{}", String::from_utf8_lossy(&o.stderr));
+    let report: Value = serde_json::from_slice(&std::fs::read(private.join("coverage-report.json")).unwrap()).unwrap();
+    assert_eq!(report["status"], "modeled");
+    assert_eq!(report["savings"]["total"]["modeled"]["saved_s"], 11.4);
+    assert_eq!(report["labels"]["stratum_seconds_modeled"]["decode_s"], 114.0);
+    // A run without --strata removes the earlier file, so none outlives its workload.json.
+    assert_eq!(cli(dir.path(), &turns, true).code, 0);
+    assert!(!path.exists());
 }

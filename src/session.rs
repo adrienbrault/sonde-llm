@@ -12,6 +12,7 @@ use crate::check::context_replay::RECORDED_REQUEST_KEYS;
 use crate::hygiene::{Rule, credential_rules, decoded_hit};
 use crate::kl::sampled::{canonical_json, parse_json, sha256_hex};
 
+pub mod coverage;
 pub mod split;
 pub mod weights;
 

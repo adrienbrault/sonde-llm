@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::coverage::{self, Strata, StratumSeconds, UncoveredTurns};
 use super::{Corpus, Floor, FloorCell, History, LinkKind, MIN_LINEAGE_GROUPS, MIN_TURNS, Tier, Turn};
 use super::{floor_partition, groups, passes_floor};
 use crate::bench::receipt::{CellKind, Receipt};
@@ -454,6 +455,8 @@ pub struct Derived {
     pub labels: Vec<Label>,
     pub busy_s: BTreeMap<String, f64>,
     pub terminal: String,
+    /// The private `workload-strata.json`; its `workload_sha256` is the caller's to set (the corpus bytes' sha256).
+    pub strata: Strata,
 }
 
 pub struct Inputs<'a> {
@@ -1013,6 +1016,59 @@ fn finish(ctx: &Ctx, inputs: &Inputs, blend: Option<BTreeMap<String, f64>>, roun
         folds,
         coverage,
     };
+    let strata = strata(ctx, inputs, &evals, &placed);
     let levels = levels.iter().map(|&l| map.concurrency_levels.get(l).copied()).collect();
-    Ok(Derived { workload, weights, intervals, levels, labels, busy_s, terminal })
+    Ok(Derived { workload, weights, intervals, levels, labels, busy_s, terminal, strata })
+}
+
+/// `session coverage`'s strata: decode seconds per `d<lo>-<hi>/c<level>`, every class and kind pooled, split measured
+/// and modeled; the uncovered turns per reason; denominators over every turn with known seconds, uncovered measured
+/// turns included (their recorded interval at its shifted start), so the busy time here can exceed the weights'.
+fn strata(ctx: &Ctx, inputs: &Inputs, evals: &[(Label, Vec<Part>, Option<f64>)], placed: &Placed) -> Strata {
+    let (mut strata, mut uncovered) = (BTreeMap::<String, StratumSeconds>::new(), BTreeMap::new());
+    let (mut prefill, mut pools, mut span) = (0.0, BTreeMap::<_, Vec<_>>::new(), (f64::INFINITY, f64::NEG_INFINITY));
+    for (i, (label, parts, _)) in evals.iter().enumerate() {
+        let timed = parts.iter().any(|p| p.seconds.is_some());
+        if let Label::Uncovered(why) = label {
+            let u: &mut UncoveredTurns = uncovered.entry(why.to_string()).or_default();
+            (u.turns, u.timed_turns) = (u.turns + 1, u.timed_turns + u64::from(timed));
+        }
+        for p in parts {
+            let (Some(s), stratum) = (p.seconds, p.cell.splitn(3, '/').nth(2)) else { continue };
+            match (p.label, stratum) {
+                _ if p.cell.starts_with("prefill") => prefill += s,
+                (Label::Uncovered(why), _) => uncovered.entry(why.to_string()).or_default().decode_s += s,
+                (Label::Measured, Some(k)) => strata.entry(k.to_string()).or_default().measured_s += s,
+                (_, Some(k)) => strata.entry(k.to_string()).or_default().modeled_s += s,
+                (_, None) => unreachable!("a covered decode part has a cell"),
+            }
+        }
+        if let Some((a, Some(b))) = placed[i].filter(|_| timed) {
+            pools.entry(ctx.pool(i)).or_default().push((a, b));
+            span = (span.0.min(a), span.1.max(b));
+        }
+    }
+    for x in strata.values_mut() {
+        (x.measured_s, x.modeled_s) = (round6(x.measured_s), round6(x.modeled_s));
+    }
+    uncovered.values_mut().for_each(|u| u.decode_s = round6(u.decode_s));
+    // Summed from the rounded figures, in the order `session coverage` sums them, so its identity holds to the bit.
+    let decode_s = strata.values().map(|x| x.measured_s + x.modeled_s).sum::<f64>()
+        + uncovered.values().map(|u| u.decode_s).sum::<f64>();
+    Strata {
+        schema: coverage::STRATA_SCHEMA.into(),
+        source: coverage::Source::SessionWeights,
+        workload_sha256: String::new(),
+        map_sha256: sha256_bytes(inputs.map),
+        baseline: coverage::Baseline { image_digest: ctx.map.baseline.image_digest.clone() },
+        busy_rule: coverage::BusyRule::SumOfPoolUnions,
+        denominators: coverage::Denominators {
+            request_s: decode_s + round6(prefill),
+            decode_s,
+            busy_s: round6(pools.into_values().map(union_length).sum()),
+            clock_span_s: round6((span.1 - span.0).max(0.0)),
+        },
+        strata,
+        uncovered,
+    }
 }

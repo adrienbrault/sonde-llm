@@ -1055,12 +1055,13 @@ enum SessionCmd {
     /// interval's level (`monotone_ascent_restart/v1`), and busy time sums each pool's union
     /// (`sum_of_pool_unions/v1`). Each kind is normalized by its own busy time, then blended. Writes the floored,
     /// shareable `sonde-llm/session-weights/v1` to --out/session-weights.json, then the private, unfloored
-    /// `sonde-llm/workload/v1` that `score` reads to --private-dir/workload.json: both or neither, removing an
-    /// earlier workload.json first. Exits 0 when both are written; 1 when the shareable file would match a hygiene
-    /// rule (nothing written) or a write fails (neither file left); 2 on an invalid corpus, deny file, map, receipt
-    /// or blend, a receipt of another build, an ambiguous shape, a blend kind without busy time, a corpus kind
-    /// missing from --blend, a derived workload `score` would refuse, or a private directory without its
-    /// `.sonde-private` marker.
+    /// `sonde-llm/workload/v1` that `score` reads to --private-dir/workload.json (with --strata, also the private
+    /// `sonde-llm/workload-strata/v1` that `session coverage` reads, to --private-dir/workload-strata.json): all or
+    /// none, removing an earlier workload.json and workload-strata.json first. Exits 0 when all are written; 1 when
+    /// the shareable file would match a hygiene rule (nothing written) or a write fails (no file left); 2 on an
+    /// invalid corpus, deny file, map, receipt or blend, a receipt of another build, an ambiguous shape, a blend kind
+    /// without busy time, a corpus kind missing from --blend, a derived workload `score` would refuse, or a private
+    /// directory without its `.sonde-private` marker.
     Weights {
         /// The corpus (JSONL).
         corpus: PathBuf,
@@ -1083,9 +1084,40 @@ enum SessionCmd {
         /// Where session-weights.json is written.
         #[arg(long)]
         out: PathBuf,
+        /// Also write workload-strata.json into --private-dir: decode seconds per stratum for `session coverage`.
+        #[arg(long)]
+        strata: bool,
         /// Private patterns, one regex per line: a hard gate on a synthetic-tier corpus, and on session-weights.json.
         #[arg(long)]
         deny_file: Option<PathBuf>,
+    },
+    /// Account a set of patches' savings over a workload's decode seconds offline (docs/session-coverage.md).
+    ///
+    /// Reads three private files: strata (`sonde-llm/workload-strata/v1`, from `session weights --strata` or a
+    /// private converter), the engine's step rows per stratum (`sonde-llm/engine-coverage/v1`) and the patches'
+    /// classes and per-step savings (`sonde-llm/coverage-patches/v1`). Each stratum's seconds split over the first
+    /// listed sample whose selected rows reach min_samples observed engine steps (request-steps ÷ b; for a non-proxy
+    /// stratum an engine-step equivalent) by time share; each row goes to the one class listing its attribute value,
+    /// `unchanged`, or an uncovered reason. Removes an earlier --private-dir/coverage-report.json, then writes the
+    /// private `sonde-llm/coverage-report/v1` there only on success: denominators first, the partition of decode
+    /// seconds, savings per class, per patch subset and in total, measured and modeled, and the seconds under each
+    /// label. Exits 0 when everything is measured; 1 when anything is modeled, labelled or uncovered (the report is
+    /// written), or the partition misses decode seconds or the earlier report cannot be removed (nothing written); 2
+    /// on an invalid input (a b below 1, a saving above its step time), a value in two lists, inputs bound to another
+    /// workload, map or image, or a directory without its marker. Messages name inputs by position, never by ID.
+    Coverage {
+        /// `sonde-llm/workload-strata/v1`.
+        #[arg(long)]
+        strata: PathBuf,
+        /// `sonde-llm/engine-coverage/v1`.
+        #[arg(long)]
+        coverage: PathBuf,
+        /// `sonde-llm/coverage-patches/v1`.
+        #[arg(long)]
+        patches: PathBuf,
+        /// A directory holding a `.sonde-private` marker: coverage-report.json is written there.
+        #[arg(long)]
+        private_dir: PathBuf,
     },
     /// Split a session corpus offline into a calibration and an evaluation side by lineage group (docs/session-split.md).
     ///
@@ -3491,8 +3523,42 @@ fn run_kl_coverage(report: &Path, sampled: &Path, id_map: &Path, out: &Path) -> 
     Ok(0)
 }
 
-/// `session check`, `weights`, `split`, `export` and `kl-coverage`: no message names an input path or a value from
-/// one; all may be private.
+/// `session coverage`: offline; its inputs and its report are all private.
+fn run_session_coverage(strata: &Path, coverage: &Path, patches: &Path, private_dir: &Path) -> anyhow::Result<i32> {
+    use sonde_llm::schema::config_err;
+    if !private_dir.join(hygiene::PRIVATE_MARKER).is_file() {
+        let marker = hygiene::PRIVATE_MARKER;
+        return Err(config_err(format!("--private-dir holds no {marker} marker: the coverage report is private")));
+    }
+    let read = |p: &Path, what: &str| {
+        std::fs::read(p).map_err(|e| config_err(format!("cannot read the {what} file ({})", e.kind())))
+    };
+    // Only this run's report is ever left: an earlier one goes first (if it cannot, nothing changes).
+    let path = private_dir.join("coverage-report.json");
+    match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            anyhow::bail!("cannot replace coverage-report.json ({}); nothing written", e.kind())
+        }
+        _ => {}
+    }
+    let (s, c, p) = (read(strata, "strata")?, read(coverage, "coverage")?, read(patches, "patches")?);
+    let report = sonde_llm::session::coverage::account(&s, &c, &p).map_err(config_err)?;
+    if let Some(gap) = &report.identity_gap {
+        eprintln!("FAIL: session coverage: {gap}; nothing written");
+        return Ok(1);
+    }
+    let mut bytes = serde_json::to_vec_pretty(&report.json)?;
+    bytes.push(b'\n');
+    if let Err(e) = hygiene::write_private(&path, &bytes) {
+        let _ = std::fs::remove_file(&path);
+        anyhow::bail!("cannot write coverage-report.json ({}); no report is left", e.kind());
+    }
+    print!("{}", report.terminal());
+    Ok(if report.status == "measured" { 0 } else { 1 })
+}
+
+/// `session check`, `weights`, `split`, `export`, `kl-coverage` and `coverage`: no message names an input path or a value from
+/// one, and `coverage` names an input's entries by position, never by ID; all may be private.
 fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
     use sha2::Digest as _;
     use sonde_llm::schema::config_err;
@@ -3517,6 +3583,9 @@ fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
                 )));
             }
             return run_kl_coverage(report, sampled, id_map, out);
+        }
+        SessionCmd::Coverage { strata, coverage, patches, private_dir } => {
+            return run_session_coverage(strata, coverage, patches, private_dir);
         }
     };
     let deny = deny_file.as_deref().map(|p| read(p, "the deny file")).transpose()?;
@@ -3558,7 +3627,7 @@ fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
             }
             print!("{}", summary.terminal());
         }
-        SessionCmd::Weights { blend, baseline_serving, baseline_receipt, map, private_dir, out, .. } => {
+        SessionCmd::Weights { blend, baseline_serving, baseline_receipt, map, private_dir, out, strata, .. } => {
             let map = bytes(&map, "the map")?;
             let receipts = baseline_receipt.iter().enumerate();
             let receipts = receipts.map(|(n, p)| bytes(p, &format!("--baseline-receipt {}", n + 1)));
@@ -3569,7 +3638,9 @@ fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
                 blend: &blend,
                 baseline_serving: &baseline_serving,
             };
-            let derived = session::weights::derive(&corpus, &inputs).map_err(config_err)?;
+            let mut derived = session::weights::derive(&corpus, &inputs).map_err(config_err)?;
+            derived.strata.workload_sha256 = format!("sha256:{}", hex::encode(sha2::Sha256::digest(text.as_bytes())));
+            let strata = strata.then(|| serde_json::to_vec_pretty(&derived.strata)).transpose()?;
             let shareable = match hygiene::shareable_json(&derived.weights, &rules) {
                 Ok(b) => b,
                 Err(label) => {
@@ -3579,24 +3650,34 @@ fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
             };
             let mut workload = serde_json::to_vec_pretty(&derived.workload)?;
             workload.push(b'\n');
-            // Both files or neither, across runs too: an earlier workload.json goes first (if it cannot, nothing
-            // changes), then the shareable file is written, then the private one; a failure removes what was written.
+            // All files or none, across runs too: earlier private files go first (if one cannot, nothing changes),
+            // then the shareable file is written, then the private ones; a failure removes what was written.
             let (shared, private) = (out.join("session-weights.json"), private_dir.join("workload.json"));
-            match std::fs::remove_file(&private) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    anyhow::bail!("cannot replace workload.json ({}); nothing written", e.kind())
+            let strata_path = private_dir.join("workload-strata.json");
+            // The strata file first: if workload.json then cannot go, no strata file outlives it.
+            for (path, name) in [(&strata_path, "workload-strata.json"), (&private, "workload.json")] {
+                match std::fs::remove_file(path) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        anyhow::bail!("cannot replace {name} ({}); nothing written", e.kind())
+                    }
+                    _ => {}
                 }
-                _ => {}
             }
             let written = write(&shared, &shareable)
                 .map_err(|e| format!("cannot write session-weights.json ({})", e.kind()))
                 .and_then(|()| {
                     hygiene::write_private(&private, &workload)
                         .map_err(|e| format!("cannot write workload.json ({})", e.kind()))
+                })
+                .and_then(|()| match &strata {
+                    Some(bytes) => hygiene::write_private(&strata_path, &[bytes.as_slice(), b"\n"].concat())
+                        .map_err(|e| format!("cannot write workload-strata.json ({})", e.kind())),
+                    None => Ok(()),
                 });
             if let Err(why) = written {
-                let _ = (std::fs::remove_file(&shared), std::fs::remove_file(&private));
-                anyhow::bail!("{why}; neither file is left");
+                let _ =
+                    (std::fs::remove_file(&shared), std::fs::remove_file(&private), std::fs::remove_file(&strata_path));
+                anyhow::bail!("{why}; {} file is left", if strata.is_some() { "no" } else { "neither" });
             }
             print!("{}", derived.terminal);
         }
@@ -3644,7 +3725,9 @@ fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
             }
             print!("{}", exported.terminal());
         }
-        SessionCmd::KlCoverage { .. } => unreachable!("handled before the corpus is read"),
+        SessionCmd::KlCoverage { .. } | SessionCmd::Coverage { .. } => {
+            unreachable!("handled before the corpus is read")
+        }
     }
     Ok(0)
 }

@@ -1,0 +1,16 @@
+{
+  "schema": "sonde-llm/coverage-patches/v1",
+  "baseline": {"image_digest": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+  "patches": ["p1", "p2"],
+  "attr": "rows",
+  "unchanged": [4, 10],
+  "classes": [
+    {"id": "A", "requires": ["p1"], "values": [8], "savings": [
+      {"stratum": "d0-4096/c2", "value": 8, "ms": 1.0, "basis": {"measured": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}},
+      {"stratum": "d4096-65536/c4", "value": 8, "ms": 0.5, "basis": {"measured": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"}}]},
+    {"id": "B", "requires": ["p2"], "values": [15], "savings": [
+      {"stratum": "d4096-65536/c3", "value": 15, "ms": 1.0, "basis": {"modeled": "interpolated"}}]},
+    {"id": "AB", "requires": ["p1", "p2"], "values": [9], "savings": [
+      {"stratum": "d4096-65536/c3", "value": 9, "ms": 2.0, "basis": {"modeled": "interpolated"}}]}
+  ]
+}
