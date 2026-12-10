@@ -1,0 +1,10 @@
+# Synthetic drafter case: two deep shapes, a guard rule, no boot floors. The model is a private sentinel that must
+# never reach a plan.
+model: SENTINEL-PRIVATE-7f3a-model
+bench:
+  skip_steps: 4
+  verdict:
+    guard: true
+  shapes:
+    - {id: deep@c4, concurrency: 4, context_tokens: 64000, content: code, answer_tokens: 512, passes: 4}
+    - {id: deep@c8, concurrency: 8, context_tokens: 64000, content: code, answer_tokens: 512, passes: 4}

@@ -433,8 +433,22 @@ pub fn run_dir_blocks(dir: &Path, arms: &[&str]) -> Result<Vec<PathBuf>, String>
     Ok(found.into_iter().map(|(_, _, path)| path).collect())
 }
 
-/// The comparison, or why these blocks cannot be compared.
-pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
+/// What `verdict` checks before it reads a shape, and what those checks found.
+struct Prepared<'a> {
+    first: &'a Block,
+    candidate: String,
+    base: Vec<&'a Input>,
+    cand: Vec<&'a Input>,
+    warnings: Vec<String>,
+    ids: Vec<&'a str>,
+    cfg: VerdictConfig,
+    guard: Option<Guard>,
+    pairs: usize,
+    design: Design,
+    boots: Boots,
+}
+
+fn prepare<'a>(inputs: &'a [Input], opts: &Options) -> Result<Prepared<'a>, String> {
     let first = &inputs.first().ok_or("no block receipts given")?.block;
     if first.shapes.is_empty() {
         return Err("the blocks measured no shapes: nothing was compared".into());
@@ -453,6 +467,19 @@ pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
     same_prompts(&base[..pairs], &cand[..pairs])?;
     let (design, boots) = design(&base, &cand, opts.assume)?;
     one_image(&base, &cand, design)?;
+    Ok(Prepared { first, candidate, base, cand, warnings, ids, cfg, guard, pairs, design, boots })
+}
+
+/// The design `verdict` reads from these blocks after every check it makes before reading a shape: when `verdict`
+/// refuses blocks that pass here, it stopped at a shape (across boots, a missing floor), not at their comparability.
+pub fn design_of(inputs: &[Input], opts: &Options) -> Result<Design, String> {
+    prepare(inputs, opts).map(|p| p.design)
+}
+
+/// The comparison, or why these blocks cannot be compared.
+pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
+    let Prepared { first, candidate, base, cand, warnings, ids, cfg, guard, pairs, design, boots } =
+        prepare(inputs, opts)?;
     let arms = Arms { base: blocks(&base), cand: blocks(&cand), pairs };
     let mut shapes = Vec::new();
     let mut shadows = Vec::new();

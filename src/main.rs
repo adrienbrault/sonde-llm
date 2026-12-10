@@ -472,6 +472,14 @@ enum Command {
         #[arg(long, requires = "out")]
         force: bool,
     },
+    /// Plan a paired comparison offline: which cells a run can decide, its cost, its faults and the one next action.
+    ///
+    /// Reads the profile, a private workload profile, declared costs and optional evidence (measure blocks, declared
+    /// `sonde-llm/legacy-pair/v1` summaries) and writes DIR/plan.json (`sonde-llm/experiment-plan/v1`) and DIR/plan.md.
+    /// Readiness is verdict-level, never a measurement decision; an unknown cost stays unknown. Opens no socket; with
+    /// `--created-utc` the same inputs give byte-identical output. Exits 0 decidable, 1 descriptive or blocked, 2
+    /// invalid input.
+    Plan(PlanArgs),
     /// Compare two receipts cell by cell; exits 1 on a regression beyond the threshold.
     ///
     /// Under the header, a note when the receipts measured different workloads (naming each differing component with
@@ -1848,6 +1856,153 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     Ok(if report.exit_code() != 0 || errors { 1 } else { 0 })
 }
 
+#[derive(Args)]
+struct PlanArgs {
+    /// The profile the run will measure under: its bench.shapes, bench.verdict (boot floors) and request extras.
+    #[arg(long)]
+    profile: PathBuf,
+    /// Private workload profile (`sonde-llm/workload/v1`): exact shape-ID weights, objective and margin.
+    #[arg(long, value_name = "PATH")]
+    workload: PathBuf,
+    /// The base arm's label, as `measure --arm` will write it.
+    #[arg(long)]
+    base: String,
+    /// The candidate arm's label.
+    #[arg(long)]
+    candidate: String,
+    /// `improvement` or `rebase`: must be the workload profile's, which score reads.
+    #[arg(long, value_parser = parse_objective)]
+    objective: sonde_llm::bench::score::Objective,
+    /// The rebase margin; when given, it must equal the workload profile's.
+    #[arg(long, value_name = "S")]
+    margin_s_per_request_hour: Option<f64>,
+    /// `same-boot` (a runtime switch, no floor) or `one-boot-per-arm` (a floor bound to each shape).
+    #[arg(long)]
+    boot_layout: sonde_llm::bench::plan::Layout,
+    /// The time the first look may take; its known part past this is `over_budget`.
+    #[arg(long)]
+    budget_minutes: f64,
+    /// The run's `measure --seed`: it fixes the arm order of every block.
+    #[arg(long)]
+    seed: String,
+    /// A cell's three independent axes: prompts fixed|fresh|frozen, cache warm|cold|append, statistic
+    /// step_ms_ex_stalls|decode_tok_s|ttft_s_p50|prefill_tok_s. Repeatable, one per shape.
+    #[arg(long = "cell", value_name = "SHAPE=PROMPTS,CACHE,STATISTIC", required = true)]
+    cells: Vec<sonde_llm::bench::plan::CellRequest>,
+    /// The class of fixed-prompt cells: identical or kernel (fresh prompts are numerics).
+    #[arg(long)]
+    fixed_class: Option<sonde_llm::bench::receipt::ChangeClass>,
+    /// The base build's image (`sha256:...`), which a floor's binding must name; else the base evidence's.
+    #[arg(long)]
+    base_image_digest: Option<String>,
+    /// A boot log or `boot-audit --json-out` of an arm: only its ready_s (a lower bound) is read. Repeatable.
+    #[arg(long = "boot-audit", value_name = "ARM=FILE")]
+    boot_audits: Vec<String>,
+    /// A declared cost in seconds: boot.ARM, switch or restore. Repeatable; unnamed costs stay unknown.
+    #[arg(long = "cost", value_name = "NAME=SECONDS")]
+    costs: Vec<String>,
+    /// Measure block receipts or legacy pairs, read-only: a file, or a directory's *.json (at least one). Repeatable.
+    #[arg(long = "evidence", value_name = "DIR|FILE")]
+    evidence: Vec<PathBuf>,
+    /// The plausible effect on a shape, as ln(candidate / base) speed (positive: faster), for ranking. Repeatable.
+    #[arg(long = "assume", value_name = "SHAPE=LOG_RATIO")]
+    assume: Vec<String>,
+    /// A shape kept in the plan whatever its weight or cost (`guard: true` in plan.json; not `verdict --guard`).
+    /// Repeatable.
+    #[arg(long = "keep", value_name = "SHAPE")]
+    keep: Vec<String>,
+    /// The plan's timestamp (RFC 3339); default now. The only clock the plan reads: give it for byte-identical output.
+    #[arg(long, value_name = "RFC3339")]
+    created_utc: Option<String>,
+    /// Writes DIR/plan.json and DIR/plan.md.
+    #[arg(long, value_name = "DIR")]
+    out: PathBuf,
+}
+
+fn parse_objective(s: &str) -> Result<sonde_llm::bench::score::Objective, String> {
+    use sonde_llm::bench::score::Objective;
+    match s {
+        "improvement" => Ok(Objective::Improvement),
+        "rebase" => Ok(Objective::Rebase),
+        _ => Err(format!("{s:?} is neither improvement nor rebase")),
+    }
+}
+
+/// `NAME=VALUE` pairs of a repeatable flag; the name ends at the first `=`, so a file path may hold one.
+fn pairs<T: std::str::FromStr>(flag: &str, raw: &[String]) -> anyhow::Result<Vec<(String, T)>> {
+    let bad = |r: &String| sonde_llm::schema::config_err(format!("--{flag} {r:?}: expected NAME=VALUE"));
+    raw.iter()
+        .map(|r| {
+            let (k, v) = r.split_once('=').ok_or_else(|| bad(r))?;
+            Ok((k.to_string(), v.parse().map_err(|_| bad(r))?))
+        })
+        .collect()
+}
+
+fn run_plan(a: PlanArgs) -> anyhow::Result<i32> {
+    use sonde_llm::bench::plan;
+    use sonde_llm::schema::config_err;
+    let read = |p: &Path| std::fs::read(p).map_err(|e| config_err(format!("{}: {e}", p.display())));
+    let profile_bytes = read(&a.profile)?;
+    let profile = load_profile(&ProfileArgs { profile: Some(a.profile.clone()), ..Default::default() }, None)?
+        .expect("a profile path was given");
+    let (workload, workload_bytes, _) = sonde_llm::bench::score::Profile::read(&a.workload).map_err(config_err)?;
+    let mut evidence = Vec::new();
+    for path in &a.evidence {
+        let mut files = vec![path.clone()];
+        if path.is_dir() {
+            files = std::fs::read_dir(path)?.filter_map(|e| e.ok().map(|e| e.path())).collect();
+            files.retain(|f| f.is_file() && f.extension().is_some_and(|x| x == "json"));
+            files.sort();
+            if files.is_empty() {
+                return Err(config_err(format!("--evidence {}: the directory holds no .json file", path.display())));
+            }
+        }
+        for f in files {
+            evidence.push((f.display().to_string(), read(&f)?));
+        }
+    }
+    let mut boot_audits = Vec::new();
+    for (arm, file) in pairs::<PathBuf>("boot-audit", &a.boot_audits)? {
+        boot_audits.push((arm, read(&file)?));
+    }
+    let created_utc = match a.created_utc {
+        Some(t) => chrono::DateTime::parse_from_rfc3339(&t)
+            .map_err(|e| config_err(format!("--created-utc {t:?}: {e}")))?
+            .with_timezone(&chrono::Utc),
+        None => chrono::Utc::now(),
+    };
+    let inputs = plan::PlanInputs {
+        profile,
+        profile_bytes,
+        workload,
+        workload_bytes,
+        base: a.base,
+        candidate: a.candidate,
+        objective: a.objective,
+        margin_s_per_request_hour: a.margin_s_per_request_hour,
+        layout: a.boot_layout,
+        budget_minutes: a.budget_minutes,
+        seed: a.seed,
+        cells: a.cells,
+        fixed_class: a.fixed_class,
+        base_image_digest: a.base_image_digest,
+        boot_audits,
+        costs: pairs("cost", &a.costs)?,
+        evidence,
+        assume: pairs("assume", &a.assume)?,
+        keep: a.keep,
+        created_utc: created_utc.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+    };
+    let (json, readiness) = plan::plan(&inputs).map_err(config_err)?;
+    let markdown = plan::to_markdown(&json);
+    write_json(&a.out.join("plan.json"), &json)?;
+    std::fs::write(a.out.join("plan.md"), &markdown)?;
+    print!("{markdown}");
+    println!("plan: {}", a.out.join("plan.json").display());
+    Ok(readiness.exit_code())
+}
+
 struct ScoreArgs {
     blocks: Vec<PathBuf>,
     run_dir: Option<PathBuf>,
@@ -3104,6 +3259,7 @@ fn main() -> ExitCode {
                     force,
                 })
             }
+            Command::Plan(args) => run_plan(args),
             Command::Diff { base, new, threshold_pct, markdown_out } => {
                 run_diff(base, new, threshold_pct, markdown_out)
             }

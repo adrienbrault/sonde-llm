@@ -1,0 +1,9 @@
+{"schema": "sonde-llm/legacy-pair/v1", "base": "base", "candidate": "candidate", "design": "one-boot-per-arm",
+ "history": "own",
+ "sampler": {"base": {"temperature": 0.6, "top_p": 0.95}, "candidate": {"temperature": 0.6, "top_p": 0.95}},
+ "shapes": [
+   {"id": "deep@c4", "requests": 30, "prompts_equal": 10, "generated_tokens": {"base": 6000, "candidate": 5500},
+    "decode_tok_s_p50": {"base": 200.0, "candidate": 190.0}, "ttft_s_p50": {"base": 0.2, "candidate": 0.2}},
+   {"id": "deep@c8", "requests": 60, "prompts_equal": 20, "generated_tokens": {"base": 12000, "candidate": 11000},
+    "decode_tok_s_p50": {"base": 150.0, "candidate": 120.0}, "ttft_s_p50": {"base": 0.3, "candidate": 0.25}}
+ ]}

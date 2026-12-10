@@ -1,0 +1,2 @@
+{"schema": "sonde-llm/workload/v1", "name": "SENTINEL-PRIVATE-7f3a-workload", "objective": "improvement",
+ "min_coverage": 0.5, "weights": {"deep@c4": 30.0, "deep@c8": 30.0, "short@c1": 40.0}}

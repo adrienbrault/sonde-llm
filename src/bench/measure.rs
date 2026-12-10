@@ -288,7 +288,7 @@ fn read_block(path: &Path) -> anyhow::Result<(Receipt, Block)> {
 }
 
 /// The three profile hashes a block records: shapes (with the window settings), shared request extras, and the rule.
-fn key_hashes(profile: &TargetProfile) -> (String, String, String) {
+pub(crate) fn key_hashes(profile: &TargetProfile) -> (String, String, String) {
     let cfg = &profile.bench;
     (
         sha256_json(&json!({

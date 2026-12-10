@@ -126,7 +126,7 @@ bench:
         calibration:
           statistic: decode_tok_s        # or step_ms_ex_stalls
           class: numerics                # identical, numerics or kernel
-          shape_sha256: "sha256:…"       # printed per shape by `sonde-llm plan`
+          shape_sha256: "sha256:…"       # a one-boot-per-arm `sonde-llm plan` prints it
           model: my-model                # the base build's served model
           image_digest: "sha256:…"       # and image
           tool_build: "abc1234"          # provenance from here on: named when it differs, never matched
@@ -135,7 +135,7 @@ bench:
           blocks_sha256: "sha256:…"      # of the sorted sha256s of the calibrating block files
 ```
 
-`calibration` is optional and left out of the rule's hash when absent, so existing profiles and blocks keep their `verdict_sha256`; adding it changes the hash, so blocks measured before cannot share a run directory with blocks measured after. `verdict` does not read it. `sonde-llm plan` reads a floor without it as unbound (legacy) and supports a one-boot-per-arm decision only with a binding whose first five keys equal the shape's: its deciding statistic, the class of the row that decides it, the shape's own definition hash (so a profile listing a subset of the shapes keeps the floor), and the base build. Older builds refuse a profile that carries it.
+A one-boot-per-arm `sonde-llm plan` prints each shape's required binding, `shape_sha256` included, in plan.md under "Boot floors" and in plan.json at `boots.shapes[].required`. `calibration` is optional and left out of the rule's hash when absent, so existing profiles and blocks keep their `verdict_sha256`; adding it changes the hash, so blocks measured before cannot share a run directory with blocks measured after. `verdict` does not read it. `sonde-llm plan` reads a floor without it as unbound (legacy) and supports a one-boot-per-arm decision only with a binding whose first five keys equal the shape's: its deciding statistic, the class of the row that decides it, the shape's own definition hash (so a profile listing a subset of the shapes keeps the floor), and the base build. Older builds refuse a profile that carries it.
 
 ## Static launcher analysis (`preflight`)
 

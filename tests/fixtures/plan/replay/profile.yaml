@@ -1,0 +1,8 @@
+# Synthetic depth-replay case: two deep shapes and a shape-only (legacy) floor on one of them.
+bench:
+  verdict:
+    boot_floors:
+      deep@c4: {sd: 0.01, boots: 3}
+  shapes:
+    - {id: deep@c4, concurrency: 4, context_tokens: 64000, content: code, answer_tokens: 512, passes: 4}
+    - {id: deep@c8, concurrency: 8, context_tokens: 64000, content: code, answer_tokens: 512, passes: 4}

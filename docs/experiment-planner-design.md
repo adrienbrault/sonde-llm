@@ -103,9 +103,10 @@ Pairs: `min_pairs`, or the largest `pairs_to_decide` of the selected shapes when
 | `switch` | arm change | same boot only, count from the `pair_order` schedule; `--cost switch=` |
 | `restore` | run | `--cost restore=` |
 
-A missing source is `unknown`, never 0. Totals at the low and high pair counts print as `>= KNOWN s, unknown: [names]`,
-always, also when every component is unknown (`>= 0 s`). `fits_budget` is read at the low count: `no` when the known
-part exceeds the budget (fault `over_budget`), `unknown` with any unknown, else `yes`. Calibration is not in the run
+A missing source is `unknown`, never 0. Totals at the low and high pair counts print as `>= KNOWN s, unknown: [names]`
+whenever a component is unknown, also when every one is (`>= 0.0 s, unknown: [...]`); `>= KNOWN s` when a counted part
+is a lower bound; else `KNOWN s`. `fits_budget` is read at the low count: `no` when the known part exceeds the budget
+(fault `over_budget`), `unknown` with any unknown or lower-bound part, else `yes`. Calibration is not in the run
 total (rev 3: P2-6): `estimate.calibration` prices it apart (`next` cites it), as at least 2 boots of the base build,
 each one boot plus the base arm's first-look layout (blocks `0..min_pairs`), with the bound factor `floor_upper_bound(1,
 k)` for 2–5 boots.
@@ -152,7 +153,7 @@ shapes, samplers differing between them, own-history follow-ups; a profile with 
 boot per arm. Cells `frozen,append,decode_tok_s` and `frozen,append,ttft_s_p50`. Output `blocked`: `sampler_drift`,
 `history_drift` ×2, `unsupported_combination` ×2 (row 1), `floor_binding_missing` and `floor_missing`, `legacy_evidence`
 ×2, `coverage_partial`, `cost_unknown` for every component; limit: boot order and cross-boot variance sit inside the arm
-difference. Estimate `>= 0 s, unknown: [...]`. Next: `confirm_pinned` (identical frozen inputs, a common sampler and
+difference. Estimate `>= 0.0 s, unknown: [...]`. Next: `confirm_pinned` (identical frozen inputs, a common sampler and
 fixed budgets, which needs the replay runner); no verdict or promotion from the archived pairs.
 
 ## Compatibility, size and falsifiers

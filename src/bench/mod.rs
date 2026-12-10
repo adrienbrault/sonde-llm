@@ -12,6 +12,7 @@ pub mod diff;
 pub mod fingerprint;
 pub mod measure;
 mod pass;
+pub mod plan;
 mod prefill;
 mod pressure;
 pub mod receipt;

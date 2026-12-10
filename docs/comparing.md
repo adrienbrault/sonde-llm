@@ -154,6 +154,46 @@ Decisions and exits: `decided` 0; `not_met`, `covered`, `blocked` (verdict not P
 
 Artifacts: `--json-out` writes `sonde-llm/workload-score/v1` JSON, `--markdown-out` writes Markdown, and `--out DIR` writes `workload-score.json`, `workload-score.md` and the exact `workload-profile.json`. Buckets are sorted by shape ID and every field except `created_utc` is deterministic for the same inputs. The receipt names the gates it did not read.
 
+## Planning an experiment (`plan`)
+
+`sonde-llm plan` is an offline plan written before any GPU time: which cells a run can decide, what it costs, which faults stand, and one next action. It opens no socket, reads only the files it is given, and adds no decision of its own: when evidence is given it runs `verdict` (and `score`, when verdict reads the blocks) once and reports what they say.
+
+```sh
+sonde-llm plan --profile p.yaml --workload workload.json --base base --candidate candidate \
+  --objective improvement --boot-layout one-boot-per-arm --budget-minutes 120 --seed s1 \
+  --cell code@c4=fresh,warm,decode_tok_s --boot-audit base=base-boot.log --cost restore=60 \
+  [--evidence out/] [--assume code@c4=0.05] [--keep code@c1] [--base-image-digest sha256:...] --out plan/
+```
+
+- A cell is `SHAPE=PROMPTS,CACHE,STATISTIC`: prompts `fixed`, `fresh` or `frozen`; cache `warm`, `cold` or `append`; statistic `step_ms_ex_stalls`, `decode_tok_s`, `ttft_s_p50` or `prefill_tok_s`. A fixed table maps it to one row, first match: `fixed,warm,step_ms_ex_stalls` (`measure --class identical` or `kernel`, from `--fixed-class`) and `fresh,warm,decode_tok_s` (`measure --class numerics`) are decidable; `fixed,warm,decode_tok_s` and warm TTFT run but verdict does not decide on them (`not_decidable`); frozen histories, cold or append caches, and anything else have no runner (`unsupported_combination`). A cell is never run as another row. One plan is one class.
+- Selection keeps up to three cells that can move the objective (a workload weight and a nonzero `--assume`), cheapest first; none left is `nothing_selected`, which blocks the plan. `--keep SHAPE` keeps a cell whatever its weight or cost. It is not `verdict --guard` (the 4 % regression rule): plan.json records a kept cell as `guard: true` (and the shapes under `inputs.guards`), plan.md as `(kept)`.
+- Across boots (`--boot-layout one-boot-per-arm`) every measured shape needs a boot floor bound to a statistic, class, shape definition and the base build (the [`calibration` binding](profiles.md#boot-floors-and-their-binding-benchverdictboot_floors)). `measure` has no shape filter, so this covers every profile shape: a selected cell's floor is bound to the row it decides on or is restated to, any other shape's to what `verdict` decides it on in this run (its class's statistic, or the statistic same-class evidence was decided on) and the run's class. No floor is `floor_missing`, a shape-only floor `floor_binding_missing`, any differing or unknown key `floor_binding_mismatch`. plan.md lists each shape's required binding, its `shape_sha256` included, under "Boot floors". `verdict` does not read the binding yet; the plan does.
+- The estimate adds measurement per block (shape spans from same-class evidence), one boot per arm (`--boot-audit` `ready_s`, a lower bound, or `--cost boot.ARM=`), arm switches on the same boot and one restore. A missing source is never 0: the total prints as `>= KNOWN s, unknown: [names]`. Floor calibration is priced apart, under `estimate.calibration`.
+- `--evidence` reads `measure` blocks and hand-written [legacy pairs](#legacy-pairs-sonde-llmlegacy-pairv1); a directory must hold at least one `.json` file. Other receipts and `sonde-llm/legacy-summary/v1` are listed, not read; any other schema or version is refused (exit `2`) without echoing it. Legacy evidence is shown, descriptive only. Differing samplers or unequal work on any shape the run measures, selected or not, block the plan (`sampler_drift`, `history_drift`). `verdict` reads this run's own blocks alone (no `evidence_mismatch`, no legacy gap); other blocks only price and describe the run, so they never relax what its own blocks show. When `verdict` refuses this run's blocks of both arms, the plan is blocked (`evidence_incomparable`, next `remeasure`); one arm only prices it. Only this run's blocks of its class say which statistic `verdict` decides a shape on. A `decidable` plan prints what it rests on: no frames flag switching a step-time shape to decode rate, and, across boots, frames staying flagged for a shape bound to decode rate because the evidence was flagged.
+- Output: `DIR/plan.json` (`sonde-llm/experiment-plan/v1`) and `DIR/plan.md`, with labels, shape IDs, hashes and numbers only (no path, model, boot ID or free text from an input). `--created-utc` freezes the one clock reading: with it, the same inputs give byte-identical files. Exit `0` decidable, `1` descriptive or blocked, `2` invalid input. `decidable` is verdict-level. Beside it the plan prints the best score decision the run can reach: `decided` on the same boot when the profile's shapes carry every weighted shape and `bench.continuous_usage` is off (no modeled decode term), else `covered` with the reasons.
+
+### Legacy pairs (`sonde-llm/legacy-pair/v1`)
+
+A comparison run by a driver other than `measure` reaches the plan as a hand-written summary, one file per pair of runs:
+
+```json
+{"schema": "sonde-llm/legacy-pair/v1", "base": "base", "candidate": "candidate", "design": "one-boot-per-arm",
+ "history": "frozen",
+ "sampler": {"base": {"temperature": 0.0}, "candidate": {"temperature": 0.0}},
+ "shapes": [{"id": "code@c4", "requests": 20, "prompts_equal": 20, "generated_tokens": {"base": 4000, "candidate": 4000},
+             "decode_tok_s_p50": {"base": 100.0, "candidate": 110.0}, "ttft_s_p50": {"base": 0.2, "candidate": 0.2}}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `base`, `candidate` | The plan's `--base` and `--candidate` labels. |
+| `design` | `same-boot` or `one-boot-per-arm`; one boot per arm adds the limit that boot order and cross-boot variance sit inside the arm difference. |
+| `history` | `frozen`: both arms resent one recorded history; `own`: each arm resent its own generation (`history_drift`). |
+| `sampler` | Per arm, request parameters only: `temperature`, `top_p`, `top_k`, `min_p`, `typical_p`, `seed`, `max_tokens`, `max_completion_tokens`, `min_tokens`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `ignore_eos`. A key differing between the arms or between pairs is `sampler_drift`. |
+| `shapes[]` | `id` (a shape of the profile's `bench.shapes`), `requests`, `prompts_equal` (at most `requests`; fewer is `history_drift`), per-arm `generated_tokens` (unequal is `history_drift`), and optional per-arm p50 `decode_tok_s_p50` and `ttft_s_p50`, shown as ratios without an interval. |
+
+An unknown field, a shape outside the profile or another sampler key is refused (exit `2`, naming a position, a line and column, or a schema field, never the file's text), so nothing written by hand reaches the plan. A legacy pair carries no spans or boot timings: it prices nothing.
+
 ## Profile settings (`bench.verdict`)
 
 The verdict rule is hashed into every block receipt so it cannot change mid-comparison:
