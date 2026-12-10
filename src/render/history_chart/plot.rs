@@ -5,9 +5,10 @@ use svg::{Document, Node};
 
 use super::Row;
 use crate::render::Set;
-use crate::render::{FONT_FAMILY, ellipsize, fmt_compact, px, text, text_width};
+use crate::render::{FONT_FAMILY, ellipsize, fmt_compact, fmt_num, px, text, text_width};
 
-const BG: &str = "#141b26";
+const BG: &str = "#0e151f";
+const PANEL: &str = "#151f2c";
 const INK: &str = "#f0f3f6";
 const MUTED: &str = "#afc0d3";
 const GRID: &str = "#344355";
@@ -38,16 +39,21 @@ pub(super) fn panels(rows: &[Row], levels: &BTreeSet<u32>, aggregate: u32, ttft:
         |name: String, f: &dyn Fn(&Row) -> Option<f64>| Series { label: name, values: rows.iter().map(f).collect() };
     let floor = levels.iter().map(|n| series(format!("c{n}"), &|r| r.floor.get(n)?.decode)).collect();
     let mut panels = vec![
-        Panel { title: "Per-stream decode", unit: "Median output tokens/s".into(), kind: Kind::Floor, series: floor },
+        Panel {
+            title: "Per-stream decode",
+            unit: "Median output tokens/s per stream".into(),
+            kind: Kind::Floor,
+            series: floor,
+        },
         Panel {
             title: "Aggregate decode",
-            unit: format!("Measured output tokens/s · c{aggregate}"),
+            unit: format!("Measured output tokens/s · {}", streams(aggregate)),
             kind: Kind::Floor,
             series: vec![series(String::new(), &|r| r.floor.get(&aggregate)?.aggregate)],
         },
         Panel {
             title: "Time to first token",
-            unit: format!("Milliseconds · c{ttft}"),
+            unit: format!("Milliseconds · {}", streams(ttft)),
             kind: Kind::Floor,
             series: vec![
                 series("p50".into(), &|r| r.floor.get(&ttft)?.ttft),
@@ -131,19 +137,17 @@ fn rule(x1: f64, y1: f64, x2: f64, y2: f64, color: &str, width: f64) -> Line {
 }
 
 fn number(n: f64) -> String {
-    if n == 0.0 {
-        return "0".into();
+    let formatted = fmt_compact(n);
+    let digits = formatted.trim_end_matches(char::is_alphabetic);
+    if digits.contains('.') {
+        format!("{}{}", digits.trim_end_matches('0').trim_end_matches('.'), &formatted[digits.len()..])
+    } else {
+        formatted
     }
-    if n.abs() >= 1000.0 {
-        return fmt_compact(n);
-    }
-    if n.abs() < 0.1 {
-        return format!("{n:.3}");
-    }
-    if n.abs() < 10.0 {
-        return format!("{n:.2}");
-    }
-    format!("{n:.0}")
+}
+
+fn streams(n: u32) -> String {
+    format!("{n} {}", if n == 1 { "stream" } else { "streams" })
 }
 
 #[derive(Clone, Copy)]
@@ -154,12 +158,67 @@ struct Rect {
     h: f64,
 }
 
-fn panel_plot(box_: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)]) -> Group {
-    let Rect { x, y, w, h } = box_;
-    let mut g = Group::new();
+// Use a labelled, rounded range for trends. Scores retain zero and their confidence bounds.
+fn scale(p: &Panel, rows: &[Row]) -> (f64, f64, f64) {
+    let mut range = p
+        .series
+        .iter()
+        .flat_map(|s| s.values.iter().flatten().copied())
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
+    if p.kind == Kind::Score {
+        for s in rows.iter().filter_map(|r| r.score.as_ref()) {
+            range.0 = range.0.min(s.low.unwrap_or(s.value)).min(0.0);
+            range.1 = range.1.max(s.high.unwrap_or(s.value)).max(0.0);
+        }
+    }
+    let (lo, hi) = range;
+    let span = (hi - lo).max(hi.abs() * 0.06).max(if hi == 0.0 { 1.0 } else { 0.0 });
+    let target = span / 3.0;
+    let power = 10f64.powf(target.log10().floor());
+    let step = [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|n| n * power).find(|&n| n >= target).unwrap_or(target);
+    let mut low = ((lo - span * 0.025) / step).floor() * step;
+    if lo >= 0.0 {
+        low = low.max(0.0);
+    }
+    let high = ((hi + span * 0.025) / step).ceil() * step;
+    (low, high.max(low + step), step)
+}
+
+fn surface(b: Rect) -> Rectangle {
+    Rectangle::new()
+        .set("x", b.x)
+        .set("y", b.y)
+        .set("width", b.w)
+        .set("height", b.h)
+        .set("rx", 12)
+        .set("fill", PANEL)
+        .set("stroke", "#293649")
+}
+
+fn last_value(v: f64, kind: Kind) -> String {
+    if kind == Kind::Kl {
+        format!("{v:.4}")
+    } else if kind == Kind::Capacity {
+        format!("{v:.2}M")
+    } else if v.abs() >= 10.0 {
+        fmt_num(v, 0)
+    } else {
+        number(v)
+    }
+}
+
+fn panel_plot(b: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)], hero: bool) -> Group {
+    let mut g = Group::new().add(surface(b));
+    let Rect { x, y, w, h } = b;
     let color_at = |i: usize| {
         let slot = match p.title {
-            "Time to first token" => [2, 1][i],
+            "Time to first token" => {
+                if p.series[i].label == "p99" {
+                    1
+                } else {
+                    2
+                }
+            }
             "Prefill throughput" | "KV capacity" => 1,
             "Divergence from reference" => 3,
             "Workload score" => 2,
@@ -167,46 +226,62 @@ fn panel_plot(box_: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)]) ->
         };
         COLORS[slot % COLORS.len()]
     };
-    let font = if w > 650.0 { 23.0 } else { 18.0 };
-    g.append(text(x, y + font, font, INK, p.title).set("font-weight", 700));
-    g.append(text(x, y + font + 21.0, 13.0, MUTED, ellipsize(&p.unit, 13.0, w)));
-    let (mut lx, mut ly) = (x, y + font + 43.0);
-    for (i, s) in p.series.iter().enumerate().filter(|(_, s)| !s.label.is_empty()) {
-        let span = text_width(&s.label, 13.0) + 33.0;
-        if lx + span > x + w {
-            lx = x;
-            ly += 17.0;
+    let inset = if hero { 20.0 } else { 16.0 };
+    let title_size = if hero { 24.0 } else { 18.0 };
+    g.append(text(x + inset, y + 29.0, title_size, INK, p.title).set("font-weight", 700));
+    let latest = rows.len() - 1;
+    let direct = hero
+        && !p.series.is_empty()
+        && p.series.len() <= 6
+        && p.series.iter().all(|s| !s.label.is_empty() && s.values[latest].is_some());
+    let values = p
+        .series
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let v = s.values[latest].map_or_else(|| "—".into(), |v| last_value(v, p.kind));
+            let label = if s.label.is_empty() {
+                v
+            } else if let Some(n) = s.label.strip_prefix('c').and_then(|n| n.parse().ok()) {
+                format!("{} · {v}", streams(n))
+            } else {
+                format!("{}  {v}", s.label)
+            };
+            (color_at(i), label)
+        })
+        .collect::<Vec<_>>();
+    g.append(text(x + inset, y + 49.0, 13.0, MUTED, ellipsize(&p.unit, 13.0, w - inset * 2.0)));
+    let mut label_baseline = y + 72.0;
+    if !direct {
+        let mut lx = x + inset;
+        for (color, label) in &values {
+            let needed = text_width(label, 15.0) + 22.0;
+            if lx > x + inset && lx + needed > x + w - inset {
+                lx = x + inset;
+                label_baseline += 18.0;
+            }
+            g.append(
+                Circle::new().set("cx", lx + 3.5).set("cy", label_baseline - 5.0).set("r", 3.5).set("fill", *color),
+            );
+            g.append(text(lx + 13.0, label_baseline, 15.0, color, label).set("font-weight", 700));
+            lx += needed;
         }
-        g.append(rule(lx, ly - 4.0, lx + 12.0, ly - 4.0, color_at(i), 3.0));
-        g.append(text(lx + 17.0, ly, 13.0, INK, &s.label));
-        lx += span;
     }
-    let top = if p.series.iter().any(|s| !s.label.is_empty()) { ly + 12.0 } else { ly - 10.0 };
-    let (left, right, bottom) = (x + 47.0, x + w - 16.0, y + h - 25.0);
+    let named_methods = direct && p.kind == Kind::Floor;
+    let top = if direct { y + 77.0 } else { label_baseline + 13.0 };
+    let label_room =
+        if direct { values.iter().map(|(_, label)| text_width(label, 15.0)).fold(0.0, f64::max) + 24.0 } else { 0.0 };
+    let (left, right, bottom) = (x + 55.0, x + w - inset - label_room, y + h - 26.0);
     let at = |i: usize| {
         if rows.len() == 1 { (left + right) / 2.0 } else { left + (right - left) * i as f64 / (rows.len() - 1) as f64 }
     };
-    let mut low = 0f64;
-    let mut high = 0f64;
-    for v in p.series.iter().flat_map(|s| s.values.iter().flatten()) {
-        high = high.max(*v);
-        low = low.min(*v);
-    }
-    if p.kind == Kind::Score {
-        for s in rows.iter().filter_map(|r| r.score.as_ref()) {
-            low = low.min(s.low.unwrap_or(s.value));
-            high = high.max(s.high.unwrap_or(s.value));
-        }
-    }
-    if high == low {
-        high = low + 1.0;
-    }
+    let (low, high, step) = scale(p, rows);
     let ay = |v: f64| bottom - (bottom - top) * (v - low) / (high - low);
-    for ratio in [0.0, 0.5, 1.0] {
-        let v = low + (high - low) * ratio;
+    for tick in 0..=((high - low) / step).round() as usize {
+        let v = low + step * tick as f64;
         let y = ay(v);
-        g.append(rule(left, y, right, y, GRID, 1.0));
-        g.append(text(left - 6.0, y + 4.0, 12.0, MUTED, number(v)).set("text-anchor", "end"));
+        g.append(rule(left, y, right, y, GRID, 0.8));
+        g.append(text(left - 7.0, y + 3.5, 11.0, MUTED, number(v)).set("text-anchor", "end"));
     }
     if low < 0.0 && high > 0.0 {
         g.append(rule(left, ay(0.0), right, ay(0.0), MUTED, 1.0));
@@ -214,18 +289,44 @@ fn panel_plot(box_: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)]) ->
     let tick_count = (((right - left) / 68.0) as usize).max(2).min(rows.len());
     for k in 0..tick_count {
         let i = if tick_count > 1 { (k * (rows.len() - 1) + (tick_count - 1) / 2) / (tick_count - 1) } else { 0 };
-        let align = "middle";
         let space = ((right - left) / (tick_count.max(2) - 1) as f64 - 4.0).clamp(35.0, 145.0);
         g.append(
-            text(at(i), bottom + 18.0, 12.0, MUTED, ellipsize(&rows[i].label, 12.0, space)).set("text-anchor", align),
+            text(at(i), bottom + 18.0, 12.0, MUTED, ellipsize(&rows[i].label, 12.0, space))
+                .set("text-anchor", "middle"),
         );
+    }
+    // Put the method name on the hero where the segment is long enough to read it.
+    if named_methods {
+        let mut begin = 0;
+        for end in (1..=rows.len()).filter(|&i| i == rows.len() || edge(&rows[i - 1], &rows[i], p.kind).1.is_some()) {
+            let method = rows[begin].floor_method.as_deref();
+            let start_x = if begin == 0 { left } else { (at(begin - 1) + at(begin)) / 2.0 + 8.0 };
+            let end_x = if end == rows.len() { right } else { (at(end - 1) + at(end)) / 2.0 - 8.0 };
+            if let Some(method) = method
+                && text_width(method, 12.0) <= end_x - start_x
+            {
+                g.append(text(start_x, top - 8.0, 12.0, CHANGE, method));
+            }
+            begin = end;
+        }
     }
     for i in 1..rows.len() {
         if let (_, Some(reason)) = edge(&rows[i - 1], &rows[i], p.kind) {
             let at = (at(i - 1) + at(i)) / 2.0;
             let n = notes.iter().position(|v| v == &(i, reason.clone())).unwrap() + 1;
-            g.append(rule(at, top, at, bottom, CHANGE, 1.0).set("stroke-dasharray", "4 4").add(Title::new(&reason)));
-            g.append(text(at + 3.0, top + 12.0, 12.0, CHANGE, n.to_string()).set("font-weight", 700));
+            g.append(rule(at, top, at, bottom, CHANGE, 1.0).set("stroke-dasharray", "3 5").add(Title::new(&reason)));
+            g.append(
+                Rectangle::new()
+                    .set("x", at - 7.5)
+                    .set("y", top)
+                    .set("width", 15)
+                    .set("height", 15)
+                    .set("rx", 4)
+                    .set("fill", "#443a2b"),
+            );
+            g.append(
+                text(at, top + 11.5, 10.5, CHANGE, n.to_string()).set("font-weight", 700).set("text-anchor", "middle"),
+            );
         }
     }
     for (j, s) in p.series.iter().enumerate() {
@@ -239,7 +340,7 @@ fn panel_plot(box_: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)]) ->
                 && let Some(old) = s.values[i - 1]
                 && edge(&rows[i - 1], &rows[i], p.kind).0
             {
-                g.append(rule(at(i - 1), ay(old), cx, cy, color, 2.4));
+                g.append(rule(at(i - 1), ay(old), cx, cy, color, if hero { 2.8 } else { 2.1 }));
             }
             let mut hollow = rows[i].legacy;
             let mut desc = format!("{} · {} UTC · {} {}: {v}", rows[i].label, rows[i].date, p.title, s.label);
@@ -269,12 +370,36 @@ fn panel_plot(box_: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)]) ->
                 Circle::new()
                     .set("cx", px(cx))
                     .set("cy", px(cy))
-                    .set("r", 3.9)
+                    .set(
+                        "r",
+                        if i == latest {
+                            4.0
+                        } else if hero {
+                            2.6
+                        } else {
+                            2.1
+                        },
+                    )
                     .set("stroke", color)
                     .set("stroke-width", 1.3)
-                    .set("fill", if hollow { BG } else { color })
+                    .set("fill", if hollow { PANEL } else { color })
                     .add(Title::new(desc)),
             );
+        }
+    }
+    if direct {
+        // Keep close series legible while preserving the endpoint's actual position.
+        let mut ends: Vec<_> = p.series.iter().enumerate().map(|(i, s)| (ay(s.values[latest].unwrap()), i)).collect();
+        ends.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let gap = 17.0;
+        let mut last_y = top - gap;
+        let count = ends.len();
+        for (k, (cy, i)) in ends.into_iter().enumerate() {
+            let ly = cy.max(last_y + gap).min(bottom - (count - 1 - k) as f64 * gap);
+            let (color, label) = &values[i];
+            g.append(rule(right + 4.0, cy, right + 13.0, ly, color, 1.2));
+            g.append(text(right + 17.0, ly + 5.0, 15.0, color, label).set("font-weight", 700));
+            last_y = ly;
         }
     }
     g
@@ -291,8 +416,8 @@ pub(super) fn draw(title: &str, rows: &[Row], panels: &[Panel], hashes: &[String
             }
         }
     }
-    let width = if wide { 1600.0 } else { 920.0 };
-    let pad = if wide { 48.0 } else { 32.0 };
+    let width = if wide { 1280.0 } else { 1000.0 };
+    let pad = 18.0;
     let mut footer = Vec::new();
     let visible_notes = if wide { notes.len().min(7) } else { notes.len() };
     for (n, (i, reason)) in notes.iter().take(visible_notes).enumerate() {
@@ -317,58 +442,79 @@ pub(super) fn draw(title: &str, rows: &[Row], panels: &[Panel], hashes: &[String
             "Score coverage {lo:.2}–{hi:.2}% · whiskers are paired-only intervals · hollow scores lack a decided gain."
         ));
     }
-    if let Some(method) = &rows[0].floor_method {
+    if let Some(method) = &rows[0].floor_method
+        && (notes.is_empty() || panels.first().is_none_or(|p| p.title != "Per-stream decode"))
+    {
         footer.push(format!("First decode benchmark · {method}"));
     }
     if footer.is_empty() {
         footer
             .push("Gaps indicate unavailable values. Lines join measurements with a documented common method.".into());
     }
-    let head = 108.0;
-    let footer_h = footer.len() as f64 * 20.0 + 25.0;
-    let small = panels.len() - 1;
-    let height = if wide { 900.0 } else { head + 290.0 + small.div_ceil(2) as f64 * 192.0 + footer_h };
-    let plot_h = height - head - footer_h;
+    let gap = 12.0;
     let content = width - 2.0 * pad;
-    let mut boxes = Vec::new();
-    if wide && small > 0 {
-        let side = small.min(2);
-        let rest = small - side;
-        let upper = if rest == 0 { plot_h } else { plot_h * 0.60 };
-        boxes.push(Rect { x: pad, y: head, w: content * 0.61 - 32.0, h: upper - 12.0 });
-        for j in 0..side {
-            boxes.push(Rect {
-                x: pad + content * 0.61,
-                y: head + j as f64 * upper / side as f64,
-                w: content * 0.39,
-                h: upper / side as f64 - 12.0,
-            });
+    let columns = if wide { 3 } else { 2 };
+    let small = panels.len() - 1;
+    let slot = (content - (columns - 1) as f64 * gap) / columns as f64;
+    let head = 78.0;
+    let note_tile = !small.is_multiple_of(columns)
+        && footer.len() <= 5
+        && footer.iter().all(|f| text_width(f, 12.0) < (slot - 32.0) * 1.8);
+    let note_width = if note_tile { slot } else { content };
+    let mut lines = Vec::new();
+    for (i, note) in footer.iter().enumerate() {
+        let color = if i < visible_notes { CHANGE } else { MUTED };
+        let badge = (note_tile && i < visible_notes).then_some(i + 1);
+        let note = if badge.is_some() { note.split_once(' ').unwrap().1.trim_start() } else { note };
+        let font = if badge.is_some() { 13.0 } else { 12.0 };
+        let avail = note_width - if badge.is_some() { 56.0 } else { 36.0 };
+        let mut first = true;
+        let mut line = String::new();
+        for word in note.split_whitespace() {
+            if !line.is_empty() && text_width(&format!("{line} {word}"), font) > avail {
+                lines.push((color, line, badge, first));
+                first = false;
+                line = String::new();
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
         }
-        for j in 0..rest {
-            let slot = content / rest as f64;
-            boxes.push(Rect {
-                x: pad + j as f64 * slot,
-                y: head + upper + 6.0,
-                w: slot - 20.0,
-                h: plot_h - upper - 12.0,
-            });
-        }
-    } else {
-        let hero = if wide { plot_h } else { 290.0 };
-        boxes.push(Rect { x: pad, y: head, w: content, h: hero - 10.0 });
-        for j in 0..small {
-            let slot = if j + 1 == small && j % 2 == 0 { content } else { content / 2.0 };
-            boxes.push(Rect {
-                x: pad + (j % 2) as f64 * content / 2.0,
-                y: head + hero + (j / 2) as f64 * 192.0,
-                w: slot - 14.0,
-                h: 184.0,
-            });
-        }
+        lines.push((color, line, badge, first));
     }
+    if wide && lines.len() > 6 {
+        lines.truncate(5);
+        lines.push((MUTED, "Additional notes appear in the README chart.".into(), None, true));
+    }
+    let footer_h = if note_tile { 0.0 } else { 45.0 + lines.len() as f64 * 17.0 + gap };
+    let tile_rows = small.div_ceil(columns);
+    let standard_tile = 184.0_f64.max(if note_tile { 46.0 + lines.len() as f64 * 17.0 } else { 0.0 });
+    let height = if wide { 720.0 } else { head + 244.0 + tile_rows as f64 * (standard_tile + gap) + footer_h + pad };
+    let available = height - head - pad - footer_h;
+    let hero_h = if small == 0 {
+        available
+    } else if wide {
+        (available * 0.43).min(available - tile_rows as f64 * (140.0 + gap))
+    } else {
+        244.0
+    };
+    let tile_h = if tile_rows > 0 { (available - hero_h) / tile_rows as f64 - gap } else { 0.0 };
+    let hero = Rect { x: pad, y: head, w: content, h: hero_h };
+    let tile = |i: usize| Rect {
+        x: pad + (i % columns) as f64 * (slot + gap),
+        y: head + hero_h + gap + (i / columns) as f64 * (tile_h + gap),
+        w: slot,
+        h: tile_h,
+    };
+    let note_box = if note_tile {
+        tile(small)
+    } else {
+        Rect { x: pad, y: height - pad - footer_h + gap, w: content, h: footer_h - gap }
+    };
     let mut d = Document::new()
-        .set("width", width)
-        .set("height", height)
+        .set("width", if wide { 1600.0 } else { width })
+        .set("height", if wide { 900.0 } else { height })
         .set("viewBox", (0, 0, width, height))
         .set("role", "img")
         .set("font-family", format!("{FONT_FAMILY}, Arial, sans-serif"))
@@ -378,25 +524,65 @@ pub(super) fn draw(title: &str, rows: &[Row], panels: &[Panel], hashes: &[String
             "Release measurements in chronological order. Each data point has an exact-value tooltip.",
         )))
         .add(Rectangle::new().set("width", "100%").set("height", "100%").set("fill", BG))
-        .add(text(pad, 49.0, 35.0, INK, ellipsize(title, 35.0, content)).set("font-weight", 700))
+        .add(
+            text(pad, 37.0, if wide { 31.0 } else { 27.0 }, INK, ellipsize(title, 31.0, content))
+                .set("font-weight", 700),
+        )
         .add(text(
             pad,
-            78.0,
-            16.0,
+            62.0,
+            14.0,
             MUTED,
-            format!("{} measurements   /   {} – {} UTC", rows.len(), rows[0].date, rows.last().unwrap().date),
+            format!("{} measurements  ·  {} – {} UTC", rows.len(), rows[0].date, rows.last().unwrap().date),
         ));
-    for (b, p) in boxes.into_iter().zip(panels) {
-        d.append(panel_plot(b, p, rows, &notes));
+    let last = &rows.last().unwrap().label;
+    d.append(
+        text(width - pad, 62.0, 14.0, INK, format!("Latest values · {}", ellipsize(last, 14.0, content / 3.0)))
+            .set("text-anchor", "end")
+            .set("font-weight", 700),
+    );
+    d.append(panel_plot(hero, &panels[0], rows, &notes, true));
+    for (i, p) in panels[1..].iter().enumerate() {
+        d.append(panel_plot(tile(i), p, rows, &notes, false));
     }
-    for (i, f) in footer.iter().enumerate() {
-        d.append(text(
-            pad,
-            height - footer_h + 17.0 + 20.0 * i as f64,
-            13.0,
-            if i < visible_notes { CHANGE } else { MUTED },
-            ellipsize(f, 13.0, content),
-        ));
+    d.append(surface(note_box));
+    let nx = note_box.x + 16.0;
+    d.append(
+        text(
+            nx,
+            note_box.y + 26.0,
+            16.0,
+            INK,
+            if notes.is_empty() { "Reading the chart" } else { "Benchmark changes" },
+        )
+        .set("font-weight", 700),
+    );
+    let mut y = note_box.y + 48.0;
+    for (i, (color, line, badge, first)) in lines.iter().enumerate() {
+        if i > 0 {
+            y += if note_tile && lines.len() <= 5 && *first { 24.0 } else { 17.0 };
+        }
+        if let Some(n) = badge {
+            if *first {
+                d.append(
+                    Rectangle::new()
+                        .set("x", nx)
+                        .set("y", y - 12.0)
+                        .set("width", 17)
+                        .set("height", 17)
+                        .set("rx", 4)
+                        .set("fill", "#443a2b"),
+                );
+                d.append(
+                    text(nx + 8.5, y + 0.5, 11.5, CHANGE, n.to_string())
+                        .set("text-anchor", "middle")
+                        .set("font-weight", 700),
+                );
+            }
+            d.append(text(nx + 23.0, y, 13.0, INK, ellipsize(line, 13.0, note_box.w - 51.0)));
+        } else {
+            d.append(text(nx, y, 12.0, color, ellipsize(line, 12.0, note_box.w - 32.0)));
+        }
     }
     d.to_string()
 }
