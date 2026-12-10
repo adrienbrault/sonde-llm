@@ -841,13 +841,18 @@ struct ManifestArgs {
 enum ExperimentCmd {
     /// Run a plan through a host adapter: reconcile any attempt the journal leaves open, then one attempt.
     ///
-    /// `--pairs 0` is the adapter conformance run: take a lease for the hold, boot each arm (its argv byte for byte
-    /// its dry run's, without preflight), verify it serves, restore and check the route; zero requests. Restore runs on
-    /// every path, SIGINT, SIGTERM and SIGHUP included; a signal during reconcile ends the run before a new lease.
-    /// Exits 0 conformance passed; 2 refused (inputs, pins, an unusable plan, an unknown hold, an argv, identity or
-    /// layout mismatch); 4 incomplete (a boot error or timeout, an interrupt, the host not acquired, the lease lost,
-    /// the hold exhausted); 5 restoration failed or unknown, or cleanup outstanding from an earlier attempt (no boot
-    /// until a later run clears it).
+    /// `--pairs 0` is the adapter conformance run: take a lease for the hold, boot each arm (its argv byte for byte its
+    /// dry run's, without preflight), verify it serves, restore and check the route; zero requests. `--pairs N`
+    /// measures N pairs of blocks into RUN/blocks (same boot: in the seed's arm order; one boot per arm: base, then
+    /// candidate), after each arm's dry run passes staleness and preflight, each block on its verified arm inside the
+    /// hold; it stops there: run `verdict --run-dir RUN/blocks`. A crash inside the hold resumes; any restore ends a
+    /// same-boot run (`next: new_run`). Restore runs on every path, SIGINT, SIGTERM and SIGHUP included; a signal
+    /// during reconcile ends the run before a new lease. Exits 0 conformance passed; 3 blocks measured, no verdict yet;
+    /// 2 refused (inputs, pins, an unusable plan, an unknown hold, an argv, identity, image or layout mismatch, a wrong
+    /// arm, a stale arm, a run that cannot be completed, a preflight FAIL, a block that cannot be set aside); 4
+    /// incomplete (a boot or measure error, panic or timeout, an interrupt, the host not acquired, the lease lost, the
+    /// hold exhausted, a block unmeasured twice); 5 restoration failed or unknown, or cleanup outstanding from an
+    /// earlier attempt (no boot until a later run clears it).
     Run {
         /// The plan (`sonde-llm plan`'s plan.json): copied to RUN/plan.json and pinned by sha256.
         #[arg(long)]
@@ -865,12 +870,13 @@ enum ExperimentCmd {
         /// (`<run>.<nonce>.<attempt>`).
         #[arg(long, value_name = "RUN")]
         run_dir: PathBuf,
-        /// Pairs to measure. This build runs 0 only: the adapter conformance run.
+        /// Pairs to measure, at most the plan's pairs_high; 0 is the adapter conformance run.
         #[arg(long)]
         pairs: Option<usize>,
-        /// Seconds the lease holds the host, enforced host-side. Default: the conformance run's own steps (both boots
-        /// or a boot and a switch, two verifies at --verify-timeout, the restore) +25 %, when the plan prices each;
-        /// else required. No step starts that the remaining hold and the restore cannot cover.
+        /// Seconds the lease holds the host, enforced host-side. Default: measuring, the requested pairs priced from
+        /// the plan +25 % when fully known; the conformance run, its own steps (both boots or a boot and a switch, two
+        /// verifies at --verify-timeout, the restore) +25 %, when the plan prices each; else required. No step (boot,
+        /// switch, block) starts that the remaining hold and the restore cannot cover.
         #[arg(long, value_name = "S")]
         hold: Option<f64>,
         /// Seconds a boot may wait in the host's queue before it starts.
