@@ -254,15 +254,16 @@ async fn a_shape_that_completes_7_of_8_passes_is_a_partial_void_with_its_numbers
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_engine_stall_is_one_stall_and_is_excluded() {
-    // 40 ms steps, every 10th of them 160 ms longer for both streams: a 200 ms gap, five steps against the stall
+    // 40 ms steps, every 20th of them 160 ms longer for both streams: a 200 ms gap, five steps against the stall
     // threshold of three. A stall frame late by half a step would share its cluster with the next step's and split the
-    // gap into two under the threshold (or two stalls); at 40 ms that takes a 20 ms late wake, past what a loaded host
-    // shows. Two or three stalls fall inside each window of about 26 steps (30, the first 4 skipped), each counted once
-    // and left out of the steady mean.
+    // gap into two under the threshold (or two stalls); at 40 ms that takes a 20 ms late wake. Two or three stalls fall
+    // inside each window of about 50 steps (54, the first 4 skipped), each counted once and left out of the steady mean.
+    // 2 %: a frame beside a stall that a loaded host holds back moves its lateness between the stall's gap and a steady
+    // one, and about 1.9 s of steady steps keep up to 38 ms of it inside the bound.
     let step = 40.0;
-    let load = Load { token_ms: step, slowdown: 0.0, stall_every: Some(10), stall_ms: 160.0, ..Default::default() };
+    let load = Load { token_ms: step, slowdown: 0.0, stall_every: Some(20), stall_ms: 160.0, ..Default::default() };
     let server = load_mock(load).await;
-    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 30, 2)]), json!({"skip_steps": 4}));
+    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 54, 2)]), json!({"skip_steps": 4}));
     let run = measure(&server, p, "s", 1, ChangeClass::Identical).await;
     let m = only(&run);
     for s in stats(m) {
