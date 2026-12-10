@@ -499,8 +499,12 @@ fn resolve_images(t: &Turn, dir: &Path) -> Result<BTreeMap<String, String>, Stat
     for img in &t.images {
         let Some(r) = &img.private_ref else { return Err(Status::ImageUnavailable) };
         let path = std::fs::canonicalize(root.join(r)).map_err(unavailable)?;
+        // Containment first: a reference outside the private directory is never opened.
+        if !path.starts_with(&root) {
+            return Err(Status::ImageUnavailable);
+        }
         let bytes = std::fs::read(&path).map_err(unavailable)?;
-        if !path.starts_with(&root) || sha256_hex(&bytes) != img.sha256 {
+        if sha256_hex(&bytes) != img.sha256 {
             return Err(Status::ImageUnavailable);
         }
         out.insert(img.sha256.clone(), vision::data_url(&bytes).ok_or(Status::ImageUnavailable)?);
