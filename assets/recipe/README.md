@@ -83,7 +83,7 @@ Newest first; the five newest releases, earlier ones folded below.
 
 <!-- sonde-llm:progression:start -->
 
-_To write: `sonde-llm render --receipt <receipt.json> --readme README.md --history-dir <results>` fills this table from the qualify receipts under the results directory._
+_To write: `sonde-llm render --receipt <receipt.json> --readme README.md --history-dir <results>` fills this table from the qualify receipts under the results directory. To add the release chart above this table, run `sonde-llm history <results> --chart-out docs/img` and embed `docs/img/release-history.svg`._
 
 <!-- sonde-llm:progression:end -->
 

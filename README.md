@@ -122,6 +122,20 @@ sonde-llm init --engine vllm --model org/model-id --served-name my-model \
 
 Creates a public recipe repo: a README in the fixed section order (Goal bullets, Numbers with the `docs/img` decode and prefill charts, Quick start, Changes, Progression, Hardware, Method) with its managed blocks, `docs/CHECKPOINT.md` and `docs/CONFIGURATION.md`, a staged Dockerfile, `LICENSE`, `THIRD_PARTY.md` and SPDX headers. `recipe lint` reports only its `_To write` placeholders until you replace them, and `hygiene` passes.
 
+## Release history
+
+Each plotted point comes from a selected measurement. Receipts supply decode, TTFT percentiles, prefill and KV capacity. Optional comparisons add KL and a workload-weighted score.
+
+![Synthetic serving history showing the effect of a benchmark change](docs/img/release-history-wide.svg)
+
+Generate a compact README chart and a 1600 × 900 SVG and PNG for sharing.
+
+```sh
+sonde-llm history bench/results --chart-out docs/img
+```
+
+Recipe authors can select the exact release runs and name benchmark changes. [Chart inputs and examples](docs/benchmarking.md#release-history-charts)
+
 ## Typical workflow
 
 | When | Command | Time |

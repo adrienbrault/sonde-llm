@@ -106,6 +106,8 @@ pub struct LegacyFloor {
     pub decode_tok_s_p50: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft_s_p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_s_p99: Option<f64>,
 }
 
 impl LegacySummary {
@@ -141,6 +143,8 @@ pub struct LegacyAtConcurrency {
     pub decode_tok_s_p50: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttft_s_p50: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ttft_s_p99: Option<f64>,
 }
 
 /// One legacy summary in the JSON index: its file, numbers and presentation, with nothing a receipt needs.
@@ -285,6 +289,7 @@ pub fn scan(dir: &Path) -> Result<History, String> {
                         decode_aggregate_tok_s: f.decode_aggregate_tok_s,
                         decode_tok_s_p50: f.decode_tok_s_p50,
                         ttft_s_p50: f.ttft_s_p50,
+                        ttft_s_p99: f.ttft_s_p99,
                     })
                     .collect();
                 legacy.push(LegacyEntry {
