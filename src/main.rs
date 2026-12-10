@@ -1051,6 +1051,86 @@ enum SessionCmd {
         #[arg(long)]
         deny_file: Option<PathBuf>,
     },
+    /// Split a session corpus offline into a calibration and an evaluation side by lineage group (docs/session-split.md).
+    ///
+    /// Within each kind, groups go in sha256(seed, group) order, the first round(holdout × groups) (at least one, and
+    /// one short of all) to evaluation. Writes the private `split.json` into --private-dir, recording the system
+    /// prompts and tool definitions both sides share, and prints (and with --json-out writes) a shareable, floored
+    /// summary: counts per side and kind, no ID. Exits 0 when written; 1 when the summary would match a rule (nothing
+    /// written) or a write fails; 2 on an invalid corpus or deny file, a private directory without its marker, a kind
+    /// with one lineage group and no --single-group, or a request hash or a non-system message of 64+ estimated tokens
+    /// on both sides.
+    Split {
+        /// The corpus (JSONL).
+        corpus: PathBuf,
+        /// Orders the lineage groups of each kind: sha256(seed, group).
+        #[arg(long)]
+        seed: String,
+        /// The share of each kind's lineage groups held out for evaluation, in (0, 1).
+        #[arg(long)]
+        holdout: f64,
+        /// The side a kind with a single lineage group goes to.
+        #[arg(long, value_parser = ["calibration", "evaluation"])]
+        single_group: Option<String>,
+        /// A directory holding a `.sonde-private` marker: split.json is written there.
+        #[arg(long)]
+        private_dir: PathBuf,
+        /// Also write the shareable split summary here.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Private patterns, one regex per line: a hard gate on a synthetic-tier corpus, and on the summary.
+        #[arg(long)]
+        deny_file: Option<PathBuf>,
+    },
+    /// Export KL prompts and calibration text from a split corpus offline (docs/session-split.md).
+    ///
+    /// Up to --per-class turns per side and category (`reasoning`, `code`, `prose`, `tool-syntax`: the recorded turn's
+    /// dominant class), in sha256(seed, turn) order, one per request hash; turns with images or no class tokens are
+    /// left out. Writes into --private-dir, all private: `kl-prompts.json` (`sonde-llm/kl-prompts/v1`, the corpus's
+    /// text tier, evaluation side only; reserved keys stripped from `extra_body` and counted), `calibration.jsonl`
+    /// (calibration side only) and `id-map.json`, from each entry's opaque ID (HMAC-SHA256 under a salt drawn for this
+    /// export) back to its turn. Exits 0 when all three are written; 1 when a write fails (none is left); 2 on an
+    /// invalid corpus, deny file or split, a split of another corpus, or a private directory without its marker.
+    Export {
+        /// The corpus (JSONL) the split was made from.
+        corpus: PathBuf,
+        /// `split.json` from `session split`.
+        #[arg(long)]
+        split: PathBuf,
+        /// Entries per side and category.
+        #[arg(long)]
+        per_class: usize,
+        /// Orders the turns of each side and category: sha256(seed, turn).
+        #[arg(long)]
+        seed: String,
+        /// A directory holding a `.sonde-private` marker: the three files are written there.
+        #[arg(long)]
+        private_dir: PathBuf,
+        /// Private patterns, one regex per line: a hard gate on a synthetic-tier corpus.
+        #[arg(long)]
+        deny_file: Option<PathBuf>,
+    },
+    /// Per category, the KL of an exported corpus offline: entries, lineage groups, positions, mean KL, top-1, and the
+    /// entries whose recorded class disagrees with the sampled completion's finish (docs/session-split.md).
+    ///
+    /// Reads a `kl compare` report of the `kl sample` corpus drawn from `session export`'s kl-prompts.json, that
+    /// corpus, and the export's id-map.json. Writes the lab file `kl-coverage.json` into --out, which must hold a
+    /// `.sonde-private` marker: KL from a session corpus never goes on a public card. A category under 5 entries or 3
+    /// lineage groups folds into `other`. Exits 0 when written, 1 when a write fails, 2 on inputs of another tier or
+    /// corpus, an item the id map does not hold, or a directory without its marker.
+    KlCoverage {
+        /// The `kl compare` report (--json-out).
+        report: PathBuf,
+        /// The `kl sample` corpus the report scored.
+        #[arg(long)]
+        sampled: PathBuf,
+        /// The export's id-map.json.
+        #[arg(long)]
+        id_map: PathBuf,
+        /// A directory holding a `.sonde-private` marker: kl-coverage.json is written there.
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3246,8 +3326,32 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
     }
 }
 
-/// `session check` and `session weights`: no message names an input path or a value from one; all may be private.
+/// `session kl-coverage`: offline, its inputs and its output all in the lab.
+fn run_kl_coverage(report: &Path, sampled: &Path, id_map: &Path, out: &Path) -> anyhow::Result<i32> {
+    use sonde_llm::schema::config_err;
+    use sonde_llm::session::split;
+    let cmp = sonde_llm::kl::io::read_comparison(report).map_err(config_err)?;
+    let sampled = sonde_llm::kl::sampled::load_corpus(sampled).map_err(config_err)?;
+    let map = std::fs::read(id_map).map_err(|e| config_err(format!("cannot read the id map ({})", e.kind())))?;
+    let map: split::IdMap = serde_json::from_slice(&map).map_err(|_| config_err("the id map is not an id-map.json"))?;
+    let coverage = split::coverage(&cmp, &sampled, &map).map_err(config_err)?;
+    let bytes = match hygiene::shareable_json(&coverage, &hygiene::credential_rules()) {
+        Ok(b) => b,
+        Err(label) => {
+            eprintln!("FAIL: session kl-coverage: kl-coverage.json matches the {label} rule; nothing written");
+            return Ok(1);
+        }
+    };
+    hygiene::write_private(&out.join("kl-coverage.json"), &bytes)
+        .map_err(|e| anyhow::anyhow!("cannot write kl-coverage.json ({})", e.kind()))?;
+    print!("{}", coverage.terminal());
+    Ok(0)
+}
+
+/// `session check`, `weights`, `split`, `export` and `kl-coverage`: no message names an input path or a value from
+/// one; all may be private.
 fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
+    use sha2::Digest as _;
     use sonde_llm::schema::config_err;
     use sonde_llm::session;
     let bytes =
@@ -3255,9 +3359,21 @@ fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
     let read = |p: &Path, what: &str| {
         String::from_utf8(bytes(p, what)?).map_err(|_| config_err(format!("{what} is not UTF-8")))
     };
-    let (corpus, deny_file) = match &cmd {
-        SessionCmd::Check { corpus, deny_file, .. } | SessionCmd::Weights { corpus, deny_file, .. } => {
-            (corpus.clone(), deny_file.clone())
+    let (corpus, deny_file, private_dir) = match &cmd {
+        SessionCmd::Check { corpus, deny_file, .. } => (corpus.clone(), deny_file.clone(), None),
+        SessionCmd::Weights { corpus, deny_file, private_dir, .. }
+        | SessionCmd::Split { corpus, deny_file, private_dir, .. }
+        | SessionCmd::Export { corpus, deny_file, private_dir, .. } => {
+            (corpus.clone(), deny_file.clone(), Some(private_dir.clone()))
+        }
+        SessionCmd::KlCoverage { report, sampled, id_map, out } => {
+            if !out.join(hygiene::PRIVATE_MARKER).is_file() {
+                return Err(config_err(format!(
+                    "--out holds no {} marker: kl-coverage.json is a lab file",
+                    hygiene::PRIVATE_MARKER
+                )));
+            }
+            return run_kl_coverage(report, sampled, id_map, out);
         }
     };
     let deny = deny_file.as_deref().map(|p| read(p, "the deny file")).transpose()?;
@@ -3267,11 +3383,9 @@ fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
         return Err(config_err("the deny file has no patterns"));
     }
     let rules = hygiene::rules(deny.as_deref()).map_err(invalid)?;
-    if let SessionCmd::Weights { private_dir, .. } = &cmd
-        && !private_dir.join(hygiene::PRIVATE_MARKER).is_file()
-    {
+    if private_dir.is_some_and(|d| !d.join(hygiene::PRIVATE_MARKER).is_file()) {
         return Err(config_err(format!(
-            "--private-dir holds no {} marker: workload.json is private",
+            "--private-dir holds no {} marker: its files are private",
             hygiene::PRIVATE_MARKER
         )));
     }
@@ -3343,6 +3457,51 @@ fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
             }
             print!("{}", derived.terminal);
         }
+        SessionCmd::Split { seed, holdout, single_group, private_dir, json_out, .. } => {
+            use session::split::{self, Side};
+            let single = single_group.map(|s| if s == "evaluation" { Side::Evaluation } else { Side::Calibration });
+            let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(text.as_bytes())));
+            let split = split::split(&corpus, &digest, &seed, holdout, single).map_err(config_err)?;
+            let summary = split::summarize(&corpus, &split);
+            let bytes = match hygiene::shareable_json(&summary, &rules) {
+                Ok(b) => b,
+                Err(label) => {
+                    eprintln!("FAIL: session split: the summary matches the {label} rule; nothing written");
+                    return Ok(1);
+                }
+            };
+            let private = serde_json::to_string_pretty(&split)? + "\n";
+            hygiene::write_private(&private_dir.join("split.json"), private.as_bytes())
+                .map_err(|e| anyhow::anyhow!("cannot write split.json ({})", e.kind()))?;
+            if let Some(path) = json_out {
+                write(&path, &bytes).map_err(|e| anyhow::anyhow!("cannot write the summary JSON ({})", e.kind()))?;
+            }
+            print!("{}", summary.terminal());
+        }
+        SessionCmd::Export { split, per_class, seed, private_dir, .. } => {
+            use session::split;
+            let split: split::Split = serde_json::from_slice(&bytes(&split, "the split")?)
+                .map_err(|_| config_err(format!("the split is not a {}", split::SPLIT_SCHEMA)))?;
+            let digest = format!("sha256:{}", hex::encode(sha2::Sha256::digest(text.as_bytes())));
+            if split.corpus_sha256 != digest {
+                return Err(config_err("the split was made from another corpus"));
+            }
+            let exported =
+                split::export(&corpus, &split, per_class, &seed, &hygiene::fresh_salt()?).map_err(config_err)?;
+            let files = [
+                ("kl-prompts.json", serde_json::to_string_pretty(&exported.prompts)? + "\n"),
+                ("calibration.jsonl", exported.calibration.clone()),
+                ("id-map.json", serde_json::to_string_pretty(&exported.id_map)? + "\n"),
+            ];
+            // All three or none: IDs in one file are keyed under the salt the others were.
+            let paths = files.map(|(name, text)| (private_dir.join(name), text));
+            if let Err(e) = paths.iter().try_for_each(|(p, text)| hygiene::write_private(p, text.as_bytes())) {
+                paths.iter().for_each(|(p, _)| drop(std::fs::remove_file(p)));
+                anyhow::bail!("cannot write the export ({}); none of its files is left", e.kind());
+            }
+            print!("{}", exported.terminal());
+        }
+        SessionCmd::KlCoverage { .. } => unreachable!("handled before the corpus is read"),
     }
     Ok(0)
 }

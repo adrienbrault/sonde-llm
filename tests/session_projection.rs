@@ -290,3 +290,69 @@ fn session_weights_has_no_id_key_or_free_text() {
     clean(weights(&lines, "sentinel-eng-a", "pooled", None, false), 2, "an unmarked private directory");
     clean(weights(&lines[..1], "sentinel-eng-a", "trial=1", None, true), 2, "a missing kind");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_sentinel_reaches_split_export_or_the_kl_chain() {
+    let clean = |(code, all): (i32, String), want: i32, case: &str| {
+        assert_eq!(code, want, "{case}: {all}");
+        assert!(!all.to_lowercase().contains("sentinel"), "{case}: {all}");
+    };
+    // A raw-tier corpus with every text, ID and name marked; no images, so its turns export.
+    let mut lines = marked_lines();
+    for l in &mut lines {
+        (l["text_tier"], l["images"]) = (json!(RAW), json!([]));
+        l["corpus_request_sha256"] = json!(sonde_llm::session::request_sha256(l));
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("SENTINEL-dir");
+    let (private, lab) = (base.join("SENTINEL-private"), dir.path().join("lab"));
+    for d in [&private, &lab] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::write(d.join(hygiene::PRIVATE_MARKER), "").unwrap();
+    }
+    let (corpus, summary) = (s(&base.join("SENTINEL.jsonl")), s(&base.join("SENTINEL-summary.json")));
+    std::fs::write(&corpus, join(&lines)).unwrap();
+    let p = s(&private);
+    let split = ["session", "split", &corpus, "--seed", "SENTINEL", "--holdout", "0.4", "--private-dir", &p];
+    let (code, all) = run(&[&split[..], &["--json-out", &summary]].concat()).await;
+    let written = std::fs::read_to_string(&summary).unwrap_or_default();
+    clean((code, all + &written), 0, "split");
+    let split_json = s(&private.join("split.json"));
+    let export = ["session", "export", &corpus, "--split", &split_json, "--per-class", "3", "--seed", "SENTINEL"];
+    clean(run(&[&export[..], &["--private-dir", &p]].concat()).await, 0, "export");
+    // A refused split or export says nothing of the corpus either.
+    let refused = ["session", "split", &corpus, "--seed", "SENTINEL", "--holdout", "0.4", "--private-dir"];
+    clean(run(&[&refused[..], &[&s(&base)]].concat()).await, 2, "split into an unmarked directory");
+    clean(run(&[&export[..], &["--private-dir", &s(&base)]].concat()).await, 2, "export into an unmarked directory");
+
+    // The exported prompts through the kl chain, into a marked lab directory.
+    let (reference, shifted) = (
+        common::start(common::Mode::with(&["gen_token_ids"])).await,
+        common::start(common::Mode::with(&["gen_token_ids", "kl_shift"])).await,
+    );
+    let at = |n: &str| s(&lab.join(n));
+    let (prompts, c, r, cand) = (s(&private.join("kl-prompts.json")), at("c.json"), at("r.json"), at("cand.json"));
+    assert!(std::fs::read_to_string(&prompts).unwrap().contains("SENTINEL"), "the chain carries the marked text");
+    clean(run(&["kl", "sample", "--base-url", &reference.base, "--prompts", &prompts, "--out", &c]).await, 0, "sample");
+    for (server, out) in [(&reference, &r), (&shifted, &cand)] {
+        clean(run(&["kl", "record", "--base-url", &server.base, "--corpus", &c, "--out", out]).await, 0, "record");
+    }
+    clean(run(&["kl", "export", "--ref", &r, "--corpus", &c, "--out", &at("b.json")]).await, 0, "export");
+    let (code, all) = run(&["kl", "compare", &r, &cand, "--json-out", &at("cmp.json")]).await;
+    assert!(all.contains("KL "), "{all}");
+    clean((code, all), 0, "compare");
+    let score = ["kl", "score", "--ref", &r, "--corpus", &c, "--base-url", &shifted.base, "--out", &at("x.json")];
+    clean(run(&score).await, 0, "score");
+    // The bench attachment keeps the tier and keys the hash; it, too, says nothing of the corpus.
+    let receipt = at("receipt.json");
+    let profile = lab.join("profile.json");
+    let bench_profile = json!({"model": common::MODEL, "bench": {"floor_prefix_tokens": 50,
+        "request": {"ignore_eos": true}, "sweep": {"levels": [1], "max_tokens": 20, "settle_s": 0.05,
+        "sub_window_s": 0.1, "window_min_s": 0.3, "window_max_s": 0.6}}});
+    std::fs::write(&profile, bench_profile.to_string()).unwrap();
+    let bench = ["bench", "--base-url", &reference.base, "--profile", &s(&profile), "--mode", "sweep"];
+    let (code, all) = run(&[&bench[..], &["--kl-report", &at("cmp.json"), "--receipt-out", &receipt]].concat()).await;
+    let saved = std::fs::read_to_string(&receipt).unwrap();
+    assert!(saved.contains("hmac-sha256:"), "{saved}");
+    clean((code, all + &saved), 0, "bench attachment");
+}
