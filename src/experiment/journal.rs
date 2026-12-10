@@ -141,6 +141,8 @@ pub enum State {
     Open,
     Booting(String),
     Serving(String),
+    /// A block started on the arm and not yet measured or set aside.
+    Measuring(String, u64),
     Restoring,
     Closed(String),
     Outstanding(String),
@@ -152,6 +154,7 @@ impl State {
             State::Open => "open".into(),
             State::Booting(a) => format!("booting({a})"),
             State::Serving(a) => format!("serving({a})"),
+            State::Measuring(a, k) => format!("measuring({a}, b{k})"),
             State::Restoring => "restoring".into(),
             State::Closed(o) => format!("closed({o})"),
             State::Outstanding(r) => format!("outstanding({r})"),
@@ -188,6 +191,11 @@ pub fn attempts(records: &[Value]) -> Result<Vec<Attempt>, String> {
         match kind {
             "boot_started" if r["dry_run"] != true => a.state = State::Booting(s("arm")),
             "arm_ready" => a.state = State::Serving(s("arm")),
+            "block_started" => a.state = State::Measuring(s("arm"), r["block"].as_u64().unwrap_or(0)),
+            // Only a block in flight returns the attempt to serving: a reconcile record never reopens a closed one.
+            "block_measured" | "block_set_aside" if matches!(a.state, State::Measuring(..)) => {
+                a.state = State::Serving(s("arm"))
+            }
             "failure" if a.failure.is_none() => a.failure = Some((s("phase"), s("failure"))),
             "restore_started" => a.state = State::Restoring,
             "attempt_closed" => a.state = State::Closed(s("outcome")),
@@ -196,6 +204,12 @@ pub fn attempts(records: &[Value]) -> Result<Vec<Attempt>, String> {
         }
     }
     Ok(out)
+}
+
+/// The attempt's last `arm_ready`: the arm it serves, on which boot, image, argv and model.
+pub fn ready<'a>(records: &'a [Value], attempt: u64, arm: Option<&str>) -> Option<&'a Value> {
+    let mine = |r: &&Value| r["attempt"] == attempt && arm.is_none_or(|a| r["arm"] == a);
+    records.iter().rev().filter(|r| r["kind"] == "arm_ready").find(mine)
 }
 
 #[cfg(test)]

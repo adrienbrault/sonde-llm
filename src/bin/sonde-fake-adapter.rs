@@ -1,7 +1,7 @@
 //! A scripted host for the experiment runner's tests (feature `fake-adapter`; release builds leave it out). It speaks
 //! `sonde-llm/host-adapter/v1`. `SONDE_FAKE_SCENARIO` names the scenario, which scripts per verb and call a reply
 //! (merged over the computed one), a delay, an exit code, a hang or no effect, and can plant a sentinel in every
-//! free-text field. `SONDE_FAKE_STATE` is the host across invocations, hold clock included; every call is logged to
+//! free-text field, and can name the listener's `model` and the `argv` every boot reports. `SONDE_FAKE_STATE` is the host across invocations, hold clock included; every call is logged to
 //! `<state>.log`.
 
 use std::io::{Read as _, Write as _};
@@ -117,14 +117,19 @@ fn main() {
     }
     let boot_id =
         if sc["same_boot"] == true { tag(&format!("boot-{lease}")) } else { tag(&format!("boot-{lease}-{arm}")) };
-    let identity = json!({"argv": ["serve", "--model", tag(&format!("model-{arm}"))],
-        "image_digest": digest(&arm), "model": tag(&format!("model-{arm}"))});
+    // `model` and `argv` in the scenario stand for a real listener's model and a launcher preflight reads.
+    let model = sc["model"].as_str().map_or_else(|| tag(&format!("model-{arm}")), str::to_string);
+    let argv = sc.get("argv").cloned().unwrap_or_else(|| json!(["serve", "--model", model]));
+    // One process serves one image: under `same_boot` both arms report it, unless `one_image` says otherwise.
+    let one_image = sc["one_image"].as_bool().unwrap_or(sc["same_boot"] == true);
+    let image = digest(if one_image { "one-image" } else { &arm });
+    let identity = json!({"argv": argv, "image_digest": image, "model": model});
     let lstate = st["leases"][&lease]["state"].as_str().unwrap_or("none").to_string();
     match key.as_str() {
         "dry_run" => merge(&mut reply, &identity),
         "boot" if effect && lstate == "held" => {
-            st["serving"] = json!({"kind": "arm", "id": arm, "boot_id": boot_id, "image_digest": digest(&arm),
-                "model": tag(&format!("model-{arm}"))});
+            st["serving"] =
+                json!({"kind": "arm", "id": arm, "boot_id": boot_id, "image_digest": image, "model": model});
             merge(&mut reply, &identity);
             let url = sc["base_url"].as_str().unwrap_or("http://127.0.0.1:9/v1");
             merge(&mut reply, &json!({"boot_id": boot_id, "base_url": tag(url), "boot_log": tag("ready")}));

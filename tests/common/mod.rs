@@ -105,6 +105,9 @@ pub struct Load {
     /// Apply `bunch` only to the first this many served requests, then send frames one by one: a proxy that stops
     /// buffering, so a `measure` retry sees clean frames (the retry's `void` tests).
     pub bunch_first_requests: Option<usize>,
+    /// The first this many streamed chat requests fail with HTTP 500: a worker that crashed and came back (the
+    /// experiment runner's unmeasured-block retry).
+    pub fail_first: usize,
 }
 
 impl Default for Load {
@@ -128,6 +131,7 @@ impl Default for Load {
             merge: 1,
             bunch: 1,
             bunch_first_requests: None,
+            fail_first: 0,
         }
     }
 }
@@ -282,6 +286,8 @@ pub struct St {
     overlapping: Arc<AtomicUsize>,
     /// Counting requests in flight (count_slip_concurrent).
     counting: Arc<AtomicUsize>,
+    /// Load model: streamed chat requests received.
+    streamed: AtomicUsize,
 }
 
 pub struct Mock {
@@ -319,6 +325,7 @@ pub async fn start(mode: Mode) -> Mock {
         arrivals: std::sync::atomic::AtomicU64::new(0),
         overlapping: Arc::new(AtomicUsize::new(0)),
         counting: Arc::new(AtomicUsize::new(0)),
+        streamed: AtomicUsize::new(0),
     });
     let app = Router::new()
         .route("/v1/models", get(models))
@@ -1287,6 +1294,9 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
     // Load model: a request is in flight from its arrival, queued or decoding, until its last token.
     let flight = mode.load.as_ref().filter(|_| chat).map(|_| Gauge::up(&st.in_flight));
     if let (Some(load), Some(f)) = (&mode.load, &flight) {
+        if st.streamed.fetch_add(1, Ordering::SeqCst) < load.fail_first {
+            return bad(StatusCode::INTERNAL_SERVER_ERROR, "worker restarting");
+        }
         if load.errors_above.is_some_and(|n| f.1 > n) {
             return bad(StatusCode::INTERNAL_SERVER_ERROR, "overloaded");
         }
