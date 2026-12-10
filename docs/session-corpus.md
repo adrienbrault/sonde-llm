@@ -1,6 +1,6 @@
 # Session corpus: the schema for adapters
 
-A session corpus is a recorded agent workload, one turn per JSONL line (one line per model request), under the schema `sonde-llm/session-replay-corpus/v1`. An adapter outside sonde-llm writes it from its own transcripts and logs; sonde-llm never opens those sources. `sonde-llm session check CORPUS` validates a corpus offline and writes a shareable summary. Every later session reader (workload weights, [`session weights`](session-weights.md); the calibration/evaluation split; frozen replay) goes through the same validator, so a corpus that fails `session check` reaches no server. The file is UTF-8 without a byte-order mark, and integers stay within 64 bits. The design behind it is [replay-followup.md](replay-followup.md).
+A session corpus is a recorded agent workload, one turn per JSONL line (one line per model request), under the schema `sonde-llm/session-replay-corpus/v1`. An adapter outside sonde-llm writes it from its own transcripts and logs; sonde-llm never opens those sources. `sonde-llm session check CORPUS` validates a corpus offline and writes a shareable summary. Every later session reader (workload weights, [`session weights`](session-weights.md); the calibration/evaluation split and KL export, [`session split`](session-split.md); frozen replay) goes through the same validator, so a corpus that fails `session check` reaches no server. The file is UTF-8 without a byte-order mark, and integers stay within 64 bits. The design behind it is [replay-followup.md](replay-followup.md).
 
 ## Tiers
 
@@ -9,7 +9,7 @@ Every line carries `text_tier`, and a corpus holds one tier: two tiers in one fi
 - `raw`: the real text. The file is private. It may be written only into a directory that holds a `.sonde-private` marker file, and is sent only to the endpoint of the profile a replay names.
 - `synthetic`: generated text for public fixtures and tests. It is held to the owner's `--deny-file` patterns.
 
-`sonde-llm hygiene` flags a tree that holds a `.sonde-private` marker, and any line that labels its `text_tier` as raw in JSON. Schema strings, such as the one above, are not flagged.
+`sonde-llm hygiene` flags a tree that holds a `.sonde-private` marker, and any line that labels its `text_tier` as raw in JSON, in plain or gzip files. Schema strings, such as the one above, are not flagged.
 
 Credential shapes (private keys, cloud, GitHub, Hugging Face, Slack and API tokens, bearer headers, JSON web tokens; the regexes are `SECRET_PATTERNS` in `src/hygiene.rs`) fail `session check` on both tiers, whatever the caller passes: the adapter redacts them with the same set. The deny file is a hard gate on the synthetic tier only, because a raw corpus holds the owner's words by definition.
 

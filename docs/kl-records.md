@@ -17,6 +17,7 @@
 | `label` | no | A short name for the arm or the boot. |
 | `image_digest` | no | `sha256:<64 hex>` of the image scored. |
 | `producer` | no | Who computed the logprobs and how; see below. |
+| `text_tier` | no | `raw` or `synthetic`: the tier of the session corpus the scored corpus came from ([session split](session-split.md)). Absent: public. `kl compare` refuses two records of different tiers, and on the raw tier names tokens by ID only. A raw-tier record is private: write it only into a directory holding a `.sonde-private` marker. A tiered `corpus_sha256` covers the tier; a record has no hash of its own, so two records both stripped of it compare as public. |
 
 Top-level keys outside this list are not read, and `kl compare` lists them in a note. Provenance goes under `producer`.
 
@@ -106,6 +107,8 @@ python3 scripts/kl_score.py compare --bundle bundle.json candidate.json --json-o
 
 The estimator is the forward KL over the reference's top-k plus one bucket for the rest of each distribution, with a floor so a token one side never ranked keeps the divergence finite; the two tail masses are the mean mass each side left outside its top-k, and `uncovered_positions` counts the positions a side gave no top-k for. The arithmetic is `kl compare`'s, and the numbers match it on the same records. The `estimator` block travels with the score, so a reader knows which tail the top-k did not cover.
 
-A recipe card that links this script can publish `score.json` beside the `bundle.json` it scored, link the script (for example at `<recipe repo>/scripts/kl_score.py` or its upstream path), and quote the `estimator` block with the score.
+A recipe card that links this script can publish `score.json` beside the `bundle.json` it scored, when the bundle carries no raw `text_tier` (`sonde-llm hygiene` flags one that does), link the script (for example at `<recipe repo>/scripts/kl_score.py` or its upstream path), and quote the `estimator` block with the score.
 
-Exit 2: the bundle does not verify (schema, `bundle_sha256`, a prompt hash, the corpus hash, or a position against `token_ids`), the candidate is of another corpus or record schema, an item is missing, a position count differs, or a token at a position differs. Exit 1: the server refuses `prompt_logprobs`, has no route, or returns a body without usable positions.
+Both outputs carry the bundle's `text_tier`. On the raw tier they go only into a directory holding a `.sonde-private` marker, checked before any request.
+
+Exit 2: the bundle does not verify (schema, `bundle_sha256`, a prompt hash, the corpus hash, or a position against `token_ids`), the candidate is of another corpus, tier or record schema, an item is missing, a position count differs, a token at a position differs, or a raw-tier output is outside a marked directory. Exit 1: the server refuses `prompt_logprobs`, has no route, or returns a body without usable positions.
