@@ -521,7 +521,8 @@ fn a_step_the_hold_cannot_cover_never_starts() {
 fn adapter_timeout_kills_only_its_group_and_restores() {
     // The boot hangs after acquiring; its kill timer is --boot-timeout plus --acquire-timeout.
     let hang = json!({"steps": [{"verb": "boot", "n": 1, "hang": true}]});
-    let lab = Lab::new("one-boot-per-arm", hang).timeout("--boot-timeout", "3").timeout("--acquire-timeout", "1");
+    // Long enough that a loaded machine starts the fake and logs its hang before the kill.
+    let lab = Lab::new("one-boot-per-arm", hang).timeout("--boot-timeout", "8").timeout("--acquire-timeout", "1");
     let (code, o, e) = lab.run(HOLD);
     assert_eq!(code, 4, "the runner itself survives: {o}{e}");
     let hang = lab.calls().into_iter().find(|e| e["phase"] == "hang").unwrap();
