@@ -285,6 +285,17 @@ impl Lab {
         out(self.command(hold).output().unwrap())
     }
 
+    /// `experiment adapter-test` against the fake, its files under `adapter-test/`.
+    fn adapter_test(&self) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+        c.args(["experiment", "adapter-test", "--adapter", env!("CARGO_BIN_EXE_sonde-fake-adapter"), "--out"]);
+        c.arg(self.root.join("adapter-test")).args(["--verify-timeout", "30"]);
+        c.env("SONDE_FAKE_SCENARIO", self.root.join("scenario.json"))
+            .env("SONDE_FAKE_STATE", self.root.join("host.json"));
+        c.stdout(Stdio::piped()).stderr(Stdio::piped());
+        c
+    }
+
     fn status(&self) -> (i32, String, String) {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
         out(c.args(["experiment", "status", "--run-dir"]).arg(self.run_dir()).output().unwrap())
@@ -1889,4 +1900,71 @@ fn interrupt_during_the_verify_after_the_restore_still_judges_it() {
     let (ignored, verified) = (first(&j, "signal_ignored"), all(&j, "verify_finished").last().unwrap()["call"].clone());
     assert_eq!((&ignored["signal"], &ignored["call"]), (&json!("SIGINT"), &verified));
     assert_eq!(first(&j, "attempt_closed")["outcome"], "restored");
+}
+
+/// `adapter-test` against the fake: its exit, stdout and stderr.
+fn adapter_test(scenario: Value) -> (Lab, i32, String, String) {
+    let lab = Lab::new("one-boot-per-arm", scenario);
+    let (code, o, e) = out(lab.adapter_test().output().unwrap());
+    (lab, code, o, e)
+}
+
+#[test]
+fn adapter_test_injects_each_check_and_touches_nothing() {
+    let (lab, code, o, e) = adapter_test(json!({"checks": checks(), "sentinel": SENTINEL}));
+    assert_eq!(code, 0, "{o}{e}");
+    assert!(o.contains("pass, 5 checks, 3 not applicable") && o.contains("adapter-test: 5/5 checks pass"), "{o}");
+    assert!(!o.contains("route-up") && !o.contains(SENTINEL), "stdout keeps numbers and enums: {o}");
+    assert!(e.contains("check 1 route-up: fails alone when injected"), "{e}");
+    // Verify only: no boot, dry run or restore, the lease never held, the route untouched, no request.
+    let verbs: BTreeSet<String> = lab.calls().iter().map(|c| c["verb"].as_str().unwrap().to_string()).collect();
+    assert_eq!(verbs, BTreeSet::from(["verify".to_string()]));
+    let host = lab.host();
+    assert!(host["leases"].as_object().unwrap().values().all(|l| l["held"] != true), "{host}");
+    assert_eq!((&host["serving"]["kind"], lab.requests()), (&json!("route"), 0));
+    let sent = std::fs::read_to_string(lab.root.join("adapter-test/3-verify.in.json")).unwrap();
+    assert!(sent.contains(r#""inject":"clocks""#), "{sent}");
+}
+
+#[test]
+fn adapter_test_fails_masked_zero_failing_and_contradicting_checks() {
+    // A masked aggregate fails every row but the last.
+    let (_, code, o, e) = adapter_test(json!({"checks": {"route": ["a", "b", "c"]}, "mask": true}));
+    assert_eq!(code, 1, "{o}{e}");
+    for row in ["check 1/3: fail not_failed", "check 2/3: fail not_failed", "check 3/3: pass", "1/3 checks pass"] {
+        assert!(o.contains(row), "{row}: {o}");
+    }
+    for scenario in [json!({}), json!({"checks": {}})] {
+        let (_, code, o, e) = adapter_test(scenario);
+        assert!(code == 1 && o.contains("clean verify: fail no_checks"), "{o}{e}");
+    }
+    // One failing check among passing ones in the clean call.
+    let failing = json!({"checks": checks(), "steps": [{"verb": "verify", "n": 1, "fail_checks": ["power"]}]});
+    let (_, code, o, e) = adapter_test(failing);
+    assert!(code == 1 && o.contains("clean verify: fail check_failed") && e.contains("power (power detail)"), "{o}{e}");
+    // An injected reply that says ok overall, and one that fails a second check too.
+    let says_ok = json!({"verb": "verify", "n": 2, "reply": {"ok": true}});
+    let steps = json!([says_ok, {"verb": "verify", "n": 3, "fail_checks": ["flags"]}]);
+    let (_, code, o, e) = adapter_test(json!({"checks": checks(), "aggregate": true, "steps": steps}));
+    assert_eq!(code, 1, "{o}{e}");
+    for row in ["check 1/5: fail contradiction", "check 2/5: fail others_changed", "3/5 checks pass"] {
+        assert!(o.contains(row), "{row}: {o}");
+    }
+}
+
+#[test]
+fn adapter_test_interrupted_kills_the_adapter_and_exits_4() {
+    let lab =
+        Lab::new("one-boot-per-arm", json!({"checks": checks(), "steps": [{"verb": "verify", "n": 2, "hang": true}]}));
+    let child = lab.adapter_test().spawn().unwrap();
+    lab.wait_log(|e| e["phase"] == "hang");
+    signal(&child, libc::SIGINT);
+    let (code, o, e) = out(child.wait_with_output().unwrap());
+    assert_eq!(code, 4, "{o}{e}");
+    let hung = lab.calls().into_iter().find(|e| e["phase"] == "hang").unwrap();
+    let t = Instant::now();
+    while [&hung["pid"], &hung["child"]].iter().any(|p| alive(p.as_i64().unwrap())) {
+        assert!(t.elapsed() < Duration::from_secs(10), "the adapter's group outlived the interrupt: {hung}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }

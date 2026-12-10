@@ -109,6 +109,9 @@ pub struct Request {
     pub timeout_s: f64,
     #[serde(flatten, skip_serializing_if = "Option::is_none")]
     pub boot: Option<BootRequest>,
+    /// `verify` under `adapter-test` only: the one check the adapter must report failed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inject: Option<String>,
 }
 
 /// One itemized check of a `verify` reply, judged on its own. `ok` is required: null says the check does not apply

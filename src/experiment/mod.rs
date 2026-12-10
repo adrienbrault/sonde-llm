@@ -1,10 +1,10 @@
 //! `sonde-llm experiment`: a saved plan run against a host through its adapter, resumably: the adapter protocol, the
 //! attempt journal, reconcile, the conformance run (`--pairs 0`: lease, boot each arm, verify, restore, check the
 //! route, zero requests), block measurement under the lease ([`blocks`]) with a verdict look after each pair and score
-//! on a PASS ([`looks`]), qualification under `--qualify` ([`qualify`]), the shareable report ([`report`]) and
-//! `status`. Each itemized check of a verify is judged on its own, a restore's by a verify after it, and a dry run's
-//! forced values against what the engine reports. The runner sequences and journals; verdict and score decide, and
-//! it computes no statistic of its own.
+//! on a PASS ([`looks`]), qualification under `--qualify` ([`qualify`]), the shareable report ([`report`]),
+//! `status`, and `adapter-test` ([`adapter_test`]). Each itemized check of a verify is judged on its own, a restore's
+//! by a verify after it, and a dry run's forced values against what the engine reports. The runner sequences and
+//! journals; verdict and score decide, and it computes no statistic of its own.
 //! Stdout carries labels, enums, numbers and journal seqs only; adapter free text stays in the private journal,
 //! `RUN/adapter/` and stderr.
 
@@ -25,6 +25,7 @@ macro_rules! tell {
 }
 
 pub mod adapter;
+pub mod adapter_test;
 pub mod blocks;
 pub mod journal;
 pub mod looks;
@@ -586,7 +587,7 @@ impl Runner {
         if let Some(b) = boot.as_mut() {
             b.call = seq;
         }
-        let req = Request { schema: ADAPTER_SCHEMA, verb, lease: a.lease.clone(), timeout_s, boot };
+        let req = Request { schema: ADAPTER_SCHEMA, verb, lease: a.lease.clone(), timeout_s, boot, inject: None };
         let c = self.adapter.call(seq, &req, Duration::from_secs_f64(wait_s), &mut self.sig, shield).await;
         let mut done = json!({"attempt": a.n, "call": seq, "wall_s": round3(c.wall_s)});
         match &c.reply {

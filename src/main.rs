@@ -860,13 +860,15 @@ enum ExperimentCmd {
     /// states the arm's forced values or refuses one the engine does not support, before the lease. Exits, first
     /// matching: 5 restoration failed or unknown, a check failed after the restore, or cleanup outstanding (no boot
     /// until a later run clears it); 4 incomplete (a boot or measure error, panic or timeout, an interrupt, the host
-    /// not acquired, the lease lost, the hold exhausted before any look, a block unmeasured twice, or a qualification
-    /// stopped before its judgement: `next: qualify`); 2 refused (inputs, pins, an unusable plan, an unknown hold, an
-    /// argv, identity, image or layout mismatch, a wrong arm, a failed or contradicted check, a forced value
-    /// unsupported or not effective, a stale arm, a run that cannot be completed, a preflight FAIL, a block that cannot
-    /// be set aside, blocks verdict cannot compare); 6 qualification failed (gate or bench exited non-zero, or an
-    /// unpublishable receipt); 1 verdict FAIL or VOID, or PASS on a descriptive plan; 3 MORE (a stop on budget or hold
-    /// included); 0 PASS, conformance passed.
+    /// not acquired, the lease lost even beside a failing check, the hold exhausted before any look, a block unmeasured
+    /// twice, or a qualification stopped before its judgement other than by a check or a forced value: `next:
+    /// qualify`); 2 refused (inputs, pins, an unusable plan, an unknown hold, an argv, identity, image or layout
+    /// mismatch, a wrong arm, a failed, contradicted or missing check, a forced value unsupported or not effective, a
+    /// stale arm, a run that cannot be completed, a preflight FAIL, a block that cannot be set aside, blocks verdict
+    /// cannot compare); 6 qualification failed (gate or bench exited non-zero, or an unpublishable receipt); 1 verdict
+    /// FAIL or VOID, or PASS on a descriptive plan; 3 MORE (a stop on budget or hold included); 0 PASS, conformance
+    /// passed. Exit 2 means the host or the inputs are wrong and an operator must fix them before any retry, so a
+    /// failed check or forced value is 2 before or after the lease, in a qualify attempt too.
     Run {
         /// The plan (`sonde-llm plan`'s plan.json): copied to RUN/plan.json and pinned by sha256.
         #[arg(long)]
@@ -910,6 +912,22 @@ enum ExperimentCmd {
         /// under a new lease (same boot).
         #[arg(long)]
         qualify: bool,
+    },
+    /// Make each of a host adapter's itemized checks fail on its own, before any downtime: `verify` once clean, then
+    /// once per check it lists with `inject: <id>`. Only `verify`, on a lease key no run uses: no lease, no boot, no
+    /// restore. Passes when the clean call lists at least one check and none failed, and each injected call fails
+    /// exactly its check, keeps every other check's clean value and does not say ok overall. Rows on stdout, ids and
+    /// details on stderr. Exits 0 every row passed; 1 a row failed, or no checks; 2 invalid input; 4 interrupted.
+    AdapterTest {
+        /// The host adapter executable.
+        #[arg(long)]
+        adapter: PathBuf,
+        /// The adapter's working directory, where each call leaves its request, reply and stderr (private).
+        #[arg(long, value_name = "DIR")]
+        out: PathBuf,
+        /// Seconds each verify may take; past it the adapter's process group is killed and the row fails.
+        #[arg(long, value_name = "S", default_value_t = 60.0)]
+        verify_timeout: f64,
     },
     /// Offline and read-only: each attempt's state, outstanding cleanup and the next action. Exits 0; 5 with cleanup
     /// outstanding, or an attempt left open by a runner that is gone (reconcile needed); 2 when the journal cannot be
@@ -3858,6 +3876,9 @@ async fn run_experiment(cmd: ExperimentCmd) -> i32 {
                 qualify,
             };
             experiment::run(args).await
+        }
+        ExperimentCmd::AdapterTest { adapter, out, verify_timeout } => {
+            experiment::adapter_test::adapter_test(&adapter, &out, verify_timeout).await
         }
         ExperimentCmd::Status { run_dir } => experiment::status(&run_dir),
     }
