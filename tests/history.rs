@@ -765,3 +765,55 @@ fn chart_score_refuses_other_measure_blocks_with_the_same_arm_names() {
         assert!(s.contains("Workload score : 7.5") && s.contains("25.00% coverage"));
     }
 }
+
+#[test]
+fn legacy_means_connect_within_their_method_and_projections_bind_to_the_measured_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let hash = |path: &str| format!("sha256:{}", hex::encode(Sha256::digest(std::fs::read(root.join(path)).unwrap())));
+    let receipt = fixture("sample_receipt.json");
+    for (name, day) in [("a.legacy.json", 1), ("b.legacy.json", 2)] {
+        put_json(
+            root,
+            name,
+            &json!({
+                "schema": "sonde-llm/legacy-summary/v1", "model": receipt["recipe"]["model"],
+                "measured_utc": format!("2026-01-{day:02}T00:00:00Z"),
+                "floor": [{"concurrency":1,"decode_tok_s_mean":42.0}]
+            }),
+        );
+    }
+    put_json(root, "c.json", &receipt);
+    let mut projection = json!({"schema":"sonde-llm/workload-projection/v1","profile":"Example workload",
+        "baseline_sha256":hash("b.legacy.json"),"candidate_sha256":hash("c.json"),"saved_s_per_request_hour":9.0,
+        "sensitivity_low":8.0,"sensitivity_high":12.0});
+    put_json(root, "projection.json", &projection);
+    let mut spec = json!({"releases":[
+        {"source":"a.legacy.json","label":"A","legacy":true,"sha256":hash("a.legacy.json"),"floor_method":"Cached mean"},
+        {"source":"b.legacy.json","label":"B","legacy":true,"sha256":hash("b.legacy.json")},
+        {"source":"c.json","label":"C","floor_method":"Fresh median","sha256":hash("c.json"),"projection":{"path":"projection.json","sha256":hash("projection.json")}}
+    ]});
+    let config = root.join("spec.json");
+    let args = [
+        "history",
+        root.to_str().unwrap(),
+        "--chart-spec",
+        config.to_str().unwrap(),
+        "--chart-out",
+        out.path().to_str().unwrap(),
+    ];
+    put_json(root, "spec.json", &spec);
+    let result = sonde_llm(&args);
+    assert_eq!(result.0, Some(0), "{}", result.2);
+    for name in ["release-history.svg", "release-history-wide.svg"] {
+        let chart = std::fs::read_to_string(out.path().join(name)).unwrap();
+        assert_eq!(chart.matches("stroke-dasharray=\"5 3\"").count(), 1);
+        assert!(chart.contains("Modeled workload score : 9") && chart.contains("Example workload vs B"));
+    }
+    projection["baseline_sha256"] = json!(hash("a.legacy.json"));
+    put_json(root, "projection.json", &projection);
+    spec["releases"][2]["projection"]["sha256"] = json!(hash("projection.json"));
+    put_json(root, "spec.json", &spec);
+    assert!(sonde_llm(&args).2.contains("adjacent pinned releases"));
+}

@@ -34,6 +34,7 @@ struct Selection {
     kl: Option<PinnedFile>,
     boot_log: Option<PinnedFile>,
     score: Option<ScoreLink>,
+    projection: Option<PinnedFile>,
     arms: Vec<String>,
 }
 
@@ -68,6 +69,8 @@ struct Row {
     date: String,
     label: String,
     legacy: bool,
+    mean_decode: bool,
+    projection: Option<Projection>,
     floor: BTreeMap<u32, Values>,
     prefill: Option<f64>,
     pool: Option<f64>,
@@ -79,6 +82,19 @@ struct Row {
     fingerprint: Option<String>,
     cold: Option<bool>,
     excluded: usize,
+}
+
+/// A recipe may publish a separately modeled estimate for a change between two pinned releases.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Projection {
+    schema: String,
+    baseline_sha256: String,
+    candidate_sha256: String,
+    profile: String,
+    saved_s_per_request_hour: f64,
+    sensitivity_low: f64,
+    sensitivity_high: f64,
 }
 
 struct ScorePoint {
@@ -178,6 +194,7 @@ fn receipt_row(r: &Receipt, e: &history::Entry) -> Result<Row> {
 fn legacy_row(e: &history::LegacyEntry) -> Row {
     Row {
         legacy: true,
+        mean_decode: e.floor.iter().any(|c| c.decode_tok_s_mean.is_some()),
         pool: e.kv_pool_tokens.map(|n| n as f64 / 1e6),
         prefill: e.prefill_tok_s,
         floor: e
@@ -187,7 +204,7 @@ fn legacy_row(e: &history::LegacyEntry) -> Row {
                 (
                     c.concurrency,
                     Values {
-                        decode: c.decode_tok_s_p50,
+                        decode: c.decode_tok_s_p50.or(c.decode_tok_s_mean),
                         aggregate: c.decode_aggregate_tok_s,
                         ttft: c.ttft_s_p50.map(|s| s * 1000.0),
                         tail: c.ttft_s_p99.map(|s| s * 1000.0),
@@ -274,6 +291,7 @@ pub fn write(dir: &Path, history: &history::History, spec_path: Option<&Path>, o
         "Qualification runs"
     }))?;
     let (mut cohort, mut profile, mut kl_method, mut previous) = (None, None, None, None);
+    let mut projection_profile = None;
     let mut seen = BTreeSet::new();
     let (mut rows, mut floor_method, mut prefill_method) = (Vec::new(), None, None);
     for (i, pick) in spec.releases.iter().enumerate() {
@@ -291,15 +309,27 @@ pub fn write(dir: &Path, history: &history::History, spec_path: Option<&Path>, o
                 .find(|e| e.path == pick.source && e.sha256 == hash[7..])
                 .context("selected legacy summary missing or invalid")?;
             let mut levels = BTreeSet::new();
+            ensure!(
+                !(e.floor.iter().any(|c| c.decode_tok_s_p50.is_some())
+                    && e.floor.iter().any(|c| c.decode_tok_s_mean.is_some())),
+                "a legacy row must use a consistent per-stream statistic"
+            );
             for c in &e.floor {
                 ensure!(
                     c.concurrency > 0
                         && levels.insert(c.concurrency)
                         && c.ttft_s_p50.zip(c.ttft_s_p99).is_none_or(|(median, tail)| tail >= median)
-                        && [c.decode_tok_s_p50, c.decode_aggregate_tok_s, c.ttft_s_p50, c.ttft_s_p99, e.prefill_tok_s]
-                            .into_iter()
-                            .flatten()
-                            .all(|v| v >= 0.0 && v.is_finite()),
+                        && [
+                            c.decode_tok_s_p50,
+                            c.decode_tok_s_mean,
+                            c.decode_aggregate_tok_s,
+                            c.ttft_s_p50,
+                            c.ttft_s_p99,
+                            e.prefill_tok_s
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .all(|v| v >= 0.0 && v.is_finite()),
                     "invalid legacy floor cell"
                 );
             }
@@ -389,6 +419,28 @@ pub fn write(dir: &Path, history: &history::History, spec_path: Option<&Path>, o
         }
         row.floor_method.clone_from(&floor_method);
         row.prefill_method.clone_from(&prefill_method);
+        if let Some(link) = &pick.projection {
+            let bytes = std::fs::read(within(&root, &link.path)?)?;
+            let sum = digest(&bytes);
+            ensure!(sum == link.sha256, "stale workload projection");
+            let mut estimate: Projection = serde_json::from_slice(&bytes)?;
+            ensure!(
+                estimate.schema == "sonde-llm/workload-projection/v1"
+                    && i > 0
+                    && spec.releases[i - 1].sha256.as_ref() == Some(&estimate.baseline_sha256)
+                    && pick.sha256.as_ref() == Some(&estimate.candidate_sha256),
+                "projection must match both adjacent pinned releases"
+            );
+            estimate.profile = clean_label(&estimate.profile)?;
+            same(&mut projection_profile, estimate.profile.clone(), "workload projection profiles differ")?;
+            ensure!(
+                estimate.sensitivity_low <= estimate.saved_s_per_request_hour
+                    && estimate.saved_s_per_request_hour <= estimate.sensitivity_high,
+                "workload projection estimate outside sensitivity range"
+            );
+            provenance.push(format!("row{}-projection={sum}", i + 1));
+            row.projection = Some(estimate);
+        }
         if let Some(link) = &pick.score {
             ensure!((1..=i).contains(&link.base), "score base must select an earlier chart row (one-based)");
             let bytes = std::fs::read(within(&root, &link.path)?)?;
