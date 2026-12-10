@@ -174,6 +174,7 @@ Recipe authors can select the exact release runs and name benchmark changes. [Ch
 | `verdict` | No | Offline paired sequential test over `measure` blocks (files, or `--run-dir DIR` by arm and block): `PASS`, `FAIL`, `VOID`, or `MORE` (`--guard` for 4% regression guard); refuses two runs or two tool builds; drops a pair whose cell is void from the reported read, but a `PASS` must also survive the read with the dropped summaries counted (and is refused when the candidate voided more); `--kl-report PATH` shows a judged KL report and gates a kernel `PASS` on its re-judged metrics and every paired candidate block's digest |
 | `score` | No | Weighs completed paired `measure` blocks by exact shape IDs from a private `--workload` profile (`sonde-llm/workload/v1`): saved request-seconds per baseline request-hour over the covered weight, with a paired one-sided interval; `decided` (0) only for verdict `PASS`, full coverage, no modeled decode, same boot, every pair usable and no covered regression; otherwise `not_met`/`covered`/`blocked`/`insufficient` (1), or `not_decidable`/invalid (2). Not a promotion gate |
 | `diff` | No | Cell-by-cell receipt diff (or sweep knee/peak diff) failing past `--threshold-pct`; flags workload-fingerprint changes |
+| `session` | No | `session check` validates a private session corpus (`sonde-llm/session-replay-corpus/v1`, one recorded turn per line) offline, naming a line and a field but never a value, and writes a floored summary with no IDs or text (`sonde-llm/session-summary/v1`); `0` valid, `1` summary refused by its hygiene scan or not written, `2` invalid corpus |
 
 ### Publish and maintain
 
@@ -205,6 +206,7 @@ Run `sonde-llm <command> --help` for full options.
 - [Benchmarking and sweeps](docs/benchmarking.md) — qualification cells, decode aggregates, sweep knees, rendering, and history
 - [Comparing builds](docs/comparing.md) — paired sequential `measure` & `verdict`, change classes, `--guard`, and teacher-forced `kl`
 - [KL records](docs/kl-records.md) — external KL record schema, units, `producer` block, and minimal example
+- [Session corpus](docs/session-corpus.md) — recorded-session schema for adapters, tiers, what `session check` refuses and counts, and the shareable summary
 - [Recipe images and release](RECIPES.md) — staged recipe Dockerfiles from bind-mounted experiments to digest-pinned releases
 - **Agent skills:** [serve-optimize](skills/serve-optimize/SKILL.md), [serve-qualify](skills/serve-qualify/SKILL.md), [serve-release](skills/serve-release/SKILL.md)
 

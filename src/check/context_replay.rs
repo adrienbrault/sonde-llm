@@ -474,21 +474,23 @@ pub async fn run(ctx: &Ctx, recorded: Option<&Path>) -> Vec<Finding> {
 /// One recorded request: messages, request options, expectations.
 type Recorded = (Value, Map<String, Value>, Map<String, Value>);
 
+/// The request keys a `--recorded` line may carry; a line with any other key is refused as an invalid schema.
+pub const RECORDED_REQUEST_KEYS: &[&str] = &[
+    "max_tokens",
+    "max_completion_tokens",
+    "temperature",
+    "reasoning_effort",
+    "chat_template_kwargs",
+    "thinking_token_budget",
+    "reasoning_budget_tokens",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+];
+
 /// Private local JSONL: `{messages, request?: {...}, expect?: {...}}` per line. Prompts, responses and the
 /// path's contents never appear in results.
 async fn replay_file(s: &Shared, path: &Path) {
-    const ALLOWED: &[&str] = &[
-        "max_tokens",
-        "max_completion_tokens",
-        "temperature",
-        "reasoning_effort",
-        "chat_template_kwargs",
-        "thinking_token_budget",
-        "reasoning_budget_tokens",
-        "tools",
-        "tool_choice",
-        "parallel_tool_calls",
-    ];
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
@@ -514,7 +516,7 @@ async fn replay_file(s: &Shared, path: &Path) {
             let messages = v.get("messages").filter(|m| m.is_array())?.clone();
             let request = v.get("request").cloned().unwrap_or(json!({})).as_object()?.clone();
             let expect = v.get("expect").cloned().unwrap_or(json!({})).as_object()?.clone();
-            request.keys().all(|k| ALLOWED.contains(&k.as_str())).then_some((messages, request, expect))
+            request.keys().all(|k| RECORDED_REQUEST_KEYS.contains(&k.as_str())).then_some((messages, request, expect))
         });
         let Some((messages, mut request, expect)) = parsed else {
             s.push(row(

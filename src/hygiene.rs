@@ -108,6 +108,43 @@ pub fn scan(root: &Path, rules: &[Rule]) -> std::io::Result<Vec<Hit>> {
     Ok(hits)
 }
 
+/// The label of the first rule that matches a string or a key anywhere in `v`: JSON escapes are decoded first, so
+/// a value cannot hide from a rule the way it can in raw lines.
+pub fn decoded_hit<'r>(v: &serde_json::Value, rules: &'r [Rule]) -> Option<&'r str> {
+    use serde_json::Value;
+    let hit = |s: &str| rules.iter().find(|r| r.re.is_match(s)).map(|r| r.label.as_str());
+    match v {
+        Value::String(s) => hit(s),
+        Value::Array(a) => a.iter().find_map(|x| decoded_hit(x, rules)),
+        Value::Object(m) => m.iter().find_map(|(k, x)| hit(k).or_else(|| decoded_hit(x, rules))),
+        _ => None,
+    }
+}
+
+/// The bytes of a shareable JSON file, refused before anything is written (never deleted after) when a decoded
+/// string, a key or a serialized line matches a rule: the error is the first hit's label.
+pub fn shareable_json(v: &impl serde::Serialize, rules: &[Rule]) -> Result<Vec<u8>, String> {
+    let mut bytes = serde_json::to_vec_pretty(v).map_err(|_| "not serializable".to_string())?;
+    bytes.push(b'\n');
+    let decoded: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| "not JSON".to_string())?;
+    let text = String::from_utf8_lossy(&bytes);
+    let line_hit = || text.lines().find_map(|l| rules.iter().find(|r| r.re.is_match(l)).map(|r| r.label.as_str()));
+    match decoded_hit(&decoded, rules).or_else(line_hit) {
+        Some(label) => Err(label.to_string()),
+        None => Ok(bytes),
+    }
+}
+
+/// Writes a private-tier file, only into a directory that holds [`PRIVATE_MARKER`]; the error names no path.
+pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    if !dir.join(PRIVATE_MARKER).is_file() {
+        let why = format!("a private-tier file is written only into a directory holding {PRIVATE_MARKER}");
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, why));
+    }
+    std::fs::write(path, bytes)
+}
+
 /// `@acknowledged-commit <sha> [why]` lines of the deny file: commits already pushed whose messages match a pattern
 /// and are to be reworded when the history is published. Their hits are counted apart, never silently dropped.
 pub fn acknowledged_commits(deny: Option<&str>) -> Result<Vec<String>, String> {

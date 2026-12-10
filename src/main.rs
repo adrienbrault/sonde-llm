@@ -637,6 +637,9 @@ enum Command {
     /// Zero-drift release: bake one image, promote it by digest, publish that digest.
     #[command(subcommand)]
     Release(Release),
+    /// Session corpora (`sonde-llm/session-replay-corpus/v1`), offline: no session command opens a socket.
+    #[command(subcommand)]
+    Session(SessionCmd),
     /// Scan a tree (and the commit messages that touched it) for credentials and private patterns.
     Hygiene {
         #[arg(default_value = ".")]
@@ -897,6 +900,37 @@ enum IdentityCmd {
         json_out: Option<PathBuf>,
         #[arg(long)]
         strict: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionCmd {
+    /// Validate a session corpus (one turn per JSONL line, docs/session-corpus.md) offline and summarize it.
+    ///
+    /// Refuses, naming the line and the field but never a value: a malformed or unknown field, a null `request` or
+    /// `expect`, a credential shape on either tier, a `--deny-file` pattern on the synthetic tier, two tiers in one
+    /// corpus, a turn index not above its session's previous one, lineage that varies within a session, links a
+    /// session not in the corpus, names two origins or closes a cycle, `budget.frozen` above `budget.cap` or unequal
+    /// to `output_tokens`, class tokens above `output_tokens`, cached input tokens above
+    /// `input_tokens`, a value labelled `missing` (missing is null) and a stale `corpus_request_sha256`. Counted, not
+    /// refused: rewritten history, retries and unrelated (helper) requests inside a session, reconstructed messages or
+    /// requests, rendered-size mismatches (canonical JSON bytes / 4 outside 0.5-2x `input_tokens`), replay-only
+    /// requests, streamed copies, usage-less, sub-agent and interrupted turns. Writes `sonde-llm/session-summary/v1`:
+    /// the corpus tier, totals, counts and token sums by kind, and counts only by serving key (`serving_<n>`) and
+    /// provenance, with no ID or text. A cell under 5 turns or 3 lineage groups folds into `other`, and named cells follow until `other` passes
+    /// too; a corpus under the floor writes its turn count without totals or cells. Its strings, keys and lines are
+    /// scanned with the credential rules, the raw-tier line rule and the deny file before it is written or printed.
+    /// Exits 0 when the corpus is valid, 1 when the summary would match a rule (nothing written) or cannot be
+    /// written, 2 on an invalid corpus or deny file.
+    Check {
+        /// The corpus (JSONL).
+        corpus: PathBuf,
+        /// Private patterns, one regex per line: a hard gate on a synthetic-tier corpus, and on the summary.
+        #[arg(long)]
+        deny_file: Option<PathBuf>,
+        /// Also write the summary JSON here.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 }
 
@@ -3014,6 +3048,47 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
     }
 }
 
+/// `session check`: no message names the corpus, the deny file or a value from either; both may be private.
+fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
+    use sonde_llm::schema::config_err;
+    use sonde_llm::session;
+    let SessionCmd::Check { corpus, deny_file, json_out } = cmd;
+    let read = |p: &Path, what: &str| {
+        let bytes = std::fs::read(p).map_err(|e| config_err(format!("cannot read the {what} ({})", e.kind())))?;
+        String::from_utf8(bytes).map_err(|_| config_err(format!("the {what} is not UTF-8")))
+    };
+    let deny = deny_file.as_deref().map(|p| read(p, "deny file")).transpose()?;
+    let invalid = |_| config_err("the deny file has an invalid pattern");
+    let deny_rules = hygiene::deny_rules(deny.as_deref().unwrap_or_default()).map_err(invalid)?;
+    if deny.is_some() && deny_rules.is_empty() {
+        return Err(config_err("the deny file has no patterns"));
+    }
+    let text = read(&corpus, "corpus")?;
+    let corpus = session::read_corpus(&text, &deny_rules).map_err(|problems| {
+        let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
+        config_err(format!("session corpus refused:\n{}", lines.join("\n")))
+    })?;
+    let summary = session::summarize(&corpus);
+    let bytes = match hygiene::shareable_json(&summary, &hygiene::rules(deny.as_deref()).map_err(invalid)?) {
+        Ok(b) => b,
+        Err(label) => {
+            eprintln!("FAIL: session check: the summary matches the {label} rule; nothing written");
+            return Ok(1);
+        }
+    };
+    if let Some(path) = json_out {
+        let write = || {
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(&path, bytes)
+        };
+        write().map_err(|e: std::io::Error| anyhow::anyhow!("cannot write the summary JSON ({})", e.kind()))?;
+    }
+    print!("{}", summary.terminal());
+    Ok(0)
+}
+
 fn run_hygiene(root: PathBuf, deny_file: Option<PathBuf>, git_history: bool) -> anyhow::Result<i32> {
     let deny = match &deny_file {
         Some(p) => Some(
@@ -3307,6 +3382,7 @@ fn main() -> ExitCode {
                     strict,
                 })
             }
+            Command::Session(cmd) => run_session(cmd),
             Command::Hygiene { root, deny_file, git_history } => run_hygiene(root, deny_file, git_history),
             Command::JudgePython { .. } => unreachable!("handled above"),
         }

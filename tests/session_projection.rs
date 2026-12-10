@@ -1,6 +1,7 @@
 //! The boundary between the private session corpus and what may be shared: the hygiene marker rule, the
 //! private-directory writer and the summary's projection.
 
+use serde_json::{Value, json};
 use sonde_llm::hygiene;
 
 #[test]
@@ -32,4 +33,130 @@ fn the_marker_rule_flags_a_marked_tree_and_a_raw_tier_line_but_not_schema_string
             ("private/.sonde-private".into(), 0, "private-tier marker".into()),
         ]
     );
+}
+
+#[test]
+fn a_private_file_outside_a_marked_directory_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (private, plain) = (dir.path().join("SENTINEL-private"), dir.path().join("SENTINEL-plain"));
+    std::fs::create_dir_all(private.join("sub")).unwrap();
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(private.join(hygiene::PRIVATE_MARKER), "").unwrap();
+    for outside in [plain.join("split.json"), private.join("sub").join("split.json")] {
+        let e = hygiene::write_private(&outside, b"{}").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(!e.to_string().contains("SENTINEL") && !outside.exists(), "{e}");
+    }
+    hygiene::write_private(&private.join("split.json"), b"{}").unwrap();
+    assert_eq!(std::fs::read(private.join("split.json")).unwrap(), b"{}");
+}
+
+const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/session/corpus.jsonl");
+
+/// `session check` on `text`, saved under a sentinel path: (exit code, stdout + stderr + any summary written).
+fn check(text: &str, deny: Option<&str>) -> (i32, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("SENTINEL-dir");
+    std::fs::create_dir(&base).unwrap();
+    let (corpus, summary, deny_path) =
+        (base.join("SENTINEL.jsonl"), base.join("SENTINEL-summary.json"), base.join("SENTINEL-deny.txt"));
+    std::fs::write(&corpus, text).unwrap();
+    let mut args = vec!["session".into(), "check".into(), corpus.into_os_string(), "--json-out".into()];
+    args.push(summary.clone().into_os_string());
+    if let Some(d) = deny {
+        std::fs::write(&deny_path, d).unwrap();
+        args.extend(["--deny-file".into(), deny_path.into_os_string()]);
+    }
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(&args).output().unwrap();
+    let written = std::fs::read_to_string(&summary).unwrap_or_default();
+    let all = format!("{}{}{written}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    (out.status.code().unwrap_or(-1), all)
+}
+
+/// Every string under `v` prefixed with the sentinel, keys kept.
+fn mark(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = format!("SENTINEL {s}"),
+        Value::Array(a) => a.iter_mut().for_each(mark),
+        Value::Object(m) => m.values_mut().for_each(mark),
+        _ => {}
+    }
+}
+
+fn marked_lines() -> Vec<Value> {
+    let text = std::fs::read_to_string(FIXTURE).unwrap();
+    let mut lines: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    for l in &mut lines {
+        for key in ["messages", "request", "session_id", "lineage"] {
+            mark(&mut l[key]);
+        }
+        l["lineage"].as_array_mut().unwrap().iter_mut().for_each(|x| x["kind"] = json!("parent"));
+        l["serving_key"] = json!(format!("sentinel-{}", l["serving_key"].as_str().unwrap()));
+        l["expect"] = json!({"content_contains": "SENTINEL"});
+        l["images"] = json!([{"sha256": format!("sha256:{}", "a".repeat(64)), "private_ref": "SENTINEL/img.png"}]);
+        l["corpus_request_sha256"] = json!(sonde_llm::session::request_sha256(l));
+    }
+    lines
+}
+
+fn join(lines: &[Value]) -> String {
+    lines.iter().map(|l| serde_json::to_string(l).unwrap() + "\n").collect()
+}
+
+#[test]
+fn no_sentinel_reaches_the_summary_stdout_or_stderr() {
+    let clean = |(code, all): (i32, String), want: i32, case: &str| {
+        assert_eq!(code, want, "{case}: {all}");
+        assert!(!all.to_lowercase().contains("sentinel"), "{case}: {all}");
+    };
+    let lines = marked_lines();
+    clean(check(&join(&lines), None), 0, "every text, ID, name and path marked");
+    // A raw-tier corpus holds deny-file words; a summary label that matches one refuses the summary, unwritten.
+    let mut raw = lines.clone();
+    raw.iter_mut().for_each(|l| {
+        l["text_tier"] = json!("raw");
+        l["source_kind"] = json!("sentinelkind");
+    });
+    clean(check(&join(&raw), Some("sentinel\n")), 1, "summary label");
+    clean(check(&join(&lines), Some("sentinel\n")), 2, "deny file on the synthetic tier");
+    clean(check(&join(&lines), Some("(SENTINEL\n")), 2, "invalid deny pattern");
+    let first = &lines[0];
+    type Edit = (&'static str, fn(&mut Value));
+    let edits: Vec<Edit> = vec![
+        ("turn index", |l| l["turn_index"] = json!("SENTINEL")),
+        ("unknown field", |l| l["SENTINEL"] = json!(1)),
+        ("unknown recorded field", |l| l["recorded"]["SENTINEL"] = json!(1)),
+        ("provenance key", |l| l["recorded"]["provenance"]["SENTINEL"] = json!("missing")),
+        ("provenance value", |l| l["recorded"]["provenance"]["input_tokens"] = json!("SENTINEL")),
+        ("tier", |l| l["text_tier"] = json!("SENTINEL")),
+        ("schema", |l| l["schema"] = json!("SENTINEL")),
+        ("serving key", |l| l["serving_key"] = json!("SENTINEL key")),
+        ("finish reason", |l| l["recorded"]["finish_reason"] = json!("SENTINEL")),
+        ("lineage kind", |l| l["lineage"] = json!([{"kind": "SENTINEL", "session_id": "x"}])),
+        ("lineage target", |l| l["lineage"] = json!([{"kind": "fork", "session_id": "SENTINEL-9"}])),
+        ("budget", |l| l["budget"]["cap"] = json!("SENTINEL")),
+        ("image hash", |l| l["images"][0]["sha256"] = json!("SENTINEL")),
+        ("request hash", |l| l["corpus_request_sha256"] = json!("SENTINEL")),
+        ("credential", |l| l["session_id"] = json!(format!("SENTINEL ghp_{}", "x".repeat(36)))),
+    ];
+    for (case, edit) in edits {
+        let mut l = first.clone();
+        edit(&mut l);
+        clean(check(&join(&[l]), None), 2, case);
+    }
+    // A summary that cannot be written names its role, not its path.
+    let dir = tempfile::tempdir().unwrap();
+    let (corpus, blocker) = (dir.path().join("SENTINEL.jsonl"), dir.path().join("SENTINEL-file"));
+    std::fs::write(&corpus, join(&lines)).unwrap();
+    std::fs::write(&blocker, "").unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_sonde-llm"))
+        .args(["session".as_ref(), "check".as_ref(), corpus.as_os_str(), "--json-out".as_ref()])
+        .arg(blocker.join("summary.json"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("cannot write the summary JSON"), "{err}");
+    clean((out.status.code().unwrap_or(-1), err + &String::from_utf8_lossy(&out.stdout)), 1, "unwritable summary");
+    clean(check("{\"SENTINEL\n", None), 2, "not JSON");
+    clean(check("\u{0}SENTINEL\n", None), 2, "binary");
 }
