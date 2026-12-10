@@ -363,6 +363,24 @@ fn unresolved_and_unparsable_launchers() {
 }
 
 #[test]
+fn a_substring_of_a_known_value_resolves() {
+    let hex = "0123456789abcdef".repeat(4);
+    let mount = |offset: &str| {
+        let to = format!("SUMS={hex}\nMODEL_DIR=/models/example-${{SUMS:{offset}}}");
+        edited("vllm-docker.sh", "MODEL_DIR=${MODEL_DIR:-/models/example}", &to)
+    };
+    let (_d, path) = mount("0:16");
+    let rows = run(&path, healthy());
+    assert!(rows.iter().all(|r| r.status == Status::Pass), "{}", show(&rows));
+    let profile = fixture("profile.json");
+    let (code, out) = cli(&["--launcher", path.to_str().unwrap(), "--profile", profile.to_str().unwrap(), "--strict"]);
+    assert_eq!((code, out.lines().last()), (0, Some("PREFLIGHT_OK")), "{out}");
+    // A negative offset is arithmetic this analysis does not evaluate.
+    let (_d, path) = mount(" -16");
+    assert_eq!(status(&run(&path, healthy()), "unresolved-arguments"), Status::Warn);
+}
+
+#[test]
 fn fixtures_tokenizer_and_template() {
     let p = TargetProfile::load(&fixture("fixtures-profile.json")).unwrap();
     let rows = run_preflight(None, &p, None);

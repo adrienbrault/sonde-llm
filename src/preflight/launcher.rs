@@ -690,7 +690,10 @@ fn parameter(env: &mut Env, e: &ParameterExpr, q: Quote, out: &mut Out) {
         | ParameterExpr::RemoveLargestSuffixPattern { parameter: p @ Parameter::Named(_), indirect: false, pattern } => {
             strip_literal(env, e, p, pattern.as_deref(), false, q, out)
         }
-        // Indirection, lengths, glob pattern removal, substrings, case and other transforms are not modelled.
+        ParameterExpr::Substring { parameter: p @ Parameter::Named(_), indirect: false, offset, length } => {
+            substring(env, e, p, &offset.value, length.as_ref().map(|l| l.value.as_str()), q, out)
+        }
+        // Indirection, lengths, glob pattern removal, other substrings, case and other transforms are not modelled.
         other => out.bare(&marker(&expansion_name(other))),
     }
 }
@@ -720,6 +723,30 @@ fn strip_literal(
     }
     let kept = if prefix { found.strip_prefix(pattern) } else { found.strip_suffix(pattern) }.unwrap_or(&found);
     if q == Quote::None { out.expanded(kept) } else { out.quoted(kept) }
+}
+
+/// `${X:offset}` and `${X:offset:length}` with decimal literals, in characters as bash counts them in a UTF-8 locale:
+/// an offset past the end is empty, a length past it is clipped. A negative, arithmetic or octal operand (`${X: -1}`,
+/// `${X:$n}`, `${X:010}`) stays unresolved.
+fn substring(env: &Env, e: &ParameterExpr, p: &Parameter, offset: &str, length: Option<&str>, q: Quote, out: &mut Out) {
+    let literal = |s: &str| {
+        let s = s.trim_matches([' ', '\t', '\n']);
+        let decimal = s == "0" || (!s.starts_with('0') && s.bytes().all(|b| b.is_ascii_digit()));
+        decimal.then(|| s.parse::<usize>().ok()).flatten()
+    };
+    let (Some(skip), Some(take)) = (literal(offset), length.map_or(Some(usize::MAX), literal)) else {
+        return out.bare(&marker(&expansion_name(e)));
+    };
+    let found = match lookup(env, p) {
+        Lookup::Unset => return out.bare(&marker(&parameter_name(p))),
+        Lookup::Unknown(m) => return out.bare(&m),
+        Lookup::Found(v) => v.concat(),
+    };
+    if is_unresolved(&found) {
+        return out.bare(&marker(&parameter_name(p)));
+    }
+    let kept: String = found.chars().skip(skip).take(take).collect();
+    if q == Quote::None { out.expanded(&kept) } else { out.quoted(&kept) }
 }
 
 fn expansion_name(e: &ParameterExpr) -> String {
@@ -2727,6 +2754,26 @@ mod tests {
         assert_eq!(fields(&mut d, "${NOPE#x}"), ["<unresolved:NOPE>"]);
         assert_eq!(fields(&mut e, "$(date)x"), ["<unresolved:command-substitution>x"]);
         assert_eq!(fields(&mut e, "$1"), ["<unresolved:$1>"]);
+    }
+
+    #[test]
+    fn substrings() {
+        // Literal non-negative offsets and lengths, counted in characters; anything else stays unresolved.
+        let mut e = env(&[("SET", "héllo"), ("TWO", "a b c"), ("N", "1")]);
+        assert_eq!(fields(&mut e, "${SET:0:2}"), ["hé"]);
+        assert_eq!(fields(&mut e, "${SET:1}"), ["éllo"]);
+        assert_eq!(fields(&mut e, "${SET:3:10}"), ["lo"]);
+        assert_eq!(fields(&mut e, "${SET:5:10}"), Vec::<String>::new());
+        assert_eq!(fields(&mut e, "${SET:0:0}"), Vec::<String>::new());
+        assert_eq!(fields(&mut e, "\"${SET:0:0}\""), [""]);
+        assert_eq!(fields(&mut e, "\"${SET:0:2}\"x"), ["héx"]);
+        assert_eq!(fields(&mut e, "${TWO:0:3}"), ["a", "b"]);
+        assert_eq!(fields(&mut e, "${NOPE:0:2}"), ["<unresolved:NOPE>"]);
+        for raw in ["${SET: -1}", "${SET:$N}", "${SET:1+1}", "${SET:010}", "${SET:0:-1}", "${SET:}"] {
+            assert_eq!(fields(&mut e, raw), ["<unresolved:SET>"], "{raw}");
+        }
+        e.insert("A".into(), Val::Arr(vec!["abc".into()]));
+        assert_eq!(fields(&mut e, "${A[0]:0:2}"), ["<unresolved:A>"]);
     }
 
     #[test]
