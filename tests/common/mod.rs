@@ -114,6 +114,9 @@ pub struct Load {
     /// The first this many streamed chat requests fail with HTTP 500: a worker that crashed and came back (the
     /// experiment runner's unmeasured-block retry).
     pub fail_first: usize,
+    /// Chat requests asking for more than one token (warm-ups and timed passes, never a 1-token prefill) are counted
+    /// from 0; the listed ones read nothing from the cache: prompts evicted after their prefill (`measure`'s `prefix`).
+    pub miss_requests: Vec<usize>,
 }
 
 impl Default for Load {
@@ -138,6 +141,7 @@ impl Default for Load {
             bunch: 1,
             bunch_first_requests: None,
             fail_first: 0,
+            miss_requests: Vec::new(),
         }
     }
 }
@@ -296,6 +300,8 @@ pub struct St {
     counting: Arc<AtomicUsize>,
     /// Load model: streamed chat requests received.
     streamed: AtomicUsize,
+    /// Load model: chat requests asking for more than one token (`miss_requests`).
+    asked: AtomicUsize,
 }
 
 pub struct Mock {
@@ -335,6 +341,7 @@ pub async fn start(mode: Mode) -> Mock {
         overlapping: Arc::new(AtomicUsize::new(0)),
         counting: Arc::new(AtomicUsize::new(0)),
         streamed: AtomicUsize::new(0),
+        asked: AtomicUsize::new(0),
     });
     let routes = Router::new()
         .route("/v1/models", get(models))
@@ -1105,6 +1112,11 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
         if nth % 2 == 1 {
             cached = 0;
         }
+    }
+    if let Some(load) = mode.load.as_ref().filter(|_| chat && req["max_tokens"].as_u64().is_some_and(|n| n > 1))
+        && load.miss_requests.contains(&st.asked.fetch_add(1, Ordering::SeqCst))
+    {
+        cached = 0;
     }
     // deep_cold: a server that reads the small follow-ups back but recomputes a deep prompt instead of its long
     // prefix (the replay's deep-context turn is the only replay request past 50k tokens).

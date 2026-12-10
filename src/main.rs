@@ -2542,9 +2542,10 @@ next: block 0: measure {}",
     for path in &paths {
         let r = read_receipt(path)?;
         let name = path.display().to_string();
-        let block = r.measure.ok_or_else(|| {
+        let mut block = r.measure.ok_or_else(|| {
             sonde_llm::schema::config_err(format!("{name}: a {} receipt, not a measure block", r.mode))
         })?;
+        verdict::read_legacy_misses(&mut block, &r.notes);
         let tool_build = r.tool_build;
         inputs.push(verdict::Input { name, block, gpus: r.hardware.gpus, notes: r.notes, tool_build });
     }
@@ -2649,7 +2650,8 @@ fn run_score(a: ScoreArgs) -> anyhow::Result<i32> {
     } else {
         let mut inputs = Vec::new();
         for (path, _, receipt) in receipts {
-            let block = receipt.measure.clone().expect("checked above");
+            let mut block = receipt.measure.clone().expect("checked above");
+            verdict::read_legacy_misses(&mut block, &receipt.notes);
             inputs.push(Input {
                 name: path.display().to_string(),
                 block,

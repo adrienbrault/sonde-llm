@@ -315,14 +315,44 @@ pub struct MeasuredShape {
     /// Engine counters against client frames over the timed passes; absent when the server exports none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counters: Option<CounterCheck>,
-    /// The timed passes ran once more because the first attempt carried bunched frames or a stall cost past the
-    /// margin; the better attempt's numbers are kept. Absent in blocks measured before it was recorded.
+    /// The timed passes ran once more because the first attempt carried a partial prefix miss, bunched frames or a
+    /// stall cost past the margin; the better attempt's numbers are kept. Absent in blocks measured before it was
+    /// recorded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub retried: bool,
     /// The kept numbers came from an attempt still over the threshold (or a retry that could not be measured): the
     /// shape's pairs are dropped. Absent when the shape is usable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub void: Option<String>,
+    /// The kept attempt's timed requests against the prefix they were prefilled with. Absent in blocks measured before
+    /// it was recorded: `verdict` then reads the eviction note `measure` wrote for the shape.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix: Option<PrefixCheck>,
+}
+
+/// What the timed requests' own usage said about their prefilled prefix.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixCheck {
+    /// Timed requests that completed.
+    pub timed: usize,
+    /// Of those, the ones whose usage left over 10 % of the prompt and more than a cache page uncached: evicted after
+    /// the prefill, so they prefilled again inside the timed pass. Some but not all make the shape `void`
+    /// (`prefix_miss`).
+    pub missed: usize,
+    /// Of those, the ones whose usage carried no cached or no prompt tokens, so a miss could not be seen.
+    pub unreported: usize,
+    /// Every timed request reported 0 cached tokens (prefix caching off, or every prompt evicted whole): a regime, not a
+    /// disturbance. Every timed pass includes its prefill, so `verdict` compares it only with the same regime. A request
+    /// that read any part of its prefix is a miss or a hit, never this regime. Absent when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cache_off: bool,
+}
+
+impl PrefixCheck {
+    /// Some timed requests missed their prefix and others did not: an eviction inside the timed passes.
+    pub fn partial_miss(&self) -> bool {
+        self.missed > 0 && !self.cache_off
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1375,6 +1405,7 @@ mod tests {
                 counters: None,
                 retried: false,
                 void: None,
+                prefix: None,
             }],
         });
         r

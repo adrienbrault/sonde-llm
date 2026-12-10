@@ -1,0 +1,91 @@
+{
+  "outcome": "pass",
+  "reasons": [],
+  "warnings": [
+    "no same-arm control: base 3 non-void blocks (decode@c2), candidate 3 non-void blocks (decode@c2) against the 6 non-void blocks per arm a shape's A/A needs, so nothing checks this PASS for drift within an arm"
+  ],
+  "notes": [
+    "base-b1.json: decode@c2: short steady window: in pass 1 all 2 streams decoded together for 20 of the 56 decode steps each stream had after its first 4 (36 %), under 50 %: the first streams ended soon after the last one started, so the window measured little of the shape's load; raise its answer_tokens"
+  ],
+  "seed": "legacy-seed",
+  "class": "identical",
+  "design": "same_boot",
+  "guard": null,
+  "base": {
+    "label": "base",
+    "blocks": 3,
+    "boot": "switch",
+    "models": [
+      "mock-model"
+    ],
+    "image_digests": []
+  },
+  "candidate": {
+    "label": "candidate",
+    "blocks": 3,
+    "boot": "switch",
+    "models": [
+      "mock-model"
+    ],
+    "image_digests": []
+  },
+  "pairs": 3,
+  "min_pairs": 3,
+  "max_pairs": 12,
+  "gain_shapes": [],
+  "shapes": [
+    {
+      "id": "decode@c2",
+      "concurrency": 2,
+      "statistic": "step_ms_ex_stalls",
+      "statistic_reason": "class identical",
+      "margin": 0.05,
+      "gain_shape": false,
+      "decision": {
+        "pairs": 3,
+        "mean": -0.010651550372879312,
+        "sd": 0.001177392152314173,
+        "half_width": 0.00431783865978071,
+        "decision": "flat"
+      },
+      "all_pairs": {
+        "pairs": 3,
+        "mean": -0.010651550372879312,
+        "sd": 0.001177392152314173,
+        "half_width": 0.00431783865978071,
+        "decision": "flat"
+      },
+      "d": [
+        -0.011949952998443258,
+        -0.009653257028138018,
+        -0.010351441092056657
+      ],
+      "lag1": -0.3594546304070996,
+      "step": -0.010651550372879312,
+      "tokens_per_step": 0.0,
+      "step_pct": -1.0595023487880884,
+      "tokens_per_step_pct": 0.0,
+      "step_with_stalls": -0.010651550372879312,
+      "acceptance": {
+        "pairs": 3,
+        "mean": 0.0,
+        "sd": 0.0,
+        "half_width": 0.0,
+        "decision": "flat"
+      },
+      "stalls": {
+        "base": 0,
+        "candidate": 0
+      },
+      "stall_cost": {
+        "base": 0.0,
+        "candidate": 0.0
+      },
+      "flags": {
+        "base": [],
+        "candidate": []
+      }
+    }
+  ],
+  "controls": []
+}

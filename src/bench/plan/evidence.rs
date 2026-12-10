@@ -142,7 +142,7 @@ pub(super) fn read(i: &PlanInputs, class: Option<ChangeClass>, hashes: [&String;
         if is_receipt_schema(&file.schema) {
             let r: Receipt = serde_json::from_value(v).map_err(|e| err(e.to_string()))?;
             r.validate().map_err(err)?;
-            let Some(b) = r.measure else {
+            let Some(mut b) = r.measure else {
                 file.legacy = vec!["not a measure block: listed, not read"];
                 files.push(file);
                 continue;
@@ -161,6 +161,7 @@ pub(super) fn read(i: &PlanInputs, class: Option<ChangeClass>, hashes: [&String;
             file.legacy = gaps.iter().filter(|g| g.0).map(|g| g.1).collect();
             let foreign = !file.legacy.is_empty() || !mismatch(i, &b, class, hashes).is_empty();
             let name = format!("{}-b{}", b.arm, b.block);
+            verdict::read_legacy_misses(&mut b, &r.notes);
             let input = Input { name, block: b, gpus: r.hardware.gpus, notes: Vec::new(), tool_build: r.tool_build };
             blocks.push((foreign, input));
         } else if file.schema == LEGACY_PAIR_SCHEMA {
@@ -271,13 +272,17 @@ pub(super) fn read_blocks(
 
 /// Mean log ratios over same-index block pairs: descriptive, without an interval.
 pub(super) fn observed(blocks: &[Input], i: &PlanInputs, shape: &str) -> Option<Observed> {
-    let of = |arm: &str| -> BTreeMap<u32, &ShapeSummary> {
+    let of = |arm: &str| -> BTreeMap<u32, (&ShapeSummary, bool)> {
         let arm_blocks = blocks.iter().map(|x| &x.block).filter(|b| b.arm == arm);
-        arm_blocks.filter_map(|b| b.shape(shape).and_then(|m| m.summary.as_ref()).map(|s| (b.block, s))).collect()
+        // A void cell's numbers are not evidence, here as in `verdict`: its pair is left out.
+        let usable = arm_blocks.filter_map(|b| b.shape(shape).filter(|m| m.void.is_none()).map(|m| (b.block, m)));
+        let off = |m: &crate::bench::receipt::MeasuredShape| m.prefix.is_some_and(|p| p.cache_off);
+        usable.filter_map(|(k, m)| m.summary.as_ref().map(|s| (k, (s, off(m))))).collect()
     };
     let (b, c) = (of(&i.base), of(&i.candidate));
+    // Two cells in different prefix regimes (`verdict`'s `prefix_regime_mismatch`) are no pair either.
     let paired: Vec<(&ShapeSummary, &ShapeSummary)> =
-        b.iter().filter_map(|(k, x)| c.get(k).map(|y| (*x, *y))).collect();
+        b.iter().filter_map(|(k, (x, xo))| c.get(k).filter(|(_, yo)| yo == xo).map(|(y, _)| (*x, *y))).collect();
     let ratio = |f: fn(&ShapeSummary) -> f64, faster| {
         let d: Vec<f64> = paired.iter().filter_map(|(x, y)| speed_log_ratio(f(x), f(y), faster)).collect();
         (d.len() == paired.len()).then(|| mean(&d).map(round6)).flatten()

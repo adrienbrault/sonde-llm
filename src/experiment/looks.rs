@@ -23,7 +23,8 @@ fn input(path: &Path) -> Result<(BlockFile, Input), String> {
         workload_sha256: r.workload.as_ref().map(|w| w.sha256.clone()),
         prompt_set_sha256: r.prompt_set.as_ref().map(|p| p.sha256.clone()),
     };
-    let block = r.measure.ok_or_else(|| format!("{name}: not a measure block"))?;
+    let mut block = r.measure.ok_or_else(|| format!("{name}: not a measure block"))?;
+    verdict::read_legacy_misses(&mut block, &r.notes);
     Ok((file, Input { name, block, gpus: r.hardware.gpus, notes: r.notes, tool_build: r.tool_build }))
 }
 

@@ -727,6 +727,168 @@ async fn receipt_notes_are_carried_into_the_verdict() {
     assert!(r.out.contains("short steady window") && r.out.contains("measured little"), "{r}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cell_whose_timed_pass_missed_its_prefix_in_either_arm_is_dropped_not_decided() {
+    // Block 0's first timed pass reads one prompt cold in both attempts, on one arm: its extra prefill made a slower
+    // candidate read as faster. Prompts past a cache page, so a whole miss is one.
+    let mut p = verdict_profile(64, json!({}));
+    p["bench"]["shapes"][0]["context_tokens"] = json!(400);
+    for missing in ["base", "candidate"] {
+        let load = |arm: &str| Load {
+            miss_requests: if arm == missing { vec![2, 6] } else { vec![] },
+            ..steady(STEP_MS, 1.0)
+        };
+        let (base, cand) = (mock(load("base")).await, mock(load("candidate")).await);
+        let dir = tempfile::tempdir().unwrap();
+        let (b, c) = (
+            Arm { label: "base", server: &base, boot: Some("switch") },
+            Arm { label: "candidate", server: &cand, boot: Some("switch") },
+        );
+        let paths = pairs(dir.path(), &p, &b, &c, 0, 3).await;
+        let m = measured(dir.path().join(format!("{missing}-0.json")).to_str().unwrap());
+        assert_eq!(m["shapes"][0]["prefix"]["missed"], json!(1), "{m:#}");
+        assert!(m["shapes"][0]["void"].as_str().is_some_and(|w| w.contains("prefix_miss")), "{m:#}");
+        // Two live pairs, short of the first look: no decision rests on the missed cell.
+        let r = verdict(&paths, &[]).await;
+        assert_eq!(r.code, 3, "{r}");
+        assert!(r.out.contains(&format!("dropped: decode@c2 block 0 ({missing} void)")), "{r}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefix_caching_off_decides_against_the_same_regime_only() {
+    // Every timed request reads no cached prefix: `cache_off`, neither retried nor void, and a warning.
+    let mut p = verdict_profile(64, json!({}));
+    p["bench"]["shapes"][0]["context_tokens"] = json!(400);
+    let off = |speed| {
+        start(Mode { faults: vec!["no_prefix_cache"], load: Some(steady(STEP_MS, speed)), ..Default::default() })
+    };
+    let (base, cand, cached) = (off(1.0).await, off(1.01).await, mock(steady(STEP_MS, 1.0)).await);
+    let arm = |label, server| Arm { label, server, boot: Some("switch") };
+    let dir = tempfile::tempdir().unwrap();
+    let paths = pairs(dir.path(), &p, &arm("base", &base), &arm("candidate", &cand), 0, 3).await;
+    let m = measured(&paths[0]);
+    assert_eq!(
+        (m["shapes"][0]["prefix"]["cache_off"].as_bool(), m["shapes"][0]["retried"].as_bool()),
+        (Some(true), None)
+    );
+    assert!(m["shapes"][0]["void"].is_null(), "{m:#}");
+    let r = verdict(&paths, &[]).await;
+    assert_eq!((r.code, decision(&r, "decode@c2").as_str()), (0, "flat"), "{r}");
+    let warning = "warning: decode@c2: prefix cache off or every prompt evicted: timed passes include prefill (base \
+                   block(s) 0, 1, 2 and candidate block(s) 0, 1, 2)";
+    assert!(r.out.contains(warning), "{r}");
+    // Against a base that read its prefixes: the shape decides neither way.
+    let dir = tempfile::tempdir().unwrap();
+    let paths = pairs(dir.path(), &p, &arm("base", &cached), &arm("candidate", &cand), 0, 3).await;
+    let r = verdict(&paths, &[]).await;
+    assert_eq!(r.code, 1, "{r}");
+    assert!(
+        r.out.contains("outcome: VOID") && r.out.contains("decode@c2: prefix_regime_mismatch in block(s) 0, 1, 2"),
+        "{r}"
+    );
+    // A candidate that reads half of every prefix is missing, not off: never in the base's regime, never a PASS.
+    let partial = start(Mode { faults: vec!["cache_partial"], load: Some(steady(STEP_MS, 1.0)), ..Default::default() });
+    let partial = partial.await;
+    p["bench"]["shapes"][0]["context_tokens"] = json!(800);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = pairs(dir.path(), &p, &arm("base", &base), &arm("candidate", &partial), 0, 3).await;
+    let m = measured(dir.path().join("candidate-0.json").to_str().unwrap());
+    assert_eq!(m["shapes"][0]["prefix"]["cache_off"].as_bool(), None, "{m:#}");
+    assert!(m["shapes"][0]["void"].as_str().is_some_and(|w| w.contains("prefix_miss")), "{m:#}");
+    let r = verdict(&paths, &[]).await;
+    assert!(r.code != 0 && !r.out.contains("outcome: PASS"), "{r}");
+    // Prompts near one cache page, some over it and some under: every one cold, so the regime, not a void.
+    p["bench"]["shapes"][0]["context_tokens"] = json!(214);
+    let dir = tempfile::tempdir().unwrap();
+    let paths = pairs(dir.path(), &p, &arm("base", &base), &arm("candidate", &cand), 0, 3).await;
+    for k in 0..3 {
+        for a in ["base", "candidate"] {
+            let m = measured(dir.path().join(format!("{a}-{k}.json")).to_str().unwrap());
+            assert_eq!(m["shapes"][0]["prefix"]["cache_off"].as_bool(), Some(true), "{m:#}");
+        }
+    }
+    let r = verdict(&paths, &[]).await;
+    assert_eq!((r.code, decision(&r, "decode@c2").as_str()), (0, "flat"), "{r}");
+}
+
+/// `verdict` inside `dir` on its three pairs of blocks by file name, so the output names no temporary path.
+fn verdict_at(dir: &Path, extra: &[&str]) -> Run {
+    let files = (0..3).flat_map(|k| ["base", "candidate"].map(|arm| format!("{arm}-b{k}.json")));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+    let out = cmd.current_dir(dir).arg("verdict").args(files).args(extra).output().unwrap();
+    let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+    Run { code: out.status.code().unwrap_or(-1), out: text(&out.stdout), err: text(&out.stderr) }
+}
+
+fn legacy_blocks() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bench/legacy-verdict")
+}
+
+#[test]
+fn a_legacy_block_without_an_eviction_note_reads_byte_for_byte_as_before() {
+    // Blocks measured before `prefix` was recorded, one with another note; `expected.*` is what the build before it
+    // printed for them.
+    let dir = legacy_blocks();
+    let out = tempfile::tempdir().unwrap();
+    let js = out.path().join("verdict.json");
+    let r = verdict_at(&dir, &["--json-out", js.to_str().unwrap()]);
+    assert_eq!(r.code, 0, "{r}");
+    assert_eq!(r.out, std::fs::read_to_string(dir.join("expected.txt")).unwrap(), "{r}");
+    assert_eq!(std::fs::read(js).unwrap(), std::fs::read(dir.join("expected.json")).unwrap());
+}
+
+#[test]
+fn a_legacy_eviction_note_voids_its_cell_beside_new_blocks_and_unreported_cache_only_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    for f in std::fs::read_dir(legacy_blocks()).unwrap().map(|e| e.unwrap().path()) {
+        std::fs::copy(&f, dir.path().join(f.file_name().unwrap())).unwrap();
+    }
+    // New candidate blocks beside legacy base blocks; block 2's server reported no cached tokens: a warning only.
+    for k in 0..3 {
+        edit_block(dir.path(), &format!("candidate-b{k}.json"), |v| {
+            let unreported = if k == 2 { 4 } else { 0 };
+            v["measure"]["shapes"][0]["prefix"] = json!({"timed": 4, "missed": 0, "unreported": unreported});
+        });
+    }
+    let r = verdict_at(dir.path(), &[]);
+    assert_eq!(r.code, 0, "{r}");
+    assert!(
+        r.out.contains("warning: decode@c2: cache service unverified: timed requests of candidate block(s) 2"),
+        "{r}"
+    );
+    // The eviction note an older `measure` wrote voids a legacy cell; a block with `prefix` is read from that.
+    let note = json!(["decode@c2: 1 of 4 timed request(s) left over 10 % of the prompt and more than 256 tokens (a \
+                      cache page) uncached: their prompts were evicted after the prefill, so their TTFT includes one"]);
+    edit_block(dir.path(), "base-b0.json", |v| v["notes"] = note.clone());
+    edit_block(dir.path(), "candidate-b1.json", |v| v["notes"] = note.clone());
+    let before = std::fs::read(dir.path().join("base-b0.json")).unwrap();
+    let r = verdict_at(dir.path(), &[]);
+    assert_eq!(r.code, 3, "{r}");
+    assert!(r.out.contains("dropped: decode@c2 block 0 (base void)") && !r.out.contains("block 1 ("), "{r}");
+    assert_eq!(std::fs::read(dir.path().join("base-b0.json")).unwrap(), before, "the block is never rewritten");
+}
+
+#[test]
+fn a_legacy_note_that_every_request_missed_voids_too() {
+    // An old note cannot tell a server that cached nothing from one that served part of every prefix: it voids.
+    let dir = tempfile::tempdir().unwrap();
+    for f in std::fs::read_dir(legacy_blocks()).unwrap().map(|e| e.unwrap().path()) {
+        std::fs::copy(&f, dir.path().join(f.file_name().unwrap())).unwrap();
+    }
+    let note = json!(["decode@c2: 4 of 4 timed request(s) left over 10 % of the prompt and more than 256 tokens (a \
+                      cache page) uncached: their prompts were evicted after the prefill, so their TTFT includes one"]);
+    edit_block(dir.path(), "base-b0.json", |v| v["notes"] = note.clone());
+    let r = verdict_at(dir.path(), &[]);
+    assert!(r.code != 0 && r.out.contains("dropped: decode@c2 block 0 (base void)"), "{r}");
+    // Every block: no cell is evidence, so nothing is decided.
+    for name in (0..3).flat_map(|k| ["base", "candidate"].map(|arm| format!("{arm}-b{k}.json"))) {
+        edit_block(dir.path(), &name, |v| v["notes"] = note.clone());
+    }
+    let r = verdict_at(dir.path(), &[]);
+    assert!(r.code != 0 && !r.out.contains("outcome: PASS"), "{r}");
+}
+
 /// Copies `paths` into `<dir>/run-a/<arm>-b<N>.json`, setting every block's run id when given.
 fn as_run(dir: &Path, paths: &[String], run: Option<&str>) -> PathBuf {
     let out = dir.join("run-a");

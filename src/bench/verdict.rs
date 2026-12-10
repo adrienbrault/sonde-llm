@@ -19,9 +19,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::measure::sha256_json;
+use super::measure::{EVICTION_NOTE, sha256_json};
 use super::receipt::{
-    Block, ChangeClass, FLAG_SKIPPED, GpuInfo, GpuState, MeasuredShape, ShapeSummary, pooled_double_share,
+    Block, ChangeClass, FLAG_SKIPPED, GpuInfo, GpuState, MeasuredShape, PrefixCheck, ShapeSummary, pooled_double_share,
     valid_variant,
 };
 use crate::schema::{GUARD_MARGIN, Status, VerdictConfig};
@@ -96,10 +96,34 @@ pub struct Input {
     /// The receipt's `hardware.gpus`, whose UUIDs and bus IDs name the cards that served the block.
     pub gpus: Vec<GpuInfo>,
     /// What `measure` recorded beside the numbers (a short steady window, prompt eviction): the verdict shows them,
-    /// so a PASS is read with the same caveats the block carries.
+    /// so a PASS is read with the same caveats the block carries. Eviction is gated, not shown: through `prefix`, or
+    /// in an older block through its note ([`read_legacy_misses`]).
     pub notes: Vec<String>,
     /// The receipt's build string; absent in blocks written before it was recorded, so no equality is assumed.
     pub tool_build: Option<String>,
+}
+
+/// Reads a block as `verdict` does, in memory only (the file is never rewritten): a shape measured before `prefix` was
+/// recorded whose eviction note `measure` wrote beside it missed its prefilled prefix, and is void. Every such note
+/// voids, whatever its `N of M`: an old note cannot tell a server that cached nothing from one that served part of
+/// every prefix, and a garbled count is no evidence of a clean cell. A note belongs to the longest shape ID it starts
+/// with, followed by `": "`, so shape `x` never reads shape `x: y`'s note.
+pub fn read_legacy_misses(block: &mut Block, notes: &[String]) {
+    let owners: Vec<String> = notes
+        .iter()
+        .filter(|n| n.contains(EVICTION_NOTE))
+        .filter_map(|n| {
+            let ids = block.shapes.iter().map(|m| m.shape.id.as_str());
+            ids.filter(|id| n.strip_prefix(id).is_some_and(|rest| rest.starts_with(": ")))
+                .max_by_key(|id| id.len())
+                .map(str::to_string)
+        })
+        .collect();
+    for m in block.shapes.iter_mut().filter(|m| m.prefix.is_none() && m.void.is_none() && m.summary.is_some()) {
+        if owners.contains(&m.shape.id) {
+            m.void = Some("prefix_miss (the block's eviction note, from before prefix was recorded)".into());
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -1454,6 +1478,20 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms, shadows: &[ShapeVerdic
                 all.half_width * 100.0
             ));
         }
+        // A cell whose every timed request prefilled against one that read its prefix is no speed difference: the
+        // shape decides neither a gain nor a loss.
+        let off = |b: &Block| b.shape(&s.id).and_then(|m| m.prefix).is_some_and(|p| p.cache_off);
+        let split: Vec<String> =
+            (0..a.pairs).filter(|&k| off(a.base[k]) != off(a.cand[k])).map(|k| k.to_string()).collect();
+        if !split.is_empty() {
+            void.push(format!(
+                "{}: prefix_regime_mismatch in block(s) {}: one arm's timed passes read no cached prefix (prefix cache \
+                 off or every prompt evicted) and the other's did not record that regime, so the two arms' timed \
+                 passes cannot be taken to include the same prefill",
+                s.id,
+                split.join(", ")
+            ));
+        }
         blockers.extend(pass_blockers(s, s.d.len(), cfg.guard, v.class));
         // A disturbance the candidate causes cannot be dropped without the change being blamed.
         let (bv, cv) = (s.void.base.len(), s.void.candidate.len());
@@ -2040,8 +2078,9 @@ fn controls(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String
     Ok(())
 }
 
-/// What to read beside the outcome: blocks awaiting a partner, ignored pairs, paired blocks far apart across boots,
-/// shapes a one-boot design can never call flat, and statistics a later flag switched.
+/// What to read beside the outcome: blocks awaiting a partner, ignored pairs, shapes whose cache service is unverified,
+/// paired blocks far apart across boots, shapes a one-boot design can never call flat, and statistics a later flag
+/// switched.
 fn notes(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) {
     let n = v.pairs;
     for (label, blocks) in [(&v.base.label, a.base.len()), (&v.candidate.label, a.cand.len())] {
@@ -2060,6 +2099,39 @@ fn notes(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) {
     }
     if v.design == Design::OneBootPerArm {
         v.warnings.extend(cfg.never_flat());
+    }
+    // A request whose usage carries no cached tokens may have missed its prefix unseen, and a cache-off cell's timed
+    // passes include prefill: said, never refused (`decide` refuses only a cache-off cell paired with a cached one).
+    for s in &v.shapes {
+        let at = |pick: fn(&PrefixCheck) -> bool| -> String {
+            let arms = [(&v.base.label, &a.base), (&v.candidate.label, &a.cand)].into_iter();
+            let per_arm: Vec<String> = arms
+                .filter_map(|(label, blocks)| {
+                    let ks: Vec<String> = blocks
+                        .iter()
+                        .filter(|b| b.shape(&s.id).and_then(|m| m.prefix.as_ref()).is_some_and(pick))
+                        .map(|b| b.block.to_string())
+                        .collect();
+                    (!ks.is_empty()).then(|| format!("{label} block(s) {}", ks.join(", ")))
+                })
+                .collect();
+            per_arm.join(" and ")
+        };
+        let unverified = at(|p| p.unreported > 0);
+        if !unverified.is_empty() {
+            v.warnings.push(format!(
+                "{}: cache service unverified: timed requests of {unverified} reported no cached tokens, so a prefix \
+                 miss there could not be seen",
+                s.id
+            ));
+        }
+        let off = at(|p| p.cache_off);
+        if !off.is_empty() {
+            v.warnings.push(format!(
+                "{}: prefix cache off or every prompt evicted: timed passes include prefill ({off})",
+                s.id
+            ));
+        }
     }
     if let Some(gap) = v.arm_gap_s.filter(|g| *g > ARM_GAP_WARN_S) {
         // A driver every block reports was compared, so it is no longer drift.
@@ -2502,6 +2574,7 @@ mod tests {
                     counters: None,
                     retried: false,
                     void: None,
+                    prefix: None,
                 }
             })
             .collect();
@@ -3661,6 +3734,41 @@ mod tests {
         candidate_acceptance(&mut reg, "decode@c4", &[1.05, 1.05, 1.05]);
         let vr = run(&reg).unwrap();
         assert_eq!(vr.outcome, Outcome::Fail, "{}", terminal(&vr));
+    }
+
+    #[test]
+    fn only_a_legacy_shapes_own_eviction_note_voids_it() {
+        let mut b = block("base", 0, 1_000.0, &VerdictConfig::default(), [10.0, 10.0]);
+        let note =
+            |id: &str, n: u32| format!("{id}: {n} of 2 timed request(s) left over 10 % of the prompt: {EVICTION_NOTE}");
+        let evicted = |id: &str| note(id, 1);
+        // Another shape's note, a note that only quotes this one, and a shape that records `prefix` void nothing.
+        b.shapes[1].prefix = Some(PrefixCheck { timed: 8, ..Default::default() });
+        let notes = [evicted("decode@c10"), format!("x: {}", evicted("decode@c1")), evicted("decode@c4")];
+        read_legacy_misses(&mut b, &notes);
+        assert!(b.shapes.iter().all(|m| m.void.is_none()), "{:?}", b.shapes);
+        read_legacy_misses(&mut b, &[evicted("decode@c1")]);
+        assert!(b.shapes[0].void.as_deref().is_some_and(|w| w.starts_with("prefix_miss")), "{:?}", b.shapes[0]);
+        assert!(b.shapes[1].void.is_none());
+        // Shape `agent` never reads shape `agent: deep`'s note, in either order of the block's shapes.
+        for order in [["agent", "agent: deep"], ["agent: deep", "agent"]] {
+            let mut b = block("base", 0, 1_000.0, &VerdictConfig::default(), [10.0, 10.0]);
+            (b.shapes[0].shape.id, b.shapes[1].shape.id) = (order[0].into(), order[1].into());
+            read_legacy_misses(&mut b, &[evicted("agent: deep")]);
+            for m in &b.shapes {
+                assert_eq!(m.void.is_some(), m.shape.id == "agent: deep", "{:?}", b.shapes);
+            }
+        }
+        // Every request missing, and a garbled or empty count, void too: an old note is never read as clean.
+        for n in [
+            note("decode@c1", 2),
+            format!("decode@c1: x of 2 timed request(s): {EVICTION_NOTE}"),
+            format!("decode@c1: {EVICTION_NOTE}"),
+        ] {
+            let mut b = block("base", 0, 1_000.0, &VerdictConfig::default(), [10.0, 10.0]);
+            read_legacy_misses(&mut b, &[n]);
+            assert!(b.shapes[0].void.is_some() && b.shapes[0].prefix.is_none(), "{:?}", b.shapes[0]);
+        }
     }
 
     /// Makes one arm's cell void for a shape (its summary and numbers stay, as `measure` writes them).

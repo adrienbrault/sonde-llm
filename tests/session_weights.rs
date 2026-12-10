@@ -326,8 +326,15 @@ fn an_ambiguous_shape_maps_by_content_or_refuses() {
 #[test]
 fn a_void_or_zero_rate_shape_is_uncovered_never_infinite() {
     let turns = [t(0, OTHER, 0.0, 5.0), t(1, BASE, 100.0, 110.0)];
-    for (state, rate) in [(Some("void"), 5.0), (Some("unmeasured"), 5.0), (None, 0.0)] {
-        let r = vec![measure_receipt(vec![shape("decode@c1", 1, 100, "prose", rate, state)]), receipts()[1].clone()];
+    // A block measured before `prefix` was recorded is void through its eviction note.
+    let note = "decode@c1: 1 of 2 timed request(s) left over 10 % of the prompt and more than 256 tokens (a cache \
+                page) uncached: their prompts were evicted after the prefill, so their TTFT includes one";
+    for (state, rate) in [(Some("void"), 5.0), (Some("unmeasured"), 5.0), (None, 0.0), (Some("noted"), 5.0)] {
+        let mut r =
+            vec![measure_receipt(vec![shape("decode@c1", 1, 100, "prose", rate, state)]), receipts()[1].clone()];
+        if state == Some("noted") {
+            r[0]["notes"] = json!([note]);
+        }
         let d = derive_with(&turns, &[], &map(), &r, "pooled").unwrap();
         assert_eq!(d.labels, vec![Label::Uncovered("no_baseline_rate"), Label::Measured], "{state:?}");
         assert_eq!(intervals(&d)[0], None);

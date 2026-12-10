@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 use super::pass::{self, BUNCHED_SHARE, DOUBLE_SHARE, Sent, round6};
 use super::receipt::{
     Block, Boot, ChangeClass, Comparability, CounterCheck, FLAG_BUNCHED, FLAG_COUNTERS, FLAG_MERGED, FLAG_SKIPPED,
-    GpuInfo, GpuState, Hardware, MeasuredShape, PassRecord, PassStats, Receipt, Recipe, ShapeSummary,
+    GpuInfo, GpuState, Hardware, MeasuredShape, PassRecord, PassStats, PrefixCheck, Receipt, Recipe, ShapeSummary,
     pooled_double_share, valid_variant,
 };
 use super::runner;
@@ -36,6 +36,8 @@ const STEADY_MIN_SHARE: f64 = 0.5;
 /// The largest prefix-cache page met (ExLlamaV3 keeps 256-token pages, vLLM 16-token blocks): a warmed prompt reports
 /// up to one page short of fully cached, so only more than a page uncached is an eviction.
 pub(crate) const CACHE_PAGE_TOKENS: u64 = 256;
+/// The words of the eviction note that `verdict` reads in a block measured before `prefix` was recorded: keep them.
+pub(crate) const EVICTION_NOTE: &str = "their prompts were evicted after the prefill";
 /// A fixed calibration text: two arms on one tokenizer size their prompts identically.
 const SIZING_SEED: &str = "sonde-llm-measure-sizing";
 const GPU_STATE_QUERY: &str = "--query-gpu=index,name,memory.total,power.limit,power.draw,temperature.gpu,clocks.sm,\
@@ -468,6 +470,7 @@ async fn measure_shape(
         counters: None,
         retried: false,
         void: None,
+        prefix: None,
     };
     let units = match units {
         Ok(u) => u,
@@ -546,6 +549,13 @@ async fn measure_shape(
                         reasons.join("; ")
                     ));
                 }
+                // Two attempts in different prefix regimes cannot say which one the shape is in.
+                None if second.prefix.cache_off != kept.prefix.cache_off => {
+                    void = Some(format!(
+                        "prefix_miss (one attempt read no cached prefix and the other did; the first attempt's {})",
+                        reasons.join("; ")
+                    ));
+                }
                 None => {
                     let (sb, ss) = attempt_score(&second);
                     let (kb, ks) = attempt_score(&kept);
@@ -564,12 +574,19 @@ async fn measure_shape(
     m.prompt_tokens_p50 = median(&kept.prompt_tokens);
     raw.extend(kept.raw);
     notes.extend(kept.notes);
-    if kept.evicted > 0 {
+    if kept.prefix.missed > 0 {
+        let why = if kept.prefix.cache_off {
+            "prefix cache off or every prompt evicted: the timed passes include prefill".to_string()
+        } else {
+            format!(
+                "{EVICTION_NOTE}, so their TTFT includes one (every prompt set of a shape must fit the KV cache \
+                 together: fewer passes or a shorter context)"
+            )
+        };
         notes.push(format!(
             "{}: {} of {} timed request(s) left over 10 % of the prompt and more than {CACHE_PAGE_TOKENS} tokens (a \
-             cache page) uncached: their prompts were evicted after the prefill, so their TTFT includes one (every \
-             prompt set of a shape must fit the KV cache together: fewer passes or a shorter context)",
-            shape.id, kept.evicted, kept.timed
+             cache page) uncached: {why}",
+            shape.id, kept.prefix.missed, kept.prefix.timed
         ));
     }
     m.passes = kept.passes;
@@ -579,6 +596,7 @@ async fn measure_shape(
     m.unmeasured = kept.unmeasured;
     m.retried = retried;
     m.void = void;
+    m.prefix = Some(kept.prefix);
     m
 }
 
@@ -587,8 +605,7 @@ struct Attempt {
     passes: Vec<PassRecord>,
     raw: Vec<RawStream>,
     prompt_tokens: Vec<f64>,
-    evicted: usize,
-    timed: usize,
+    prefix: PrefixCheck,
     counters: Option<CounterCheck>,
     summary: Option<ShapeSummary>,
     flags: Vec<String>,
@@ -619,7 +636,10 @@ async fn timed_attempt(
         stream_steps: 0,
         outputs: Some(0.0),
     });
-    let (mut prompt_tokens, mut evicted, mut timed) = (Vec::new(), 0, 0);
+    let mut prompt_tokens = Vec::new();
+    let mut prefix = PrefixCheck::default();
+    // Timed requests the cache served nothing of: with every one of them cold, the server serves no prefix.
+    let mut cold = 0;
     let mut unmeasured = None;
     for p in 0..shape.passes {
         let set = set_of(p);
@@ -646,8 +666,11 @@ async fn timed_attempt(
                 record.stats = Some(stats);
                 let ok: Vec<_> = sent.done.iter().flatten().collect();
                 prompt_tokens.extend(ok.iter().filter_map(|c| c.prompt_tokens()).map(|n| n as f64));
-                let missed = ok.iter().filter(|c| runner::cache_missed_past(c, CACHE_PAGE_TOKENS)).count();
-                (evicted, timed) = (evicted + missed, timed + ok.len());
+                prefix.timed += ok.len();
+                prefix.missed += ok.iter().filter(|c| runner::cache_missed_past(c, CACHE_PAGE_TOKENS)).count();
+                prefix.unreported +=
+                    ok.iter().filter(|c| c.cached_tokens().is_none() || c.prompt_tokens().is_none()).count();
+                cold += ok.iter().filter(|c| c.cached_tokens() == Some(0)).count();
                 passes.push(record);
             }
             Err(why) => {
@@ -698,17 +721,28 @@ async fn timed_attempt(
             shape.id
         ));
     }
+    // Every request read nothing from the cache: the server serves no cached prefix here, a regime of its own rather
+    // than an eviction. A request that read part of its prefix is a miss or a hit, never this regime.
+    prefix.cache_off = prefix.timed > 0 && cold == prefix.timed;
     let summary = unmeasured.is_none().then(|| summarize(&measured));
-    Attempt { passes, raw, prompt_tokens, evicted, timed, counters: check, summary, flags, notes, unmeasured }
+    Attempt { passes, raw, prompt_tokens, prefix, counters: check, summary, flags, notes, unmeasured }
 }
 
-/// Why an attempt must be retried: bunched frames, or a stall cost `ln(step_ms / step_ms_ex_stalls)` past `margin` (the
-/// larger of the shape's rule margin and the guard's 4 %, so a cell a `--guard` verdict accepts is not voided).
+/// Why an attempt must be retried: a timed request that missed its prefilled prefix (it prefilled beside the others;
+/// every request reading 0 cached tokens is `cache_off`, a regime `verdict` matches), bunched frames, or a stall cost
+/// `ln(step_ms / step_ms_ex_stalls)` past `margin` (the larger of the shape's rule margin and the guard's 4 %, so a
+/// cell a `--guard` verdict accepts is not voided).
 fn disturbance(a: &Attempt, margin: f64) -> Vec<String> {
     if a.unmeasured.is_some() {
         return Vec::new();
     }
     let mut out = Vec::new();
+    if a.prefix.partial_miss() {
+        out.push(format!(
+            "prefix_miss ({} of {} timed request(s) missed their prefilled prefix)",
+            a.prefix.missed, a.prefix.timed
+        ));
+    }
     if a.flags.iter().any(|f| f == FLAG_BUNCHED) {
         out.push("bunched_frames".to_string());
     }
@@ -724,15 +758,16 @@ fn disturbance(a: &Attempt, margin: f64) -> Vec<String> {
     out
 }
 
-/// How good an attempt is: no bunched frames first, then a lower stall cost. A tie keeps the first attempt.
-fn attempt_score(a: &Attempt) -> (u8, f64) {
-    let bunched = u8::from(a.flags.iter().any(|f| f == FLAG_BUNCHED));
+/// How good an attempt is: no partial prefix miss first, then no bunched frames, then a lower stall cost. A tie keeps
+/// the first attempt.
+fn attempt_score(a: &Attempt) -> ((bool, bool), f64) {
+    let disturbed = (a.prefix.partial_miss(), a.flags.iter().any(|f| f == FLAG_BUNCHED));
     let stall = a
         .summary
         .as_ref()
         .and_then(|s| (s.step_ms > 0.0 && s.step_ms_ex_stalls > 0.0).then(|| (s.step_ms / s.step_ms_ex_stalls).ln()))
         .unwrap_or(0.0);
-    (bunched, stall)
+    (disturbed, stall)
 }
 
 /// The pass whose steady window held the smallest share of a stream's decode steps past its first `skip` (which no

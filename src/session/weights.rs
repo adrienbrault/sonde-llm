@@ -151,7 +151,10 @@ fn rates(map: &Map, receipts: &[Vec<u8>]) -> Result<(Vec<Shape>, Vec<Rung>), Str
     let usable = |x: Option<f64>| x.filter(|x| x.is_finite() && *x > 0.0);
     for (n, bytes) in receipts.iter().enumerate().map(|(i, b)| (i + 1, b)) {
         let r = serde_json::from_slice::<Receipt>(bytes).ok().filter(|r| r.validate().is_ok());
-        let r = r.ok_or_else(|| format!("--baseline-receipt {n} is not a valid receipt"))?;
+        let mut r = r.ok_or_else(|| format!("--baseline-receipt {n} is not a valid receipt"))?;
+        if let Some(b) = r.measure.as_mut() {
+            crate::bench::verdict::read_legacy_misses(b, &r.notes);
+        }
         let (model, digest) = match &r.measure {
             Some(b) => (&b.key.model, &b.key.image_digest),
             None => (&r.recipe.model, &r.recipe.image_digest),

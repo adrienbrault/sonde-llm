@@ -302,6 +302,30 @@ fn drafter_case_is_descriptive_and_prices_what_it_knows() {
 }
 
 #[test]
+fn a_void_cell_stays_out_of_the_observed_means() {
+    // The candidate's deep@c4 at block 0 is void (a prefix miss) and reads twice as fast: its pair is left out.
+    let root = tempfile::tempdir().unwrap();
+    let dir = drafter_evidence(root.path());
+    let path = dir.join("candidate-b0.json");
+    let mut v: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    v["measure"]["shapes"][0]["void"] = json!("prefix_miss (1 of 4 timed request(s) missed their prefilled prefix)");
+    v["measure"]["shapes"][0]["summary"]["decode_tok_s"] = json!(600.0);
+    std::fs::write(&path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let (_, p, md) = plan(&drafter_args(&dir), &root.path().join("out"));
+    let observed = &p["cells"][0]["observed"][0];
+    assert_eq!(observed["pairs"].as_u64(), Some(2), "{md}");
+    assert!((observed["decode_log_ratio"].as_f64().unwrap() - (0.75f64).ln()).abs() < 1e-6, "{md}");
+    // A pair whose cells differ in their prefix regime is no pair either, as `verdict` reads it.
+    v["measure"]["shapes"][0]["void"] = Value::Null;
+    v["measure"]["shapes"][0]["prefix"] = json!({"timed": 4, "missed": 4, "unreported": 0, "cache_off": true});
+    std::fs::write(&path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+    let (_, p, md) = plan(&drafter_args(&dir), &root.path().join("out2"));
+    let observed = &p["cells"][0]["observed"][0];
+    assert_eq!(observed["pairs"].as_u64(), Some(2), "{md}");
+    assert!((observed["decode_log_ratio"].as_f64().unwrap() - (0.75f64).ln()).abs() < 1e-6, "{md}");
+}
+
+#[test]
 fn the_same_inputs_give_the_same_bytes_and_no_private_string() {
     let root = tempfile::tempdir().unwrap();
     let dir = drafter_evidence(root.path());

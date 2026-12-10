@@ -384,9 +384,48 @@ async fn a_cache_that_keeps_whole_pages_is_not_an_eviction() {
     let evicted =
         |r: &MeasureRun| r.receipt.notes.iter().filter(|n| n.contains("evicted")).cloned().collect::<Vec<_>>();
     assert!(evicted(&paged).is_empty(), "{:?}", paged.receipt.notes);
+    // Every request missed: prefix caching off, a regime rather than an eviction, so neither retried nor void.
+    let m = only(&cold);
+    assert!(!m.retried && m.void.is_none() && m.summary.is_some(), "{m:#?}");
+    let all = json!({"timed": 2, "missed": 2, "unreported": 0, "cache_off": true});
+    assert_eq!(serde_json::to_value(m.prefix).unwrap(), all);
     let cold = evicted(&cold);
     assert_eq!(cold.len(), 1, "{cold:?}");
     assert!(cold[0].starts_with("decode@c1: 2 of 2 timed request(s) left over 10 % of the prompt and more than 256"));
+    assert!(cold[0].contains("prefix cache off or every prompt evicted"), "{cold:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prefix_miss_is_retried_and_voids_only_when_the_kept_attempt_still_misses() {
+    // Requests past one token count from the warm-up's two: 2 and 3 are the first timed pass, 6 the retry's.
+    let missing = |miss: Vec<usize>| {
+        load_mock(Load { token_ms: STEP_MS, slowdown: 0.0, miss_requests: miss, ..Default::default() })
+    };
+    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 64, 2)]), json!({}));
+    let evicted = |r: &MeasureRun| r.receipt.notes.iter().filter(|n| n.contains("evicted")).count();
+    // The first timed pass misses once; the retry reads every prompt from the cache and is kept.
+    let run = measure(&missing(vec![2]).await, p.clone(), "s", 1, ChangeClass::Identical).await;
+    let m = only(&run);
+    assert!(m.retried && m.void.is_none() && evicted(&run) == 0, "{m:#?}");
+    assert_eq!(serde_json::to_value(m.prefix).unwrap(), json!({"timed": 4, "missed": 0, "unreported": 0}));
+    // A later pass misses in both attempts: void, with the kept attempt's count and its note.
+    let run = measure(&missing(vec![4, 8]).await, p.clone(), "s", 1, ChangeClass::Identical).await;
+    let m = only(&run);
+    assert!(m.retried && m.void.as_deref().is_some_and(|w| w.contains("prefix_miss (1 of 4")), "{m:#?}");
+    assert_eq!(m.prefix.map(|x| x.missed), Some(1));
+    assert_eq!(evicted(&run), 1, "{:?}", run.receipt.notes);
+    // The first attempt misses once and the retry reads no cached prefix at all: the two attempts disagree on the
+    // regime, so neither is kept as the shape's.
+    let run = measure(&missing(vec![2, 6, 7, 8, 9]).await, p.clone(), "s", 1, ChangeClass::Identical).await;
+    let m = only(&run);
+    let why = "prefix_miss (one attempt read no cached prefix and the other did";
+    assert!(m.retried && m.void.as_deref().is_some_and(|w| w.starts_with(why)), "{m:#?}");
+    // A server that reports no cached tokens still measures: nothing missed, every request unreported.
+    let load = Load { token_ms: STEP_MS, slowdown: 0.0, ..Default::default() };
+    let blind = start(Mode { faults: vec!["no_cached_tokens"], load: Some(load), ..Default::default() }).await;
+    let m = only(&measure(&blind, p, "s", 1, ChangeClass::Identical).await).clone();
+    assert!(!m.retried && m.void.is_none() && m.summary.is_some(), "{m:#?}");
+    assert_eq!(serde_json::to_value(m.prefix).unwrap(), json!({"timed": 4, "missed": 0, "unreported": 4}));
 }
 
 fn write_block(dir: &Path, receipt: &Value) {
