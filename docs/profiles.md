@@ -44,7 +44,7 @@ You can also pass `--client-config <path> --provider <name>` to read client-side
 | Field | Purpose |
 |---|---|
 | `model`, `server_port` | Served model ID and listener port. |
-| `server_host` | Optional: the listener's host when it is not loopback. A raw-tier session corpus is replayed only to `server_port` at a loopback host or this one ([frozen replay](replay.md#privacy)). A bare host name or address: no scheme, port, path or credentials. |
+| `server_host` | Optional: the listener's host when it is not loopback. A raw-tier session corpus is replayed only to `server_port` at a loopback host or this one ([replay](replay.md#privacy)). A bare host name or address: no scheme, port, path or credentials. |
 | `context_window`, `context_margin` | Advertised client window and required safety margin below the engine's `max_model_len` (N09). |
 | `concurrency` | Target number of concurrent coding-agent sessions (N11, N14). |
 | `interconnect` | `pcie` or `nvlink` for tensor-parallel launches; used by `day0-allreduce` (N17). |
