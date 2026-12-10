@@ -321,6 +321,9 @@ pub struct ScoreRecord {
     pub speed_only: bool,
     pub biggest_contributor: Option<Contributor>,
     pub regressions: Vec<String>,
+    /// The objective's own test on the interval (the decision's `objective_pass`), copied so a reader never recomputes
+    /// it; null without usable pairs.
+    pub objective_met: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -582,6 +585,7 @@ pub fn score(
         speed_only: v.outcome != Outcome::Pass,
         biggest_contributor,
         regressions: regressions.clone(),
+        objective_met: (!usable.is_empty()).then_some(objective_pass),
     };
 
     let complete = uncovered.is_empty();

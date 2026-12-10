@@ -230,6 +230,7 @@ fn decided_same_boot_full_coverage_gain() {
     assert!(out.score.as_ref().unwrap().credible_positive.unwrap());
     assert!(!out.score.as_ref().unwrap().speed_only);
     assert!(out.score.as_ref().unwrap().lower_bound.unwrap() > 0.0);
+    assert_eq!(out.score.as_ref().unwrap().objective_met, Some(true));
     assert!(out.scope.contains("not a promotion gate"));
     assert!(out.gates_not_read.iter().any(|g| g == "tail latency"));
 
@@ -328,6 +329,7 @@ fn one_pair_is_blocked_and_insufficient_with_no_interval() {
     assert_eq!(score.lower_bound, None);
     assert_eq!(score.upper_bound, None);
     assert_eq!(score.credible_positive, None);
+    assert_eq!(score.objective_met, Some(false), "one usable pair: no interval, so not met");
     assert!(score.speed_only, "a blocked point estimate is speed only");
     assert!(score.covered_saved_s_per_request_hour.unwrap() > 0.0);
 }
