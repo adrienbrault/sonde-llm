@@ -334,14 +334,20 @@ impl Lab {
     }
 
     /// [`Lab::wait_log`] for an entry that comes after a measurement, as long as `runner` runs: a runner that exits
-    /// first fails at once, and a loaded host's slower blocks never race a deadline.
+    /// first fails at once, and a loaded host's slower blocks never race a short deadline. A runner still running
+    /// after 10 minutes is killed and fails the test, so a hang never stalls QC.
     fn wait_log_while(&self, runner: &mut Child, what: impl Fn(&Value) -> bool) {
+        let t = Instant::now();
         loop {
             let exited = runner.try_wait().unwrap();
             if self.calls().iter().any(&what) {
                 return;
             }
             assert!(exited.is_none(), "the runner exited ({exited:?}) before the fake logged it: {:#?}", self.calls());
+            if t.elapsed() > Duration::from_secs(600) {
+                let _ = runner.kill();
+                panic!("the runner ran 10 minutes without the fake logging it: {:#?}", self.calls());
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }
