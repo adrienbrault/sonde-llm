@@ -3,7 +3,8 @@
 //! history, never from the arm's own replies, with the corpus's sampler, its recorded output count forced through the
 //! mechanism a probe established, and a leading tag and seed fixed by (seed, block, turn): two arms send byte-identical
 //! requests. The record keeps counts, timings, finish reasons, hashes and error categories, never model output,
-//! reasoning, tool arguments or an error body. Live mode ([`live`]) instead feeds each arm its own replies.
+//! reasoning, tool arguments or an error body. Live mode ([`live`]) instead feeds each arm its own replies; a warm
+//! cache ([`cohort`]) replays a steady cohort of turns at concurrency.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,7 @@ use crate::kl::sampled::{canonical_json, sha256_hex};
 use crate::schema::{TOOL_BUILD, TargetProfile, config_err};
 use crate::session::{self, Corpus, History, Tier, Turn};
 
+pub mod cohort;
 pub mod live;
 pub mod pair;
 
@@ -58,6 +60,8 @@ const NO_FORCING: &str = "frozen mode refuses a server without a forcing mechani
 pub enum Cache {
     Cold,
     Append,
+    /// A steady cohort's timed request, its exact prompt warmed and probed first ([`cohort`]).
+    Warm,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -167,10 +171,14 @@ pub enum Status {
     UnsupportedPart,
     NoUsage,
     Error,
+    /// A cohort's timed request read less than its probe's expected hit.
+    PrefixMiss,
+    /// A cohort's timed request reported no cached tokens: its hit is unknown.
+    NoCachedTokens,
 }
 
 impl Status {
-    pub const ALL: [Status; 10] = [
+    pub const ALL: [Status; 12] = [
         Status::Completed,
         Status::EarlyStop,
         Status::CachePrepViolated,
@@ -181,6 +189,8 @@ impl Status {
         Status::UnsupportedPart,
         Status::NoUsage,
         Status::Error,
+        Status::PrefixMiss,
+        Status::NoCachedTokens,
     ];
 
     pub fn label(self) -> &'static str {
@@ -195,6 +205,8 @@ impl Status {
             Status::UnsupportedPart => "unsupported_part",
             Status::NoUsage => "no_usage",
             Status::Error => "error",
+            Status::PrefixMiss => "prefix_miss",
+            Status::NoCachedTokens => "no_cached_tokens",
         }
     }
 }
@@ -233,6 +245,27 @@ pub struct TurnRecord {
     pub ttft_s: Option<f64>,
     pub wall_s: Option<f64>,
     pub decode_tok_s: Option<f64>,
+    /// A cohort row's repetition, stream, expected hit (its probes' cached tokens) and decode rate inside the
+    /// repetition's all-stream window; absent at c1.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repetition: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stream: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_cached_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_decode_tok_s: Option<f64>,
+}
+
+impl TurnRecord {
+    /// A sent request's usage, finish and timings.
+    fn observe(&mut self, c: &Completion) {
+        (self.prompt_tokens, self.cached_tokens, self.completion_tokens) =
+            (c.prompt_tokens(), c.cached_tokens(), c.gen_tokens());
+        self.finish_reason = finish_label(c.finish.as_deref());
+        (self.ttft_s, self.wall_s, self.decode_tok_s) =
+            (c.ttft_s.map(round3), Some(round3(c.wall_s)), c.decode_tok_s().map(round3));
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -257,11 +290,19 @@ pub struct Run {
     pub not_forwarded: BTreeMap<String, u64>,
     pub request_deviations: BTreeMap<&'static str, u64>,
     pub turns: Vec<TurnRecord>,
+    /// A steady cohort's regime, declaration, selection, warm-ups and repetitions (`session-replay-run/v2`).
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    pub cohort: Option<cohort::Steady>,
 }
 
 impl Run {
     pub fn gaps(&self) -> u64 {
         self.turns.iter().filter(|t| !t.fixed_work).count() as u64
+    }
+
+    /// No gap, and for a cohort nothing that keeps its pair from `ok`: what exit 0 says.
+    pub fn clean(&self) -> bool {
+        self.gaps() == 0 && self.cohort.as_ref().is_none_or(cohort::Steady::clean)
     }
 
     /// Counts and closed labels only: no hash, key name, ID or text.
@@ -270,7 +311,11 @@ impl Run {
         let gaps = self.counts.iter().filter(|(k, _)| **k != "completed").map(|(k, n)| format!("{k} {n}")).collect();
         let deviations = self.request_deviations.iter().map(|(k, n)| format!("{k} {n}")).collect();
         let evidence = if self.input.evidence == Evidence::TokenIds { "token_ids" } else { "text" };
-        let cache = if self.cache == Cache::Append { "append" } else { "cold" };
+        let cache = match self.cache {
+            Cache::Cold => "cold",
+            Cache::Append => "append",
+            Cache::Warm => "warm",
+        };
         format!(
             "replay frozen: arm {}, block {}, cache {cache}, forcing {}, input {evidence}\n\
              turns {}: {} completed as fixed work; gaps: {}\n\
@@ -290,7 +335,7 @@ impl Run {
                      off (as `experiment run` boots each arm); a new --block means replaying the other arm at it too\n",
                 false => "",
             },
-        )
+        ) + &self.cohort.as_ref().map_or_else(String::new, cohort::Steady::terminal)
     }
 }
 
@@ -341,23 +386,40 @@ async fn generate(
     template: &Map<String, Value>,
     gen_fields: &Map<String, Value>,
 ) -> (Option<Value>, Option<String>, ApiResult<Completion>) {
+    match build(ctx, token, messages, template, gen_fields).await {
+        Ok(b) => {
+            let out = ctx.client.send(b.path, b.body.clone(), patient(ctx)).await;
+            (Some(b.body), b.ids, out)
+        }
+        Err(e) => (None, None, Err(e)),
+    }
+}
+
+/// A request built and not yet sent: its route, its body and, on a token-ID arm, the rendered IDs' hash.
+struct Built {
+    path: &'static str,
+    body: Value,
+    ids: Option<String>,
+}
+
+/// The body [`generate`] sends: a cohort builds every stream's before the first is sent.
+async fn build(
+    ctx: &Ctx,
+    token: bool,
+    messages: &Value,
+    template: &Map<String, Value>,
+    gen_fields: &Map<String, Value>,
+) -> ApiResult<Built> {
     if !token {
         let mut b = Map::new();
         b.insert("model".into(), json!(ctx.client.model));
         b.insert("messages".into(), messages.clone());
         b.extend(template.iter().chain(gen_fields).map(|(k, v)| (k.clone(), v.clone())));
         http::stream_usage(&mut b);
-        let body = Value::Object(b);
-        let out = ctx.client.send("/chat/completions", body.clone(), patient(ctx)).await;
-        return (Some(body), None, out);
+        return Ok(Built { path: "/chat/completions", body: Value::Object(b), ids: None });
     }
-    let ids = match rendered(ctx, messages, template).await {
-        Ok(ids) => ids,
-        Err(e) => return (None, None, Err(e)),
-    };
-    let body = ctx.client.ids_body(&ids, gen_fields);
-    let out = ctx.client.send("/completions", body.clone(), patient(ctx)).await;
-    (Some(body), Some(ids_sha256(&ids)), out)
+    let ids = rendered(ctx, messages, template).await?;
+    Ok(Built { path: "/completions", body: ctx.client.ids_body(&ids, gen_fields), ids: Some(ids_sha256(&ids)) })
 }
 
 /// The IDs `/tokenize` renders for chat messages and template fields, generation prompt added.
@@ -607,13 +669,23 @@ async fn replay_turn(ctx: &Ctx, arm: &Arm<'_>, corpus: &Corpus, t: &Turn, lineag
         _ => None,
     };
     let split = split_request(&t.request, token, arm.effort_rendered, false);
-    let mut r = TurnRecord {
+    let mut r = turn_record(o, t, lineage_group, &split, token);
+    r.cache_preparation = if prev.is_some() { Cache::Append } else { Cache::Cold };
+    let status = send_turn(ctx, arm, t, prev, &split, &mut r).await;
+    r.status = status.label();
+    r.fixed_work = status == Status::Completed;
+    r
+}
+
+/// A turn's row before anything is sent: an `error` gap until its outcome is known.
+fn turn_record(o: &Options, t: &Turn, lineage_group: usize, split: &Split, token: bool) -> TurnRecord {
+    TurnRecord {
         line: t.line,
         turn_index: t.turn_index,
         corpus_request_sha256: t.corpus_request_sha256.clone(),
         lineage_group,
         history: history_label(t.history),
-        cache_preparation: if prev.is_some() { Cache::Append } else { Cache::Cold },
+        cache_preparation: Cache::Cold,
         budget: json!({"cap": t.budget.cap, "frozen": t.budget.frozen}),
         tag_position: json!("unknown"),
         sampler: if split.sampler.is_empty() { json!("missing") } else { Value::Object(split.sampler.clone()) },
@@ -639,11 +711,11 @@ async fn replay_turn(ctx: &Ctx, arm: &Arm<'_>, corpus: &Corpus, t: &Turn, lineag
         ttft_s: None,
         wall_s: None,
         decode_tok_s: None,
-    };
-    let status = send_turn(ctx, arm, t, prev, &split, &mut r).await;
-    r.status = status.label();
-    r.fixed_work = status == Status::Completed;
-    r
+        repetition: None,
+        stream: None,
+        expected_cached_tokens: None,
+        window_decode_tok_s: None,
+    }
 }
 
 /// What every turn of a run shares: the options, the negotiated input path and the probed forcing.
@@ -734,9 +806,7 @@ async fn send_turn(
             return Status::Error;
         }
     };
-    (r.prompt_tokens, r.cached_tokens, r.completion_tokens) = (c.prompt_tokens(), c.cached_tokens(), c.gen_tokens());
-    r.finish_reason = finish_label(c.finish.as_deref());
-    (r.ttft_s, r.wall_s, r.decode_tok_s) = (c.ttft_s.map(round3), Some(round3(c.wall_s)), c.decode_tok_s().map(round3));
+    r.observe(&c);
     // Cold: nothing past the tag's position (one page when it is unknown). Append: at most the preparation's prompt
     // and its sampled token (more means the cache already held this turn, from an earlier run of this block), and no
     // more missed than `measure` allows.
@@ -772,13 +842,18 @@ pub async fn run(ctx: &Ctx, corpus: &Corpus, o: &Options) -> anyhow::Result<Run>
     for (t, g) in corpus.turns.iter().zip(session::turn_groups(corpus)) {
         turns.push(replay_turn(ctx, &arm, corpus, t, g).await);
     }
+    Ok(record(ctx, corpus, o, input, &forcing, turns))
+}
+
+/// The run record of these turns, at concurrency 1 and without a cohort.
+fn record(ctx: &Ctx, corpus: &Corpus, o: &Options, input: Input, forcing: &Forcing, turns: Vec<TurnRecord>) -> Run {
     let (mut counts, mut not_forwarded, mut request_deviations) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for t in &turns {
         *counts.entry(t.status).or_insert(0) += 1;
         t.not_forwarded.iter().for_each(|k| *not_forwarded.entry(k.clone()).or_insert(0) += 1);
         t.request_deviation.iter().for_each(|k| *request_deviations.entry(*k).or_insert(0) += 1);
     }
-    Ok(Run {
+    Run {
         schema: RUN_SCHEMA,
         tool: TOOL_BUILD,
         created_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -801,5 +876,6 @@ pub async fn run(ctx: &Ctx, corpus: &Corpus, o: &Options) -> anyhow::Result<Run>
         not_forwarded,
         request_deviations,
         turns,
-    })
+        cohort: None,
+    }
 }

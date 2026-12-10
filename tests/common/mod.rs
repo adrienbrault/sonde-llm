@@ -13,7 +13,9 @@
 //! no_forcing ignores `ignore_eos` and `min_tokens`, min_tokens_cap honours `min_tokens` up to 1024, length_follows_cap
 //! ignores both and runs every reply capped under 1024 tokens to its cap, refuse_token_prompt refuses a token-ID prompt,
 //! two_models also serves `mock-model-b`, and sentinel marks every answer, reasoning and tool argument and fails a
-//! "fail-me" prompt (or its tokenization) with a body that echoes it. Every served reply's hash is kept with its seed.
+//! "fail-me" prompt (or its tokenization) with a body that echoes it, timed_no_cached reports no cached tokens on a
+//! seeded request for more than one token (a cohort's timed rows, never its warm-ups), and no_continuous_usage ignores
+//! `continuous_usage_stats`. Every served reply's hash is kept with its seed.
 #![allow(dead_code)]
 
 use std::collections::HashSet;
@@ -117,6 +119,11 @@ pub struct Load {
     /// Chat requests asking for more than one token (warm-ups and timed passes, never a 1-token prefill) are counted
     /// from 0; the listed ones read nothing from the cache: prompts evicted after their prefill (`measure`'s `prefix`).
     pub miss_requests: Vec<usize>,
+    /// (request, tokens a step), requests counted as `miss_requests`: those accept that many tokens on every step.
+    pub accept_requests: Vec<(usize, usize)>,
+    /// These sights of one chat prompt (1 is its first) read 160 fewer cached tokens: a probe that re-prefilled an
+    /// evicted tail.
+    pub short_sights: Vec<usize>,
 }
 
 impl Default for Load {
@@ -142,6 +149,8 @@ impl Default for Load {
             bunch_first_requests: None,
             fail_first: 0,
             miss_requests: Vec::new(),
+            accept_requests: Vec::new(),
+            short_sights: Vec::new(),
         }
     }
 }
@@ -302,6 +311,8 @@ pub struct St {
     streamed: AtomicUsize,
     /// Load model: chat requests asking for more than one token (`miss_requests`).
     asked: AtomicUsize,
+    /// Load model: chat requests received per prompt (`short_sights`).
+    sights: Mutex<std::collections::HashMap<u64, usize>>,
 }
 
 pub struct Mock {
@@ -342,6 +353,7 @@ pub async fn start(mode: Mode) -> Mock {
         counting: Arc::new(AtomicUsize::new(0)),
         streamed: AtomicUsize::new(0),
         asked: AtomicUsize::new(0),
+        sights: Mutex::new(Default::default()),
     });
     let routes = Router::new()
         .route("/v1/models", get(models))
@@ -1113,10 +1125,20 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
             cached = 0;
         }
     }
-    if let Some(load) = mode.load.as_ref().filter(|_| chat && req["max_tokens"].as_u64().is_some_and(|n| n > 1))
-        && load.miss_requests.contains(&st.asked.fetch_add(1, Ordering::SeqCst))
+    let asked = (mode.load.as_ref().filter(|_| chat && req["max_tokens"].as_u64().is_some_and(|n| n > 1)))
+        .map(|_| st.asked.fetch_add(1, Ordering::SeqCst));
+    if let Some(load) = &mode.load
+        && asked.is_some_and(|k| load.miss_requests.contains(&k))
     {
         cached = 0;
+    }
+    if let Some(load) = mode.load.as_ref().filter(|l| chat && !l.short_sights.is_empty()) {
+        let mut sights = st.sights.lock().unwrap();
+        let seen = sights.entry(tok(&req["messages"].to_string(), 0)).or_insert(0);
+        *seen += 1;
+        if load.short_sights.contains(seen) {
+            cached = cached.saturating_sub(160);
+        }
     }
     // deep_cold: a server that reads the small follow-ups back but recomputes a deep prompt instead of its long
     // prefix (the replay's deep-context turn is the only replay request past 50k tokens).
@@ -1247,7 +1269,8 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
     let reasoning_tokens = plan.iter().filter(|(k, _)| *k == "reasoning").count() as u64;
     let mut usage = json!({"prompt_tokens": usage_prompt, "completion_tokens": completion_tokens, "total_tokens": usage_prompt + completion_tokens,
                            "completion_tokens_details": {"reasoning_tokens": reasoning_tokens}});
-    if !mode.has("no_cached_tokens") {
+    let timed = req.get("seed").is_some() && max_tokens > 1;
+    if !mode.has("no_cached_tokens") && !(timed && mode.has("timed_no_cached")) {
         usage["prompt_tokens_details"] = json!({"cached_tokens": cached});
     }
     let tool_call = json!({"index": 0, "id": "call_mock_1", "type": "function", "function": plan_src.call});
@@ -1351,7 +1374,9 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
     let include_usage =
         req.pointer("/stream_options/include_usage") == Some(&json!(true)) && !mode.has("no_stream_usage");
     // vLLM's continuous usage stats: cumulative usage on every frame.
-    let continuous = include_usage && req.pointer("/stream_options/continuous_usage_stats") == Some(&json!(true));
+    let continuous = include_usage
+        && req.pointer("/stream_options/continuous_usage_stats") == Some(&json!(true))
+        && !mode.has("no_continuous_usage");
     // Load model: a request is in flight from its arrival, queued or decoding, until its last token.
     let flight = mode.load.as_ref().filter(|_| chat).map(|_| Gauge::up(&st.in_flight));
     if let (Some(load), Some(f)) = (&mode.load, &flight) {
@@ -1375,7 +1400,10 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
         let join = |c: &[(&'static str, String, usize, usize)], steps: usize| {
             (c[0].0, c.iter().map(|f| f.1.as_str()).collect::<String>(), c.iter().map(|f| f.2).sum::<usize>(), steps)
         };
-        let sizes = load.step_sizes(key as u64);
+        let sizes = match load.accept_requests.iter().find(|r| Some(r.0) == asked) {
+            Some(r) => vec![r.1],
+            None => load.step_sizes(key as u64),
+        };
         let (mut stepped, mut rest, mut k) = (Vec::new(), frames.as_slice(), 0);
         while !rest.is_empty() {
             let n = sizes[k % sizes.len()].min(rest.len());

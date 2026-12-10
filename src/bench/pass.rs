@@ -264,6 +264,15 @@ fn share_steps(streams: &[&Completion], start: f64, end: f64, step: f64) -> Vec<
     groups.into_values().collect()
 }
 
+/// One stream's decode inside the pass's window, from usage on every frame: its tokens and seconds there, and the
+/// share of its own steps past `skip_steps` that the window held.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct InWindow {
+    pub tokens: u64,
+    pub seconds: f64,
+    pub share: f64,
+}
+
 /// The pass's numbers over its steady window, or why it has none.
 pub(crate) fn analyze(
     done: &[ApiResult<Completion>],
@@ -271,6 +280,16 @@ pub(crate) fn analyze(
     skip_steps: usize,
     concurrency: u32,
 ) -> Result<PassStats, String> {
+    analyze_streams(done, max_tokens, skip_steps, concurrency).map(|a| a.0)
+}
+
+/// [`analyze`], with each stream's decode inside the window in stream order; empty unless every frame carried usage.
+pub(crate) fn analyze_streams(
+    done: &[ApiResult<Completion>],
+    max_tokens: u64,
+    skip_steps: usize,
+    concurrency: u32,
+) -> Result<(PassStats, Vec<InWindow>), String> {
     let streams = complete(done, max_tokens)?;
     let skip = skip_steps.max(1);
     if let Some(n) = streams.iter().map(|c| c.step_times.len()).find(|n| *n <= skip) {
@@ -345,7 +364,7 @@ pub(crate) fn analyze(
     let exact = streams
         .iter()
         .all(|c| c.step_tokens.len() == c.step_times.len() && c.step_tokens.windows(2).all(|w| w[0] <= w[1]));
-    let (mut window_tokens, mut window_steps, mut window_rates) = (0u64, 0u64, Vec::new());
+    let (mut window_tokens, mut window_steps, mut inside) = (0u64, 0u64, Vec::new());
     let (mut life_steps, mut stream_steps, mut life_s, mut outside_s) = (0u64, 0u64, 0.0, 0.0);
     for (s, c) in streams.iter().enumerate() {
         let (k, i) = home[s];
@@ -365,9 +384,12 @@ pub(crate) fn analyze(
             }
             let tokens = c.step_tokens[b] - c.step_tokens[a];
             (window_tokens, window_steps) = (window_tokens + tokens, window_steps + n);
-            window_rates.push(tokens as f64 / stream_dt);
+            let (own, _) = clock.between(o[skip - 1], o[o.len() - 1]);
+            let share = (n as f64 / own.max(1) as f64).min(1.0);
+            inside.push(InWindow { tokens, seconds: stream_dt, share });
         }
     }
+    let window_rates: Vec<f64> = inside.iter().map(|w| w.tokens as f64 / w.seconds).collect();
     let gen_tokens: u64 = streams.iter().filter_map(|c| c.gen_tokens()).sum();
     let tokens_per_step =
         if exact { window_tokens as f64 / window_steps as f64 } else { gen_tokens as f64 / life_steps as f64 };
@@ -382,7 +404,7 @@ pub(crate) fn analyze(
     };
     let ttft: Vec<f64> = streams.iter().map(|c| c.step_times[0] - c.t_submit).collect();
     let frames: usize = streams.iter().map(|c| c.step_times.len()).sum();
-    Ok(PassStats {
+    let stats = PassStats {
         window_s: round3(window),
         gaps: step_gaps.len() as u32,
         step_ms: round3(step_ms),
@@ -404,7 +426,8 @@ pub(crate) fn analyze(
         gen_tokens,
         frames: frames as u32,
         stream_steps,
-    })
+    };
+    Ok((stats, inside))
 }
 
 pub(crate) fn round6(x: f64) -> f64 {

@@ -1237,6 +1237,15 @@ enum ReplayCmd {
     /// no turn lacked what it needed, 1 otherwise, 2 on an invalid corpus, profile or flag (--cache,
     /// `--force-input-tokens require`), an unmarked --private-dir, an existing record, or a raw-tier corpus off the
     /// profile's endpoint.
+    ///
+    /// `--cache warm` replays a steady cohort, one block per run (`session-replay-run/v2`): --concurrency recorded
+    /// turns of --class, one per lineage group, the same in every block, each forced to --cohort-tokens (a recorded
+    /// deviation, `budget_cohort`). Each stream's timed body is warmed at one token and probed twice right after; the
+    /// probes' equal cached tokens are the hit every timed request must read (`prefix_miss` under it; no report is
+    /// `no_cached_tokens`). --repetitions start behind a barrier, each recording every stream's decode rate inside the
+    /// all-stream window, from usage on every frame, and the preemptions read from the profile's metrics on its own
+    /// endpoint host. Exits 0 only when the block can pair `ok`, 1 otherwise, 2 as above, with fewer eligible turns
+    /// than --concurrency, or on a server without usage on every frame, before any timed request.
     Run {
         #[command(flatten)]
         target: Target,
@@ -1255,9 +1264,27 @@ enum ReplayCmd {
         #[arg(long)]
         block: u32,
         /// `cold`: every turn unprepared, nothing read past its tag; `append`: an extending turn's previous prompt
-        /// prefilled first under its tag, then read from the cache. Frozen mode only.
-        #[arg(long, value_parser = ["cold", "append"], required_if_eq("mode", "frozen"))]
+        /// prefilled first under its tag, then read from the cache; `warm`: a steady cohort. Frozen mode only.
+        #[arg(long, value_parser = ["cold", "append", "warm"], required_if_eq("mode", "frozen"))]
         cache: Option<String>,
+        /// `--cache warm`: the cohort's streams, sent together (2 or more).
+        #[arg(long)]
+        concurrency: Option<u32>,
+        /// `--cache warm`: timed repetitions in this block, each behind a barrier.
+        #[arg(long)]
+        repetitions: Option<u32>,
+        /// `--cache warm`: the blocks each arm runs; `--block` is one of them.
+        #[arg(long)]
+        blocks: Option<u32>,
+        /// `--cache warm`: `thinking` (thinking tokens at least half the recorded output) or `tool` (a recorded call).
+        #[arg(long, value_parser = ["thinking", "tool"])]
+        class: Option<String>,
+        /// `--cache warm`: the one output length every stream is forced to, in place of its recorded budget.
+        #[arg(long)]
+        cohort_tokens: Option<u64>,
+        /// `--cache warm`: only turns recorded with at least this many input tokens.
+        #[arg(long)]
+        min_input_tokens: Option<u64>,
         /// A directory holding a `.sonde-private` marker: the run record is written there and image references
         /// resolve under it.
         #[arg(long)]
@@ -1286,13 +1313,21 @@ enum ReplayCmd {
     /// cannot be written, 2 when a record does not parse or is not frozen (`not_fixed_work`), the two differ in tier,
     /// corpus, seed, block or turns, a raw-tier report would leave a marked directory, or the deny file is unreadable,
     /// empty or invalid.
+    ///
+    /// Steady-cohort records (`--cache warm`, `session-replay-run/v2`) pair as every declared block of each arm,
+    /// --base and --candidate repeated once per block, each side's records of one arm. The pair gets one status:
+    /// `broken` (a prefix miss, preemption, early stop, error, join gap or short count on either arm), `unproven` (no
+    /// cached tokens, no preemption counter, no timing, a window under 32 tokens, a read above the probes', fewer
+    /// than 3 blocks) or `ok`, the only one with ratios: candidate / base in-window decode rate (higher is better),
+    /// wall and TTFT (lower is better), with an interval over block means. Exits 0 only on `ok`. A c1 record never
+    /// joins a cohort's.
     Pair {
-        /// The base arm's run record.
-        #[arg(long)]
-        base: PathBuf,
-        /// The candidate arm's run record.
-        #[arg(long)]
-        candidate: PathBuf,
+        /// The base arm's run record; once per block for a steady cohort.
+        #[arg(long, required = true)]
+        base: Vec<PathBuf>,
+        /// The candidate arm's run record; once per block for a steady cohort.
+        #[arg(long, required = true)]
+        candidate: Vec<PathBuf>,
         /// Join arms that force differently on the request hash without the forcing key; the report says so.
         #[arg(long)]
         allow_forcing_diff: bool,
@@ -3746,13 +3781,24 @@ fn run_replay_pair(cmd: ReplayCmd) -> anyhow::Result<i32> {
         return Err(config_err("the deny file has no patterns"));
     }
     let rules = hygiene::rules(deny.as_deref()).map_err(invalid)?;
-    let read = |p: &Path, arm: &str| {
+    let read = |p: &PathBuf, arm: &str| {
         let bytes = std::fs::read(p).map_err(|e| config_err(format!("cannot read the {arm} record ({})", e.kind())))?;
         pair::parse(&bytes).map_err(|why| config_err(format!("the {arm} record {why}")))
     };
-    let (base, candidate) = (read(&base, "base")?, read(&candidate, "candidate")?);
-    let report = pair::pair(&base, &candidate, allow_forcing_diff).map_err(config_err)?;
-    let raw = report.text_tier == sonde_llm::session::Tier::Raw;
+    let base = base.iter().map(|p| read(p, "base")).collect::<anyhow::Result<Vec<_>>>()?;
+    let candidate = candidate.iter().map(|p| read(p, "candidate")).collect::<anyhow::Result<Vec<_>>>()?;
+    // One c1 record per arm pairs as before; anything else is a steady cohort's blocks, or refused.
+    let (report, terminal, tier, failed) = match (&base[..], &candidate[..]) {
+        ([pair::Parsed::Frozen(b)], [pair::Parsed::Frozen(c)]) => {
+            let r = pair::pair(b, c, allow_forcing_diff).map_err(config_err)?;
+            (serde_json::to_value(&r)?, r.terminal(), r.text_tier, r.coverage.paired == 0)
+        }
+        _ => {
+            let r = pair::cohort::pair(&base, &candidate, allow_forcing_diff).map_err(config_err)?;
+            (serde_json::to_value(&r)?, r.terminal(), r.text_tier, r.status != "ok")
+        }
+    };
+    let raw = tier == sonde_llm::session::Tier::Raw;
     if raw && json_out.as_deref().is_some_and(|p| !hygiene::marked(p)) {
         return Err(config_err(format!(
             "a raw-tier pair report is private: --json-out must name a file in a directory holding {}",
@@ -3761,7 +3807,6 @@ fn run_replay_pair(cmd: ReplayCmd) -> anyhow::Result<i32> {
     }
     // Scanned before anything is written or printed, as `session check` scans its summary: the console on both tiers,
     // the JSON as a shareable file on the synthetic tier (a raw-tier report is private and carries its tier line).
-    let terminal = report.terminal();
     let hit = terminal.lines().find_map(|l| rules.iter().find(|r| r.re.is_match(l))).map(|r| r.label.clone());
     let bytes = match (hit, raw) {
         (Some(label), _) => Err(label),
@@ -3780,13 +3825,13 @@ fn run_replay_pair(cmd: ReplayCmd) -> anyhow::Result<i32> {
         written.map_err(|e| anyhow::anyhow!("cannot write the pair report ({})", e.kind()))?;
     }
     print!("{terminal}");
-    Ok(if report.coverage.paired == 0 { 1 } else { 0 })
+    Ok(if failed { 1 } else { 0 })
 }
 
 /// `replay run`: every refusal before discovery sends nothing; a refusal after it (no forcing, `require`) sends only
 /// the probes.
 async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
-    use sonde_llm::replay::{self, Cache, ForceInput};
+    use sonde_llm::replay::{self, Cache, ForceInput, cohort};
     use sonde_llm::schema::config_err;
     let ReplayCmd::Run {
         target,
@@ -3796,6 +3841,12 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
         seed,
         block,
         cache,
+        concurrency,
+        repetitions,
+        blocks,
+        class,
+        cohort_tokens,
+        min_input_tokens,
         private_dir,
         force_input_tokens,
         serving_key,
@@ -3803,6 +3854,25 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
     } = cmd
     else {
         unreachable!("replay pair is offline, handled before the runtime is needed")
+    };
+    let warm = cache.as_deref() == Some("warm");
+    let plan = match (concurrency, repetitions, blocks, class.as_deref(), cohort_tokens) {
+        (None, None, None, None, None) if !warm && min_input_tokens.is_none() => None,
+        (Some(c), Some(r), Some(b), Some(class), Some(t)) if warm && c >= 2 && r >= 1 && block < b && t >= 2 => {
+            Some(cohort::Plan {
+                concurrency: c,
+                declared: cohort::Declared { blocks: b, repetitions: r, cohort_tokens: t },
+                class: if class == "tool" { cohort::Class::Tool } else { cohort::Class::Thinking },
+                min_input_tokens: min_input_tokens.unwrap_or(0),
+            })
+        }
+        _ => {
+            return Err(config_err(
+                "--cache warm (a steady cohort) needs --concurrency (2 or more), --repetitions, --blocks (above \
+                 --block), --class and --cohort-tokens (2 or more); with cold or append they and --min-input-tokens \
+                 are refused: sessions at concurrency are a later slice",
+            ));
+        }
     };
     if !private_dir.join(hygiene::PRIVATE_MARKER).is_file() {
         return Err(config_err(format!(
@@ -3842,6 +3912,10 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
         config_err(format!("session corpus refused:\n{}", lines.join("\n")))
     })?;
     replay::endpoint_allowed(corpus.tier, &profile, &target.base_url).map_err(config_err)?;
+    let selection = match &plan {
+        Some(p) => Some(cohort::select(&corpus, p, &seed).map_err(config_err)?),
+        None => None,
+    };
     let (ctx, discovery) = context(&target, Some(profile), Deadline::after(budget.unwrap_or(21_600.0))).await?;
     let Some(ctx) = ctx else {
         eprintln!("FAIL: replay: {}", discovery.detail);
@@ -3851,7 +3925,11 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
         arm,
         seed,
         block,
-        cache: if cache.as_deref() == Some("append") { Cache::Append } else { Cache::Cold },
+        cache: match cache.as_deref() {
+            Some("append") => Cache::Append,
+            Some("warm") => Cache::Warm,
+            _ => Cache::Cold,
+        },
         force_input: match force_input_tokens.as_str() {
             "require" => ForceInput::Require,
             "never" => ForceInput::Never,
@@ -3861,18 +3939,21 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
         corpus_sha256: format!("sha256:{}", hex::encode(<sha2::Sha256 as sha2::Digest>::digest(text.as_bytes()))),
         private_dir,
     };
-    let (record, terminal, gaps) = if live {
+    let (record, terminal, clean) = if live {
         let run = replay::live::run(&ctx, &corpus, &opts).await?;
-        (serde_json::to_string_pretty(&run)?, run.terminal(), run.gaps())
+        (serde_json::to_string_pretty(&run)?, run.terminal(), run.gaps() == 0)
     } else {
-        let run = replay::run(&ctx, &corpus, &opts).await?;
-        (serde_json::to_string_pretty(&run)?, run.terminal(), run.gaps())
+        let run = match (&plan, selection) {
+            (Some(p), Some(s)) => cohort::run(&ctx, &corpus, &opts, p, s).await?,
+            _ => replay::run(&ctx, &corpus, &opts).await?,
+        };
+        (serde_json::to_string_pretty(&run)?, run.terminal(), run.clean())
     };
     hygiene::create_private(&out, (record + "\n").as_bytes())
         .map_err(|e| anyhow::anyhow!("cannot write the run record ({})", e.kind()))?;
     print!("{terminal}");
     println!("run record written into --private-dir");
-    Ok(if gaps == 0 { 0 } else { 1 })
+    Ok(if clean { 0 } else { 1 })
 }
 
 fn run_hygiene(root: PathBuf, deny_file: Option<PathBuf>, git_history: bool) -> anyhow::Result<i32> {

@@ -2,6 +2,7 @@
 //! (`sonde-llm/replay-pair/v1`, docs/replay.md). A turn pairs only when both arms completed the same fixed work: the
 //! same sent request, input, budget, forcing, deviations and cache preparation. Every other turn is a gap with a reason.
 //! Descriptive only, never PASS or FAIL. The report holds counts and ratios per cell, never a turn, an ID or a hash.
+//! Steady-cohort block records pair under their own rule ([`cohort`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,12 +16,13 @@ use crate::session::{Floor, FloorCell, MIN_LINEAGE_GROUPS, MIN_TURNS, Tier, floo
 use crate::stats::rule::{Faster, paired_summary, speed_log_ratio};
 use crate::stats::{credible_lower, credible_upper, mean};
 
+pub mod cohort;
+
 pub const PAIR_SCHEMA: &str = "sonde-llm/replay-pair/v1";
 
 /// The fields of a run record a pair reads; the rest is ignored.
 #[derive(Deserialize)]
 pub struct Record {
-    schema: String,
     pub text_tier: Tier,
     corpus_sha256: String,
     seed: String,
@@ -52,23 +54,50 @@ struct RecordTurn {
     fixed_work: bool,
     ttft_s: Option<f64>,
     wall_s: Option<f64>,
+    #[serde(default)]
+    repetition: Option<u32>,
+    #[serde(default)]
+    stream: Option<u32>,
+    #[serde(default)]
+    prompt_tokens: Option<u64>,
+    #[serde(default)]
+    cached_tokens: Option<u64>,
+    #[serde(default)]
+    expected_cached_tokens: Option<u64>,
+    #[serde(default)]
+    window_decode_tok_s: Option<f64>,
+}
+
+/// A c1 frozen record, or the blocks of a steady cohort, which pair only with each other.
+pub enum Parsed {
+    Frozen(Record),
+    Cohort(cohort::CohortRecord),
 }
 
 /// A frozen run record, or why not; the reason names no value from the file.
-pub fn parse(bytes: &[u8]) -> Result<Record, &'static str> {
+pub fn parse(bytes: &[u8]) -> Result<Parsed, &'static str> {
     let v: Value = serde_json::from_slice(bytes).map_err(|_| "is not a replay run record")?;
     // Before the typed parse: a live record's turns have another shape. Its schema alone refuses it.
-    if v["schema"] == LIVE_SCHEMA || (v["schema"] == RUN_SCHEMA && v["mode"] != "frozen") {
+    let run = v["schema"] == RUN_SCHEMA || v["schema"] == super::cohort::RUN_SCHEMA_V2;
+    if v["schema"] == LIVE_SCHEMA || (run && v["mode"] != "frozen") {
         return Err("is not_fixed_work: only frozen records pair, since a live turn follows its own arm's replies");
+    }
+    if v["schema"] == super::cohort::RUN_SCHEMA_V2 {
+        return cohort::parse(v).map(Parsed::Cohort);
     }
     let mut turns = v["turns"].as_array().into_iter().flatten();
     if v["schema"] == RUN_SCHEMA && turns.any(|t| t.get("lineage_group").is_none()) {
         return Err("was written by an older build, without lineage_group: re-run `replay run`");
     }
-    let r: Record = serde_json::from_value(v).map_err(|_| "is not a replay run record")?;
-    if r.schema != RUN_SCHEMA {
+    if v["schema"] != RUN_SCHEMA {
         return Err("is not a replay run record");
     }
+    typed(v).map(Parsed::Frozen)
+}
+
+/// The typed record: a known forcing, and every status known and in step with `fixed_work`.
+fn typed(v: Value) -> Result<Record, &'static str> {
+    let r: Record = serde_json::from_value(v).map_err(|_| "is not a replay run record")?;
     if r.forcing != "ignore_eos" && !r.forcing.starts_with("length_field:") {
         return Err("has an unknown forcing mechanism");
     }
