@@ -1166,6 +1166,36 @@ fn a_void_shape_is_kept_and_its_block_lands() {
     assert_eq!((lab.files("blocks").len(), lab.files("set-aside").len()), (2, 0));
 }
 
+#[test]
+fn a_partial_shape_is_a_void_kept_once_and_reported() {
+    // Eight timed passes of two streams: past the base block's warm-up (0, 1), its eighth pass is 16 and 17; 16 is
+    // refused. The shape keeps its seven passes as a partial void, the block lands, and its key is never measured again.
+    let edit = |p: &mut Value, _: &mut Value| p["bench"]["shapes"][0]["passes"] = 8.into();
+    let load = Load { refuse_requests: vec![16], ..engine(2.0) };
+    let lab = Lab::build_with("same-boot", json!({"same_boot": true}), &COSTS, Some(load), edit, &[]);
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 3, "{o}{e}");
+    let j = lab.journal();
+    assert_eq!(started_blocks(&j), ["base-b0", "candidate-b0"]);
+    assert_eq!(first(&j, "block_measured")["void"], json!(["decode@c2"]));
+    assert_eq!(
+        (first(&j, "request_failed")["phase"].clone(), first(&j, "request_failed")["pass"].clone()),
+        ("timed".into(), 7.into())
+    );
+    assert_eq!((lab.files("blocks").len(), lab.files("set-aside").len()), (2, 0));
+    let block: Value =
+        serde_json::from_slice(&std::fs::read(lab.run_dir().join("blocks/base-b0.json")).unwrap()).unwrap();
+    assert_eq!(block["measure"]["shapes"][0]["void_kind"], "partial");
+    // The look drops the pair; the report names the partial cell with its passes, and never a pass.
+    let (report, md) = lab.report();
+    let shape = &report["verdict"]["shapes"][0];
+    assert_eq!((&shape["void"]["base"], &report["verdict"]["outcome"]), (&json!([0]), &json!("MORE")), "{report}");
+    let base = shape["voids"].as_array().unwrap().iter().find(|d| d["arm"] == "base").cloned();
+    let want = json!({"arm": "base", "block": 0, "void_kind": "partial", "observed": 7, "required": 8});
+    assert_eq!(base, Some(want), "{report}");
+    assert!(md.contains("\npartial: decode@c2 base block 0, 7/8 passes\n"), "{md}");
+}
+
 const COSTS: [&str; 3] = ["boot.base=60", "restore=30", "switch=5"];
 
 /// A same-boot run whose blocks decide at verdict's first look (3 pairs; up to 6, since a loaded machine can void a

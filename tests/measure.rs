@@ -13,7 +13,9 @@ use std::process::Command;
 use common::{Load, MODEL, Mock, Mode, profile, start};
 use serde_json::{Value, json};
 use sonde_llm::bench::measure::{MeasureOptions, MeasureRun, block_path, precheck, run};
-use sonde_llm::bench::receipt::{ChangeClass, FLAG_BUNCHED, FLAG_MERGED, FLAG_SKIPPED, MeasuredShape, PassStats};
+use sonde_llm::bench::receipt::{
+    ChangeClass, FLAG_BUNCHED, FLAG_MERGED, FLAG_SKIPPED, MeasuredShape, PassStats, VoidKind,
+};
 use sonde_llm::check::Ctx;
 
 fn shape(id: &str, c: u32, content: &str, answer_tokens: u64, passes: usize) -> Value {
@@ -222,6 +224,28 @@ async fn an_early_stop_or_a_failed_request_leaves_the_shape_unmeasured() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_shape_that_completes_7_of_8_passes_is_a_partial_void_with_its_numbers() {
+    // One stream: request 0 is the warm-up, 1 to 8 the timed passes; the eighth is refused with HTTP 400.
+    let server = load_mock(Load { token_ms: 2.0, refuse_requests: vec![8], ..Default::default() }).await;
+    let p = measure_profile(json!([shape("decode@c1", 1, "prose", 64, 8)]), json!({}));
+    let run = measure(&server, p, "s", 1, ChangeClass::Identical).await;
+    let m = only(&run);
+    assert_eq!((m.void_kind, m.unmeasured.as_deref(), m.retried), (Some(VoidKind::Partial), None, false), "{m:#?}");
+    let why = m.void.as_deref().unwrap();
+    assert!(why.starts_with("partial: 7 of 8 timed passes (pass 7: 1 of 1 stream(s) failed:") && why.contains("400"));
+    // The summary covers the seven passes that completed; the eighth names why it stopped.
+    assert_eq!((m.summary.as_ref().unwrap().passes, m.shape.passes, m.passes.len()), (7, 8, 8));
+    assert!(m.passes[7].stats.is_none() && m.passes[..7].iter().all(|p| p.stats.is_some()), "{m:#?}");
+    assert!(sonde_llm::bench::measure::terminal(run.block()).contains("decode@c1: VOID: partial: 7 of 8"));
+    // A refusal before any timed pass completed leaves the shape unmeasured, as before.
+    let server = load_mock(Load { token_ms: 2.0, refuse_requests: vec![1], ..Default::default() }).await;
+    let p = measure_profile(json!([shape("decode@c1", 1, "prose", 64, 8)]), json!({}));
+    let m = only(&measure(&server, p, "s", 1, ChangeClass::Identical).await).clone();
+    assert!(m.summary.is_none() && m.void.is_none() && m.void_kind.is_none(), "{m:#?}");
+    assert!(m.unmeasured.as_deref().unwrap().starts_with("pass 0: 1 of 1 stream(s) failed"), "{m:#?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_engine_stall_is_one_stall_and_is_excluded() {
     // Every 40th engine step takes 40 ms longer for both streams: two or three of them fall inside each window of
     // about 100 steps, each counted once and left out of the steady mean. 2 %: on a host so busy that the process
@@ -252,8 +276,10 @@ async fn a_time_budget_that_runs_out_leaves_its_shapes_unmeasured_and_no_failed_
     let opts =
         MeasureOptions { seed: "s".into(), block: 1, arm: "base".into(), failures: Some(tx), ..Default::default() };
     let run = run(&ctx, &opts).await.unwrap();
+    // Unmeasured, never partial, even with a timed pass done: a time budget says nothing of the host.
     for m in &run.block().shapes {
         assert!(m.summary.is_none() && m.void.is_none() && m.unmeasured.is_some(), "{m:#?}");
+        assert_eq!(m.void_kind, None);
     }
     drop(opts);
     assert!(rx.recv().await.is_none(), "a budget's timeout is no failed request");
@@ -349,6 +375,7 @@ async fn a_disturbance_the_retry_does_not_fix_is_void_with_its_numbers_kept() {
     let m = only(&run);
     assert!(m.retried && m.summary.is_some(), "{m:#?}");
     assert!(m.void.as_deref().is_some_and(|w| w.contains("bunched_frames")), "{m:#?}");
+    assert_eq!(m.void_kind, Some(VoidKind::BunchedFrames));
     let t = sonde_llm::bench::measure::terminal(run.block());
     assert!(t.contains("VOID:") && t.contains("bunched_frames"), "{t}");
 
@@ -365,6 +392,7 @@ async fn a_disturbance_the_retry_does_not_fix_is_void_with_its_numbers_kept() {
     let run = measure(&stalled, p, "s", 2, ChangeClass::Identical).await;
     let m = only(&run);
     assert!(m.retried && m.void.as_deref().is_some_and(|w| w.contains("stall cost")), "{m:#?}");
+    assert_eq!(m.void_kind, Some(VoidKind::StallCost));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -431,6 +459,7 @@ async fn a_prefix_miss_is_retried_and_voids_only_when_the_kept_attempt_still_mis
     let run = measure(&missing(vec![4, 8]).await, p.clone(), "s", 1, ChangeClass::Identical).await;
     let m = only(&run);
     assert!(m.retried && m.void.as_deref().is_some_and(|w| w.contains("prefix_miss (1 of 4")), "{m:#?}");
+    assert_eq!(m.void_kind, Some(VoidKind::PrefixMiss));
     assert_eq!(m.prefix.map(|x| x.missed), Some(1));
     assert_eq!(evicted(&run), 1, "{:?}", run.receipt.notes);
     // The first attempt misses once and the retry reads no cached prefix at all: the two attempts disagree on the
@@ -439,6 +468,7 @@ async fn a_prefix_miss_is_retried_and_voids_only_when_the_kept_attempt_still_mis
     let m = only(&run);
     let why = "prefix_miss (one attempt read no cached prefix and the other did";
     assert!(m.retried && m.void.as_deref().is_some_and(|w| w.starts_with(why)), "{m:#?}");
+    assert_eq!(m.void_kind, Some(VoidKind::PrefixRegimeMismatch));
     // A server that reports no cached tokens still measures: nothing missed, every request unreported.
     let load = Load { token_ms: STEP_MS, slowdown: 0.0, ..Default::default() };
     let blind = start(Mode { faults: vec!["no_cached_tokens"], load: Some(load), ..Default::default() }).await;

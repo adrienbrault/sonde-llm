@@ -2574,6 +2574,7 @@ mod tests {
                     counters: None,
                     retried: false,
                     void: None,
+                    void_kind: None,
                     prefix: None,
                 }
             })

@@ -324,10 +324,26 @@ pub struct MeasuredShape {
     /// shape's pairs are dropped. Absent when the shape is usable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub void: Option<String>,
+    /// Why `void`, as an enum. Absent in blocks measured before it was recorded, which read as before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub void_kind: Option<VoidKind>,
     /// The kept attempt's timed requests against the prefix they were prefilled with. Absent in blocks measured before
     /// it was recorded: `verdict` then reads the eviction note `measure` wrote for the shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<PrefixCheck>,
+}
+
+/// Why a shape is void: timed passes that stopped after at least one completed (`partial`, its summary over those), the
+/// kept attempt's first disturbance after the retry, a retry in another prefix regime, or one that was not measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VoidKind {
+    Partial,
+    PrefixMiss,
+    BunchedFrames,
+    StallCost,
+    PrefixRegimeMismatch,
+    RetryUnmeasured,
 }
 
 /// What the timed requests' own usage said about their prefilled prefix.
@@ -1154,6 +1170,9 @@ impl Block {
             if m.void.is_some() && m.summary.is_none() {
                 return Err(format!("measure shape {id} is void without its summary: a void keeps its numbers"));
             }
+            if m.void_kind.is_some() && m.void.is_none() {
+                return Err(format!("measure shape {id} has a void_kind without its void"));
+            }
             let mut nums: Vec<f64> = m.prompt_tokens_p50.into_iter().collect();
             if let Some(s) = &m.summary {
                 nums.extend([s.step_ms, s.step_ms_ex_stalls, s.tokens_per_step, s.decode_tok_s, s.ttft_s_p50]);
@@ -1405,6 +1424,7 @@ mod tests {
                 counters: None,
                 retried: false,
                 void: None,
+                void_kind: None,
                 prefix: None,
             }],
         });
@@ -1419,7 +1439,7 @@ mod tests {
         let back: Receipt = serde_json::from_str(&serde_json::to_string(&r).unwrap()).unwrap();
         assert_eq!(back, r);
         type Spoil = fn(&mut Receipt);
-        let broken: [(&str, Spoil); 7] = [
+        let broken: [(&str, Spoil); 8] = [
             ("without a measure section", |r| r.measure = None),
             ("a measure section in a qualify receipt", |r| r.mode = "qualify".into()),
             ("carries no cells", |r| r.cells = sample().cells),
@@ -1433,6 +1453,9 @@ mod tests {
             ("is void without its summary", |r| {
                 let m = &mut r.measure.as_mut().unwrap().shapes[0];
                 (m.summary, m.unmeasured, m.void) = (None, Some("pass 0: reset".into()), Some("bunched".into()));
+            }),
+            ("a void_kind without its void", |r| {
+                r.measure.as_mut().unwrap().shapes[0].void_kind = Some(VoidKind::Partial)
             }),
             ("negative or non-finite", |r| {
                 r.measure.as_mut().unwrap().shapes[0].passes[0].stats.as_mut().unwrap().step_ms = f64::NAN
@@ -1458,7 +1481,12 @@ mod tests {
         let back: Receipt = serde_json::from_value(v).unwrap();
         back.validate().unwrap();
         let m = &back.measure.as_ref().unwrap().shapes[0];
-        assert!(!m.retried && m.void.is_none());
+        assert!(!m.retried && m.void.is_none() && m.void_kind.is_none());
+        // A void without its kind (a block written before void_kind) reads as before, and serializes without one.
+        let mut old = r.clone();
+        old.measure.as_mut().unwrap().shapes[0].void = Some("bunched_frames".into());
+        old.validate().unwrap();
+        assert!(!serde_json::to_string(&old).unwrap().contains("void_kind"));
     }
 
     #[test]

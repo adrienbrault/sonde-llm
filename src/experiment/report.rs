@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 
 use super::journal::{self, State};
 use super::{Runner, Setup};
+use crate::bench::receipt::VoidKind;
 use crate::bench::score::sha256_bytes;
+use crate::bench::verdict::ShapeVerdict;
 use crate::http::round3;
 
 pub const REPORT_SCHEMA: &str = "sonde-llm/experiment-report/v1";
@@ -96,6 +98,24 @@ impl Runner {
             "plan": {"pairs_low": e.pairs_low, "low": total(&e.low), "pairs_high": e.pairs_high, "high": total(&e.high)}})
     }
 
+    /// A shape's void cells among the paired blocks: arm, block and the block's `void_kind` (null in a block written
+    /// before it), and for a partial one its passes observed and required.
+    fn voids(&self, s: &Setup, x: &ShapeVerdict) -> Vec<Value> {
+        let (i, v) = (&s.plan.inputs, &x.void);
+        let arms = [("base", &i.base, &v.base), ("candidate", &i.candidate, &v.candidate)];
+        let cells = arms.into_iter().flat_map(|(arm, label, ks)| ks.iter().map(move |k| (arm, label, *k)));
+        cells
+            .map(|(arm, label, k)| {
+                let block = self.inputs.iter().find(|n| n.block.arm == *label && n.block.block == k);
+                let m = block.and_then(|n| n.block.shape(&x.id));
+                let partial = m.filter(|m| m.void_kind == Some(VoidKind::Partial));
+                json!({"arm": arm, "block": k, "void_kind": m.and_then(|m| m.void_kind),
+                    "observed": partial.and_then(|m| m.summary.as_ref()).map(|x| x.passes),
+                    "required": partial.map(|m| m.shape.passes)})
+            })
+            .collect()
+    }
+
     pub(super) fn report(&self, s: &Setup, st: &Status) -> Value {
         let i = &s.plan.inputs;
         let arm = |label: &String| {
@@ -133,7 +153,7 @@ impl Runner {
                 .map(|x| {
                     json!({"id": x.id, "statistic": x.statistic, "margin": x.margin, "decision": x.decision,
                         "all_pairs": x.all_pairs, "void": {"base": x.void.base, "candidate": x.void.candidate},
-                        "pairs_to_decide": x.pairs_to_decide})
+                        "voids": self.voids(s, x), "pairs_to_decide": x.pairs_to_decide})
                 })
                 .collect();
             json!({"outcome": v.outcome.as_str(), "design": v.design, "pairs": v.pairs, "shapes": shapes})
@@ -302,6 +322,12 @@ fn markdown(r: &Value) -> String {
                 .concat()
             }),
         );
+        for x in each(&v["shapes"]) {
+            for d in each(&x["voids"]).into_iter().filter(|d| d["void_kind"] == "partial") {
+                let [arm, block, observed, required] = ["arm", "block", "observed", "required"].map(|k| t(&d[k]));
+                md.push(format!("\npartial: {} {arm} block {block}, {observed}/{required} passes", t(&x["id"])));
+            }
+        }
     }
     let guards: Vec<String> =
         each(&r["guards"]).iter().map(|g| format!("{} {}", t(&g["shape"]), t(&g["decision"]))).collect();

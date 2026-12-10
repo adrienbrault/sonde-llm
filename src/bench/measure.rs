@@ -17,7 +17,7 @@ use super::pass::{self, BUNCHED_SHARE, DOUBLE_SHARE, Sent, round6};
 use super::receipt::{
     Block, Boot, ChangeClass, Comparability, CounterCheck, FLAG_BUNCHED, FLAG_COUNTERS, FLAG_MERGED, FLAG_SKIPPED,
     GpuInfo, GpuState, Hardware, MeasuredShape, PassRecord, PassStats, PrefixCheck, Receipt, Recipe, ShapeSummary,
-    pooled_double_share, valid_variant,
+    VoidKind, pooled_double_share, valid_variant,
 };
 use super::runner;
 use super::score::sha256_bytes;
@@ -513,6 +513,7 @@ async fn measure_shape(
         counters: None,
         retried: false,
         void: None,
+        void_kind: None,
         prefix: None,
     };
     let units = match units {
@@ -581,7 +582,7 @@ async fn measure_shape(
         .max(GUARD_MARGIN);
     let mut kept = timed_attempt(ctx, job, &sets, &extra).await;
     let mut retried = false;
-    let mut void = None;
+    let (mut void, mut kind) = (None, None);
     if kept.unmeasured.is_none() {
         let reasons = disturbance(&kept, margin);
         if !reasons.is_empty() {
@@ -589,6 +590,7 @@ async fn measure_shape(
             let second = timed_attempt(ctx, job, &sets, &extra).await;
             match second.unmeasured.as_ref() {
                 Some(why) => {
+                    kind = Some(VoidKind::RetryUnmeasured);
                     void = Some(format!(
                         "the retry could not be measured ({why}); the first attempt's {}",
                         reasons.join("; ")
@@ -596,6 +598,7 @@ async fn measure_shape(
                 }
                 // Two attempts in different prefix regimes cannot say which one the shape is in.
                 None if second.prefix.cache_off != kept.prefix.cache_off => {
+                    kind = Some(VoidKind::PrefixRegimeMismatch);
                     void = Some(format!(
                         "prefix_miss (one attempt read no cached prefix and the other did; the first attempt's {})",
                         reasons.join("; ")
@@ -609,6 +612,12 @@ async fn measure_shape(
                     }
                     let kept_reasons = disturbance(&kept, margin);
                     if !kept_reasons.is_empty() {
+                        // The first one left, in `attempt_score`'s order.
+                        kind = Some(match attempt_score(&kept).0 {
+                            (true, _) => VoidKind::PrefixMiss,
+                            (_, true) => VoidKind::BunchedFrames,
+                            _ => VoidKind::StallCost,
+                        });
                         void =
                             Some(format!("after a retry the better attempt still shows {}", kept_reasons.join("; ")));
                     }
@@ -640,8 +649,18 @@ async fn measure_shape(
     m.flags = kept.flags;
     m.unmeasured = kept.unmeasured;
     m.retried = retried;
-    m.void = void;
+    (m.void, m.void_kind) = (void, kind);
     m.prefix = Some(kept.prefix);
+    // Timed passes that stopped after at least one completed keep those passes' numbers, void: evidence short of the
+    // shape's passes is never a pass. A time budget that ran out says nothing of the host: that stays unmeasured.
+    let done: Vec<&PassStats> = m.passes.iter().filter_map(|p| p.stats.as_ref()).collect();
+    if !done.is_empty()
+        && ctx.client.deadline.left().is_ok()
+        && let Some(why) = m.unmeasured.take()
+    {
+        m.void = Some(format!("partial: {} of {} timed passes ({why})", done.len(), shape.passes));
+        (m.summary, m.void_kind) = (Some(summarize(&done)), Some(VoidKind::Partial));
+    }
     m
 }
 

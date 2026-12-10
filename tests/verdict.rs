@@ -662,6 +662,30 @@ async fn a_void_cell_is_dropped_and_a_candidate_heavy_one_refuses_a_pass() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_candidate_partial_is_a_void_and_never_supports_a_pass() {
+    // Four flat pairs; the candidate's block 0 stops after one of its two timed passes (its request 4, the second
+    // pass's first, refused with HTTP 400): a partial void, its pair dropped, and its excess refuses the PASS.
+    let base = mock(steady(STEP_MS, 1.0)).await;
+    let cand = mock(Load { refuse_requests: vec![4], ..steady(STEP_MS, 1.01) }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(64, json!({}));
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("switch") },
+        Arm { label: "candidate", server: &cand, boot: Some("switch") },
+    );
+    let paths = pairs(dir.path(), &p, &b, &c, 0, 4).await;
+    let partial = &measured(dir.path().join("candidate-0.json").to_str().unwrap())["shapes"][0];
+    assert_eq!((&partial["void_kind"], &partial["summary"]["passes"]), (&json!("partial"), &json!(1)), "{partial}");
+    let js = dir.path().join("partial.json");
+    let r = verdict(&paths, &["--json-out", js.to_str().unwrap()]).await;
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("dropped: decode@c2 block 0 (candidate void)"), "{r}");
+    assert!(r.out.contains("the candidate voided 1 pair(s), the base 0"), "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
+    assert_eq!(saved["shapes"][0]["void"], json!({"base": [], "candidate": [0]}));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_base_only_void_cannot_hide_the_candidates_regression() {
     // Four flat pairs; the candidate's fourth block is 30 % slower, and only the base's fourth cell is void.
     let (base, cand) = (mock(steady(STEP_MS, 1.0)).await, mock(steady(STEP_MS, 1.0)).await);
