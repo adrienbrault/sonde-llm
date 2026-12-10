@@ -943,7 +943,7 @@ impl From<VerdictKeys> for VerdictConfig {
 
 /// A boot floor with the evidence behind it. The rule uses its one-sided 95 % upper confidence bound
 /// (`stats::rule::floor_upper_bound`), never the estimate: three boots inflate it 4.4 ×.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BootFloor {
     /// Standard deviation of ln(boot j / boot i) between two boots of one build, as a log ratio: √2 × the standard
@@ -953,6 +953,32 @@ pub struct BootFloor {
     pub sd: f64,
     /// Boots it was estimated from (boots − 1 degrees of freedom), at least 2.
     pub boots: usize,
+    /// What the floor was calibrated on. Serialized only when set, so profiles and blocks written before it existed
+    /// keep their rule hash; `verdict` does not read it, `plan` reads a floor without it as unbound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<FloorCalibration>,
+}
+
+/// A boot floor's binding. `plan` matches the first five keys against the shape's required binding and only names the
+/// rest when they differ, so a tool rebuild or another seed does not invalidate a floor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FloorCalibration {
+    /// The statistic whose per-boot mean log the floor's `sd` was taken over.
+    pub statistic: crate::bench::verdict::Statistic,
+    pub class: crate::bench::receipt::ChangeClass,
+    /// sha256 of this shape's definition with `skip_steps` and `continuous_usage` (a one-boot-per-arm `plan` prints
+    /// the one each shape needs), so a profile listing a subset of the shapes keeps the floor.
+    pub shape_sha256: String,
+    /// The base build the boots ran: its served model and image digest.
+    pub model: String,
+    pub image_digest: String,
+    /// Provenance: the build that measured the boots, their seed, blocks per boot, and the sha256 of the sorted
+    /// sha256s of the calibrating block files.
+    pub tool_build: String,
+    pub seed: String,
+    pub blocks: usize,
+    pub blocks_sha256: String,
 }
 
 impl Default for VerdictConfig {
@@ -983,7 +1009,21 @@ impl VerdictConfig {
         }
         if let Some((shape, f)) = self.boot_floors.iter().find(|(_, f)| !fraction(f.sd) || f.boots < 2) {
             return Err(format!(
-                "bench.verdict.boot_floors.{shape:?} needs an sd in (0, 0.5) and at least 2 boots, not {f:?}"
+                // The text the derived Debug printed before the floor could carry a binding.
+                "bench.verdict.boot_floors.{shape:?} needs an sd in (0, 0.5) and at least 2 boots, not BootFloor {{ sd: \
+                 {:?}, boots: {} }}",
+                f.sd, f.boots
+            ));
+        }
+        let bad = |c: &FloorCalibration| {
+            c.blocks == 0
+                || [&c.shape_sha256, &c.model, &c.image_digest, &c.tool_build, &c.seed, &c.blocks_sha256]
+                    .iter()
+                    .any(|v| v.trim().is_empty())
+        };
+        if let Some((shape, _)) = self.boot_floors.iter().find(|(_, f)| f.calibration.as_ref().is_some_and(bad)) {
+            return Err(format!(
+                "bench.verdict.boot_floors.{shape:?}.calibration needs every key non-empty and blocks >= 1"
             ));
         }
         let mut seen = std::collections::BTreeSet::new();
@@ -1992,7 +2032,7 @@ mod tests {
             "{notes:?}"
         );
         let mut many = v.clone();
-        many.boot_floors.insert("decode@c4".into(), BootFloor { sd: 0.0024, boots: 30 });
+        many.boot_floors.insert("decode@c4".into(), BootFloor { sd: 0.0024, boots: 30, calibration: None });
         assert!(many.never_flat().is_empty(), "{:?}", many.never_flat());
     }
 

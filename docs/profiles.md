@@ -112,6 +112,31 @@ behaviour:
 
 Without a threshold a disagreement reports `WARN`; a declared threshold missed in either run is `FAIL`. Missing evidence (including a refused evidence field or route) is `SKIP` in discovery mode, `FAIL` when the profile declares a threshold for that probe, and `WARN` otherwise; a request refused for anything else, such as a prompt over the window, fails the row. `greedy-repeat` can still compare text when token IDs are refused; that text-only evidence reports `WARN` at best and fails a declared `min_identical`. Set thresholds from the reference build's own run: a reference can miss a long count too.
 
+## Boot floors and their binding (`bench.verdict.boot_floors`)
+
+A comparison whose arms run on different boots needs, for every shape, a boot floor: how much two boots of one build differ (`sd`, a log ratio) and how many boots it was estimated from (`boots`, at least 2). [Comparing builds](comparing.md#experimental-design-inferred-from-boot_id) explains how `verdict` uses it. A floor may also say what it was calibrated on:
+
+```yaml
+bench:
+  verdict:
+    boot_floors:
+      code@c4:
+        sd: 0.006
+        boots: 3
+        calibration:
+          statistic: decode_tok_s        # or step_ms_ex_stalls
+          class: numerics                # identical, numerics or kernel
+          shape_sha256: "sha256:…"       # printed per shape by `sonde-llm plan`
+          model: my-model                # the base build's served model
+          image_digest: "sha256:…"       # and image
+          tool_build: "abc1234"          # provenance from here on: named when it differs, never matched
+          seed: calib-1
+          blocks: 3                      # blocks per calibration boot
+          blocks_sha256: "sha256:…"      # of the sorted sha256s of the calibrating block files
+```
+
+`calibration` is optional and left out of the rule's hash when absent, so existing profiles and blocks keep their `verdict_sha256`; adding it changes the hash, so blocks measured before cannot share a run directory with blocks measured after. `verdict` does not read it. `sonde-llm plan` reads a floor without it as unbound (legacy) and supports a one-boot-per-arm decision only with a binding whose first five keys equal the shape's: its deciding statistic, the class of the row that decides it, the shape's own definition hash (so a profile listing a subset of the shapes keeps the floor), and the base build. Older builds refuse a profile that carries it.
+
 ## Static launcher analysis (`preflight`)
 
 `sonde-llm preflight` parses launcher shell scripts inertly (using `brush-parser` — the script is never executed) and reads branch inputs from `profile.env` rather than the process environment.

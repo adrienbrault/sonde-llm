@@ -16,7 +16,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::measure::sha256_json;
@@ -164,7 +164,7 @@ pub struct Guard {
 }
 
 /// The statistic a shape is decided on, named before the data.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Statistic {
     /// Mean step time without stalls (class `identical`): lower is faster.
@@ -2964,8 +2964,9 @@ mod tests {
     }
 
     fn floors(sd: f64, boots: usize) -> VerdictConfig {
-        let f = BootFloor { sd, boots };
-        VerdictConfig { boot_floors: SHAPES.iter().map(|(id, _)| (id.to_string(), f)).collect(), ..Default::default() }
+        let f = BootFloor { sd, boots, calibration: None };
+        let boot_floors = SHAPES.iter().map(|(id, _)| (id.to_string(), f.clone())).collect();
+        VerdictConfig { boot_floors, ..Default::default() }
     }
 
     fn boot(x: &mut [Input], arm: &str, id: Option<&str>) {
@@ -3443,6 +3444,28 @@ mod tests {
         assert_eq!((g.guard, g.margin), (true, GUARD_MARGIN));
         assert_eq!(serde_json::to_value(&g).unwrap()["guard"], true);
         assert_ne!(sha256_json(&g), BEFORE);
+    }
+
+    #[test]
+    fn a_floor_without_calibration_keeps_the_hash_blocks_were_measured_under() {
+        // The rule as written before floors could carry a binding: the same bytes, hence the same verdict_sha256.
+        let old = r#"{"margin": 0.01, "alpha": 0.05, "min_pairs": 3, "max_pairs": 12, "shape_margins": {},
+                      "boot_floors": {"decode@c1": {"sd": 0.01, "boots": 3}}, "gain_shapes": []}"#;
+        let cfg: VerdictConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(sha256_json(&cfg), sha256_json(&serde_json::from_str::<serde_json::Value>(old).unwrap()));
+        assert!(serde_json::to_value(&cfg).unwrap()["boot_floors"]["decode@c1"].get("calibration").is_none());
+        // A binding reads back whole, changes the hash, and leaves the verdict's rule as it was.
+        let bound = r#"{"sd": 0.01, "boots": 3, "calibration": {"statistic": "decode_tok_s", "class": "numerics",
+            "shape_sha256": "sha256:s", "model": "m", "image_digest": "sha256:i", "tool_build": "b", "seed": "x",
+            "blocks": 3, "blocks_sha256": "sha256:b"}}"#;
+        let mut with = cfg.clone();
+        with.boot_floors.insert("decode@c1".into(), serde_json::from_str(bound).unwrap());
+        let back: VerdictConfig = serde_json::from_value(serde_json::to_value(&with).unwrap()).unwrap();
+        assert_eq!(back, with);
+        assert_ne!(sha256_json(&with), sha256_json(&cfg));
+        assert_eq!(with.rule("decode@c1", true).unwrap(), cfg.rule("decode@c1", true).unwrap());
+        with.boot_floors.get_mut("decode@c1").unwrap().calibration.as_mut().unwrap().blocks = 0;
+        assert!(with.validate(&["decode@c1"]).unwrap_err().contains("calibration"));
     }
 
     #[test]

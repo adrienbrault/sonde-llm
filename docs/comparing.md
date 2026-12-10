@@ -165,7 +165,7 @@ The verdict rule is hashed into every block receipt so it cannot change mid-comp
 | `alpha` | `0.05` | One-sided error rate across all sequential looks. |
 | `min_pairs` / `max_pairs` | `3` / `12` | Minimum and maximum paired blocks (from calibrated combinations). |
 | `shape_margins` | `{}` | Per-shape margin overrides. |
-| `boot_floors` | `{}` | Per-shape across-boot variance: `{"sd": <f64>, "boots": <u32>}`. |
+| `boot_floors` | `{}` | Per-shape across-boot variance: `{"sd": <f64>, "boots": <u32>}`, with an optional `calibration` binding that `plan` checks ([profiles](profiles.md#boot-floors-and-their-binding-benchverdictboot_floors)). |
 | `gain_shapes` | `[]` | Shapes that must show a credible `gain` (not just `flat`) for `PASS`. |
 
 ## Logprob divergence (`kl`)
