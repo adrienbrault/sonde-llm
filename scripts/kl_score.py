@@ -27,8 +27,12 @@ Two commands, following `kl compare`'s arithmetic line for line:
         Verify B, score R against B's reference positions, and write sonde-llm/kl-score/v1 at J. The `estimator`
         block names the number: forward KL over the reference's top-k plus one bucket for each side's tail mass.
 
-Exit 2 on invalid input (a bundle that does not verify, another corpus or tokenization); exit 1 when the server
-cannot produce the positions. Python 3.9+, no dependencies outside the standard library.
+A bundle's text_tier goes into both outputs; on the raw tier they go only into a directory holding .sonde-private,
+and the console and errors name no path, corpus hash or token text.
+
+Exit 2 on invalid input (a bundle that does not verify, another corpus, tier or tokenization, a raw-tier output
+outside a marked directory); exit 1 when the server cannot produce the positions. Python 3.9+, no dependencies outside
+the standard library.
 """
 
 import argparse
@@ -110,7 +114,13 @@ def corpus_category(item):
 
 
 def corpus_hash(bundle):
-    """Recompute the bundle's corpus hash from its items, as `Bundle::verify` does."""
+    """Recompute the bundle's corpus hash from its items and tier, as `Bundle::verify` does."""
+    items = items_hash(bundle)
+    tier = bundle.get("text_tier")
+    return sha256_hex(json.dumps([items, tier], separators=(",", ":")).encode("utf-8")) if tier else items
+
+
+def items_hash(bundle):
     kind = bundle.get("corpus_hash")
     items = bundle["items"]
     if kind == HASH_FROZEN:
@@ -298,10 +308,21 @@ def same_token(a, b):
     return None
 
 
-def shown(position):
+def shown(position, raw):
     if position.get("id") is not None:
         return str(position["id"])
-    return json.dumps(position.get("text"))
+    return "a token without an ID" if raw else json.dumps(position.get("text"))
+
+
+def tier_of(bundle, *outputs):
+    """The bundle's text tier (None: public). A raw-tier output is private: it goes only into a directory holding a
+    .sonde-private marker, checked before any request."""
+    tier = bundle.get("text_tier")
+    for path in outputs:
+        marker = os.path.join(os.path.dirname(os.path.abspath(path)), ".sonde-private")
+        if tier == "raw" and not os.path.isfile(marker):
+            raise Refused("a raw-tier output goes only into a directory holding .sonde-private")
+    return tier
 
 
 def main(argv=None):
@@ -323,6 +344,7 @@ def main(argv=None):
         if args.command == "record":
             bundle = load_json(args.bundle)
             verify_bundle(bundle)
+            tier = tier_of(bundle, args.out)
             k = int(bundle["reference"]["top_logprobs"])
             url = completions_url(args.base_url)
             items = []
@@ -358,20 +380,31 @@ def main(argv=None):
                     "corpus_sha256": bundle["corpus_sha256"],
                     "top_logprobs": k,
                     "items": items,
+                    **({"text_tier": tier} if tier else {}),
                 },
             )
-            print(f"record: {args.out} ({len(items)} items, corpus {bundle['corpus_sha256']})")
+            where = f"{args.out} (corpus {bundle['corpus_sha256']})"
+            if tier == "raw":
+                where = "the --out file (corpus not shown: raw tier)"
+            print(f"record: {where}, {len(items)} items")
         else:
             bundle = load_json(args.bundle)
             verify_bundle(bundle)
+            tier = tier_of(bundle, args.json_out)
             candidate = load_json(args.record)
+            if candidate.get("text_tier") != tier:
+                theirs = candidate.get("text_tier") or "public"
+                raise Refused(f"text tiers differ: the bundle {tier or 'public'}, the candidate {theirs}")
             if candidate.get("schema") not in (RECORD_SCHEMA, LEGACY_RECORD_SCHEMA):
                 raise Refused(
                     f"the candidate is not a {RECORD_SCHEMA} record (schema {candidate.get('schema')!r})"
                 )
+            raw = tier == "raw"
             if candidate.get("corpus_sha256") != bundle.get("corpus_sha256"):
                 raise Refused(
-                    f"not comparable: corpus {candidate.get('corpus_sha256')} vs {bundle.get('corpus_sha256')}"
+                    "not comparable: the candidate scored another corpus"
+                    if raw
+                    else f"not comparable: corpus {candidate.get('corpus_sha256')} vs {bundle.get('corpus_sha256')}"
                 )
             k = min(int(bundle["reference"]["top_logprobs"]), int(candidate["top_logprobs"]))
             reference_by_id = {item["id"]: item for item in bundle["items"]}
@@ -403,8 +436,8 @@ def main(argv=None):
                     same = same_token(base, cand)
                     if same is False:
                         raise Refused(
-                            f"tokenized differently: {reference['id']} token {at} is {shown(base)} in the reference "
-                            f"and {shown(cand)} in the candidate"
+                            f"tokenized differently: {reference['id']} token {at} is {shown(base, raw)} in the reference "
+                            f"and {shown(cand, raw)} in the candidate"
                         )
                     if base.get("logprob") is not None and cand.get("logprob") is not None:
                         deltas.append(abs(float(base["logprob"]) - float(cand["logprob"])))
@@ -464,10 +497,12 @@ def main(argv=None):
                     "candidate_tail_mass_mean": mean0(tails_q) if tails_q else None,
                     "uncovered_positions": uncovered,
                 },
+                **({"text_tier": tier} if tier else {}),
             }
             write_json(args.json_out, score)
             print(
-                f"score: {args.json_out} (positions {score['positions']}, mean KL {score['mean_kl']:.4f} nats, "
+                f"score: {'the --json-out file' if raw else args.json_out} (positions {score['positions']}, "
+                f"mean KL {score['mean_kl']:.4f} nats, "
                 f"top-1 {score['top1_agreement'] * 100.0:.2f} %, top-5 {score['top5_agreement'] * 100.0:.2f} %)"
             )
     except Refused as e:

@@ -460,3 +460,57 @@ fn hygiene_flags_a_raw_tier_kl_file() {
     let want = ["record.json", "record.json.gz"].map(|f| (f.to_string(), "raw-tier line".to_string()));
     assert_eq!(hits, want);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_outside_scorer_keeps_a_raw_bundles_tier() {
+    let (_root, private, plain) = dirs();
+    let [c, r, _] = tiered_files(&private, Some(Tier::Raw));
+    let bundle = private.join("bundle.json");
+    assert_eq!(sonde(&["kl", "export", "--ref", s(&r), "--corpus", s(&c), "--out", s(&bundle)]).await.0, 0);
+    let server = start(Mode::default()).await;
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/scripts/kl_score.py");
+    let py = |args: Vec<String>| async move {
+        let o = tokio::task::spawn_blocking(move || Command::new("python3").arg("-B").arg(script).args(&args).output())
+            .await
+            .unwrap()
+            .expect("python3 must run: this test fails, not skips, without it");
+        let all = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+        (o.status.code().unwrap_or(-1), all)
+    };
+    let record = |out: &Path| {
+        ["record", "--bundle", s(&bundle), "--base-url", &server.base, "--model", common::MODEL, "--out", s(out)]
+            .map(String::from)
+            .to_vec()
+    };
+    let compare = |cand: &Path, out: &Path| {
+        ["compare", "--bundle", s(&bundle), s(cand), "--json-out", s(out)].map(String::from).to_vec()
+    };
+    // A raw-tier output outside a marked directory: refused before any request.
+    let (code, all) = py(record(&plain.join("cand.json"))).await;
+    assert_eq!(code, 2, "{all}");
+    assert_eq!(server.state.auth_seen.lock().unwrap().len(), 0);
+    let cand = private.join("cand.json");
+    let (code, all) = py(record(&cand)).await;
+    assert_eq!((code, read(&cand)["text_tier"].as_str()), (0, Some(RAW)), "{all}");
+    let (code, all) = py(compare(&cand, &private.join("score.json"))).await;
+    assert_eq!((code, read(&private.join("score.json"))["text_tier"].as_str()), (0, Some(RAW)), "{all}");
+    assert_eq!(py(compare(&cand, &plain.join("score.json"))).await.0, 2);
+    // A candidate without the bundle's tier does not compare.
+    let mut public = read(&cand);
+    public.as_object_mut().unwrap().remove("text_tier");
+    std::fs::write(private.join("public.json"), public.to_string()).unwrap();
+    let (code, all) = py(compare(&private.join("public.json"), &private.join("s2.json"))).await;
+    assert_eq!(code, 2, "{all}");
+    assert!(all.contains("text tiers differ"), "{all}");
+    // A raw-tier candidate token named by text only: the error gives its position, not its text.
+    let mut unnamed = read(&cand);
+    let position = &mut unnamed["items"][0]["positions"][1];
+    position.as_object_mut().unwrap().remove("id");
+    position["text"] = json!("candidate-sentinel");
+    std::fs::write(private.join("unnamed.json"), unnamed.to_string()).unwrap();
+    let (code, all) = py(compare(&private.join("unnamed.json"), &private.join("s3.json"))).await;
+    assert_eq!(code, 2, "{all}");
+    assert!(all.contains("tokenized differently") && !all.contains("candidate-sentinel"), "{all}");
+    // `kl compare` reads the scorer's raw-tier record beside the reference it scored.
+    assert_eq!(sonde(&["kl", "compare", s(&r), s(&cand)]).await.0, 0);
+}
