@@ -1788,6 +1788,96 @@ fn a_restore_failing_after_a_measurement_failure_keeps_both() {
 }
 
 #[test]
+fn an_unsupported_forced_value_is_refused_at_the_dry_run() {
+    let refused = json!({"param": "max_num_seqs", "value": 4, "supported": [1, 2, 3, 5]});
+    let forced = json!({"verb": "dry_run", "n": 1, "reply": {"forced": {"max_num_seqs": 2}}});
+    let steps = json!([forced, {"verb": "dry_run", "n": 2, "reply": {"refused": refused}}]);
+    let lab = Lab::new("one-boot-per-arm", json!({"steps": steps}));
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 2, "{o}{e}");
+    assert!(o.contains("dry run base: 1 forced value(s)") && !o.contains("max_num_seqs"), "{o}");
+    assert!(e.contains("max_num_seqs 4, outside the engine's supported [1,2,3,5]"), "{e}");
+    let j = lab.journal();
+    assert_eq!(failure(&j), json!(["dry_run", "forced_unsupported", null]));
+    // Before the lease: no boot, nothing to restore, no request.
+    assert_eq!((lab.started("boot"), &first(&j, "attempt_closed")["outcome"]), (0, &json!("not_held")));
+    assert_eq!(lab.requests(), 0);
+    // A refusal whose value its own list holds is no refusal: the reply is invalid, still before the lease.
+    let bad = json!({"param": "max_num_seqs", "value": 2, "supported": [1, 2]});
+    let lab = Lab::new("one-boot-per-arm", json!({"steps": [{"verb": "dry_run", "n": 1, "reply": {"refused": bad}}]}));
+    assert_eq!((lab.run(HOLD).0, lab.started("boot")), (4, 0));
+    assert_eq!(failure(&lab.journal())[1], "adapter_unknown");
+}
+
+#[test]
+fn effective_unknown_at_boot_and_wrong_after_the_first_block_sets_it_aside() {
+    // One boot per arm: the base forces 8; its boot cannot tell yet, the verify after it reads 8.0, the verify
+    // after its first block reads 4.
+    let effective = |v: Value| json!({"effective": {"max_num_seqs": v}});
+    let forced = json!({"verb": "dry_run", "n": 1, "reply": {"forced": {"max_num_seqs": 8}}});
+    let (boot, verify) = (
+        |v| json!({"verb": "boot", "n": 1, "reply": effective(v)}),
+        |n, v| json!({"verb": "verify", "n": n, "reply": effective(v)}),
+    );
+    let steps = json!([forced.clone(), boot(Value::Null), verify(2, json!(8.0)), verify(3, json!(4))]);
+    let lab = Lab::measuring("one-boot-per-arm", json!({"steps": steps}), engine(2.0));
+    let (code, o, e) = lab.run(HOLD);
+    assert_eq!(code, 2, "{o}{e}");
+    let j = lab.journal();
+    assert_eq!(failure(&j), json!(["verify", "forced_not_effective", null]));
+    assert!(e.contains("base forces max_num_seqs 8, the engine reports 4"), "{e}");
+    let aside = first(&j, "block_set_aside");
+    assert_eq!((started_blocks(&j), &aside["reason"]), (vec!["base-b0".to_string()], &json!("verify_failed")));
+    assert_eq!((lab.files("blocks").len(), lab.started("boot")), (0, 1));
+    // A known value that differs at the boot itself refuses before any request.
+    let lab = Lab::new("one-boot-per-arm", json!({"steps": [forced, boot(json!(4))]}));
+    assert_eq!((lab.run(HOLD).0, lab.requests()), (2, 0));
+    assert_eq!(failure(&lab.journal())[0], "boot");
+}
+
+#[test]
+fn a_forced_value_never_read_back_is_unconfirmed_not_a_blocker() {
+    // Same boot, one pair: both arms force a value; only the verify after the candidate's block reads it back.
+    let forced = |n: u64| json!({"verb": "dry_run", "n": n, "reply": {"forced": {"max_num_seqs": 8}}});
+    let read = json!({"verb": "verify", "n": 5, "reply": {"effective": {"max_num_seqs": 8}}});
+    let scenario = json!({"same_boot": true, "steps": [forced(1), forced(2), read]});
+    let lab = Lab::measuring("same-boot", scenario, engine(2.0));
+    let (code, o, e) = lab.run(HOLD);
+    assert!(code == 3 && o.contains("base: 1 forced value(s) unconfirmed") && !o.contains("max_num_seqs"), "{o}{e}");
+    let j = lab.journal();
+    let open: Vec<Value> = all(&j, "forced_unconfirmed").iter().map(|r| json!([r["arm"], r["params"]])).collect();
+    assert_eq!(open, [json!(["base", ["max_num_seqs"]])]);
+    let (r, md) = lab.report();
+    assert_eq!(
+        (&r["baseline"]["forced_unconfirmed"], &r["candidate"]["forced_unconfirmed"]),
+        (&json!(1), &Value::Null)
+    );
+    assert!(md.contains("\nforced values unconfirmed: baseline 1\n") && !md.contains("max_num_seqs"), "{md}");
+}
+
+#[test]
+fn a_continued_attempt_counts_only_forced_values_no_reading_confirmed() {
+    // One boot per arm, two pairs, both arms forcing 8, which only the base's boot reads back. The runner is killed
+    // during the verify after base-b0 (the 3rd), and run 2 continues the attempt.
+    let forced = |n: u64| json!({"verb": "dry_run", "n": n, "reply": {"forced": {"max_num_seqs": 8}}});
+    let boot = json!({"verb": "boot", "n": 1, "reply": {"effective": {"max_num_seqs": 8}}});
+    let steps = json!([forced(1), forced(2), boot, {"verb": "verify", "n": 3, "delay_s": 5}]);
+    let lab = Lab::measuring("one-boot-per-arm", json!({"steps": steps}), engine(2.0)).pairs("2");
+    kill_during_verify(&lab, 3);
+    lab.script(|sc| sc["steps"] = json!([forced(3), forced(4)]));
+    let (code, o, e) = lab.run(HOLD);
+    let j = lab.journal();
+    assert!(code == 3 && !all(&j, "attempt_continued").is_empty(), "{o}{e}");
+    let open: Vec<&Value> = all(&j, "forced_unconfirmed").iter().map(|r| &r["arm"]).collect();
+    assert_eq!(open, [&json!("candidate")]);
+    let r = lab.report().0;
+    assert_eq!(
+        (&r["baseline"]["forced_unconfirmed"], &r["candidate"]["forced_unconfirmed"]),
+        (&Value::Null, &json!(1))
+    );
+}
+
+#[test]
 fn interrupt_during_the_verify_after_the_restore_still_judges_it() {
     let lab = conformance(json!([{"verb": "verify", "n": 4, "delay_s": 3}]));
     let child = lab.command(HOLD).spawn().unwrap();

@@ -103,8 +103,16 @@ impl Runner {
                 .collect();
             let boots: BTreeSet<&str> = ready.iter().filter_map(|r| r["boot_id"].as_str()).collect();
             let last = ready.last();
-            json!({"label": label, "image_digest": last.map(|r| &r["image_digest"]),
-                "argv_sha256": last.map(|r| &r["argv_sha256"]), "boots": boots.len()})
+            let mut v = json!({"label": label, "image_digest": last.map(|r| &r["image_digest"]),
+                "argv_sha256": last.map(|r| &r["argv_sha256"]), "boots": boots.len()});
+            // Forced values no reading confirmed: a count, as parameter names are not the report's vocabulary.
+            let mine = self.kind("forced_unconfirmed").filter(|r| r["arm"] == label.as_str());
+            let open: BTreeSet<&str> =
+                mine.flat_map(|r| r["params"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
+            if !open.is_empty() {
+                v["forced_unconfirmed"] = open.len().into();
+            }
+            v
         };
         let coverage = match self.scored.as_ref().and_then(|o| o.coverage.as_ref()) {
             Some(c) => {
@@ -260,6 +268,11 @@ fn markdown(r: &Value) -> String {
     let arms = ["baseline", "candidate"]
         .map(|a| [vec![a.to_string()], cells(&r[a], &["label", "image_digest", "argv_sha256", "boots"])].concat());
     table(&mut md, &["arm", "label", "image digest", "argv sha256", "boots"], arms.into_iter());
+    let open = ["baseline", "candidate"].map(|a| r[a]["forced_unconfirmed"].as_u64().map(|n| format!("{a} {n}")));
+    let open: Vec<String> = open.into_iter().flatten().collect();
+    if !open.is_empty() {
+        md.push(format!("\nforced values unconfirmed: {}", open.join(", ")));
+    }
     if let Some(v) = r["verdict"].as_object() {
         md.push(format!("\n## Verdict: {} ({}, {} pairs)\n", t(&v["outcome"]), t(&v["design"]), t(&v["pairs"])));
         let look = |l: &Value| l["decision"].as_str().map_or("—".into(), |d| format!("{d} ({} pairs)", l["pairs"]));

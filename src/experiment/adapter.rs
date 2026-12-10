@@ -2,7 +2,7 @@
 //! the request JSON on stdin, one reply JSON on stdout, stderr kept as a private log, all three files under
 //! `RUN/adapter/`. The sonde never learns how a host boots.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -123,6 +123,23 @@ pub struct Check {
     pub detail: Option<String>,
 }
 
+/// A dry run's refusal: a value the arm would force that the engine's own supported list does not hold.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Refusal {
+    pub param: String,
+    pub value: Value,
+    pub supported: Vec<Value>,
+}
+
+/// Two JSON values as the same setting: numbers by value (4 and 4.0 agree), anything else exactly.
+pub fn same_value(a: &Value, b: &Value) -> bool {
+    match (a.as_f64(), b.as_f64()) {
+        (Some(x), Some(y)) => x == y,
+        _ => a == b,
+    }
+}
+
 /// One reply: the envelope every verb carries, then the boot's identity or the restore's status.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -150,6 +167,11 @@ pub struct Reply {
     /// `verify` only: the host's checks, each judged on its own, and the adapter's own verdict over them.
     pub checks: Option<Vec<Check>>,
     pub ok: Option<bool>,
+    /// A dry run only: the values the arm's argv forces, by parameter, or the refusal of one the engine lacks.
+    pub forced: Option<BTreeMap<String, Value>>,
+    pub refused: Option<Refusal>,
+    /// A real boot or a `verify`: each forced parameter as the engine reports it now, null while not observable yet.
+    pub effective: Option<BTreeMap<String, Value>>,
 }
 
 /// A boot's identity, as a dry run promises it and a real boot must deliver it.
@@ -179,7 +201,8 @@ impl Reply {
         if !digest(s.image_digest.as_deref()) || !is_digest(&self.route_target.image_digest) {
             return Err("an image_digest is not sha256:<64 hex>".into());
         }
-        if req.verb != Verb::Verify && (self.checks.is_some() || self.ok.is_some()) {
+        let (verify, dry) = (req.verb == Verb::Verify, req.boot.as_ref().is_some_and(|b| b.dry_run));
+        if !verify && (self.checks.is_some() || self.ok.is_some()) {
             return Err("checks and ok belong to a verify reply".into());
         }
         if self.ok.is_some() && self.checks.is_none() {
@@ -189,8 +212,19 @@ impl Reply {
         if ids.clone().any(str::is_empty) || ids.clone().collect::<BTreeSet<_>>().len() != ids.count() {
             return Err("each check needs its own non-empty id".into());
         }
+        if !dry && (self.forced.is_some() || self.refused.is_some()) {
+            return Err("forced and refused belong to a dry run".into());
+        }
+        if self.effective.is_some() && (dry || req.verb == Verb::Restore) {
+            return Err("effective belongs to a real boot or a verify".into());
+        }
+        if let Some(r) = &self.refused
+            && (r.supported.is_empty() || r.supported.iter().any(|v| same_value(v, &r.value)))
+        {
+            return Err("a refusal names a value outside its non-empty supported list".into());
+        }
         match &req.boot {
-            Some(b) if b.dry_run || self.state == LeaseState::Held => {
+            Some(b) if (b.dry_run && self.refused.is_none()) || self.state == LeaseState::Held => {
                 self.identity().map(|_| ()).ok_or("a boot reply needs argv, image_digest and model")?;
                 if !b.dry_run && (self.boot_id.as_deref().is_none_or(str::is_empty) || self.base_url.is_none()) {
                     return Err("a real boot needs a boot_id and a base_url".into());

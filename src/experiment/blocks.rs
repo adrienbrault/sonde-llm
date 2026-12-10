@@ -394,6 +394,7 @@ impl Runner {
                         let landed = self.block_path("blocks", arm, *k);
                         return Err(self.aside_then(a, (arm, *k), Some(&landed), "verify_failed", f));
                     }
+                    self.unconfirmed(a, arm);
                     if self.paired_at(s, *k) {
                         self.look(s)?;
                     }

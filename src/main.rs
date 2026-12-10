@@ -856,15 +856,17 @@ enum ExperimentCmd {
     /// regression) is qualified with --qualify. RUN/report.json and report.md are shareable. A crash inside the hold
     /// resumes; any restore ends a same-boot run (`next: new_run`). Restore runs on every path, SIGINT, SIGTERM and
     /// SIGHUP included; a signal during reconcile ends the run before a new lease. A verify reply may itemize the
-    /// host's checks, each judged on its own wherever verify is called, a restore's by a verify after it. Exits, first
+    /// host's checks, each judged on its own wherever verify is called, a restore's by a verify after it; a dry run
+    /// states the arm's forced values or refuses one the engine does not support, before the lease. Exits, first
     /// matching: 5 restoration failed or unknown, a check failed after the restore, or cleanup outstanding (no boot
     /// until a later run clears it); 4 incomplete (a boot or measure error, panic or timeout, an interrupt, the host
     /// not acquired, the lease lost, the hold exhausted before any look, a block unmeasured twice, or a qualification
     /// stopped before its judgement: `next: qualify`); 2 refused (inputs, pins, an unusable plan, an unknown hold, an
-    /// argv, identity, image or layout mismatch, a wrong arm, a failed or contradicted check, a stale arm, a run that
-    /// cannot be completed, a preflight FAIL, a block that cannot be set aside, blocks verdict cannot compare); 6
-    /// qualification failed (gate or bench exited non-zero, or an unpublishable receipt); 1 verdict FAIL or VOID, or
-    /// PASS on a descriptive plan; 3 MORE (a stop on budget or hold included); 0 PASS, conformance passed.
+    /// argv, identity, image or layout mismatch, a wrong arm, a failed or contradicted check, a forced value
+    /// unsupported or not effective, a stale arm, a run that cannot be completed, a preflight FAIL, a block that cannot
+    /// be set aside, blocks verdict cannot compare); 6 qualification failed (gate or bench exited non-zero, or an
+    /// unpublishable receipt); 1 verdict FAIL or VOID, or PASS on a descriptive plan; 3 MORE (a stop on budget or hold
+    /// included); 0 PASS, conformance passed.
     Run {
         /// The plan (`sonde-llm plan`'s plan.json): copied to RUN/plan.json and pinned by sha256.
         #[arg(long)]

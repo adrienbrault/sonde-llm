@@ -2,8 +2,9 @@
 //! attempt journal, reconcile, the conformance run (`--pairs 0`: lease, boot each arm, verify, restore, check the
 //! route, zero requests), block measurement under the lease ([`blocks`]) with a verdict look after each pair and score
 //! on a PASS ([`looks`]), qualification under `--qualify` ([`qualify`]), the shareable report ([`report`]) and
-//! `status`. Each itemized check of a verify is judged on its own, a restore's by a verify after it. The runner
-//! sequences and journals; verdict and score decide, and it computes no statistic of its own.
+//! `status`. Each itemized check of a verify is judged on its own, a restore's by a verify after it, and a dry run's
+//! forced values against what the engine reports. The runner sequences and journals; verdict and score decide, and
+//! it computes no statistic of its own.
 //! Stdout carries labels, enums, numbers and journal seqs only; adapter free text stays in the private journal,
 //! `RUN/adapter/` and stderr.
 
@@ -38,7 +39,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use adapter::{ADAPTER_SCHEMA, Adapter, BootRequest, Holder, Interrupts, LeaseState, Reply, RestoreStatus};
-use adapter::{Check, Identity, Request, ServingKind, Unknown, Verb, argv_sha256};
+use adapter::{Check, Identity, Request, ServingKind, Unknown, Verb, argv_sha256, same_value};
 use journal::{Attempt, JOURNAL_SCHEMA, Journal, State};
 
 use crate::bench::plan::{Layout, PLAN_SCHEMA};
@@ -413,9 +414,10 @@ fn shown(s: &str) -> String {
     s.escape_debug().to_string()
 }
 
-/// What the host's own checks raise: a refusal (exit 2) before or after the lease, in a measuring or a qualify
-/// attempt alike, since the host must be fixed before any retry.
-const HOST_REFUSALS: [&str; 3] = ["check_failed", "checks_contradict", "checks_missing"];
+/// What the host's own checks and forced values raise: a refusal (exit 2) before or after the lease, in a measuring
+/// or a qualify attempt alike, since the host or the inputs must be fixed before any retry.
+const HOST_REFUSALS: [&str; 5] =
+    ["check_failed", "checks_contradict", "checks_missing", "forced_unsupported", "forced_not_effective"];
 
 impl Fail {
     /// A failure that takes precedence over a verify's failing checks (a lost lease, an unknown effect, a reconcile's
@@ -447,10 +449,7 @@ impl Fail {
                 | "not_comparable"
                 | "floor_missing"
                 | "next_mismatch"
-                | "check_failed"
-                | "checks_contradict"
-                | "checks_missing"
-        )
+        ) || HOST_REFUSALS.contains(&self.kind)
     }
 }
 
@@ -518,8 +517,10 @@ struct Runner {
     verified: bool,
     /// Each arm's dry-run identity in this attempt: what its boot delivers, its argv the qualification's launcher.
     promised: Vec<(String, Identity)>,
-    /// A verify in this invocation itemized checks: every later one must, and each restore is judged by one.
-    itemized: bool,
+    /// Each arm's forced values from its dry run, which a known effective value must equal, each with whether a
+    /// reading in this attempt confirmed it (or the verify after the arm's first block found it unconfirmed), what a
+    /// continued attempt's journal holds included.
+    forced: BTreeMap<String, BTreeMap<String, (Value, bool)>>,
     /// The last look, and the blocks it read with their audit records.
     look: Option<Verdict>,
     inputs: Vec<Input>,
@@ -613,7 +614,6 @@ impl Runner {
                 if let (LeaseState::Held, Some(left)) = (r.state, r.lease_remaining_s) {
                     self.hold = Some((left, Instant::now()));
                 }
-                self.itemized |= r.checks.is_some();
                 Ok(r)
             }
             Err(Unknown::Interrupted) => {
@@ -774,7 +774,66 @@ impl Runner {
         let (hold_s, acquire_timeout_s) = (s.hold_s, self.t.acquire_s);
         let req = BootRequest { arm: arm.into(), call: 0, dry_run: true, hold_s, acquire_timeout_s };
         let r = self.call(a, Verb::Boot, Some(req)).await?;
+        if let Some(x) = &r.refused {
+            let (value, supported) = (&x.value, json!(x.supported));
+            let detail = format!("{arm} would force {} {value}, outside the engine's supported {supported}", x.param);
+            return Err(fail("dry_run", "forced_unsupported", detail));
+        }
+        let forced = r.forced.clone().unwrap_or_default();
+        if !forced.is_empty() {
+            say!("dry run {arm}: {} forced value(s)", forced.len());
+            tell!("dry run {arm}: forces {}", json!(forced));
+        }
+        // A continued attempt keeps what its journal settled: a reading of this arm that confirmed the value (the
+        // boot's included), or the `forced_unconfirmed` record that already named it.
+        let settled = |p: &String, want: &Value| {
+            self.j.records.iter().filter(|r| r["attempt"] == a.n).any(|r| match r["kind"].as_str() {
+                Some("forced_unconfirmed") => {
+                    r["arm"] == arm && r["params"].as_array().is_some_and(|x| x.contains(&json!(p)))
+                }
+                _ => {
+                    let (s, read) = (&r["reply"]["serving"], &r["reply"]["effective"][p]);
+                    let mine = r["result"] == "reply" && s["kind"] == "arm" && s["id"] == arm;
+                    mine && !read.is_null() && same_value(read, want)
+                }
+            })
+        };
+        let forced = forced.iter().map(|(p, v)| (p.clone(), (v.clone(), settled(p, v)))).collect();
+        self.forced.insert(arm.into(), forced);
         r.identity().ok_or_else(|| fail("dry_run", "adapter_unknown", "no identity"))
+    }
+
+    /// A forced value the engine reports otherwise: a known effective value must equal the arm's dry-run `forced`,
+    /// and one that does confirms it; one still null or absent (not observable yet) is checked again at the next verify.
+    fn effective(&mut self, arm: &str, r: &Reply, phase: &'static str) -> Result<(), Fail> {
+        let (Some(forced), Some(effective)) = (self.forced.get_mut(arm), &r.effective) else { return Ok(()) };
+        for (p, (want, confirmed)) in forced.iter_mut() {
+            match effective.get(p).filter(|v| !v.is_null()) {
+                Some(got) if !same_value(got, want) => {
+                    let detail = format!("{arm} forces {p} {want}, the engine reports {got}");
+                    return Err(fail(phase, "forced_not_effective", detail));
+                }
+                Some(_) => *confirmed = true,
+                None => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// After the verify that follows the arm's first block: each forced value no reading confirmed is journaled
+    /// `forced_unconfirmed`, once, with its count on stdout and its names on stderr. Not a blocker.
+    fn unconfirmed(&mut self, a: &Attempt, arm: &str) {
+        let mut open = Vec::new();
+        for (p, (_, confirmed)) in self.forced.get_mut(arm).into_iter().flatten() {
+            if !std::mem::replace(confirmed, true) {
+                open.push(p.clone());
+            }
+        }
+        if !open.is_empty() {
+            say!("{arm}: {} forced value(s) unconfirmed after its first block", open.len());
+            tell!("{arm}: no effective reading of {}", open.join(", "));
+            self.note("forced_unconfirmed", json!({"attempt": a.n, "arm": arm, "params": open}));
+        }
     }
 
     /// The pre-run `serving` as evidence, then each arm's dry run. On one boot both arms must report one image, as
@@ -841,6 +900,7 @@ impl Runner {
                 format!("boot ids {prev} then {boot_id} contradict the plan's {:?}", s.plan.inputs.boot_layout);
             return Err(fail("boot", "layout_mismatch", detail));
         }
+        self.effective(arm, &r, "boot")?;
         let ready_s = r.boot_log.as_deref().and_then(|log| boot_ready_s(&self.adapter.dir, log));
         let ready = json!({"attempt": a.n, "arm": arm, "boot_id": boot_id, "image_digest": got.image_digest,
             "argv_sha256": argv_sha256(&got.argv), "model": got.model, "base_url": r.base_url,
@@ -866,6 +926,7 @@ impl Runner {
         if !serves(&v, &ready) {
             return Err(fail("verify", "wrong_arm", detail));
         }
+        self.effective(ready["arm"].as_str().unwrap_or_default(), &v, "verify")?;
         self.verified = true;
         Ok(())
     }
@@ -1117,7 +1178,7 @@ pub async fn run(a: RunArgs) -> i32 {
         serving: None,
         verified: false,
         promised: Vec::new(),
-        itemized: false,
+        forced: BTreeMap::new(),
         look: None,
         inputs: Vec::new(),
         files: Vec::new(),
