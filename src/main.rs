@@ -649,7 +649,8 @@ enum Command {
     /// Session corpora (`sonde-llm/session-replay-corpus/v1`), offline: no session command opens a socket.
     #[command(subcommand)]
     Session(SessionCmd),
-    /// Replay a session corpus against one serving arm into a private run record (docs/replay.md).
+    /// Replay a session corpus against one serving arm into a private run record, and pair two records offline
+    /// (docs/replay.md).
     #[command(subcommand)]
     Replay(ReplayCmd),
     /// Scan a tree (and the commit messages that touched it) for credentials and private patterns.

@@ -8,7 +8,8 @@
 //! `boot-audit` (a boot log's phases, KV pool and flags), `diff`, `render` (including a recipe README's managed blocks),
 //! `history`, `recipe` (a public recipe repository's scaffold and lint), `release`, `hygiene`, `session` (a session
 //! corpus checked offline, and workload weights derived from it), `replay` (a session corpus replayed as fixed work
-//! against one arm). Host specifics never live here: they come in through a target profile.
+//! against one arm, and two such runs paired offline). Host specifics never live here: they come in through a
+//! target profile.
 
 pub mod bench;
 pub mod bootaudit;
