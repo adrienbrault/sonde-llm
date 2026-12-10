@@ -879,8 +879,8 @@ enum ExperimentCmd {
         /// The workload profile the plan was made from (pinned by sha256).
         #[arg(long)]
         workload: PathBuf,
-        /// The host adapter executable.
-        #[arg(long)]
+        /// The host adapter executable; a relative path resolves against the cwd.
+        #[arg(long, value_parser = existing_path)]
         adapter: PathBuf,
         /// The run directory; its name is the run id, and with the journal's nonce prefixes every lease key
         /// (`<run>.<nonce>.<attempt>`).
@@ -919,8 +919,8 @@ enum ExperimentCmd {
     /// exactly its check, keeps every other check's clean value and does not say ok overall. Rows on stdout, ids and
     /// details on stderr. Exits 0 every row passed; 1 a row failed, or no checks; 2 invalid input; 4 interrupted.
     AdapterTest {
-        /// The host adapter executable.
-        #[arg(long)]
+        /// The host adapter executable; a relative path resolves against the cwd.
+        #[arg(long, value_parser = existing_path)]
         adapter: PathBuf,
         /// The adapter's working directory, where each call leaves its request, reply and stderr (private).
         #[arg(long, value_name = "DIR")]
@@ -4002,6 +4002,13 @@ fn run_hygiene(root: PathBuf, deny_file: Option<PathBuf>, git_history: bool) -> 
     } else {
         Ok(1)
     }
+}
+
+/// A path made absolute against the invocation's cwd once, as the arguments are read: an adapter runs from its own
+/// working directory. Symlinks are kept as named. One that does not exist is refused (exit 2).
+fn existing_path(s: &str) -> Result<PathBuf, String> {
+    let p = std::path::absolute(s).map_err(|e| e.to_string())?;
+    p.exists().then_some(p).ok_or_else(|| "no such file".into())
 }
 
 /// The runner maps every error to its own exit code: none reaches `main`'s generic 1.

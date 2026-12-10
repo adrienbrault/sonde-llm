@@ -126,7 +126,7 @@ Injection proves the adapter's aggregation: that each check reaches the reply on
 
 ## The adapter contract (`sonde-llm/host-adapter/v1`)
 
-**One invocation per verb.** The runner starts the adapter in its own process group, with `RUN/adapter/` as its working directory.
+**One invocation per verb.** The runner starts the adapter in its own process group, with `RUN/adapter/` as its working directory. A relative `--adapter` (here and in `adapter-test`) resolves against the invocation's working directory, once, as the arguments are read; one that does not exist is refused (exit 2).
 
 - The request is on stdin, and stderr is kept as a private log.
 - The adapter writes one reply JSON on stdout and exits 0, failing checks included. Any other exit, or a malformed reply, makes the verb's effect unknown.

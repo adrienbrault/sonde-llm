@@ -54,6 +54,8 @@ struct Lab {
     server: Option<(common::Mock, tokio::runtime::Runtime)>,
     /// Runner flags beyond the inputs, pairs, timeouts and hold (`--qualify`).
     flags: Vec<&'static str>,
+    /// `--adapter`: the fake.
+    adapter: PathBuf,
 }
 
 fn out(o: Output) -> (i32, String, String) {
@@ -181,7 +183,8 @@ impl Lab {
         let timeouts = [("--acquire-timeout", "30"), ("--boot-timeout", "60"), ("--verify-timeout", "30")];
         let timeouts = timeouts.into_iter().chain([("--restore-timeout", "30")]).collect();
         let pairs = if server.is_some() { "1" } else { "0" };
-        Lab { _tmp: tmp, root, listener, timeouts, profile, workload, pairs, server, flags: Vec::new() }
+        let adapter = PathBuf::from(env!("CARGO_BIN_EXE_sonde-fake-adapter"));
+        Lab { _tmp: tmp, root, listener, timeouts, profile, workload, pairs, server, flags: Vec::new(), adapter }
     }
 
     /// `--qualify`, its children the fake's stand-ins for `gate` and `bench`: the gate passes and bench writes the
@@ -271,7 +274,7 @@ impl Lab {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
         c.args(["experiment", "run", "--plan"]).arg(self.root.join("plan.json"));
         c.arg("--profile").arg(&self.profile).arg("--workload").arg(&self.workload);
-        c.arg("--adapter").arg(env!("CARGO_BIN_EXE_sonde-fake-adapter")).arg("--run-dir").arg(run_dir);
+        c.arg("--adapter").arg(&self.adapter).arg("--run-dir").arg(run_dir);
         c.args(["--pairs", self.pairs]).args(self.timeouts.iter().flat_map(|(f, s)| [f, s]));
         c.args(hold.map(|h| ["--hold", h]).into_iter().flatten()).args(&self.flags);
         c.env("SONDE_FAKE_SCENARIO", self.root.join("scenario.json"))
@@ -288,7 +291,7 @@ impl Lab {
     /// `experiment adapter-test` against the fake, its files under `adapter-test/`.
     fn adapter_test(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
-        c.args(["experiment", "adapter-test", "--adapter", env!("CARGO_BIN_EXE_sonde-fake-adapter"), "--out"]);
+        c.args(["experiment", "adapter-test", "--adapter"]).arg(&self.adapter).arg("--out");
         c.arg(self.root.join("adapter-test")).args(["--verify-timeout", "30"]);
         c.env("SONDE_FAKE_SCENARIO", self.root.join("scenario.json"))
             .env("SONDE_FAKE_STATE", self.root.join("host.json"));
@@ -2128,6 +2131,24 @@ fn interrupt_during_the_verify_after_the_restore_still_judges_it() {
     let (ignored, verified) = (first(&j, "signal_ignored"), all(&j, "verify_finished").last().unwrap()["call"].clone());
     assert_eq!((&ignored["signal"], &ignored["call"]), (&json!("SIGINT"), &verified));
     assert_eq!(first(&j, "attempt_closed")["outcome"], "restored");
+}
+
+#[test]
+fn a_relative_adapter_resolves_against_the_cwd() {
+    // Each call runs from RUN/adapter/ (or --out): the path named from the cwd still finds the adapter.
+    let mut lab = conformance(json!([]));
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_sonde-fake-adapter"), lab.root.join("adapter")).unwrap();
+    lab.adapter = "./adapter".into();
+    let (code, o, e) = out(lab.command(HOLD).current_dir(&lab.root).output().unwrap());
+    assert_eq!(code, 0, "{o}{e}");
+    assert_eq!(first(&lab.journal(), "attempt_closed")["outcome"], "restored");
+    let (code, o, e) = out(lab.adapter_test().current_dir(&lab.root).output().unwrap());
+    assert_eq!(code, 0, "{o}{e}");
+    // One that does not exist is refused as the arguments are read, naming its flag: no run directory.
+    lab.adapter = "./missing".into();
+    let run = lab.root.join("run-2");
+    let (code, o, e) = out(lab.command_in(&run, HOLD).current_dir(&lab.root).output().unwrap());
+    assert!(code == 2 && e.contains("--adapter") && !run.exists(), "{o}{e}");
 }
 
 /// `adapter-test` against the fake: its exit, stdout and stderr.
