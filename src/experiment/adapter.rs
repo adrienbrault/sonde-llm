@@ -324,9 +324,10 @@ impl Adapter {
     }
 }
 
-/// Kills the adapter's own process group, and only it: its leader is still unreaped, so the pgid cannot have been
-/// reused; never group 1 or the runner's own; `kill(2)` with a negative pid, never an external `kill`.
-fn kill_group(child: &tokio::process::Child) {
+/// Kills a child's own process group (the adapter's, a qualification child's), and only it: its leader is still
+/// unreaped, so the pgid cannot have been reused; never group 1 or the runner's own; `kill(2)` with a negative pid,
+/// never an external `kill`.
+pub(super) fn kill_group(child: &tokio::process::Child) {
     let Some(pgid) = child.id().and_then(|p| libc::pid_t::try_from(p).ok()) else { return };
     // SAFETY: getpgrp and kill take plain integers and touch no memory of ours.
     let own = unsafe { libc::getpgrp() };

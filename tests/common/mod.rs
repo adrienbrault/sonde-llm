@@ -327,7 +327,7 @@ pub async fn start(mode: Mode) -> Mock {
         counting: Arc::new(AtomicUsize::new(0)),
         streamed: AtomicUsize::new(0),
     });
-    let app = Router::new()
+    let routes = Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat))
         .route("/v1/completions", post(completions))
@@ -335,7 +335,12 @@ pub async fn start(mode: Mode) -> Mock {
         .route("/v1/messages", post(messages))
         .route("/metrics", get(metrics))
         .route("/version", get(|| async { axum::Json(json!({"version": ENGINE_VERSION})) }))
-        .route("/v1/moved/models", get(|| async { axum::response::Redirect::temporary("/v1/models") }))
+        .route("/v1/moved/models", get(|| async { axum::response::Redirect::temporary("/v1/models") }));
+    // The same routes under any first path segment too, as behind a path-prefixed gateway: a base URL can carry a
+    // sentinel a privacy test looks for.
+    let app = routes
+        .clone()
+        .nest("/{prefix}", routes)
         .layer(axum::middleware::from_fn_with_state(state.clone(), record_auth))
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");

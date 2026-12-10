@@ -1,8 +1,10 @@
 //! `sonde-llm experiment`: a saved plan run against a host through its adapter, resumably: the adapter protocol, the
 //! attempt journal, reconcile, the conformance run (`--pairs 0`: lease, boot each arm, verify, restore, check the
-//! route, zero requests), block measurement under the lease ([`blocks`]) and `status`. The runner sequences and
-//! journals; it computes no statistic, verdict or score of its own. Stdout carries labels, enums, numbers and journal
-//! seqs only; adapter free text stays in the private journal, `RUN/adapter/` and stderr.
+//! route, zero requests), block measurement under the lease ([`blocks`]) with a verdict look after each pair and score
+//! on a PASS ([`looks`]), qualification under `--qualify` ([`qualify`]), the shareable report ([`report`]) and
+//! `status`. The runner sequences and journals; verdict and score decide, and it computes no statistic of its own.
+//! Stdout carries labels, enums, numbers and journal seqs only; adapter free text stays in the private journal,
+//! `RUN/adapter/` and stderr.
 
 /// Prints that never panic: a closed pipe (EPIPE) or a hung-up terminal (EIO) must never stop a restore. `say!`
 /// writes stdout (labels, enums, numbers, seqs), `tell!` stderr (free text).
@@ -23,6 +25,9 @@ macro_rules! tell {
 pub mod adapter;
 pub mod blocks;
 pub mod journal;
+pub mod looks;
+pub mod qualify;
+pub mod report;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -37,18 +42,22 @@ use journal::{Attempt, JOURNAL_SCHEMA, Journal, State};
 
 use crate::bench::plan::{Layout, PLAN_SCHEMA};
 use crate::bench::receipt::{ChangeClass, valid_variant};
-use crate::bench::score::sha256_bytes;
+use crate::bench::score::{self, BlockFile, ScoreOutput, sha256_bytes};
+use crate::bench::verdict::{Input, Outcome, Verdict};
 use crate::http::round3;
 use crate::schema::{TOOL_BUILD, TargetProfile};
 use crate::stats::rule::{ArmOrder, pair_order};
 
-/// Exit codes: the first matching row of the design's table that this slice reaches.
+/// Exit codes, the first matching row: 5 cleanup outstanding, 4 measurement incomplete or qualification stopped before
+/// its judgement, 2 refused, 6 qualification failed, 1 FAIL or VOID (or a PASS on a descriptive plan), 3 MORE (a stop
+/// on budget or hold included), 0 PASS.
 pub const EXIT_OK: i32 = 0;
+pub const EXIT_FAIL: i32 = 1;
 pub const EXIT_REFUSED: i32 = 2;
-/// Every requested block measured and the restore clean; no verdict yet (`verdict --run-dir RUN/blocks` decides).
-pub const EXIT_MEASURED: i32 = 3;
+pub const EXIT_MORE: i32 = 3;
 pub const EXIT_INCOMPLETE: i32 = 4;
 pub const EXIT_OUTSTANDING: i32 = 5;
+pub const EXIT_QUALIFY_FAILED: i32 = 6;
 /// The default hold's margin over the conformance run's own priced steps.
 const HOLD_MARGIN: f64 = 1.25;
 /// No timeout beyond 30 days: a larger one is a typo, and would overflow a timer.
@@ -70,6 +79,8 @@ pub struct RunArgs {
     pub pairs: Option<usize>,
     pub hold_s: Option<f64>,
     pub timeouts: Timeouts,
+    /// Qualify an eligible candidate.
+    pub qualify: bool,
 }
 
 /// The plan fields the runner reads; never `decision.objective_best`.
@@ -79,8 +90,23 @@ struct PlanView {
     tool_build: String,
     inputs: EchoView,
     decision: DecisionView,
+    cells: Vec<CellView>,
     blocks: BlocksView,
+    coverage: CoverageView,
     estimate: EstimateView,
+}
+
+#[derive(Deserialize)]
+struct CellView {
+    shape: String,
+    guard: bool,
+}
+
+#[derive(Deserialize)]
+struct CoverageView {
+    share: f64,
+    status: String,
+    uncovered: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -93,6 +119,7 @@ struct EchoView {
     base: String,
     candidate: String,
     boot_layout: Layout,
+    budget_minutes: f64,
     seed: String,
 }
 
@@ -115,8 +142,18 @@ struct OrderView {
 
 #[derive(Deserialize)]
 struct EstimateView {
+    pairs_low: usize,
     pairs_high: usize,
     components: Vec<ComponentView>,
+    low: TotalView,
+    high: TotalView,
+}
+
+#[derive(Deserialize)]
+struct TotalView {
+    known_s: f64,
+    unknown: Vec<String>,
+    lower_bound: bool,
 }
 
 #[derive(Deserialize)]
@@ -153,21 +190,28 @@ impl PlanView {
         Some(((steps + 2.0 * verify_s) * HOLD_MARGIN).ceil())
     }
 
-    /// A measuring run's default hold: the plan's components priced at the requested schedule (each arm's blocks,
-    /// its switches, the boots and the restore) +25 %; none unless each is priced and none is a lower bound.
-    fn measuring_hold(&self, schedule: &[(String, u64)]) -> Option<f64> {
+    /// The plan's components priced at a schedule (each arm's blocks, its switches, the boots and the restore).
+    /// `strict`: none unless each is priced and none is a lower bound; else the known part.
+    fn priced(&self, schedule: &[(String, u64)], strict: bool) -> Option<f64> {
         let switches = schedule.windows(2).filter(|w| w[0].0 != w[1].0).count();
         let priced = self.estimate.components.iter().map(|c| {
-            let seconds = c.seconds.filter(|_| c.label != "lower_bound")?;
             let count = match (c.per.as_str(), c.name.strip_prefix("measurement.")) {
                 ("block", Some(arm)) => schedule.iter().filter(|(a, _)| a == arm).count(),
                 ("switch", _) => switches,
                 ("run", _) => 1,
                 _ => return None,
             };
-            Some(seconds * count as f64)
+            match c.seconds.filter(|_| !strict || c.label != "lower_bound") {
+                Some(seconds) => Some(seconds * count as f64),
+                None => (!strict).then_some(0.0),
+            }
         });
-        priced.sum::<Option<f64>>().map(|s| (s * HOLD_MARGIN).ceil())
+        priced.sum::<Option<f64>>()
+    }
+
+    /// A measuring run's default hold: the requested schedule priced strictly, +25 %.
+    fn measuring_hold(&self, schedule: &[(String, u64)]) -> Option<f64> {
+        self.priced(schedule, true).map(|s| (s * HOLD_MARGIN).ceil())
     }
 
     /// The blocks of `pairs` pairs in measuring order. Same boot: pair by pair in the seed's arm order (the plan's
@@ -194,6 +238,11 @@ struct Setup {
     plan: PlanView,
     plan_bytes: Vec<u8>,
     profile: TargetProfile,
+    /// The profile the qualification's children read, and the workload score weighs blocks by.
+    profile_path: PathBuf,
+    workload_path: PathBuf,
+    workload: score::Profile,
+    qualify: bool,
     header: Value,
     /// 0: the conformance run.
     pairs: usize,
@@ -242,6 +291,7 @@ fn setup(a: &RunArgs, run: &str) -> Result<Setup, String> {
     }
     match (plan.decision.readiness.as_str(), plan.blocks.class) {
         ("blocked", _) => return Err("the plan is blocked: run its next action first".into()),
+        (r, _) if r != "decidable" && r != "descriptive" => return Err(format!("--plan: readiness {r:?}")),
         (_, None) => return Err("the plan has no runnable cell (blocks.class is null)".into()),
         (_, Some(ChangeClass::Kernel)) => {
             return Err("class kernel needs a judged KL report: no runner step yet".into());
@@ -255,8 +305,14 @@ fn setup(a: &RunArgs, run: &str) -> Result<Setup, String> {
         None => return Err("--pairs N: 0 for the adapter conformance run, else the pairs to measure".into()),
     };
     let schedule = plan.schedule(pairs)?;
+    // One boot per arm fixes its pairs up front: their known cost must fit the plan's budget.
+    let (known, budget_s) = (plan.priced(&schedule, false).unwrap_or(0.0), i.budget_minutes * 60.0);
+    if pairs > 0 && i.boot_layout == Layout::OneBootPerArm && known > budget_s {
+        return Err(format!("--pairs {pairs}: its known cost {known:.0} s exceeds the plan's budget {budget_s:.0} s"));
+    }
     let profile = TargetProfile::load(&a.profile).and_then(|p| p.validate().map(|()| p));
     let profile = profile.map_err(|e| format!("--profile: {e}"))?;
+    let (workload, _, _) = score::Profile::read(&a.workload)?;
     let (hold_s, hold_from) = match a.hold_s {
         Some(h) if h.is_finite() && h > 0.0 => (h, "flag"),
         Some(h) => return Err(format!("--hold {h}: seconds > 0")),
@@ -293,7 +349,21 @@ fn setup(a: &RunArgs, run: &str) -> Result<Setup, String> {
         // Last, so a pin mismatch names the field that changed before the plan's whole hash.
         "plan_sha256": sha256_bytes(&plan_bytes),
     });
-    Ok(Setup { plan, plan_bytes, profile, header, pairs, schedule, hold_s, hold_from })
+    let (profile_path, workload_path, qualify) = (a.profile.clone(), a.workload.clone(), a.qualify);
+    Ok(Setup {
+        plan,
+        plan_bytes,
+        profile,
+        profile_path,
+        workload_path,
+        workload,
+        qualify,
+        header,
+        pairs,
+        schedule,
+        hold_s,
+        hold_from,
+    })
 }
 
 /// A pinned header field this invocation changed, named with both values; the adapter's sha256 is provenance only.
@@ -334,7 +404,33 @@ impl Fail {
                 | "stranded"
                 | "preflight_fail"
                 | "precheck_refused"
+                | "not_comparable"
+                | "floor_missing"
+                | "next_mismatch"
         )
+    }
+}
+
+/// How a measurement ended: the report's `status.measurement` (and `stopped_by`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Measured {
+    /// Verdict decided, or every requested pair was measured.
+    Complete,
+    Budget,
+    Hold,
+    Incomplete,
+    Refused,
+}
+
+impl Measured {
+    fn label(self) -> (&'static str, Option<&'static str>) {
+        match self {
+            Measured::Complete => ("complete", None),
+            Measured::Budget => ("stopped", Some("budget")),
+            Measured::Hold => ("stopped", Some("hold")),
+            Measured::Incomplete => ("incomplete", None),
+            Measured::Refused => ("refused", None),
+        }
     }
 }
 
@@ -377,6 +473,17 @@ struct Runner {
     serving: Option<Value>,
     /// A verify has shown that arm on its boot since its last boot or block.
     verified: bool,
+    /// Each arm's dry-run identity in this attempt: what its boot delivers, its argv the qualification's launcher.
+    promised: Vec<(String, Identity)>,
+    /// The last look, and the blocks it read with their audit records.
+    look: Option<Verdict>,
+    inputs: Vec<Input>,
+    files: Vec<BlockFile>,
+    scored: Option<ScoreOutput>,
+    /// Qualification's judgement, passed or failed: write-once, the journal's first `qualified`.
+    qualification: Option<bool>,
+    /// A qualification this invocation stopped before its judgement: why (`not_run`, retried by a later run).
+    aborted: Option<&'static str>,
 }
 
 impl Runner {
@@ -490,7 +597,8 @@ impl Runner {
             tell!("reconcile: attempt {} was left {}", a.n, a.state.label());
             let v = self.call(&a, Verb::Verify, None).await;
             let ready = journal::ready(&self.j.records, a.n, None).cloned();
-            let resumable = resume && continued.is_none() && matches!(a.state, State::Serving(_));
+            let qualifying = self.j.records.iter().any(|r| r["attempt"] == a.n && r["purpose"] == "qualify");
+            let resumable = resume && continued.is_none() && !qualifying && matches!(a.state, State::Serving(_));
             if let (true, Ok(v), Some(r)) = (resumable, &v, &ready)
                 && serves(v, r)
             {
@@ -529,23 +637,28 @@ impl Runner {
         Ok(())
     }
 
-    /// The pre-run `serving` as evidence, then each arm's dry run: the identity and argv its real boot must deliver.
-    /// On one boot both arms must report one image, as verdict reads a boot id: refused before the lease otherwise.
+    /// One arm's dry run: the identity and argv its real boot must deliver.
+    async fn dry_run(&mut self, a: &Attempt, s: &Setup, arm: &str) -> Result<Identity, Fail> {
+        let (hold_s, acquire_timeout_s) = (s.hold_s, self.t.acquire_s);
+        let req = BootRequest { arm: arm.into(), call: 0, dry_run: true, hold_s, acquire_timeout_s };
+        let r = self.call(a, Verb::Boot, Some(req)).await?;
+        r.identity().ok_or_else(|| fail("dry_run", "adapter_unknown", "no identity"))
+    }
+
+    /// The pre-run `serving` as evidence, then each arm's dry run. On one boot both arms must report one image, as
+    /// verdict reads a boot id: refused before the lease otherwise.
     async fn dry_runs(&mut self, a: &Attempt, s: &Setup) -> Result<Vec<(String, Identity)>, Fail> {
         self.call(a, Verb::Verify, None).await?;
         let mut promised = Vec::new();
         for arm in [&s.plan.inputs.base, &s.plan.inputs.candidate] {
-            let (hold_s, acquire_timeout_s) = (s.hold_s, self.t.acquire_s);
-            let req = BootRequest { arm: arm.clone(), call: 0, dry_run: true, hold_s, acquire_timeout_s };
-            let r = self.call(a, Verb::Boot, Some(req)).await?;
-            promised
-                .push((arm.clone(), r.identity().ok_or_else(|| fail("dry_run", "adapter_unknown", "no identity"))?));
+            promised.push((arm.clone(), self.dry_run(a, s, arm).await?));
         }
         let (base, candidate) = (&promised[0].1.image_digest, &promised[1].1.image_digest);
         if s.plan.inputs.boot_layout == Layout::SameBoot && base != candidate {
             let detail = format!("same-boot arms report images {base} and {candidate}: one process serves one image");
             return Err(fail("dry_run", "image_mismatch", detail));
         }
+        self.promised = promised.clone();
         Ok(promised)
     }
 
@@ -594,9 +707,11 @@ impl Runner {
                 format!("boot ids {prev} then {boot_id} contradict the plan's {:?}", s.plan.inputs.boot_layout);
             return Err(fail("boot", "layout_mismatch", detail));
         }
+        let ready_s = r.boot_log.as_deref().and_then(|log| boot_ready_s(&self.adapter.dir, log));
         let ready = json!({"attempt": a.n, "arm": arm, "boot_id": boot_id, "image_digest": got.image_digest,
             "argv_sha256": argv_sha256(&got.argv), "model": got.model, "base_url": r.base_url,
-            "api_key_env": r.api_key_env});
+            "api_key_env": r.api_key_env, "priced": priced, "wall_s": round3(took), "waited_s": r.waited_s,
+            "ready_s": ready_s});
         self.note("arm_ready", ready.clone());
         (self.serving, self.verified) = (Some(ready), false);
         Ok(())
@@ -629,85 +744,164 @@ impl Runner {
         Ok(())
     }
 
-    /// One attempt, under a new lease key `<run>.<nonce>.<attempt>` journaled before its first call, or the one
-    /// reconcile continued: the conformance run or the blocks, then a restore on every path. `pre` is a stop found
-    /// before any step, with which a continued attempt is restored. A signal during the final restore of a passing run
-    /// is journaled; with nothing left to stop, the exit stands.
-    async fn attempt(&mut self, s: &Setup, continued: Option<Attempt>, pre: Option<Fail>) -> i32 {
-        let a = match continued {
-            Some(a) => a,
-            None => {
-                let h = self.j.header();
-                let (Ok(done), Some(run), Some(nonce)) =
-                    (journal::attempts(&self.j.records), h["run"].as_str(), h["nonce"].as_str())
-                else {
-                    tell!("invalid input: the journal has no run id or nonce, or its attempts cannot be read");
-                    return self.finish(EXIT_REFUSED, None);
-                };
-                let n = done.len() as u64 + 1;
-                // The nonce keeps keys unique across run directories that share a name.
-                let lease = format!("{run}.{nonce}.{n}");
-                let a = Attempt { n, lease, state: State::Open, seq: 0, failure: None };
-                // A reconciled lease's remaining hold and arm are not this one's.
-                (self.hold, self.serving, self.verified) = (None, None, false);
-                let preflight = if s.pairs == 0 { "not run: --pairs 0 boots each arm without it" } else { "each arm" };
-                say!("attempt {n}: hold {} s (from the {}); preflight {preflight}", s.hold_s, s.hold_from);
-                let opened = json!({"attempt": n, "lease": a.lease, "hold_s": s.hold_s, "hold_from": s.hold_from,
-                    "pairs": s.pairs});
-                if self.note("attempt_opened", opened).is_none() {
-                    return EXIT_INCOMPLETE;
-                }
-                a
-            }
+    /// A new attempt under a new lease key `<run>.<nonce>.<attempt>`, journaled before its first call: `measure` (the
+    /// conformance run or the blocks) or `qualify`. Err: the exit when it cannot be opened.
+    fn open(&mut self, s: &Setup, purpose: &str) -> Result<Attempt, i32> {
+        let h = self.j.header();
+        let (Ok(done), Some(run), Some(nonce)) =
+            (journal::attempts(&self.j.records), h["run"].as_str(), h["nonce"].as_str())
+        else {
+            tell!("invalid input: the journal has no run id or nonce, or its attempts cannot be read");
+            return Err(EXIT_REFUSED);
         };
-        let n = a.n;
+        let n = done.len() as u64 + 1;
+        // The nonce keeps keys unique across run directories that share a name.
+        let lease = format!("{run}.{nonce}.{n}");
+        let a = Attempt { n, lease, state: State::Open, seq: 0, failure: None };
+        // A reconciled lease's remaining hold and arm are not this one's.
+        (self.hold, self.serving, self.verified) = (None, None, false);
+        let preflight = match (purpose, s.pairs) {
+            ("qualify", _) => "by the gate",
+            (_, 0) => "not run: --pairs 0 boots each arm without it",
+            _ => "each arm",
+        };
+        say!("attempt {n} ({purpose}): hold {} s (from the {}); preflight {preflight}", s.hold_s, s.hold_from);
+        let opened = json!({"attempt": n, "lease": a.lease, "purpose": purpose, "hold_s": s.hold_s,
+            "hold_from": s.hold_from, "pairs": s.pairs});
+        self.note("attempt_opened", opened).map(|_| a).ok_or(EXIT_INCOMPLETE)
+    }
+
+    /// The attempt's failure: enums on stdout, the detail on stderr and in the journal (its first is kept).
+    fn failed(&mut self, a: &Attempt, f: &Fail) {
+        tell!("attempt {}: {} {}: {}", a.n, f.phase, f.kind, f.detail);
+        say!("attempt {}: failure {} {}", a.n, f.phase, f.kind);
+        self.note("failure", json!({"attempt": a.n, "phase": f.phase, "failure": f.kind, "detail": f.detail}));
+    }
+
+    /// One attempt, new or the one reconcile continued: the conformance run or the blocks, score on a PASS and, one
+    /// boot per arm, qualification on the candidate's live boot; then a restore on every path. `pre` is a stop found
+    /// before any step, with which a continued attempt is restored. A measuring run ends in [`Runner::conclude`].
+    async fn attempt(&mut self, s: &Setup, continued: Option<Attempt>, pre: Option<Fail>) -> i32 {
+        let a = match continued.map_or_else(|| self.open(s, "measure"), Ok) {
+            Ok(a) => a,
+            Err(code) => return self.finish(code, None),
+        };
         let outcome = match pre {
             Some(f) => Err(f),
-            None if s.pairs == 0 => self.conform(&a, s).await,
+            None if s.pairs == 0 => self.conform(&a, s).await.map(|()| Measured::Complete),
             None => self.measure_all(&a, s).await,
         };
+        let outcome = outcome.and_then(|m| self.score(s).map(|()| m));
+        if let Ok(m) = outcome
+            && s.qualify
+            && s.plan.inputs.boot_layout == Layout::OneBootPerArm
+            && self.qualification.is_none()
+            && self.eligible(s, m)
+            && let Err(f) = self.qualify_here(&a, s).await
+        {
+            self.failed(&a, &f);
+        }
         if let Err(f) = &outcome {
-            tell!("attempt {n}: {} {}: {}", f.phase, f.kind, f.detail);
-            say!("attempt {n}: failure {} {}", f.phase, f.kind);
-            self.note("failure", json!({"attempt": n, "phase": f.phase, "failure": f.kind, "detail": f.detail}));
+            self.failed(&a, f);
         }
         let clean = self.restore(&a).await;
-        if let Some(a) = journal::attempts(&self.j.records).ok().and_then(|v| v.into_iter().find(|x| x.n == n)) {
-            say!("attempt {n}: {} (seq {})", a.state.label(), a.seq);
+        if let Some(x) = journal::attempts(&self.j.records).ok().and_then(|v| v.into_iter().find(|x| x.n == a.n)) {
+            say!("attempt {}: {} (seq {})", a.n, x.state.label(), x.seq);
+        }
+        if s.pairs > 0 {
+            return self.conclude(s, outcome).await;
         }
         let code = match (&outcome, clean) {
             (_, false) => EXIT_OUTSTANDING,
             (Err(f), true) if f.refused() => EXIT_REFUSED,
             (Err(_), true) => EXIT_INCOMPLETE,
-            (Ok(()), true) if s.pairs == 0 => EXIT_OK,
-            (Ok(()), true) => EXIT_MEASURED,
+            (Ok(_), true) => EXIT_OK,
+        };
+        self.finish(code, None)
+    }
+
+    /// No attempt the journal shows outstanding, and the journal whole.
+    fn clean(&self) -> bool {
+        let attempts = journal::attempts(&self.j.records);
+        !self.broken && attempts.is_ok_and(|v| v.iter().all(|a| !matches!(a.state, State::Outstanding(_))))
+    }
+
+    /// A measuring run's end, after its attempt's restore or with no lease when its blocks already decide: the
+    /// measurement's state, qualification when eligible and asked (same boot, or a candidate boot that is gone: the
+    /// candidate alone on a new lease, once the cleanup is clear), the report, and the exit by the first matching row.
+    async fn conclude(&mut self, s: &Setup, outcome: Result<Measured, Fail>) -> i32 {
+        let m = match &outcome {
+            Ok(m) => *m,
+            // The hold ran out after a look: a stop, the last look's MORE; before any look, incomplete.
+            Err(f) if f.kind == "hold_exhausted" && self.look.is_some() => Measured::Hold,
+            Err(f) if f.refused() => Measured::Refused,
+            Err(_) => Measured::Incomplete,
+        };
+        let eligible = self.eligible(s, m);
+        if eligible && s.qualify && self.qualification.is_none() && self.aborted.is_none() {
+            if self.interrupted {
+                self.aborted = Some("interrupted");
+            } else if self.clean() {
+                self.qualify_attempt(s).await;
+            }
+        } else if s.qualify && !eligible {
+            tell!("qualification not run: the candidate is not eligible");
+        }
+        let (verdict, decidable) = (self.look.as_ref().map(|v| v.outcome), s.plan.decision.readiness == "decidable");
+        let code = match (m, self.qualification, verdict) {
+            _ if !self.clean() => EXIT_OUTSTANDING,
+            (Measured::Incomplete, ..) => EXIT_INCOMPLETE,
+            _ if self.aborted.is_some() => EXIT_INCOMPLETE,
+            (Measured::Refused, ..) => EXIT_REFUSED,
+            (_, Some(false), _) => EXIT_QUALIFY_FAILED,
+            (_, _, Some(Outcome::Fail | Outcome::Void)) => EXIT_FAIL,
+            (_, _, Some(Outcome::Pass)) if !decidable => EXIT_FAIL,
+            (_, _, Some(Outcome::More)) => EXIT_MORE,
+            (Measured::Complete, _, Some(Outcome::Pass)) => EXIT_OK,
+            _ => EXIT_INCOMPLETE,
         };
         // A boot that is gone strands its blocks: a stale arm, or what the resume matrix cannot complete, ends the run.
-        let next = match &outcome {
-            _ if s.pairs == 0 || !clean => None,
-            Ok(()) => Some("verdict"),
-            Err(f) if ["stale_arm", "stranded"].contains(&f.kind) => Some("new_run"),
-            Err(_) => self.stranded(s, None).err().map(|_| "new_run"),
+        let next = match (code, &outcome) {
+            (EXIT_OUTSTANDING, _) => Some("clear_cleanup"),
+            // A qualification stopped before its judgement is retried by a later run, unless the candidate is stale.
+            _ if self.aborted == Some("stale_arm") => Some("new_run"),
+            _ if eligible && self.qualification.is_none() => Some("qualify"),
+            (EXIT_REFUSED, Err(f)) if f.kind == "floor_missing" => Some("calibrate_floor"),
+            (EXIT_REFUSED | EXIT_INCOMPLETE, Err(f)) if ["stale_arm", "stranded"].contains(&f.kind) => Some("new_run"),
+            (EXIT_REFUSED | EXIT_INCOMPLETE, _) => self.stranded(s, None).err().map(|_| "new_run"),
+            (EXIT_MORE, _) => Some("new_run"),
+            _ => None,
         };
+        let qualification = self.qualification.map_or("not_run", |q| if q { "passed" } else { "failed" });
+        let (measurement, stopped_by) = m.label();
+        self.write_report(s, &report::Status { measurement, stopped_by, qualification, eligible, next });
         self.finish(code, next)
     }
 
-    /// Journals and prints the exit, and the next action when this run knows it (`verdict`, with the command on
-    /// stderr, or `new_run`).
+    /// Journals and prints the exit, and the next action when this run knows it (with `qualify`, how on stderr).
     fn finish(&mut self, code: i32, next: Option<&str>) -> i32 {
         self.note("run_finished", json!({"exit": code, "next": next}));
         let code = if self.broken { EXIT_OUTSTANDING } else { code };
         if let Some(next) = next {
             say!("next: {next}");
         }
-        if next == Some("verdict") {
-            let label = |k: &str| self.j.header()[k].as_str().unwrap_or_default().to_string();
-            let (base, candidate, blocks) = (label("base"), label("candidate"), self.dir.join("blocks"));
-            tell!("next step: sonde-llm verdict --run-dir {blocks:?} --base {base} --candidate {candidate}");
+        if next == Some("qualify") {
+            tell!("next step: the same command with --qualify");
         }
         say!("exit {code}");
         code
     }
+}
+
+/// `ready_s` from the boot log a boot returned: its text, or a file the adapter wrote under `RUN/adapter/`.
+fn boot_ready_s(dir: &Path, log: &str) -> Option<f64> {
+    let rel = Path::new(log);
+    let local = !log.contains('\n') && rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    let text = match dir.join(rel) {
+        file if local && file.is_file() => std::fs::read_to_string(file).ok()?,
+        _ => log.to_string(),
+    };
+    crate::bootaudit::audit(&text).phases.ready_s
 }
 
 /// The reply shows this lease holding the host with the `arm_ready` record's arm, boot and image serving.
@@ -776,7 +970,15 @@ pub async fn run(a: RunArgs) -> i32 {
         observed: BTreeMap::new(),
         serving: None,
         verified: false,
+        promised: Vec::new(),
+        look: None,
+        inputs: Vec::new(),
+        files: Vec::new(),
+        scored: None,
+        qualification: None,
+        aborted: None,
     };
+    r.qualification = r.j.records.iter().find(|x| x["kind"] == "qualified").map(|x| x["status"] == "passed");
     if let Some(s) = &s {
         return r.attempt(s, None, None).await;
     }
@@ -805,6 +1007,16 @@ pub async fn run(a: RunArgs) -> i32 {
             return r.finish(EXIT_REFUSED, None);
         }
     };
+    // Blocks that already decide, or every requested block measured, end the run here: no lease.
+    if continued.is_none() && s.pairs > 0 && !r.interrupted && r.paired(&s) {
+        let looked = r.look(&s);
+        let decided = looked.is_err() || r.look.as_ref().is_some_and(|v| v.outcome != Outcome::More);
+        if decided || r.pending(&s) == 0 {
+            say!("the measured blocks are read: nothing to boot");
+            let read = looked.and_then(|()| r.score(&s)).map(|()| Measured::Complete);
+            return r.conclude(&s, read).await;
+        }
+    }
     // Staleness the journal predicts, before any lease: blocks a gone boot stranded end the run (zero boots).
     let pre = match r.stranded(&s, continued.as_ref().map(|c| c.n)) {
         _ if r.interrupted => Some(fail("reconcile", "interrupted", "a signal during reconcile")),
@@ -814,19 +1026,15 @@ pub async fn run(a: RunArgs) -> i32 {
     match (continued, pre) {
         (None, Some(f)) => {
             tell!("refused: {}", f.detail);
-            r.finish(EXIT_REFUSED, Some("new_run"))
-        }
-        (None, None) if s.pairs > 0 && r.pending(&s) == 0 => {
-            say!("every requested block is measured: nothing to boot");
-            r.finish(EXIT_MEASURED, Some("verdict"))
+            r.conclude(&s, Err(f)).await
         }
         (c, pre) => r.attempt(&s, c, pre).await,
     }
 }
 
 /// `experiment status`: offline and read-only (it ignores a torn tail and only probes the lock). Each attempt's
-/// state, the outstanding cleanup and the next action on stdout (the last run's own when it named one: `verdict`,
-/// `new_run`); failure details on stderr. Exits 0; 5 with cleanup outstanding or an attempt a gone runner left open; 2
+/// state, the outstanding cleanup and the next action on stdout (the last run's own when it named one: `qualify`,
+/// `new_run`, `calibrate_floor`; `none` after a decided run); failure details on stderr. Exits 0; 5 with cleanup outstanding or an attempt a gone runner left open; 2
 /// when the journal cannot be read.
 pub fn status(run_dir: &Path) -> i32 {
     let path = run_dir.join("journal.jsonl");
@@ -864,12 +1072,13 @@ pub fn status(run_dir: &Path) -> i32 {
     }
     let last = records.iter().rev().find(|r| r["kind"] == "run_finished");
     let (last_exit, last_next) = (last.and_then(|r| r["exit"].as_i64()), last.and_then(|r| r["next"].as_str()));
+    let conformance = records.iter().rev().find(|r| r["kind"] == "attempt_opened").is_some_and(|r| r["pairs"] == 0);
     let next = match () {
         _ if live => "wait_for_runner",
         _ if outstanding > 0 => "clear_cleanup",
         _ if attempts.iter().any(|a| !matches!(a.state, State::Closed(_))) => "reconcile",
-        _ if last_exit == Some(0) => "next_block",
-        _ => last_next.unwrap_or("run"),
+        _ if conformance && last_exit == Some(0) => "next_block",
+        _ => last_next.unwrap_or(if matches!(last_exit, Some(0 | 1 | 6)) { "none" } else { "run" }),
     };
     say!("next: {next}");
     if outstanding > 0 || (open > 0 && !live) { EXIT_OUTSTANDING } else { EXIT_OK }
@@ -884,14 +1093,16 @@ mod tests {
         let c = |name: &str, seconds: f64, per: &str| json!({"name": name, "seconds": seconds, "per": per, "label": "declared"});
         let inputs = json!({"profile_sha256": "", "workload_sha256": "", "shapes_sha256": "", "request_sha256": "",
             "verdict_sha256": "", "base": "base", "candidate": "candidate", "boot_layout": "same-boot",
-            "seed": "runner-seed"});
+            "budget_minutes": 60.0, "seed": "runner-seed"});
         let components = [c("measurement.base", 10.0, "block"), c("measurement.candidate", 20.0, "block")];
         let components =
             [&components[..], &[c("boot.base", 60.0, "run"), c("switch", 5.0, "switch"), c("restore", 30.0, "run")]]
                 .concat();
+        let total = json!({"known_s": 0.0, "unknown": [], "lower_bound": false});
         let mut plan = json!({"schema": PLAN_SCHEMA, "tool_build": "t", "inputs": inputs,
-            "decision": {"readiness": "decidable"}, "blocks": {"class": "identical", "order": []},
-            "estimate": {"pairs_high": 12, "components": components}});
+            "decision": {"readiness": "decidable"}, "cells": [], "blocks": {"class": "identical", "order": []},
+            "coverage": {"share": 1.0, "status": "complete", "uncovered": []},
+            "estimate": {"pairs_low": 3, "pairs_high": 12, "components": components, "low": total, "high": total}});
         let view = |p: &Value| serde_json::from_value::<PlanView>(p.clone()).unwrap();
         let hold = |p: &PlanView, n| p.measuring_hold(&p.schedule(n).unwrap());
         // One pair, base first: 10 + 20 + the boot 60 + one switch 5 + the restore 30 = 125 s, +25 %.

@@ -10,19 +10,20 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 
-use super::adapter::argv_sha256;
-use super::{Attempt, Fail, Runner, Setup, fail, journal};
+use super::adapter::{Identity, argv_sha256};
+use super::{Attempt, Fail, Measured, Runner, Setup, fail, journal};
 use crate::bench::measure::{self, MeasureOptions, MeasureRun};
 use crate::bench::plan::Layout;
 use crate::bench::receipt::{Receipt, Recipe};
 use crate::bench::score::sha256_bytes;
+use crate::bench::verdict::Outcome;
 use crate::check::{self, Ctx};
 use crate::http::{Client, Deadline, round3};
 use crate::release::is_digest;
 use crate::schema::{Status, TargetProfile};
 
 /// One key as the journal leaves it: its last start (a retry starts again), then measured or set aside.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Key {
     pub attempt: u64,
     pub boot_id: String,
@@ -31,6 +32,8 @@ pub struct Key {
     pub started_unix_s: f64,
     /// The file's sha256, once measured.
     pub sha256: Option<String>,
+    /// When `block_measured` was journaled, unless the block was adopted.
+    pub measured_unix_s: Option<f64>,
     pub set_aside: bool,
 }
 
@@ -50,9 +53,12 @@ pub fn fold(records: &[Value]) -> BTreeMap<(String, u64), Key> {
                 let (attempt, started_unix_s) = (r["attempt"].as_u64().unwrap_or(0), r["unix_s"].as_f64());
                 let started_unix_s = started_unix_s.unwrap_or(f64::INFINITY);
                 let (boot_id, image_digest) = (s("boot_id"), s("image_digest"));
-                out.insert(key, Key { attempt, boot_id, image_digest, started_unix_s, sha256: None, set_aside: false });
+                out.insert(key, Key { attempt, boot_id, image_digest, started_unix_s, ..Default::default() });
             }
-            ("block_measured", Some(b)) => (b.sha256, b.set_aside) = (Some(s("sha256")), false),
+            ("block_measured", Some(b)) => {
+                let at = r["unix_s"].as_f64().filter(|_| r["adopted"] != true);
+                (b.sha256, b.measured_unix_s, b.set_aside) = (Some(s("sha256")), at, false)
+            }
             // A block set aside after it was measured (its verify failed) is measured no more.
             ("block_set_aside", Some(b)) => (b.sha256, b.set_aside) = (None, true),
             _ => {}
@@ -90,7 +96,7 @@ fn adoptable(path: &Path, h: &Value, (arm, k): (&str, u64), key: &Key) -> Result
     Ok(sha256_bytes(&bytes))
 }
 
-fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+pub(super) fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))?;
     let mut f = std::fs::File::create(path)?;
     f.write_all(bytes)?;
@@ -244,6 +250,64 @@ impl Runner {
         s.schedule.iter().filter(|k| !done(&keys, k)).count()
     }
 
+    /// Both arms' block `k` measured: a pair verdict can read.
+    fn paired_at(&self, s: &Setup, k: u64) -> bool {
+        let (keys, i) = (fold(&self.j.records), &s.plan.inputs);
+        [&i.base, &i.candidate].iter().all(|arm| done(&keys, &((*arm).clone(), k)))
+    }
+
+    pub(super) fn paired(&self, s: &Setup) -> bool {
+        (0..s.pairs as u64).any(|k| self.paired_at(s, k))
+    }
+
+    /// An arm that has blocks must still have the image digest, argv and model of the boot they were measured on.
+    pub(super) fn stale(&self, arm: &str, want: &Identity) -> Result<(), Fail> {
+        let keys = fold(&self.j.records);
+        let Some((_, b)) = keys.iter().find(|((x, _), b)| x == arm && b.sha256.is_some()) else { return Ok(()) };
+        let had = journal::ready(&self.j.records, b.attempt, Some(arm)).cloned().unwrap_or_default();
+        let now = [("image_digest", want.image_digest.clone()), ("argv_sha256", argv_sha256(&want.argv))];
+        let now = now.into_iter().chain([("model", want.model.clone())]);
+        match now.into_iter().find(|(f, v)| had[*f].as_str() != Some(v.as_str())) {
+            Some((field, new)) => {
+                let detail = format!("{arm} {field}: its blocks have {}, a boot now gives {new:?}", had[field]);
+                Err(fail("dry_run", "stale_arm", detail))
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Before a key, once a look exists: a PASS, FAIL or VOID ends the measurement; under MORE the key must be
+    /// verdict's next, and on one boot a new pair starts only when the budget past `pairs_low` and the hold cover the
+    /// largest pair seen (a cost neither the run nor the plan knows never extends the run past `pairs_low`).
+    fn before(&mut self, a: &Attempt, s: &Setup, (arm, k): (&str, u64)) -> Result<Option<Measured>, Fail> {
+        let Some(v) = &self.look else { return Ok(None) };
+        if v.outcome != Outcome::More {
+            return Ok(Some(Measured::Complete));
+        }
+        if !v.next.as_ref().is_some_and(|n| n.block as u64 == k && n.arms.iter().any(|x| x == arm)) {
+            let detail = format!("verdict's next is {:?}, the schedule's {arm} b{k}", v.next);
+            return Err(fail("verdict", "next_mismatch", detail));
+        }
+        let i = &s.plan.inputs;
+        let other = if arm == i.base { &i.candidate } else { &i.base };
+        if i.boot_layout != Layout::SameBoot || done(&fold(&self.j.records), &(other.clone(), k)) {
+            return Ok(None);
+        }
+        let (cost, restore) = (self.pair_cost(s), s.plan.cost("restore").unwrap_or(0.0));
+        let (spent, budget, left) = (self.spent(a), i.budget_minutes * 60.0, self.remaining(s.hold_s));
+        let stop = match cost {
+            c if k as usize >= s.plan.estimate.pairs_low && !c.is_some_and(|c| spent + c + restore <= budget) => {
+                Some(Measured::Budget)
+            }
+            Some(c) if left < c + restore => Some(Measured::Hold),
+            _ => None,
+        };
+        let rec = json!({"attempt": a.n, "block": k, "pair_s": cost, "restore_s": restore, "spent_s": round3(spent),
+            "budget_s": budget, "left_s": round3(left), "stop": stop.and_then(|m| m.label().1)});
+        self.note("pair_checked", rec);
+        Ok(stop)
+    }
+
     /// The resume matrix, from the journal alone: a boot never comes back, so the blocks of any attempt but `live` (the
     /// one reconcile continued) are stranded, except, one boot per arm, a complete base arm while the candidate has
     /// none. Err: this run cannot be completed (`next: new_run`).
@@ -266,21 +330,14 @@ impl Runner {
     }
 
     /// `--pairs N`: before the lease is acquired, every arm's dry run against the boot its blocks were measured on
-    /// (stale: refused) and through preflight; then each key not yet measured, on its verified arm, inside the hold.
-    /// An unmeasured block is retried at once, before the pair's other arm; unmeasured again, the run stops.
-    pub(super) async fn measure_all(&mut self, a: &Attempt, s: &Setup) -> Result<(), Fail> {
+    /// (stale: refused) and through preflight; then each key not yet measured, on its verified arm, inside the hold,
+    /// with a look after each block that completes a pair ([`Runner::before`] acts on it). An unmeasured block is
+    /// retried at once, before the pair's other arm; unmeasured again, the run stops.
+    pub(super) async fn measure_all(&mut self, a: &Attempt, s: &Setup) -> Result<Measured, Fail> {
         let promised = self.dry_runs(a, s).await?;
         let keys = fold(&self.j.records);
         for (arm, want) in &promised {
-            if let Some((_, b)) = keys.iter().find(|((x, _), b)| x == arm && b.sha256.is_some()) {
-                let had = journal::ready(&self.j.records, b.attempt, Some(arm)).cloned().unwrap_or_default();
-                let now = [("image_digest", want.image_digest.clone()), ("argv_sha256", argv_sha256(&want.argv))];
-                let now = now.into_iter().chain([("model", want.model.clone())]);
-                if let Some((field, new)) = now.into_iter().find(|(f, v)| had[*f].as_str() != Some(v.as_str())) {
-                    let detail = format!("{arm} {field}: its blocks have {}, a boot now gives {new:?}", had[field]);
-                    return Err(fail("dry_run", "stale_arm", detail));
-                }
-            }
+            self.stale(arm, want)?;
             let argv = serde_json::to_string(&want.argv).unwrap_or_default();
             let rows = crate::preflight::run_preflight_text_with(&argv, &s.profile, None, None);
             let failed: Vec<_> = rows.iter().filter(|f| f.status == Status::Fail).collect();
@@ -301,12 +358,19 @@ impl Runner {
             let checked = options(s, &self.dir, &self.run, (arm, *k)).and_then(|o| measure::precheck(&s.profile, &o));
             checked.map_err(|e| fail("precheck", "precheck_refused", format!("{e:#}")))?;
         }
+        // A continued attempt looks at the pairs it already has before its next block.
+        if self.look.is_none() && self.paired(s) {
+            self.look(s)?;
+        }
         for (arm, k) in &s.schedule {
             let mut retried = false;
             loop {
                 let keys = fold(&self.j.records);
                 if done(&keys, &(arm.clone(), *k)) {
                     break;
+                }
+                if let Some(stop) = self.before(a, s, (arm, *k))? {
+                    return Ok(stop);
                 }
                 if self.serving.as_ref().is_none_or(|r| r["arm"] != arm.as_str()) {
                     // One boot per arm: an arm whose blocks are on another boot never boots again.
@@ -330,6 +394,9 @@ impl Runner {
                         let landed = self.block_path("blocks", arm, *k);
                         return Err(self.aside_then(a, (arm, *k), Some(&landed), "verify_failed", f));
                     }
+                    if self.paired_at(s, *k) {
+                        self.look(s)?;
+                    }
                     break;
                 }
                 if std::mem::replace(&mut retried, true) {
@@ -338,8 +405,8 @@ impl Runner {
             }
         }
         match self.verified {
-            true => Ok(()),
-            false => self.verify_arm(a).await,
+            true => Ok(Measured::Complete),
+            false => self.verify_arm(a).await.map(|()| Measured::Complete),
         }
     }
 

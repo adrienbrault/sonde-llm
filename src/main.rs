@@ -844,16 +844,22 @@ enum ExperimentCmd {
     ///
     /// `--pairs 0` is the adapter conformance run: take a lease for the hold, boot each arm (its argv byte for byte its
     /// dry run's, without preflight), verify it serves, restore and check the route; zero requests. `--pairs N`
-    /// measures N pairs of blocks into RUN/blocks (same boot: in the seed's arm order; one boot per arm: base, then
-    /// candidate), after each arm's dry run passes staleness and preflight, each block on its verified arm inside the
-    /// hold; it stops there: run `verdict --run-dir RUN/blocks`. A crash inside the hold resumes; any restore ends a
-    /// same-boot run (`next: new_run`). Restore runs on every path, SIGINT, SIGTERM and SIGHUP included; a signal
-    /// during reconcile ends the run before a new lease. Exits 0 conformance passed; 3 blocks measured, no verdict yet;
-    /// 2 refused (inputs, pins, an unusable plan, an unknown hold, an argv, identity, image or layout mismatch, a wrong
-    /// arm, a stale arm, a run that cannot be completed, a preflight FAIL, a block that cannot be set aside); 4
-    /// incomplete (a boot or measure error, panic or timeout, an interrupt, the host not acquired, the lease lost, the
-    /// hold exhausted, a block unmeasured twice); 5 restoration failed or unknown, or cleanup outstanding from an
-    /// earlier attempt (no boot until a later run clears it).
+    /// measures up to N pairs of blocks into RUN/blocks (same boot: in the seed's arm order; one boot per arm: base,
+    /// then candidate), after each arm's dry run passes staleness and preflight, each block on its verified arm inside
+    /// the hold, with a verdict look after each pair: PASS, FAIL or VOID stop; same boot, MORE measures verdict's next
+    /// pair while the budget past pairs_low and the hold cover the largest pair seen. A PASS is scored; an eligible
+    /// candidate (PASS, decidable plan, complete measurement, score decided or covered with its objective met and no
+    /// regression) is qualified with --qualify. RUN/report.json and report.md are shareable. A crash inside the hold
+    /// resumes; any restore ends a same-boot run (`next: new_run`). Restore runs on every path, SIGINT, SIGTERM and
+    /// SIGHUP included; a signal during reconcile ends the run before a new lease. Exits, first matching: 5
+    /// restoration failed or unknown, or cleanup outstanding (no boot until a later run clears it); 4 incomplete (a
+    /// boot or measure error, panic or timeout, an interrupt, the host not acquired, the lease lost, the hold exhausted
+    /// before any look, a block unmeasured twice, or a qualification stopped before its judgement: `next: qualify`); 2
+    /// refused (inputs, pins, an unusable plan, an unknown hold, an argv, identity, image or layout mismatch, a wrong
+    /// arm, a stale arm, a run that cannot be completed, a preflight FAIL, a block that cannot be set aside, blocks
+    /// verdict cannot compare); 6 qualification failed (gate or bench exited non-zero, or an unpublishable receipt); 1
+    /// verdict FAIL or VOID, or PASS on a descriptive plan; 3 MORE (a stop on budget or hold included); 0 PASS,
+    /// conformance passed.
     Run {
         /// The plan (`sonde-llm plan`'s plan.json): copied to RUN/plan.json and pinned by sha256.
         #[arg(long)]
@@ -892,6 +898,11 @@ enum ExperimentCmd {
         /// Seconds a restore may take; past it the restore is unknown and the cleanup outstanding.
         #[arg(long, value_name = "S", default_value_t = 600.0)]
         restore_timeout: f64,
+        /// Qualify an eligible candidate: this build's `gate --strict`, then `bench --mode qualify` with that report
+        /// and the boot's image digest, on the candidate's live boot (one boot per arm) or on a candidate-only boot
+        /// under a new lease (same boot).
+        #[arg(long)]
+        qualify: bool,
     },
     /// Offline and read-only: each attempt's state, outstanding cleanup and the next action. Exits 0; 5 with cleanup
     /// outstanding, or an attempt left open by a runner that is gone (reconcile needed); 2 when the journal cannot be
@@ -3570,6 +3581,7 @@ async fn run_experiment(cmd: ExperimentCmd) -> i32 {
             boot_timeout,
             verify_timeout,
             restore_timeout,
+            qualify,
         } => {
             let timeouts = experiment::Timeouts {
                 acquire_s: acquire_timeout,
@@ -3577,7 +3589,17 @@ async fn run_experiment(cmd: ExperimentCmd) -> i32 {
                 verify_s: verify_timeout,
                 restore_s: restore_timeout,
             };
-            let args = experiment::RunArgs { plan, profile, workload, adapter, run_dir, pairs, hold_s: hold, timeouts };
+            let args = experiment::RunArgs {
+                plan,
+                profile,
+                workload,
+                adapter,
+                run_dir,
+                pairs,
+                hold_s: hold,
+                timeouts,
+                qualify,
+            };
             experiment::run(args).await
         }
         ExperimentCmd::Status { run_dir } => experiment::status(&run_dir),

@@ -480,6 +480,15 @@ pub fn design_of(inputs: &[Input], opts: &Options) -> Result<Design, String> {
     prepare(inputs, opts).map(|p| p.design)
 }
 
+/// Across boots, a shape of these blocks whose rule has no usable boot floor: what `verdict` refuses them for until a
+/// floor is calibrated, as opposed to any other refusal.
+pub fn lacks_floor(inputs: &[Input], opts: &Options) -> bool {
+    prepare(inputs, opts).is_ok_and(|p| {
+        p.design == Design::OneBootPerArm
+            && p.ids.iter().any(|id| p.cfg.rule(id, true).is_err() && p.cfg.rule(id, false).is_ok())
+    })
+}
+
 /// The comparison, or why these blocks cannot be compared.
 pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
     let Prepared { first, candidate, base, cand, warnings, ids, cfg, guard, pairs, design, boots } =
@@ -3021,6 +3030,11 @@ mod tests {
         boot(&mut x, "candidate", Some("boot-2"));
         let e = run(&x).unwrap_err();
         assert!(e.contains("boot_floors.decode@c1") && e.contains("To calibrate"), "{e}");
+        assert!(lacks_floor(&x, &Options::default()));
+        // With floors, a refusal past them (a value no ratio can read) is not a missing floor.
+        let mut x = arms(&floors(0.0005, 30), &steps(3, 1.0), &steps(3, 0.0));
+        boot(&mut x, "candidate", Some("boot-2"));
+        assert!(run(&x).unwrap_err().contains("non-positive") && !lacks_floor(&x, &Options::default()));
         // With floors, the bound joins every half-width.
         let cfg = floors(0.0005, 30);
         let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));

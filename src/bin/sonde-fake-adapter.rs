@@ -1,8 +1,9 @@
 //! A scripted host for the experiment runner's tests (feature `fake-adapter`; release builds leave it out). It speaks
 //! `sonde-llm/host-adapter/v1`. `SONDE_FAKE_SCENARIO` names the scenario, which scripts per verb and call a reply
 //! (merged over the computed one), a delay, an exit code, a hang or no effect, and can plant a sentinel in every
-//! free-text field, and can name the listener's `model` and the `argv` every boot reports. `SONDE_FAKE_STATE` is the host across invocations, hold clock included; every call is logged to
-//! `<state>.log`.
+//! free-text field, and can name the listener's `model`, each arm's listener and the `argv` every boot reports.
+//! `SONDE_FAKE_STATE` is the host across invocations, hold clock included; every call is logged to `<state>.log`.
+//! Called as `gate ...` or `bench ...` (the runner's `SONDE_FAKE_QUALIFY`), it stands in for a qualification child.
 
 use std::io::{Read as _, Write as _};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -29,10 +30,41 @@ fn log(path: &str, entry: Value) {
     f.write_all(format!("{entry}\n").as_bytes()).unwrap();
 }
 
+/// A qualification child: its argv logged; the scenario's `qualify.gate.report` written to `--json-out`, or its
+/// `qualify.bench.receipt` (with `--image-digest` as its recipe's) to `--receipt-out`; a hang (a grandchild in its
+/// group) or the scripted exit.
+fn qualify_child(sc: &Value, path: &str, args: &[String]) -> ! {
+    let step = &sc["qualify"][&args[0]];
+    let flag = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1));
+    log(path, json!({"phase": "child", "argv": args, "pid": std::process::id()}));
+    if step["hang"] == true {
+        // A minute: past any test's signal, and short-lived should a kill miss it.
+        let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        log(path, json!({"phase": "hang", "child": child.id()}));
+        let _ = child.wait();
+        std::process::exit(9);
+    }
+    let (out, mut doc) = match args[0].as_str() {
+        "gate" => (flag("--json-out"), step.get("report").cloned().unwrap_or(json!({"command": "gate"}))),
+        _ => (flag("--receipt-out"), step["receipt"].clone()),
+    };
+    if let (Some(d), Some(r)) = (flag("--image-digest"), doc.get_mut("recipe")) {
+        r["image_digest"] = d.as_str().into();
+    }
+    if let Some(out) = out.filter(|_| !doc.is_null()) {
+        std::fs::write(out, doc.to_string()).unwrap();
+    }
+    std::process::exit(step["exit"].as_i64().unwrap_or(0) as i32)
+}
+
 fn main() {
     let sc: Value =
         serde_json::from_slice(&std::fs::read(std::env::var("SONDE_FAKE_SCENARIO").unwrap()).unwrap()).unwrap();
     let path = std::env::var("SONDE_FAKE_STATE").unwrap();
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if matches!(args.first().map(String::as_str), Some("gate" | "bench")) {
+        qualify_child(&sc, &path, &args);
+    }
     let mut text = String::new();
     std::io::stdin().read_to_string(&mut text).unwrap();
     let req: Value = serde_json::from_str(&text).unwrap();
@@ -131,8 +163,10 @@ fn main() {
             st["serving"] =
                 json!({"kind": "arm", "id": arm, "boot_id": boot_id, "image_digest": image, "model": model});
             merge(&mut reply, &identity);
-            let url = sc["base_url"].as_str().unwrap_or("http://127.0.0.1:9/v1");
-            merge(&mut reply, &json!({"boot_id": boot_id, "base_url": tag(url), "boot_log": tag("ready")}));
+            // `base_urls` gives an arm its own listener (a candidate that is really faster).
+            let url = sc["base_urls"][&arm].as_str().or(sc["base_url"].as_str()).unwrap_or("http://127.0.0.1:9/v1");
+            // The base URL as given: a sentinel in it must still reach the listener.
+            merge(&mut reply, &json!({"boot_id": boot_id, "base_url": url, "boot_log": tag("ready")}));
         }
         "restore" => {
             let l = &mut st["leases"][&lease];
