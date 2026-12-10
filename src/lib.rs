@@ -3,8 +3,8 @@
 //!
 //! Every subcommand is a module that works on its own: `init` (a starter launcher and profile), `preflight`
 //! (CPU-only), `check` (N01–N13), `cliff` (N14–N16), `gate` (all of them under one budget), `bench` (receipt.json),
-//! `measure` and `verdict` (a paired speed comparison), `identity` (greedy output compared token by token), `kl`
-//! (teacher-forced logprob divergence from a reference),
+//! `measure` and `verdict` (a paired speed comparison), `experiment` (a plan run through a host adapter, resumably),
+//! `identity` (greedy output compared token by token), `kl` (teacher-forced logprob divergence from a reference),
 //! `boot-audit` (a boot log's phases, KV pool and flags), `diff`, `render` (including a recipe README's managed blocks),
 //! `history`, `recipe` (a public recipe repository's scaffold and lint), `release`, `hygiene`, `session` (a session
 //! corpus checked offline). Host specifics never live here: they come in through a target profile.
@@ -13,6 +13,8 @@ pub mod bench;
 pub mod bootaudit;
 pub mod check;
 pub mod cliff;
+#[cfg(unix)]
+pub mod experiment;
 pub mod http;
 pub mod hygiene;
 pub mod identity;

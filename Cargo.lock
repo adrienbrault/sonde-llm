@@ -3236,6 +3236,7 @@ dependencies = [
  "glob",
  "hex",
  "ignore",
+ "libc",
  "monty",
  "monty-types",
  "num-bigint",

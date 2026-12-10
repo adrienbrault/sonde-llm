@@ -10,6 +10,8 @@ license = "MIT"
 keywords = ["llm", "vllm", "benchmark", "openai", "cli"]
 categories = ["command-line-utilities", "development-tools::testing"]
 publish = false
+# `cargo run` means the CLI; the other bin is the test-only fake host adapter.
+default-run = "sonde-llm"
 
 [lib]
 name = "sonde_llm"
@@ -19,12 +21,20 @@ path = "src/lib.rs"
 name = "sonde-llm"
 path = "src/main.rs"
 
+# A scripted host adapter for the experiment runner's tests; release builds leave it out.
+[[bin]]
+name = "sonde-fake-adapter"
+path = "src/bin/sonde-fake-adapter.rs"
+required-features = ["fake-adapter"]
+
 [features]
 default = ["render", "tokenizer"]
 # SVG charts, PNG recipe card (resvg, embedded fonts) and Markdown tables.
 render = ["dep:resvg", "dep:skrifa", "dep:svg"]
 # Local HuggingFace tokenizer.json support when a server has no /tokenize.
 tokenizer = ["dep:tokenizers"]
+# Builds sonde-fake-adapter, the scripted host the experiment runner's tests drive.
+fake-adapter = []
 
 [dependencies]
 anyhow = "1.0.105"
@@ -60,7 +70,7 @@ serde_json = { version = "1.0.154", features = ["preserve_order", "float_roundtr
 serde_yaml_ng = "0.10.0"
 sha2 = "0.11.3"
 thiserror = "2.0.21"
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util", "net"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "time", "sync", "process", "io-util", "net", "signal"] }
 resvg = { version = "0.50.0", default-features = false, features = ["text"], optional = true }
 # Glyph advances of the embedded font, for label layout (already in resvg's text stack).
 skrifa = { version = "0.49.0", default-features = false, features = ["std"], optional = true }
@@ -80,6 +90,10 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 rand_core = "0.10.1"
 # Student t quantiles for the paired verdict rule (no RNG or linear-algebra features).
 statrs = { version = "0.19.1", default-features = false, features = ["std"] }
+
+# kill(2) on the host adapter's own process group (already in the tree through tokio).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
 
 [dev-dependencies]
 axum = "0.8.9"
