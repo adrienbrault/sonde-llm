@@ -724,6 +724,13 @@ fn groups(corpus: &Corpus) -> (BTreeMap<&str, usize>, Vec<usize>) {
     (ids, group)
 }
 
+/// Each turn's lineage group as an ordinal (its smallest session's rank among the sorted session IDs), for the floor
+/// of a later report: private, never a session ID.
+pub fn turn_groups(corpus: &Corpus) -> Vec<usize> {
+    let (ids, group) = groups(corpus);
+    corpus.turns.iter().map(|t| group[ids[t.session_id.as_str()]]).collect()
+}
+
 pub fn summarize(corpus: &Corpus) -> Summary {
     let (ids, group) = groups(corpus);
     let keys: BTreeSet<&str> =

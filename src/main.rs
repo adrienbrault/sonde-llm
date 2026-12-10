@@ -1147,6 +1147,8 @@ enum SessionCmd {
     },
 }
 
+// Parsed once per process: boxing the run's flattened target would buy nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum ReplayCmd {
     /// Replay a session corpus as fixed work against one arm, one request at a time (docs/replay.md).
@@ -1161,8 +1163,9 @@ enum ReplayCmd {
     /// with a template identity), and an image turn needs a hash-checked `private_ref` under --private-dir and a text
     /// arm. A cold turn reads nothing past its tag's position (found with /tokenize; a tag past one page is
     /// `untaggable`); `--cache append` prepares an extending turn by sending its previous turn's prompt under its own
-    /// tag, then reads at most that prompt and misses no more than `measure` allows. A server whose cache holds an
-    /// earlier run of the block reads warm: rerun there under a new --block. A turn that stops short, fails its cache
+    /// tag, then reads at most that prompt and misses no more than `measure` allows. A cache holding an earlier run of
+    /// the seed and block reads warm, and only records of one seed and block pair: replay each arm on a fresh server
+    /// process, any disk cache tier cleared or off. A turn that stops short, fails its cache
     /// check, or lacks an image is a gap, never fixed work. Writes `sonde-llm/session-replay-run/v1` to
     /// --private-dir/replay-<arm>-b<block>.json: counts, timings, finish reasons, hashes and error categories, never
     /// model output. A raw-tier corpus is sent only to the profile's `server_port` at a loopback host or its
@@ -1203,6 +1206,38 @@ enum ReplayCmd {
         /// Hard wall-clock seconds for the whole run (default 6 h); later turns past it are errors.
         #[arg(long)]
         budget: Option<f64>,
+    },
+    /// Join two frozen run records offline into paired request-time ratios with coverage (docs/replay.md).
+    ///
+    /// Opens no socket. A turn pairs only when both records completed it as fixed work with the same sent request
+    /// hash, input evidence and identity (token IDs, or a known template on a text arm), budget, forcing, deviation
+    /// set and cache preparation; every other turn is a gap counted by reason. Per cache preparation (`cold`,
+    /// `append`): coverage, and ln(candidate / base) of wall and TTFT seconds over the paired turns (mean, sd,
+    /// one-sided 95 % bounds over lineage-group means; one run per arm, so no boot floor), with cells under 5 paired
+    /// turns or 3 lineage groups folded into `other`; a cell with no pair keeps its coverage.
+    /// Descriptive: no verdict. Prints aggregates only; --json-out writes `sonde-llm/replay-pair/v1`, private (into a
+    /// `.sonde-private` directory) on the raw tier, hygiene-scanned and shareable on the synthetic tier. Exits 0 with
+    /// at least one pair, 1 with none or when the report would match a hygiene rule (nothing written or printed) or
+    /// cannot be written, 2 when a record does not parse or is not frozen (`not_fixed_work`), the two differ in tier,
+    /// corpus, seed, block or turns, a raw-tier report would leave a marked directory, or the deny file is unreadable,
+    /// empty or invalid.
+    Pair {
+        /// The base arm's run record.
+        #[arg(long)]
+        base: PathBuf,
+        /// The candidate arm's run record.
+        #[arg(long)]
+        candidate: PathBuf,
+        /// Join arms that force differently on the request hash without the forcing key; the report says so.
+        #[arg(long)]
+        allow_forcing_diff: bool,
+        /// Private patterns, one regex per line: the console and a synthetic-tier report are scanned with them and
+        /// the credential rules before either is printed or written.
+        #[arg(long)]
+        deny_file: Option<PathBuf>,
+        /// Also write the report here: into a `.sonde-private` directory on the raw tier.
+        #[arg(long)]
+        json_out: Option<PathBuf>,
     },
 }
 
@@ -3579,6 +3614,57 @@ fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
     Ok(0)
 }
 
+/// `replay pair`: offline. No message names an input path or a value from a record.
+fn run_replay_pair(cmd: ReplayCmd) -> anyhow::Result<i32> {
+    use sonde_llm::replay::pair;
+    use sonde_llm::schema::config_err;
+    let ReplayCmd::Pair { base, candidate, allow_forcing_diff, deny_file, json_out } = cmd else {
+        unreachable!("replay run is handled by run_replay")
+    };
+    let deny = deny_file.map(std::fs::read_to_string).transpose();
+    let deny = deny.map_err(|e| config_err(format!("cannot read the deny file ({})", e.kind())))?;
+    let invalid = |_| config_err("the deny file has an invalid pattern");
+    if deny.is_some() && hygiene::deny_rules(deny.as_deref().unwrap_or_default()).map_err(invalid)?.is_empty() {
+        return Err(config_err("the deny file has no patterns"));
+    }
+    let rules = hygiene::rules(deny.as_deref()).map_err(invalid)?;
+    let read = |p: &Path, arm: &str| {
+        let bytes = std::fs::read(p).map_err(|e| config_err(format!("cannot read the {arm} record ({})", e.kind())))?;
+        pair::parse(&bytes).map_err(|why| config_err(format!("the {arm} record {why}")))
+    };
+    let (base, candidate) = (read(&base, "base")?, read(&candidate, "candidate")?);
+    let report = pair::pair(&base, &candidate, allow_forcing_diff).map_err(config_err)?;
+    let raw = report.text_tier == sonde_llm::session::Tier::Raw;
+    if raw && json_out.as_deref().is_some_and(|p| !hygiene::marked(p)) {
+        return Err(config_err(format!(
+            "a raw-tier pair report is private: --json-out must name a file in a directory holding {}",
+            hygiene::PRIVATE_MARKER
+        )));
+    }
+    // Scanned before anything is written or printed, as `session check` scans its summary: the console on both tiers,
+    // the JSON as a shareable file on the synthetic tier (a raw-tier report is private and carries its tier line).
+    let terminal = report.terminal();
+    let hit = terminal.lines().find_map(|l| rules.iter().find(|r| r.re.is_match(l))).map(|r| r.label.clone());
+    let bytes = match (hit, raw) {
+        (Some(label), _) => Err(label),
+        (None, true) => Ok(serde_json::to_vec_pretty(&report)?.into_iter().chain(*b"\n").collect()),
+        (None, false) => hygiene::shareable_json(&report, &rules),
+    };
+    let bytes = match bytes {
+        Ok(b) => b,
+        Err(label) => {
+            eprintln!("FAIL: replay pair: the report matches the {label} rule; nothing written or printed");
+            return Ok(1);
+        }
+    };
+    if let Some(path) = &json_out {
+        let written = if raw { hygiene::write_private(path, &bytes) } else { std::fs::write(path, &bytes) };
+        written.map_err(|e| anyhow::anyhow!("cannot write the pair report ({})", e.kind()))?;
+    }
+    print!("{terminal}");
+    Ok(if report.coverage.paired == 0 { 1 } else { 0 })
+}
+
 /// `replay run`: every refusal before discovery sends nothing; a refusal after it (no forcing, `require`) sends only
 /// the probes.
 async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
@@ -3596,7 +3682,10 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
         serving_key,
         budget,
         ..
-    } = cmd;
+    } = cmd
+    else {
+        unreachable!("replay pair is offline, handled before the runtime is needed")
+    };
     if !private_dir.join(hygiene::PRIVATE_MARKER).is_file() {
         return Err(config_err(format!(
             "--private-dir holds no {} marker: the run record is private",
@@ -3609,8 +3698,9 @@ async fn run_replay(cmd: ReplayCmd) -> anyhow::Result<i32> {
     let out = private_dir.join(format!("replay-{arm}-b{block}.json"));
     if out.exists() {
         return Err(config_err(
-            "--private-dir already holds this arm and block's run record. A replay on a server whose cache may hold an \
-             earlier run needs a new --block; remove the record only to replace it",
+            "--private-dir already holds this arm and block's run record: remove it only to replace it, replayed on a \
+             fresh server process with any disk cache tier cleared or off. A new --block would not pair with the other \
+             arm's record",
         ));
     }
     let profile = load_profile(&target.profile, target.model.as_deref())?
@@ -3988,6 +4078,7 @@ fn main() -> ExitCode {
                 })
             }
             Command::Session(cmd) => run_session(cmd),
+            Command::Replay(cmd @ ReplayCmd::Pair { .. }) => run_replay_pair(cmd),
             Command::Replay(cmd) => run_replay(cmd).await,
             Command::Hygiene { root, deny_file, git_history } => run_hygiene(root, deny_file, git_history),
             Command::JudgePython { .. } => unreachable!("handled above"),

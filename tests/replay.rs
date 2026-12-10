@@ -449,10 +449,10 @@ async fn a_warm_rerun_of_an_append_turn_is_a_cache_violation() {
     assert_eq!(status(&r), ["cache_prep_violated", "cache_prep_violated"]);
     let t = &r["turns"][1];
     assert!(t["cached_tokens"].as_u64().unwrap() > t["prep_prompt_tokens"].as_u64().unwrap(), "{t}");
-    assert!(all.contains("under a new --block"), "{all}");
-    // A record already there is refused, and the refusal says a rerun needs a new block.
+    // A new block would not pair with the other arm: the note sends each arm to a fresh server process instead.
+    assert!(all.contains("fresh server process") && !all.contains("under a new --block"), "{all}");
     let (code, all, _) = replay(&mock, first.path(), forced(), &lines, &args).await;
-    assert!(code == 2 && all.contains("needs a new --block"), "{all}");
+    assert!(code == 2 && all.contains("fresh server process") && all.contains("would not pair"), "{all}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

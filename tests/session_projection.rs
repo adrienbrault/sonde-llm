@@ -380,14 +380,9 @@ async fn replay(base_url: &str, lines: &[Value], profile: Value, args: &[&str], 
     (code, all)
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn no_sentinel_reaches_any_replay_output() {
-    let clean = |(code, all): (i32, String), want: i32, case: &str| {
-        assert_eq!(code, want, "{case}: {all}");
-        assert!(!all.to_lowercase().contains("sentinel"), "{case}: {all}");
-    };
-    // A raw-tier corpus with every text, ID and name marked: one turn asks for a tool call, one draws an error whose
-    // body echoes the sentinel, one keeps an image whose private reference does not resolve.
+/// A raw-tier corpus with every text, ID and name marked: one turn asks for a tool call, one draws an error whose body
+/// echoes the sentinel, one keeps an image whose private reference does not resolve.
+fn sentinel_raw_lines() -> Vec<Value> {
     let mut lines = marked_lines();
     for (k, l) in lines.iter_mut().enumerate() {
         (l["text_tier"], l["images"]) = (json!(RAW), json!([]));
@@ -407,6 +402,17 @@ async fn no_sentinel_reaches_any_replay_output() {
         }
         l["corpus_request_sha256"] = json!(sonde_llm::session::request_sha256(l));
     }
+    lines
+}
+
+fn clean((code, all): (i32, String), want: i32, case: &str) {
+    assert_eq!(code, want, "{case}: {all}");
+    assert!(!all.to_lowercase().contains("sentinel"), "{case}: {all}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_sentinel_reaches_any_replay_output() {
+    let lines = sentinel_raw_lines();
     let server = common::start(common::Mode::with(&["sentinel"])).await;
     let port: u16 = server.base.rsplit(':').next().unwrap().trim_end_matches("/v1").parse().unwrap();
     let profile = json!({"model": common::MODEL, "server_port": port, "bench": {"length_field": "min_tokens"}});
@@ -434,4 +440,47 @@ async fn no_sentinel_reaches_any_replay_output() {
     let profile = json!({"model": common::MODEL, "server_port": port, "bench": {"length_field": "min_tokens"}});
     let require = ["--cache", "cold", "--force-input-tokens", "require"];
     clean(replay(&refusing.base, &lines, profile, &require, true).await, 2, "a text fallback under require");
+}
+
+/// Two raw-tier records of the sentinel corpus, from sentinel-named arms, seed and directories, joined: neither the
+/// console nor the private report, nor any refusal, names a path, an arm, a seed or anything from the records.
+#[tokio::test(flavor = "multi_thread")]
+async fn no_sentinel_reaches_the_replay_pair_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("SENTINEL-dir");
+    let private = base.join("SENTINEL-private");
+    std::fs::create_dir_all(&private).unwrap();
+    std::fs::write(private.join(hygiene::PRIVATE_MARKER), "").unwrap();
+    std::fs::write(base.join("SENTINEL.jsonl"), join(&sentinel_raw_lines())).unwrap();
+    for arm in ["SENTINEL-a", "SENTINEL-b"] {
+        let server = common::start(common::Mode::with(&["sentinel"])).await;
+        let port: u16 = server.base.rsplit(':').next().unwrap().trim_end_matches("/v1").parse().unwrap();
+        let profile = json!({"model": common::MODEL, "server_port": port, "bench": {"length_field": "min_tokens"}});
+        let profile_path = base.join(format!("{arm}.json"));
+        std::fs::write(&profile_path, profile.to_string()).unwrap();
+        let corpus = s(&base.join("SENTINEL.jsonl"));
+        let args = ["replay", "run", &corpus, "--mode", "frozen", "--arm", arm, "--seed", "SENTINEL"];
+        let more = ["--block", "0", "--cache", "cold", "--base-url", &server.base, "--profile", &s(&profile_path)];
+        assert_eq!(run(&[&args[..], &more, &["--private-dir", &s(&private)]].concat()).await.0, 1);
+    }
+    let (a, b) = (s(&private.join("replay-SENTINEL-a-b0.json")), s(&private.join("replay-SENTINEL-b-b0.json")));
+    let report = private.join("SENTINEL-pair.json");
+    let (code, all) = run(&["replay", "pair", "--base", &a, "--candidate", &b, "--json-out", &s(&report)]).await;
+    clean((code, all + &std::fs::read_to_string(&report).unwrap()), 0, "a raw-tier pair");
+    let outside = s(&base.join("SENTINEL-pair.json"));
+    clean(run(&["replay", "pair", "--base", &a, "--candidate", &b, "--json-out", &outside]).await, 2, "outside");
+    // Records that cannot pair: another seed, an unknown status, and not a record at all.
+    let record: Value = serde_json::from_str(&std::fs::read_to_string(&b).unwrap()).unwrap();
+    let edits: [fn(&mut Value); 3] = [
+        |r| r["seed"] = json!("SENTINEL-other"),
+        |r| r["turns"][0]["status"] = json!("SENTINEL"),
+        |r| *r = json!("SENTINEL"),
+    ];
+    for (k, edit) in edits.into_iter().enumerate() {
+        let mut r = record.clone();
+        edit(&mut r);
+        let path = private.join(format!("SENTINEL-{k}.json"));
+        std::fs::write(&path, r.to_string()).unwrap();
+        clean(run(&["replay", "pair", "--base", &a, "--candidate", &s(&path)]).await, 2, &format!("edit {k}"));
+    }
 }

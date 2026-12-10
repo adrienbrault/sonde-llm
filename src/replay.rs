@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
@@ -18,7 +18,9 @@ use crate::check::{Ctx, vision};
 use crate::http::{self, ApiError, ApiResult, Completion, Tokenized, opts, round3};
 use crate::kl::sampled::{canonical_json, sha256_hex};
 use crate::schema::{TOOL_BUILD, TargetProfile, config_err};
-use crate::session::{Corpus, History, Tier, Turn};
+use crate::session::{self, Corpus, History, Tier, Turn};
+
+pub mod pair;
 
 pub const RUN_SCHEMA: &str = "sonde-llm/session-replay-run/v1";
 
@@ -42,7 +44,7 @@ const NO_FORCING: &str = "frozen mode refuses a server without a forcing mechani
                           cliff.request ignore_eos true): unforced, only turns where both arms ran long would pair. \
                           Replay this corpus in live mode instead (`--mode live`, a later slice)";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cache {
     Cold,
@@ -57,7 +59,7 @@ pub enum ForceInput {
     Never,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Evidence {
     TokenIds,
@@ -158,6 +160,18 @@ pub enum Status {
 }
 
 impl Status {
+    pub const ALL: [Status; 9] = [
+        Status::Completed,
+        Status::EarlyStop,
+        Status::CachePrepViolated,
+        Status::ImageUnavailable,
+        Status::ImageOnTokenInput,
+        Status::NoFrozenBudget,
+        Status::Untaggable,
+        Status::NoUsage,
+        Status::Error,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             Status::Completed => "completed",
@@ -179,6 +193,8 @@ pub struct TurnRecord {
     pub line: usize,
     pub turn_index: u64,
     pub corpus_request_sha256: String,
+    /// The turn's lineage group as an ordinal ([`session::turn_groups`]): what a pair report's floor counts.
+    pub lineage_group: usize,
     pub history: &'static str,
     pub cache_preparation: Cache,
     pub budget: Value,
@@ -257,8 +273,9 @@ impl Run {
             join(deviations),
             match self.counts.contains_key("cache_prep_violated") {
                 true =>
-                    "note: a server whose cache holds an earlier run of this seed and block reads it warm: replay \
-                         there under a new --block\n",
+                    "note: a cache holding an earlier run of this seed and block reads it warm. Only records of one \
+                     seed and block pair, so replay each arm on a fresh server process, any disk cache tier cleared or \
+                     off (as `experiment run` boots each arm); a new --block means replaying the other arm at it too\n",
                 false => "",
             },
         )
@@ -548,7 +565,7 @@ fn history_label(h: History) -> &'static str {
 
 /// One turn, prepared (cold, or for an extending turn under `append`, its previous turn's prompt sent first under
 /// this turn's tag), sent, and checked: completed only with its cache preparation held and `budget.frozen` tokens.
-async fn replay_turn(ctx: &Ctx, arm: &Arm<'_>, corpus: &Corpus, t: &Turn) -> TurnRecord {
+async fn replay_turn(ctx: &Ctx, arm: &Arm<'_>, corpus: &Corpus, t: &Turn, lineage_group: usize) -> TurnRecord {
     let (o, token) = (arm.o, arm.token);
     let prev = match (o.cache, t.history) {
         (Cache::Append, History::Extends(i)) => {
@@ -561,6 +578,7 @@ async fn replay_turn(ctx: &Ctx, arm: &Arm<'_>, corpus: &Corpus, t: &Turn) -> Tur
         line: t.line,
         turn_index: t.turn_index,
         corpus_request_sha256: t.corpus_request_sha256.clone(),
+        lineage_group,
         history: history_label(t.history),
         cache_preparation: if prev.is_some() { Cache::Append } else { Cache::Cold },
         budget: json!({"cap": t.budget.cap, "frozen": t.budget.frozen}),
@@ -718,8 +736,8 @@ pub async fn run(ctx: &Ctx, corpus: &Corpus, o: &Options) -> anyhow::Result<Run>
     let arm =
         Arm { o, token, tokenize, effort_rendered: input.reasoning_effort_rendered != Some(false), forcing: &forcing };
     let mut turns = Vec::with_capacity(corpus.turns.len());
-    for t in &corpus.turns {
-        turns.push(replay_turn(ctx, &arm, corpus, t).await);
+    for (t, g) in corpus.turns.iter().zip(session::turn_groups(corpus)) {
+        turns.push(replay_turn(ctx, &arm, corpus, t, g).await);
     }
     let (mut counts, mut not_forwarded, mut request_deviations) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
     for t in &turns {
