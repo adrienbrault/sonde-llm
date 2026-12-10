@@ -12,6 +12,8 @@ use crate::check::context_replay::RECORDED_REQUEST_KEYS;
 use crate::hygiene::{Rule, credential_rules, decoded_hit};
 use crate::kl::sampled::{canonical_json, parse_json, sha256_hex};
 
+pub mod weights;
+
 pub const CORPUS_SCHEMA: &str = "sonde-llm/session-replay-corpus/v1";
 pub const SUMMARY_SCHEMA: &str = "sonde-llm/session-summary/v1";
 /// A summary cell with fewer turns, or fewer distinct lineage groups, merges into `other`.

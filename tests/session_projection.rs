@@ -160,3 +160,80 @@ fn no_sentinel_reaches_the_summary_stdout_or_stderr() {
     clean(check("{\"SENTINEL\n", None), 2, "not JSON");
     clean(check("\u{0}SENTINEL\n", None), 2, "binary");
 }
+
+/// `session weights` on `lines` under sentinel paths, with a sentinel workload name and baseline key in the map:
+/// (exit code, stdout + stderr + session-weights.json). workload.json is private and may carry them.
+fn weights(lines: &[Value], serving: &str, blend: &str, deny: Option<&str>, marked: bool) -> (i32, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("SENTINEL-dir");
+    let (private, out) = (base.join("SENTINEL-private"), base.join("SENTINEL-out"));
+    std::fs::create_dir_all(&private).unwrap();
+    if marked {
+        std::fs::write(private.join(hygiene::PRIVATE_MARKER), "").unwrap();
+    }
+    let digest = format!("sha256:{}", "b".repeat(64));
+    let map = json!({"schema": "sonde-llm/session-weights-map/v1", "name": "SENTINEL workload",
+        "objective": "improvement", "min_coverage": 0.8,
+        "baseline": {"serving_key": "sentinel-eng-a", "model": "mock-model", "image_digest": digest},
+        "depth_edges": [0, 4096], "concurrency_edges": [1.0, 1.5, 2.5], "concurrency_levels": [1, 2]});
+    let summary = json!({"passes": 1, "step_ms": 10.0, "step_ms_ex_stalls": 10.0, "stalls": 0,
+        "tokens_per_step": 1.0, "tokens_per_step_exact": true, "decode_tok_s": 100.0, "ttft_s_p50": 0.1});
+    let shape = json!({"shape": {"id": "decode@c1", "concurrency": 1, "context_tokens": 100, "content": "prose"},
+        "context_units": 1, "prompts_sha256": "sha256:p", "passes": [], "flags": [], "summary": summary});
+    let key = json!({"model": "mock-model", "image_digest": digest, "shapes_sha256": "sha256:s",
+        "request_sha256": "sha256:r", "verdict_sha256": "sha256:v"});
+    let block = json!({"seed": "s", "block": 0, "arm": "base", "class": "identical", "key": key,
+        "started_unix_s": 1.0, "ended_unix_s": 2.0, "skip_steps": 4, "shapes": [shape]});
+    let ramp = json!([{"id": "prefill@4k", "kind": "prefill", "concurrency": 1, "requests": 1, "errors": 0,
+        "wall_s": 1.0, "target_tokens": 4096, "prefill_tok_s": 1000.0}]);
+    let receipt = |mode: &str, cells: Value, block: Value| {
+        json!({"schema": "sonde-llm/receipt/v1", "tool": "sonde-llm synthetic", "created_utc": "2026-01-01T00:00:00Z",
+            "recipe": {"name": "synthetic", "model": "mock-model", "image_digest": digest},
+            "hardware": {"gpus": [], "notes": []}, "mode": mode, "gates": [], "cells": cells, "measure": block})
+    };
+    let files = [
+        ("SENTINEL.jsonl", join(lines)),
+        ("SENTINEL-map.json", map.to_string()),
+        ("SENTINEL-1.json", receipt("measure", json!([]), block).to_string()),
+        ("SENTINEL-2.json", receipt("qualify", ramp, Value::Null).to_string()),
+        ("SENTINEL-deny.txt", deny.unwrap_or_default().to_string()),
+    ];
+    for (name, text) in &files {
+        std::fs::write(base.join(name), text).unwrap();
+    }
+    let mut args: Vec<std::ffi::OsString> = vec!["session".into(), "weights".into(), base.join(files[0].0).into()];
+    args.extend(["--map".into(), base.join(files[1].0).into(), "--baseline-receipt".into()]);
+    args.extend([base.join(files[2].0).into(), base.join(files[3].0).into()]);
+    args.extend(["--baseline-serving".into(), serving.into(), "--blend".into(), blend.into()]);
+    args.extend(["--private-dir".into(), private.into(), "--out".into(), out.clone().into()]);
+    if deny.is_some() {
+        args.extend(["--deny-file".into(), base.join(files[4].0).into()]);
+    }
+    let o = std::process::Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(&args).output().unwrap();
+    let written = std::fs::read_to_string(out.join("session-weights.json")).unwrap_or_default();
+    let all = format!("{}{}{written}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    (o.status.code().unwrap_or(-1), all)
+}
+
+#[test]
+fn session_weights_has_no_id_key_or_free_text() {
+    let clean = |(code, all): (i32, String), want: i32, case: &str| {
+        assert_eq!(code, want, "{case}: {all}");
+        assert!(!all.to_lowercase().contains("sentinel"), "{case}: {all}");
+    };
+    let lines = marked_lines();
+    let (code, all) = weights(&lines, "sentinel-eng-a", "pooled", None, true);
+    assert!(all.contains("\"cells\": {") && all.contains("serving_"), "{all}");
+    clean((code, all), 0, "every text, ID, key, name and path marked");
+    // A raw-tier corpus holds deny-file words: a kind that matches one refuses the shareable file, unwritten.
+    let mut raw = lines.clone();
+    raw.iter_mut().for_each(|l| {
+        l["text_tier"] = json!("raw");
+        l["source_kind"] = json!("sentinelkind");
+    });
+    clean(weights(&raw, "sentinel-eng-a", "pooled", Some("sentinel\n"), true), 1, "kind label");
+    clean(weights(&lines, "SENTINEL-other", "pooled", None, true), 2, "another serving key");
+    clean(weights(&lines, "sentinel-eng-a", "SENTINEL=1", None, true), 2, "a blend kind");
+    clean(weights(&lines, "sentinel-eng-a", "pooled", None, false), 2, "an unmarked private directory");
+    clean(weights(&lines[..1], "sentinel-eng-a", "trial=1", None, true), 2, "a missing kind");
+}

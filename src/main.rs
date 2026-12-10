@@ -1000,6 +1000,50 @@ enum SessionCmd {
         #[arg(long)]
         json_out: Option<PathBuf>,
     },
+    /// Derive workload weights from a session corpus offline (docs/session-weights.md): baseline request-seconds per
+    /// baseline busy hour, per prefill cell (depth, concurrency, cold or append) and decode cell (generation class,
+    /// depth, concurrency), mapped onto the baseline receipts' measure shapes.
+    ///
+    /// A turn's seconds are measured (on --baseline-serving with its three times), `modeled_seconds` (fresh prompt
+    /// tokens over the prefill rung at or above its depth, class tokens over its shape's decode rate) or uncovered (a
+    /// reason, never 0 s; measured seconds without a cell are reported, outside the weights). Intervals follow the
+    /// causal shift (`causal_shift/v1`): a turn starts after every turn it waited on, at that turn's shifted end plus
+    /// the recorded gap. Levels only rise until none does, with one restart when that leaves a turn above its
+    /// interval's level (`monotone_ascent_restart/v1`), and busy time sums each pool's union
+    /// (`sum_of_pool_unions/v1`). Each kind is normalized by its own busy time, then blended. Writes the floored,
+    /// shareable `sonde-llm/session-weights/v1` to --out/session-weights.json, then the private, unfloored
+    /// `sonde-llm/workload/v1` that `score` reads to --private-dir/workload.json: both or neither, removing an
+    /// earlier workload.json first. Exits 0 when both are written; 1 when the shareable file would match a hygiene
+    /// rule (nothing written) or a write fails (neither file left); 2 on an invalid corpus, deny file, map, receipt
+    /// or blend, a receipt of another build, an ambiguous shape, a blend kind without busy time, a corpus kind
+    /// missing from --blend, a derived workload `score` would refuse, or a private directory without its
+    /// `.sonde-private` marker.
+    Weights {
+        /// The corpus (JSONL).
+        corpus: PathBuf,
+        /// `kind=share,…` summing to 1 (every corpus kind named), or `pooled` (shares of the summed busy time).
+        #[arg(long)]
+        blend: String,
+        /// The serving key whose recorded turns are measured; the map's `baseline.serving_key`.
+        #[arg(long)]
+        baseline_serving: String,
+        /// Receipts of the baseline build: measure blocks for decode shapes, bench receipts for the prefill ramp.
+        #[arg(long, required = true, num_args = 1..)]
+        baseline_receipt: Vec<PathBuf>,
+        /// `sonde-llm/session-weights-map/v1`: the baseline build, bucket edges, and the workload's name, objective
+        /// and min_coverage.
+        #[arg(long)]
+        map: PathBuf,
+        /// A directory holding a `.sonde-private` marker: workload.json is written there.
+        #[arg(long)]
+        private_dir: PathBuf,
+        /// Where session-weights.json is written.
+        #[arg(long)]
+        out: PathBuf,
+        /// Private patterns, one regex per line: a hard gate on a synthetic-tier corpus, and on session-weights.json.
+        #[arg(long)]
+        deny_file: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -3116,44 +3160,104 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
     }
 }
 
-/// `session check`: no message names the corpus, the deny file or a value from either; both may be private.
+/// `session check` and `session weights`: no message names an input path or a value from one; all may be private.
 fn run_session(cmd: SessionCmd) -> anyhow::Result<i32> {
     use sonde_llm::schema::config_err;
     use sonde_llm::session;
-    let SessionCmd::Check { corpus, deny_file, json_out } = cmd;
+    let bytes =
+        |p: &Path, what: &str| std::fs::read(p).map_err(|e| config_err(format!("cannot read {what} ({})", e.kind())));
     let read = |p: &Path, what: &str| {
-        let bytes = std::fs::read(p).map_err(|e| config_err(format!("cannot read the {what} ({})", e.kind())))?;
-        String::from_utf8(bytes).map_err(|_| config_err(format!("the {what} is not UTF-8")))
+        String::from_utf8(bytes(p, what)?).map_err(|_| config_err(format!("{what} is not UTF-8")))
     };
-    let deny = deny_file.as_deref().map(|p| read(p, "deny file")).transpose()?;
+    let (corpus, deny_file) = match &cmd {
+        SessionCmd::Check { corpus, deny_file, .. } | SessionCmd::Weights { corpus, deny_file, .. } => {
+            (corpus.clone(), deny_file.clone())
+        }
+    };
+    let deny = deny_file.as_deref().map(|p| read(p, "the deny file")).transpose()?;
     let invalid = |_| config_err("the deny file has an invalid pattern");
     let deny_rules = hygiene::deny_rules(deny.as_deref().unwrap_or_default()).map_err(invalid)?;
     if deny.is_some() && deny_rules.is_empty() {
         return Err(config_err("the deny file has no patterns"));
     }
-    let text = read(&corpus, "corpus")?;
+    let rules = hygiene::rules(deny.as_deref()).map_err(invalid)?;
+    if let SessionCmd::Weights { private_dir, .. } = &cmd
+        && !private_dir.join(hygiene::PRIVATE_MARKER).is_file()
+    {
+        return Err(config_err(format!(
+            "--private-dir holds no {} marker: workload.json is private",
+            hygiene::PRIVATE_MARKER
+        )));
+    }
+    let text = read(&corpus, "the corpus")?;
     let corpus = session::read_corpus(&text, &deny_rules).map_err(|problems| {
         let lines: Vec<String> = problems.iter().map(ToString::to_string).collect();
         config_err(format!("session corpus refused:\n{}", lines.join("\n")))
     })?;
-    let summary = session::summarize(&corpus);
-    let bytes = match hygiene::shareable_json(&summary, &hygiene::rules(deny.as_deref()).map_err(invalid)?) {
-        Ok(b) => b,
-        Err(label) => {
-            eprintln!("FAIL: session check: the summary matches the {label} rule; nothing written");
-            return Ok(1);
+    let write = |path: &Path, bytes: &[u8]| {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)?;
         }
+        std::fs::write(path, bytes)
     };
-    if let Some(path) = json_out {
-        let write = || {
-            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
+    match cmd {
+        SessionCmd::Check { json_out, .. } => {
+            let summary = session::summarize(&corpus);
+            let bytes = match hygiene::shareable_json(&summary, &rules) {
+                Ok(b) => b,
+                Err(label) => {
+                    eprintln!("FAIL: session check: the summary matches the {label} rule; nothing written");
+                    return Ok(1);
+                }
+            };
+            if let Some(path) = json_out {
+                write(&path, &bytes).map_err(|e| anyhow::anyhow!("cannot write the summary JSON ({})", e.kind()))?;
             }
-            std::fs::write(&path, bytes)
-        };
-        write().map_err(|e: std::io::Error| anyhow::anyhow!("cannot write the summary JSON ({})", e.kind()))?;
+            print!("{}", summary.terminal());
+        }
+        SessionCmd::Weights { blend, baseline_serving, baseline_receipt, map, private_dir, out, .. } => {
+            let map = bytes(&map, "the map")?;
+            let receipts = baseline_receipt.iter().enumerate();
+            let receipts = receipts.map(|(n, p)| bytes(p, &format!("--baseline-receipt {}", n + 1)));
+            let receipts = receipts.collect::<anyhow::Result<Vec<_>>>()?;
+            let inputs = session::weights::Inputs {
+                map: &map,
+                receipts: &receipts,
+                blend: &blend,
+                baseline_serving: &baseline_serving,
+            };
+            let derived = session::weights::derive(&corpus, &inputs).map_err(config_err)?;
+            let shareable = match hygiene::shareable_json(&derived.weights, &rules) {
+                Ok(b) => b,
+                Err(label) => {
+                    eprintln!("FAIL: session weights: session-weights.json matches the {label} rule; nothing written");
+                    return Ok(1);
+                }
+            };
+            let mut workload = serde_json::to_vec_pretty(&derived.workload)?;
+            workload.push(b'\n');
+            // Both files or neither, across runs too: an earlier workload.json goes first (if it cannot, nothing
+            // changes), then the shareable file is written, then the private one; a failure removes what was written.
+            let (shared, private) = (out.join("session-weights.json"), private_dir.join("workload.json"));
+            match std::fs::remove_file(&private) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    anyhow::bail!("cannot replace workload.json ({}); nothing written", e.kind())
+                }
+                _ => {}
+            }
+            let written = write(&shared, &shareable)
+                .map_err(|e| format!("cannot write session-weights.json ({})", e.kind()))
+                .and_then(|()| {
+                    hygiene::write_private(&private, &workload)
+                        .map_err(|e| format!("cannot write workload.json ({})", e.kind()))
+                });
+            if let Err(why) = written {
+                let _ = (std::fs::remove_file(&shared), std::fs::remove_file(&private));
+                anyhow::bail!("{why}; neither file is left");
+            }
+            print!("{}", derived.terminal);
+        }
     }
-    print!("{}", summary.terminal());
     Ok(0)
 }
 

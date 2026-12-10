@@ -34,6 +34,9 @@ use crate::schema::{Finding, TOOL_BUILD, TOOL_NAME, TOOL_VERSION, TargetProfile,
 use crate::workload::nonce;
 use receipt::{GpuInfo, Hardware, PromptSet, RECEIPT_SCHEMA, Receipt, Recipe};
 
+/// Six decimals, as score and session weights write their numbers.
+pub(crate) use pass::round6;
+
 /// Cold prefill repetitions of the prefill cell.
 const PREFILL_REPS: usize = 3;
 
