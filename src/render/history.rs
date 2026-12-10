@@ -104,6 +104,8 @@ pub struct LegacyFloor {
     pub decode_aggregate_tok_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decode_tok_s_p50: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_tok_s_mean: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttft_s_p50: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -141,6 +143,8 @@ pub struct LegacyAtConcurrency {
     pub decode_aggregate_tok_s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decode_tok_s_p50: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_tok_s_mean: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ttft_s_p50: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -288,6 +292,7 @@ pub fn scan(dir: &Path) -> Result<History, String> {
                         concurrency: f.concurrency,
                         decode_aggregate_tok_s: f.decode_aggregate_tok_s,
                         decode_tok_s_p50: f.decode_tok_s_p50,
+                        decode_tok_s_mean: f.decode_tok_s_mean,
                         ttft_s_p50: f.ttft_s_p50,
                         ttft_s_p99: f.ttft_s_p99,
                     })

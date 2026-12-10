@@ -22,6 +22,7 @@ enum Kind {
     Capacity,
     Kl,
     Score,
+    Projection,
 }
 struct Series {
     label: String,
@@ -41,7 +42,12 @@ pub(super) fn panels(rows: &[Row], levels: &BTreeSet<u32>, aggregate: u32, ttft:
     let mut panels = vec![
         Panel {
             title: "Per-stream decode",
-            unit: "Median output tokens/s per stream".into(),
+            unit: if rows.iter().any(|r| r.mean_decode) {
+                "Output tokens/s per stream · statistic by benchmark"
+            } else {
+                "Median output tokens/s per stream"
+            }
+            .into(),
             kind: Kind::Floor,
             series: floor,
         },
@@ -62,7 +68,12 @@ pub(super) fn panels(rows: &[Row], levels: &BTreeSet<u32>, aggregate: u32, ttft:
         },
         Panel {
             title: "Prefill throughput",
-            unit: "Mean input tokens/s · cached appends when measured".into(),
+            unit: if rows.iter().any(|r| r.legacy && r.prefill.is_some()) {
+                "Input tokens/s · method by benchmark"
+            } else {
+                "Mean input tokens/s · cached appends when measured"
+            }
+            .into(),
             kind: Kind::Prefill,
             series: vec![series(String::new(), &|r| r.prefill)],
         },
@@ -84,6 +95,12 @@ pub(super) fn panels(rows: &[Row], levels: &BTreeSet<u32>, aggregate: u32, ttft:
             kind: Kind::Score,
             series: vec![series(String::new(), &|r| Some(r.score.as_ref()?.value))],
         },
+        Panel {
+            title: "Modeled workload score",
+            unit: "Seconds saved per baseline request-hour".into(),
+            kind: Kind::Projection,
+            series: vec![series(String::new(), &|r| Some(r.projection.as_ref()?.saved_s_per_request_hour))],
+        },
     ];
     for p in &mut panels {
         p.series.retain(|s| s.values.iter().any(Option::is_some));
@@ -101,10 +118,13 @@ pub(super) fn panels(rows: &[Row], levels: &BTreeSet<u32>, aggregate: u32, ttft:
 
 // Some old measurements predate workload fingerprints. Continuity then needs an explicit method in the spec.
 fn edge(a: &Row, b: &Row, kind: Kind) -> (bool, Option<String>) {
-    if kind == Kind::Score {
+    if matches!(kind, Kind::Score | Kind::Projection) {
         return (false, None);
     }
-    if matches!(kind, Kind::Capacity | Kind::Kl) {
+    if kind == Kind::Capacity {
+        return (true, None);
+    }
+    if kind == Kind::Kl {
         return (!a.legacy && !b.legacy, None);
     }
     let (old, new) =
@@ -123,7 +143,10 @@ fn edge(a: &Row, b: &Row, kind: Kind) -> (bool, Option<String>) {
     if kind == Kind::Prefill && a.cold.zip(b.cold).is_some_and(|(x, y)| x != y) {
         return (false, Some(if b.cold == Some(true) { "Cold prefill" } else { "Cached append ramp" }.into()));
     }
-    (!a.legacy && (new.is_some() || a.fingerprint.is_some() && a.fingerprint == b.fingerprint), None)
+    if kind == Kind::Floor && a.mean_decode != b.mean_decode {
+        return (false, Some("Per-stream statistic changed".into()));
+    }
+    (new.is_some() || !a.legacy && a.fingerprint.is_some() && a.fingerprint == b.fingerprint, None)
 }
 
 fn rule(x1: f64, y1: f64, x2: f64, y2: f64, color: &str, width: f64) -> Line {
@@ -169,6 +192,12 @@ fn scale(p: &Panel, rows: &[Row]) -> (f64, f64, f64) {
         for s in rows.iter().filter_map(|r| r.score.as_ref()) {
             range.0 = range.0.min(s.low.unwrap_or(s.value)).min(0.0);
             range.1 = range.1.max(s.high.unwrap_or(s.value)).max(0.0);
+        }
+    }
+    if p.kind == Kind::Projection {
+        for estimate in rows.iter().filter_map(|r| r.projection.as_ref()) {
+            range.0 = range.0.min(estimate.sensitivity_low).min(0.0);
+            range.1 = range.1.max(estimate.sensitivity_high).max(0.0);
         }
     }
     let (lo, hi) = range;
@@ -221,7 +250,7 @@ fn panel_plot(b: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)], hero:
             }
             "Prefill throughput" | "KV capacity" => 1,
             "Divergence from reference" => 3,
-            "Workload score" => 2,
+            "Workload score" | "Modeled workload score" => 2,
             _ => i,
         };
         COLORS[slot % COLORS.len()]
@@ -340,10 +369,35 @@ fn panel_plot(b: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)], hero:
                 && let Some(old) = s.values[i - 1]
                 && edge(&rows[i - 1], &rows[i], p.kind).0
             {
-                g.append(rule(at(i - 1), ay(old), cx, cy, color, if hero { 2.8 } else { 2.1 }));
+                let line = rule(at(i - 1), ay(old), cx, cy, color, if hero { 2.8 } else { 2.1 });
+                g.append(if rows[i].legacy { line.set("stroke-dasharray", "5 3") } else { line });
             }
             let mut hollow = rows[i].legacy;
             let mut desc = format!("{} · {} UTC · {} {}: {v}", rows[i].label, rows[i].date, p.title, s.label);
+            let method = match p.kind {
+                Kind::Floor => rows[i].floor_method.as_deref(),
+                Kind::Prefill => rows[i].prefill_method.as_deref(),
+                _ => None,
+            };
+            if let Some(method) = method {
+                desc += &format!(" · {method}");
+            }
+            if p.kind == Kind::Projection
+                && let Some(e) = &rows[i].projection
+            {
+                hollow = true;
+                desc += &format!(
+                    " · {} vs {} · sensitivity {}–{} s per baseline request-hour",
+                    e.profile,
+                    rows[i - 1].label,
+                    e.sensitivity_low,
+                    e.sensitivity_high
+                );
+                g.append(rule(cx, ay(e.sensitivity_low), cx, ay(e.sensitivity_high), color, 1.4));
+                for cap in [e.sensitivity_low, e.sensitivity_high] {
+                    g.append(rule(cx - 3.0, ay(cap), cx + 3.0, ay(cap), color, 1.4));
+                }
+            }
             if p.kind == Kind::Score
                 && let Some(score) = &rows[i].score
             {
@@ -429,6 +483,16 @@ pub(super) fn draw(title: &str, rows: &[Row], panels: &[Panel], hashes: &[String
     if rows.iter().any(|r| r.legacy) {
         footer
             .push("Hollow historical points are legacy summaries. Their benchmark is identified in the recipe.".into());
+    }
+    if let Some((i, estimate)) = rows.iter().enumerate().rev().find_map(|(i, r)| Some((i, r.projection.as_ref()?))) {
+        footer.push(format!(
+            "{} vs {} · {} · model sensitivity {}–{} s per baseline request-hour.",
+            rows[i].label,
+            rows[i - 1].label,
+            estimate.profile,
+            number(estimate.sensitivity_low),
+            number(estimate.sensitivity_high)
+        ));
     }
     let excluded: usize = rows.iter().map(|r| r.excluded).sum();
     if excluded > 0 {
