@@ -591,15 +591,22 @@ impl Client {
         for (k, v) in extra {
             b.insert(k.clone(), v.clone());
         }
-        // Usage is always asked for on a stream; a caller's own stream options (continuous usage) are kept beside it.
-        if b.get("stream") == Some(&Value::Bool(true)) {
-            let mut so = match b.remove("stream_options") {
-                Some(Value::Object(o)) => o,
-                _ => Map::new(),
-            };
-            so.insert("include_usage".into(), json!(true));
-            b.insert("stream_options".into(), Value::Object(so));
+        stream_usage(&mut b);
+        Value::Object(b)
+    }
+
+    /// A streamed generation from prompt token IDs on `/completions`, the prompt taken as given (no template, no
+    /// special tokens added): `extra` sets every other field. Sent with [`Client::send`], it is parsed by the frame
+    /// and usage parser chat streams use; `/completions` has no `tool_choice` or `response_format`.
+    pub fn ids_body(&self, ids: &[u64], extra: &Map<String, Value>) -> Value {
+        let mut b = Map::new();
+        b.insert("model".into(), json!(self.model));
+        b.insert("prompt".into(), json!(ids));
+        for (k, v) in extra {
+            b.insert(k.clone(), v.clone());
         }
+        b.insert("stream".into(), json!(true));
+        stream_usage(&mut b);
         Value::Object(b)
     }
 
@@ -882,6 +889,18 @@ impl Client {
             out.push(ModelCard { id: id.to_string(), max_model_len: len });
         }
         Ok(out)
+    }
+}
+
+/// Usage is always asked for on a stream; a caller's own stream options (continuous usage) are kept beside it.
+pub fn stream_usage(b: &mut Map<String, Value>) {
+    if b.get("stream") == Some(&Value::Bool(true)) {
+        let mut so = match b.remove("stream_options") {
+            Some(Value::Object(o)) => o,
+            _ => Map::new(),
+        };
+        so.insert("include_usage".into(), json!(true));
+        b.insert("stream_options".into(), Value::Object(so));
     }
 }
 
@@ -1287,6 +1306,18 @@ mod tests {
         assert!(
             consume(r#"{"choices":[{"delta":{"tool_calls":"x"}}]}"#, true, &mut out, &mut calls, &mut first).is_err()
         );
+    }
+
+    #[test]
+    fn a_token_id_body_streams_with_usage_and_keeps_the_ids() {
+        let c = Client::new("http://127.0.0.1:1/v1", "m", None, 1.0, Deadline::after(1.0)).unwrap();
+        let extra = opts(&[("max_tokens", json!(4)), ("stream_options", json!({"continuous_usage_stats": true}))]);
+        let b = c.ids_body(&[7, 8], &extra);
+        assert_eq!(
+            (&b["model"], &b["prompt"], &b["stream"], &b["max_tokens"]),
+            (&json!("m"), &json!([7, 8]), &json!(true), &json!(4))
+        );
+        assert_eq!(b["stream_options"], json!({"continuous_usage_stats": true, "include_usage": true}));
     }
 
     #[test]
