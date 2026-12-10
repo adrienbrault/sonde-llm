@@ -381,6 +381,23 @@ fn a_substring_of_a_known_value_resolves() {
 }
 
 #[test]
+fn an_escaped_literal_pattern_strips_and_resolves() {
+    // Strip a JSON spec's closing brace, append a key, pass it to the server.
+    let spec = |pattern: &str| {
+        let to = format!(
+            "SPEC='{{\"method\":\"example\",\"num_speculative_tokens\":2}}'\nSPEC=${{SPEC%{pattern}}}',\"backend\":\"EXAMPLE\"}}'\nPARSER_ARGS=(--speculative-config \"$SPEC\" --enable-auto-tool-choice"
+        );
+        edited("vllm-docker.sh", "PARSER_ARGS=(--enable-auto-tool-choice", &to)
+    };
+    let (_d, path) = spec(r"\}");
+    let rows = run(&path, healthy());
+    assert!(rows.iter().all(|r| r.status == Status::Pass), "{}", show(&rows));
+    // An unescaped glob is not a literal pattern.
+    let (_d, path) = spec(r"\}*");
+    assert_eq!(status(&run(&path, healthy()), "unresolved-arguments"), Status::Warn);
+}
+
+#[test]
 fn fixtures_tokenizer_and_template() {
     let p = TargetProfile::load(&fixture("fixtures-profile.json")).unwrap();
     let rows = run_preflight(None, &p, None);

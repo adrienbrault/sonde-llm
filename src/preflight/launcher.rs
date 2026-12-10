@@ -698,8 +698,9 @@ fn parameter(env: &mut Env, e: &ParameterExpr, q: Quote, out: &mut Out) {
     }
 }
 
-/// `${X#text}`, `${X%text}` (and `##`, `%%`) with a literal pattern: no glob, quote or expansion character, so the
-/// smallest and the largest match are the same text. A pattern that is not literal stays unresolved.
+/// `${X#text}`, `${X%text}` (and `##`, `%%`) with a literal pattern: no unescaped glob, quote or expansion character
+/// (`\c` is the character c), so the smallest and the largest match are the same text. Any other pattern stays
+/// unresolved.
 fn strip_literal(
     env: &Env,
     e: &ParameterExpr,
@@ -709,10 +710,19 @@ fn strip_literal(
     q: Quote,
     out: &mut Out,
 ) {
-    let pattern = pattern.unwrap_or_default();
-    if pattern.contains(['*', '?', '[', '\\', '$', '\'', '"', '`', '~']) {
-        return out.bare(&marker(&expansion_name(e)));
+    let mut text = String::new();
+    let mut chars = pattern.unwrap_or_default().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some(c) if c != '\n' => text.push(c),
+                _ => return out.bare(&marker(&expansion_name(e))),
+            },
+            '*' | '?' | '[' | '$' | '\'' | '"' | '`' | '~' => return out.bare(&marker(&expansion_name(e))),
+            c => text.push(c),
+        }
     }
+    let pattern = text.as_str();
     let found = match lookup(env, p) {
         Lookup::Unset => return out.bare(&marker(&parameter_name(p))),
         Lookup::Unknown(m) => return out.bare(&m),
@@ -2752,6 +2762,14 @@ mod tests {
         assert_eq!(fields(&mut d, "x${D%% cd}"), ["xsha256:ab"]);
         assert_eq!(fields(&mut d, "${D#nope}"), ["sha256:ab", "cd"]);
         assert_eq!(fields(&mut d, "${NOPE#x}"), ["<unresolved:NOPE>"]);
+        // `\c` in a pattern is the literal c; an unescaped glob character is not literal.
+        let mut j = env(&[("S", r#"{"a":1}"#), ("T", "a*")]);
+        assert_eq!(fields(&mut j, r"${S%\}}"), [r#"{"a":1"#]);
+        assert_eq!(fields(&mut j, r"${S#\{}"), [r#""a":1}"#]);
+        assert_eq!(fields(&mut j, r#"${S%\}}',"b":2}'"#), [r#"{"a":1,"b":2}"#]);
+        assert_eq!(fields(&mut j, r"${T%\*}"), ["a"]);
+        assert_eq!(fields(&mut j, r"${T%%\*}"), ["a"]);
+        assert_eq!(fields(&mut j, "${T%*}"), ["<unresolved:T>"]);
         assert_eq!(fields(&mut e, "$(date)x"), ["<unresolved:command-substitution>x"]);
         assert_eq!(fields(&mut e, "$1"), ["<unresolved:$1>"]);
     }
