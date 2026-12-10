@@ -60,17 +60,23 @@ fn stats(m: &MeasuredShape) -> Vec<&PassStats> {
 /// rarely move a frame by half a step.
 const STEP_MS: f64 = 10.0;
 
+/// The step of the test whose 1 % bounds hold only while the clock reads every step of a 160-step window: a loaded host
+/// holds every stream's frame back together up to about 13 ms, and frames half a step late are read as the next step's
+/// (a step lost, the window's step time a step's share off). At 10 ms two such wakes in one window, 5 ms each, fail
+/// it; at 20 ms each takes 10 ms.
+const WIDE_STEP_MS: f64 = 20.0;
+
 fn near(got: f64, want: f64, tolerance: f64) -> bool {
     (got / want - 1.0).abs() <= tolerance
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn known_step_time_and_acceptance_are_recovered_with_skipped_frames_and_staggered_starts() {
-    // 10 ms steps whatever the batch, ±5 % jitter, 1, 2 then 3 tokens per step from an offset set by the prompt; every
+    // 20 ms steps whatever the batch, ±5 % jitter, 1, 2 then 3 tokens per step from an offset set by the prompt; every
     // stream holds back one frame in nine (at its own phase) and starts up to three steps late. Pooled frame gaps
-    // would read 10 × 9 / 8 = 11.25 ms.
+    // would read 20 × 9 / 8 = 22.5 ms.
     let load = Load {
-        token_ms: STEP_MS,
+        token_ms: WIDE_STEP_MS,
         slowdown: 0.0,
         jitter: 0.05,
         accept: vec![1, 2, 3],
@@ -83,17 +89,18 @@ async fn known_step_time_and_acceptance_are_recovered_with_skipped_frames_and_st
     let run = measure(&server, p, "seed-1", 1, ChangeClass::Identical).await;
     let m = only(&run);
     assert!(m.unmeasured.is_none() && m.flags.is_empty(), "{m:#?}");
+    // Two tokens per step inside the window, per stream and summed over four.
+    let decode = 2.0 * 1000.0 / WIDE_STEP_MS;
     for s in stats(m) {
-        assert!(near(s.step_ms, STEP_MS, 0.01) && near(s.tokens_per_step, 2.0, 0.01), "{s:?}");
+        assert!(near(s.step_ms, WIDE_STEP_MS, 0.01) && near(s.tokens_per_step, 2.0, 0.01), "{s:?}");
         assert!((s.missing_frames - 1.0 / 9.0).abs() < 0.02, "{s:?}");
         assert!(s.tokens_per_step_exact && s.decode_in_window, "{s:?}");
-        // Two tokens per 10 ms step inside the window, per stream and summed over four.
-        assert!(near(s.decode_tok_s_p50, 200.0, 0.02), "{s:?}");
-        assert!(near(s.decode_aggregate_tok_s.unwrap(), 800.0, 0.02), "{s:?}");
+        assert!(near(s.decode_tok_s_p50, decode, 0.02), "{s:?}");
+        assert!(near(s.decode_aggregate_tok_s.unwrap(), 4.0 * decode, 0.02), "{s:?}");
         assert_eq!(s.gen_tokens, 4 * 360, "{s:?}");
     }
     let sum = m.summary.as_ref().unwrap();
-    assert!(near(sum.step_ms, STEP_MS, 0.01) && near(sum.tokens_per_step, 2.0, 0.01), "{sum:?}");
+    assert!(near(sum.step_ms, WIDE_STEP_MS, 0.01) && near(sum.tokens_per_step, 2.0, 0.01), "{sum:?}");
     assert_eq!((sum.passes, sum.tokens_per_step_exact, sum.decode_in_window), (2, true, true));
     // The engine counted every token the usage reported, and an output for every step, skipped frames included: the
     // step clock holds them, so no frames flag.
@@ -123,7 +130,7 @@ async fn known_step_time_and_acceptance_are_recovered_with_skipped_frames_and_st
     let run = measure(&server, p, "seed-1", 2, ChangeClass::Identical).await;
     for s in stats(only(&run)) {
         assert!(near(s.tokens_per_step, 2.0, 0.01) && !s.tokens_per_step_exact, "{s:?}");
-        assert!(!s.decode_in_window && s.tail_share > 0.05 && near(s.decode_tok_s_p50, 200.0, 0.03), "{s:?}");
+        assert!(!s.decode_in_window && s.tail_share > 0.05 && near(s.decode_tok_s_p50, decode, 0.03), "{s:?}");
     }
 }
 
@@ -247,21 +254,24 @@ async fn a_shape_that_completes_7_of_8_passes_is_a_partial_void_with_its_numbers
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_engine_stall_is_one_stall_and_is_excluded() {
-    // Every 40th engine step takes 40 ms longer for both streams: two or three of them fall inside each window of
-    // about 100 steps, each counted once and left out of the steady mean. 2 %: on a host so busy that the process
-    // misses most of a step again and again, the clock can lose one step of a window's hundred.
-    let load = Load { token_ms: STEP_MS, slowdown: 0.0, stall_every: Some(40), stall_ms: 40.0, ..Default::default() };
+    // 40 ms steps, every 10th of them 160 ms longer for both streams: a 200 ms gap, five steps against the stall
+    // threshold of three. A stall frame late by half a step would share its cluster with the next step's and split the
+    // gap into two under the threshold (or two stalls); at 40 ms that takes a 20 ms late wake, past what a loaded host
+    // shows. Two or three stalls fall inside each window of about 26 steps (30, the first 4 skipped), each counted once
+    // and left out of the steady mean.
+    let step = 40.0;
+    let load = Load { token_ms: step, slowdown: 0.0, stall_every: Some(10), stall_ms: 160.0, ..Default::default() };
     let server = load_mock(load).await;
-    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 120, 2)]), json!({}));
+    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 30, 2)]), json!({"skip_steps": 4}));
     let run = measure(&server, p, "s", 1, ChangeClass::Identical).await;
     let m = only(&run);
     for s in stats(m) {
         assert!((2..=3).contains(&s.stalls), "{s:?}");
-        assert!(near(s.step_ms_ex_stalls, STEP_MS, 0.02), "{s:?}");
+        assert!(near(s.step_ms_ex_stalls, step, 0.02), "{s:?}");
         assert!(s.step_ms > 1.1 * s.step_ms_ex_stalls, "{s:?}");
     }
     let sum = m.summary.as_ref().unwrap();
-    assert!(sum.stalls >= 4 && near(sum.step_ms_ex_stalls, STEP_MS, 0.02), "{sum:?}");
+    assert!(sum.stalls >= 4 && near(sum.step_ms_ex_stalls, step, 0.02), "{sum:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

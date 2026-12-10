@@ -736,6 +736,15 @@ fn engine(token_ms: f64) -> Load {
     Load { token_ms, slowdown: 0.0, ..Default::default() }
 }
 
+/// The engine of a run whose verdict must decide: four tokens a step at `token_ms`, so a block takes as long as one
+/// token a step at a quarter of it, but every step lasts long against a loaded host's late wakes. Measure's step clock
+/// reads a stream's frames under a quarter step apart as one step's text and rounds a late frame's gap to whole steps,
+/// so at 4 or 5 ms a step the few milliseconds a busy host holds a frame back void a block (bunched frames) or lose a
+/// step the engine counted (merged outputs), on one arm only: a FAIL.
+fn coarse(token_ms: f64) -> Load {
+    Load { tokens_per_frame: 4, ..engine(token_ms) }
+}
+
 #[test]
 fn interrupt_during_measurement_sets_the_partial_block_aside() {
     // A block of about 3 s, so the signal lands inside the second one even on a loaded machine.
@@ -1201,29 +1210,29 @@ fn a_partial_shape_is_a_void_kept_once_and_reported() {
 
 const COSTS: [&str; 3] = ["boot.base=60", "restore=30", "switch=5"];
 
-/// A same-boot run whose blocks decide at verdict's first look (3 pairs; up to 6, since a loaded machine can void a
-/// pair): the candidate on its own listener, 20 % faster, so no pair reads as a regression; a 10 % margin; no
-/// continuous usage, so no shape is modeled; the rebase objective. Verdict PASSes, score is `decided` with its
-/// objective met: a candidate eligible for qualification.
+/// A same-boot run whose blocks decide at verdict's first look (3 pairs, up to 6): [`coarse`] 20 ms steps, the
+/// candidate on its own listener, 20 % faster, so no pair reads as a regression; a 10 % margin; no continuous usage, so
+/// no shape is modeled; the rebase objective. Verdict PASSes, score is `decided` with its objective met: a candidate
+/// eligible for qualification.
 fn deciding(scenario: Value, plan: &[&str]) -> Lab {
     let edit = |p: &mut Value, w: &mut Value| {
         (p["bench"]["continuous_usage"], p["bench"]["verdict"]["margin"]) = (false.into(), 0.1.into());
         (w["objective"], w["margin_s_per_request_hour"]) = ("rebase".into(), 1000.0.into());
     };
-    paced(Lab::build_with("same-boot", scenario, &COSTS, Some(engine(5.0)), edit, plan).pairs("6"), 5.0, 0.8)
+    paced(Lab::build_with("same-boot", scenario, &COSTS, Some(coarse(20.0)), edit, plan).pairs("6"), 20.0, 0.8)
 }
 
-/// The candidate on a second mock, its token time `speed` times `token_ms`.
+/// The candidate on a second [`coarse`] mock, its step time `speed` times `token_ms`.
 fn paced(lab: Lab, token_ms: f64, speed: f64) -> Lab {
     let rt = &lab.server.as_ref().unwrap().1;
-    let mode = common::Mode { load: Some(Load { speed, ..engine(token_ms) }), ..Default::default() };
+    let mode = common::Mode { load: Some(Load { speed, ..coarse(token_ms) }), ..Default::default() };
     let fast = rt.block_on(common::start(mode));
     lab.script(|sc| sc["base_urls"] = json!({"candidate": fast.base}));
     lab
 }
 
 /// [`deciding`] on one boot per arm (up to 4 pairs, the base's blocks all first), its margin wide enough for the boot
-/// floor, and tokens 10 ms apart, so a loaded machine does not merge a faster candidate's frames: score is `covered`.
+/// floor, and [`coarse`] steps 40 ms apart: score is `covered`.
 /// A floor bound to its build would make the plan decidable; the plan says so here directly. `margin` is the
 /// objective's.
 fn deciding_per_arm(scenario: Value, margin: f64) -> Lab {
@@ -1232,9 +1241,9 @@ fn deciding_per_arm(scenario: Value, margin: f64) -> Lab {
         (w["objective"], w["margin_s_per_request_hour"]) = ("rebase".into(), margin.into());
     };
     let costs = ["boot.base=60", "boot.candidate=60", "restore=30"];
-    let lab = Lab::build_with("one-boot-per-arm", scenario, &costs, Some(engine(10.0)), edit, &[]).pairs("4");
+    let lab = Lab::build_with("one-boot-per-arm", scenario, &costs, Some(coarse(40.0)), edit, &[]).pairs("4");
     lab.edit_plan(|p| p["decision"]["readiness"] = "decidable".into());
-    paced(lab, 10.0, 0.8)
+    paced(lab, 40.0, 0.8)
 }
 
 #[test]
@@ -1583,8 +1592,8 @@ fn a_pass_that_is_not_eligible_never_qualifies() {
         p["bench"]["verdict"]["margin"] = 0.1.into();
         (w["objective"], w["margin_s_per_request_hour"]) = ("rebase".into(), 0.0.into());
     };
-    let lab = Lab::build_with("same-boot", json!({"same_boot": true}), &COSTS, Some(engine(5.0)), edit, &[]);
-    let lab = paced(lab.pairs("6"), 5.0, 1.03).qualify();
+    let lab = Lab::build_with("same-boot", json!({"same_boot": true}), &COSTS, Some(coarse(20.0)), edit, &[]);
+    let lab = paced(lab.pairs("6"), 20.0, 1.03).qualify();
     let (code, o, e) = lab.run(HOLD);
     let (r, _) = lab.report();
     assert_eq!((&r["status"]["verdict"], &r["score"]["decision"]), (&json!("PASS"), &json!("covered")), "{o}{e}");
@@ -1636,7 +1645,7 @@ fn exit_codes_keep_measurement_verdict_and_restore_apart() {
     lab.script(|sc| sc["qualify"]["gate"]["exit"] = 1.into());
     row(&lab, 6, json!({"verdict": "PASS", "qualification": "failed", "restoration": "restored"}));
     // 1: a FAIL (the candidate 25 % slower), and a PASS on a descriptive plan.
-    let lab = paced(deciding(json!({"same_boot": true}), &[]), 5.0, 1.25).qualify();
+    let lab = paced(deciding(json!({"same_boot": true}), &[]), 20.0, 1.25).qualify();
     row(&lab, 1, json!({"measurement": "complete", "verdict": "FAIL", "qualification": "not_run"}));
     let lab = deciding(json!({"same_boot": true}), &[]);
     lab.edit_plan(|p| p["decision"]["readiness"] = "descriptive".into());
