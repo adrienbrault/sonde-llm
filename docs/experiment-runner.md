@@ -30,7 +30,7 @@ The first matching row is the exit. No error reaches the CLI's generic 1. Exit 2
 | exit | when |
 |---|---|
 | 5 | restoration failed or unknown, a check failed at the verify after the restore, or cleanup outstanding from an earlier attempt: no boot until a later run's reconcile clears it (`next: clear_cleanup`) |
-| 4 | incomplete: a verb that timed out, failed or was interrupted, the host not acquired, the lease lost (at a boot or at a verify, even beside a failing check), the hold exhausted before any look, a measure error or panic, a block unmeasured on its retry, or a signal during reconcile (after a clean restore); or a qualification stopped before its judgement other than by a check or a forced value (`next: qualify`, or `new_run` when the candidate is stale) |
+| 4 | incomplete: a verb that timed out, failed or was interrupted, the host not acquired, the lease lost (at a boot or at a verify, even beside a failing check), the hold exhausted before any look, a measure error or panic, a block unmeasured on its retry, a second block with a failed request (`requests_failed`), or a signal during reconcile (after a clean restore); or a qualification stopped before its judgement other than by a check or a forced value (`next: qualify`, or `new_run` when the candidate is stale) |
 | 2 | refused: inputs, pins, an unusable plan, an unknown hold, `--pairs` over the budget, an argv, identity, image or layout mismatch, a wrong arm served, a failed check (`check_failed`, `checks_contradict`, `checks_missing`), a forced value the engine does not support (`forced_unsupported`) or does not apply (`forced_not_effective`), a stale arm, a run its journal shows cannot be completed (`next: new_run`), a preflight FAIL, measure's own precheck, a block file that cannot be set aside, blocks verdict cannot compare, or a missing boot floor (`next: calibrate_floor`) |
 | 6 | qualification failed: the gate or bench exited non-zero, or the receipt is not publishable |
 | 1 | verdict FAIL or VOID, or a PASS on a descriptive plan |
@@ -57,6 +57,15 @@ The blocks are `measure` blocks, measured in-process exactly as `measure --run-d
 
   Nothing else ever lands in `RUN/blocks/`. A panic inside the measurement is a failure like a measure error (`measure_panicked`): the block is set aside and the restore runs.
 - **A void shape is kept**, since voids are verdict's to read. **A block with an unmeasured shape** is moved to `RUN/set-aside/` and measured again at once, before the pair's other arm, so the seed's order holds. Unmeasured again, it is set aside too, and the run stops (exit 4).
+- **A failed request** is journaled as it fails, as `request_failed`. Each request a block sends carries its own `X-Request-Id` ([comparing](comparing.md#how-measure-works)). The record holds:
+  - `arm`, `block`, `shape` and `phase` (`prefill`, `warmup` or `timed`), with `pass` (timed only), `batch` (the prompt set) and `stream`;
+  - `request_id`, `started` (the seq of its block's `block_started`) and `attempt`;
+  - `error_kind` (`http`, `timeout`, `transport`, `protocol` or `config`), `status` and `error_category`, the safe label sonde gives an HTTP error body;
+  - `reply`, `reply_bytes` and `reply_sha256`: an HTTP error's reply as the client kept it (its first 400 bytes), with every credential shape the hygiene scan knows redacted to its label, then its size and sha256 before redaction;
+  - `engine_alive`: one `GET /v1/models` straight after the pass, true when it lists models, false otherwise (no answer within 10 s included), null when the block's time budget had run out and left no time to ask. It runs inside the block's task, so a signal still ends it.
+
+  The reply text and the request id stay in the private journal. Stdout prints the phase, kind, status and category. The shareable report copies the position and the enums, numbers and sha256 only. Once the block's time budget (the hold left before the restore) has run out, a request that timed out is not journaled: a timeout of the budget says nothing of the host. Any other failure in that pass, such as an HTTP reply the server sent before, still is.
+- **A second block with a failed request stops the run**, exit 4 (`requests_failed`). It counts each start of a block, a retry's included, in one attempt: an earlier invocation's attempts never count. Before it, every path keeps its rule. A block with an unmeasured shape is set aside and retried once, and a retry left unmeasured again stops as `unmeasured`. A block with a void shape is kept. A failed verify after a block gives `verify_failed`. The journal's `failure` record keeps the first failure.
 - **A key is never measured twice.** A key journaled measured is skipped, and `force` is never passed.
 - **A look after each pair.** After the verify that follows a pair's last block, the runner runs `verdict` in-process over `RUN/blocks/`, exactly as `verdict --run-dir RUN/blocks` reads it, and acts on its outcome; it computes no statistic, decision or ratio of its own. PASS, FAIL and VOID end the measurement. MORE, on one boot, measures verdict's `next.block` in `next.arms` order, while the pairs stay at most `--pairs` and the next pair fits both the budget and the hold. Blocks verdict cannot compare are refused (`not_comparable`); under one boot per arm, past every other check, the refusal is a missing boot floor (`floor_missing`). A `next` that is not the schedule's next key is refused (`next_mismatch`).
 - **One boot per arm** measures its fixed `--pairs`. The candidate gets a look after each of its blocks and stops early on PASS, FAIL or VOID. MORE at the end needs a new run.
@@ -83,7 +92,7 @@ It passes when both exit 0 and the receipt is publishable by its own judgement; 
 
 Every measuring run ends by writing `RUN/report.json` (`sonde-llm/experiment-report/v1`) and `RUN/report.md`, both or neither. They are **shareable**: a closed vocabulary of arm labels and shape ids from the plan, enums, sha256 values, numbers and journal seqs. Free text (failure details, adapter strings, verdict's notes and reasons, paths, URLs) stays in the private journal. Both pass the hygiene scan (`shareable_json`, and the same rules line by line for the Markdown) before either is written; a match withholds both and says so on stderr. An earlier run's report is removed first, so it never stands for this one.
 
-The Markdown keeps coverage, status, next, the arms, verdict, guards, score and minutes; the attempts and the qualification's record are in report.json.
+The Markdown keeps coverage, status, next, the arms, failed requests, verdict, guards, score and minutes; the attempts and the qualification's record are in report.json.
 
 - `coverage` (first line of the Markdown): status, share and uncovered shapes, from score when it ran, else from the plan.
 - `status`: `measurement` (`complete`, `stopped`, `incomplete`, `refused`), `stopped_by` (`budget`, `hold`), the verdict outcome, `qualification` (`not_run`, `passed`, `failed`), the last attempt's restoration and the outstanding count; `eligible`, `readiness`, `plan_sha256`.
@@ -93,7 +102,7 @@ The Markdown keeps coverage, status, next, the arms, verdict, guards, score and 
 - `guards`: each `--keep` cell's decision; one verdict has not decided is `not_decided`, never dropped.
 - `score`: decision, covered saved request-seconds per request-hour with its bounds, `credible_positive`, `paired_only`, `boot_floor_excluded`, `objective_met` and the regressions.
 - `minutes`: actual against estimated per plan component (`measurement.<arm>`, `boot.<arm>`, `switch`, `restore`), with each boot's bootaudit `ready_s`. An unknown estimate shows its actual and "estimate unknown" and stays out of `delta_s`; a lower bound prints `>=`. Only measuring attempts fill the rows. Host waiting (`waited_s`) and qualification (`qualification_s`: the children, and a qualify attempt's boot and restore) each have their own line. The plan's low and high totals are copied.
-- `attempts`: purpose, the first failure (phase, kind, seq), the restore outcome, whether the route was verified, the route target's image digest, outstanding cleanup (reason, seq; null once a later reconcile restored it) and blocks set aside.
+- `attempts`: purpose, the first failure (phase, kind, seq), the restore outcome, whether the route was verified, the route target's image digest, outstanding cleanup (reason, seq; null once a later reconcile restored it), blocks set aside, and `request_failed`: each failed request's `arm`, `block`, `shape`, `phase`, `pass`, `batch`, `stream`, `error_kind`, `status`, `error_category`, `reply_bytes`, `reply_sha256`, `engine_alive` and `seq`, never its reply text or request id. The Markdown adds one line per failed request with the same fields.
 - `qualification`: the first judgement (status, attempt, seq, both exits, the gate report's and receipt's sha256, publishable), or `not_run` with the reason this run stopped before one; null when it was not attempted.
 
 **What a later invocation can reuse.** A boot never comes back, and verdict refuses an arm on two boots.
@@ -307,6 +316,7 @@ The journal, `adapter/`, `looks/`, `score/` and `qualify/` are **private**: they
   - `attempt_continued`, when reconcile continues an attempt;
   - `preflight_checked`, with each arm's row and FAIL counts;
   - `block_started`, with the arm, index, boot id and image digest; `block_measured`, with the file's sha256, `adopted`, the wall seconds and any void shapes; `block_set_aside`, with a reason code (below);
+  - `request_failed`, each failed measure request, with its reply redacted ([above](#measuring-blocks---pairs-n));
   - `look`, with the pairs, outcome, verdict's next, and the look file and its sha256; `pair_checked`; `scored`, with the decision, `objective_met` and the score file's sha256;
   - `qualify_step`, and `qualified`, the judgement (written once);
   - `report_written`, with both files' sha256;
