@@ -84,12 +84,25 @@ pub(crate) fn ramp_prompt(words: usize, seed: &str) -> Value {
     json!([{"role": "user", "content": format!("{RAMP_HEAD}\n\n{}", filler(words, seed))}])
 }
 
+/// Prefix left warm in the server's KV cache by a successful chained prefill ramp, reusable by `floor-long`.
+pub(crate) struct CachedRampPrefix {
+    pub seed: String,
+    pub max_tokens: u64,
+    pub max_words: usize,
+}
+
+/// Output of [`prefill_cells`]: the measured prefill cells plus any verified warm prefix left in KV cache.
+pub(crate) struct PrefillRun {
+    pub cells: Vec<Cell>,
+    pub cached_prefix: Option<CachedRampPrefix>,
+}
+
 /// Runs the prefill ramp (or the legacy single-length cold cell when `bench.prefill_ramp` is `[]`).
-pub(crate) async fn prefill_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Vec<Cell> {
+pub(crate) async fn prefill_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> PrefillRun {
     let cfg = &ctx.profile.bench;
     let rungs = ramp_targets(cliff::window(ctx), cfg.prefill_tokens, cfg.prefill_ramp.as_deref());
     if rungs.is_empty() {
-        return vec![legacy_cold_prefill(ctx, plan, notes).await];
+        return PrefillRun { cells: vec![legacy_cold_prefill(ctx, plan, notes).await], cached_prefix: None };
     }
     run_ramp(ctx, plan, &rungs, notes).await
 }
@@ -113,7 +126,7 @@ async fn legacy_cold_prefill(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) ->
     cell
 }
 
-async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>) -> Vec<Cell> {
+async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>) -> PrefillRun {
     let ramp_seed = format!("{}-prefill-ramp", plan.seed);
     let max_tokens = ctx.profile.bench.prefill_decode_tokens.max(1);
     let extra = bench_request(ctx, max_tokens);
@@ -123,6 +136,8 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
     let mut cold_fallback = false;
     let mut prev_prompt: Option<u64> = None;
     let mut prev_words: usize = 0;
+    let mut saw_cache_hit = false;
+    let mut cache_healthy = true;
 
     for (idx, &target) in rungs.iter().enumerate() {
         let id = rung_id(target, &mut seen_ids);
@@ -166,6 +181,12 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
             Ok(c) => {
                 let (cell, measured_prompt) =
                     finish_rung(&id, target, &c, max_tokens, wall_s, prev_prompt, cold_fallback, idx, notes);
+                if idx > 0 && !cold_fallback {
+                    match (cell.cached_tokens_p50, prev_prompt) {
+                        (Some(ct), Some(pp)) if ct >= (pp as f64) * 0.5 => saw_cache_hit = true,
+                        _ => cache_healthy = false,
+                    }
+                }
                 let cell = Cell { pressure, ..cell };
                 let had_error = cell.errors > 0;
                 cells.push(cell);
@@ -183,7 +204,16 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
             }
         }
     }
-    cells
+    let cached_prefix = if !cold_fallback && cache_healthy && saw_cache_hit {
+        prev_prompt.filter(|&p| p > 0 && prev_words > 0).map(|max_tokens| CachedRampPrefix {
+            seed: ramp_seed,
+            max_tokens,
+            max_words: prev_words,
+        })
+    } else {
+        None
+    };
+    PrefillRun { cells, cached_prefix }
 }
 
 fn failed_cell(id: &str, target: u64, max_tokens: u64, wall_s: f64) -> Cell {

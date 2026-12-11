@@ -49,6 +49,35 @@ pub async fn run_cliff_opts(ctx: &Ctx, smoke: bool, no_telemetry: bool) -> Vec<F
     f.items
 }
 
+/// Output of [`run_cliff_deferred`]: the cliff findings collected so far plus the pre-cliff telemetry snapshot so
+/// `bench`'s deep prefill ramp can finalize `cliff/gpu-health` and `cliff/host-memory` against the same baseline.
+pub struct DeferredCliff {
+    pub findings: Vec<Finding>,
+    pub before: Option<telemetry::Snapshot>,
+}
+
+/// Runs the cliff layer while skipping N14's redundant cold deep prefill so `bench --mode qualify`'s deeper prefill
+/// ramp can supply the VRAM (`cliff/gpu-health`) and host-memory (`cliff/host-memory`) watermarks.
+pub async fn run_cliff_deferred(ctx: &Ctx, smoke: bool, no_telemetry: bool) -> DeferredCliff {
+    let mut f = Findings::new("cliff");
+    let before = if no_telemetry { None } else { Some(telemetry::snapshot(ctx).await) };
+    mixed_prefill::run(ctx, &mut f).await;
+    if !smoke {
+        contention::run(ctx, &mut f).await;
+    }
+    if let Some(ref before_snap) = before {
+        let after_cliff = telemetry::snapshot(ctx).await;
+        let warm =
+            if after_cliff.metrics.is_ok() { telemetry::warm_hit_rate(ctx).await } else { Err("no metrics".into()) };
+        f.items.push(telemetry::server_row(ctx, before_snap, &after_cliff, warm));
+        f.items.push(telemetry::deferred_gpu_row(ctx));
+        f.items.push(telemetry::deferred_host_row(ctx));
+    } else {
+        f.add("telemetry", "N16", crate::schema::Status::Skip, "skipped (--no-telemetry: gateway-only check)");
+    }
+    DeferredCliff { findings: f.items, before }
+}
+
 /// A user turn of `words` filler words followed by the counting instruction.
 pub(crate) fn prompt(words: usize, seed: &str) -> Value {
     json!([{"role": "user", "content": format!("{}\n\n{COUNT}", filler(words, seed))}])

@@ -82,20 +82,40 @@ fn ids(c: &Completion) -> Option<&[u64]> {
     c.token_ids.as_deref().filter(|t| !t.is_empty())
 }
 
+/// Evaluates two already-completed identical greedy requests (e.g. reused from `ceiling@c1`) as the `bench/determinism`
+/// N12 finding and receipt block, avoiding two extra standalone requests when `bench.reference_digest` is unset.
+pub(crate) fn from_pair(ctx: &Ctx, a: &Completion, b: &Completion) -> (Option<Determinism>, Vec<Finding>) {
+    let (det, probe) = evaluate_pair(ctx, a, b);
+    let mut f = Findings::new("bench");
+    f.add(ID, NEED, probe.status, probe.detail).fix(FIX).metrics(probe.metrics);
+    (det, f.items)
+}
+
 async fn measure(ctx: &Ctx, slot: &Mutex<Option<Determinism>>) -> Result<Probe, ApiError> {
     let a = greedy(ctx).await?;
     let b = greedy(ctx).await?;
-    let runs = json!([a.metrics(), b.metrics()]);
-    if let Some(r) = [&a, &b].into_iter().find(|r| !r.terminal_ok()) {
-        return Ok(Probe::new(
-            Status::Fail,
-            format!("greedy request ended without a terminal finish ({:?})", r.finish),
-            json!({"runs": runs}),
-        ));
+    let (det, probe) = evaluate_pair(ctx, &a, &b);
+    if let (Some(det), Ok(mut s)) = (det, slot.lock()) {
+        *s = Some(det);
     }
-    let (da, db, evidence) = match (ids(&a), ids(&b)) {
+    Ok(probe)
+}
+
+fn evaluate_pair(ctx: &Ctx, a: &Completion, b: &Completion) -> (Option<Determinism>, Probe) {
+    let runs = json!([a.metrics(), b.metrics()]);
+    if let Some(r) = [a, b].into_iter().find(|r| !r.terminal_ok()) {
+        return (
+            None,
+            Probe::new(
+                Status::Fail,
+                format!("greedy request ended without a terminal finish ({:?})", r.finish),
+                json!({"runs": runs}),
+            ),
+        );
+    }
+    let (da, db, evidence) = match (ids(a), ids(b)) {
         (Some(x), Some(y)) => (digest_ids(x), digest_ids(y), "token_ids"),
-        _ => (digest_text(&a), digest_text(&b), "text"),
+        _ => (digest_text(a), digest_text(b), "text"),
     };
     let reference = ctx.profile.bench.reference_digest.clone();
     let det = Determinism {
@@ -106,9 +126,6 @@ async fn measure(ctx: &Ctx, slot: &Mutex<Option<Determinism>>) -> Result<Probe, 
         reference,
         advisory: ctx.profile.bench.determinism_advisory.clone(),
     };
-    if let Ok(mut s) = slot.lock() {
-        *s = Some(det.clone());
-    }
     let mut failed = Vec::new();
     if !det.repeat_identical {
         failed.push(format!("two identical greedy requests differ ({db} after {})", det.digest));
@@ -122,7 +139,7 @@ async fn measure(ctx: &Ctx, slot: &Mutex<Option<Determinism>>) -> Result<Probe, 
             Some(r) => (Status::Warn, format!("; advisory by the profile (bench.determinism_advisory: {r})")),
             None => (Status::Fail, String::new()),
         };
-        return Ok(Probe::new(status, format!("{} (evidence: {evidence}){why}", failed.join("; ")), metrics));
+        return (Some(det), Probe::new(status, format!("{} (evidence: {evidence}){why}", failed.join("; ")), metrics));
     }
     // A reference of other evidence is not a failure, but the declared comparison did not happen: WARN at best.
     let (against, compared) = match (&det.reference, det.matches_reference) {
@@ -134,7 +151,7 @@ async fn measure(ctx: &Ctx, slot: &Mutex<Option<Determinism>>) -> Result<Probe, 
         (None, _) => (String::new(), true),
     };
     if evidence == "text" {
-        return Ok(Probe::new(
+        let probe = Probe::new(
             Status::Warn,
             format!(
                 "two greedy runs gave identical text ({}){against}; no output token IDs returned, so token-level \
@@ -142,14 +159,16 @@ async fn measure(ctx: &Ctx, slot: &Mutex<Option<Determinism>>) -> Result<Probe, 
                 det.digest
             ),
             metrics,
-        ));
+        );
+        return (Some(det), probe);
     }
     let status = if compared { Status::Pass } else { Status::Warn };
-    Ok(Probe::new(
+    let probe = Probe::new(
         status,
         format!("two greedy runs gave identical output token IDs ({}){against}", det.digest),
         metrics,
-    ))
+    );
+    (Some(det), probe)
 }
 
 #[cfg(test)]

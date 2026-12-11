@@ -218,6 +218,10 @@ enum Command {
         /// Skip N16 Prometheus and GPU telemetry (useful when testing through a shared gateway).
         #[arg(long, conflicts_with = "no_cliff")]
         no_telemetry: bool,
+        /// Skip cliff's redundant cold deep prefill (N14) and defer N16 gpu-health / host-memory to a subsequent
+        /// `bench --mode qualify --sample-vram --gate-report <gate.json>` run.
+        #[arg(long, conflicts_with = "no_cliff")]
+        defer_deep_prefill: bool,
         /// Broken-boot check after a boot, about a minute where cold prefill is fast (the deep cold prefill
         /// dominates): preflight only with --launcher or --checkpoint, discovery, the six known answers of N12,
         /// image-read, prefix-cache, effort-and-reasoning, tools-json and reasoning-history, no replay, and the cliff
@@ -301,7 +305,102 @@ enum Command {
         /// Atomically rewrite this JSON file after each qualify cell or sweep level.
         #[arg(long, value_name = "PATH")]
         status_file: Option<PathBuf>,
+        /// Always send two dedicated greedy determinism requests instead of reusing compatible ceiling@c1 completions.
+        #[arg(long)]
+        no_reuse_determinism: bool,
+        /// Sample GPU VRAM (nvidia-smi) and host memory around the deep prefill ramp, updating any deferred
+        /// cliff/gpu-health and cliff/host-memory rows in --gate-report.
+        #[arg(long)]
+        sample_vram: bool,
+        /// Override bench.prefill_ramp with explicit token depths (comma-separated, e.g. 32k,64k,128k,256k,500k;
+        /// pass "legacy" or "" for the legacy single-length cold prefill cell).
+        #[arg(long, value_name = "DEPTHS")]
+        prefill_ramp: Option<String>,
         /// Hard wall-clock seconds; default 2 h for qualify, 15 min for sweep.
+        #[arg(long)]
+        budget: Option<f64>,
+    },
+    /// Combined qualification run: optional boot-audit + `gate --replay --strict` + `bench --mode qualify` in one
+    /// invocation, deferring cliff's redundant cold deep prefill so N16 VRAM and host-memory watermarks are measured
+    /// directly during bench's deeper max-context prefill ramp.
+    Qualify {
+        #[command(flatten)]
+        target: Target,
+        /// Directory for boot-audit.json (when --boot-log is passed), gate.json, and qualify.json.
+        #[arg(long, value_name = "DIR")]
+        out_dir: Option<PathBuf>,
+        /// Override path for boot-audit.json (default <out-dir>/boot-audit.json when --boot-log is passed).
+        #[arg(long, value_name = "PATH")]
+        boot_audit_out: Option<PathBuf>,
+        /// Override path for gate.json (default <out-dir>/gate.json).
+        #[arg(long, value_name = "PATH")]
+        gate_out: Option<PathBuf>,
+        /// Override path for the qualify receipt (default <out-dir>/qualify.json). `--out` is the same flag.
+        #[arg(long, alias = "out", value_name = "PATH")]
+        receipt_out: Option<PathBuf>,
+        /// Raw boot log to audit into boot-audit.json and read KV pool / engine flags from.
+        #[arg(long, conflicts_with = "boot_audit")]
+        boot_log: Option<PathBuf>,
+        /// Pre-existing `boot-audit --json-out` file or boot log (same as `bench --boot-audit`).
+        #[arg(long, conflicts_with_all = ["boot_log", "kv_pool"])]
+        boot_audit: Option<PathBuf>,
+        /// Served GPU KV pool size in tokens (recorded in the receipt and shown in `history`).
+        #[arg(long, conflicts_with_all = ["boot_log", "boot_audit"])]
+        kv_pool: Option<u64>,
+        /// Checkpoint config.json (or its directory) for the preflight vision expectation.
+        #[arg(long)]
+        checkpoint: Option<PathBuf>,
+        /// Skip the growing multi-agent replay in the gate phase (replay is on by default in qualify).
+        #[arg(long)]
+        no_replay: bool,
+        /// Private local JSONL replayed after the synthetic replay.
+        #[arg(long, conflicts_with = "no_replay")]
+        recorded: Option<PathBuf>,
+        /// Also run the opt-in concurrent behaviour probes (N20–N23) in the gate phase.
+        #[arg(long)]
+        behaviour: bool,
+        /// Do not treat gate WARN rows as failures (strict is on by default in qualify).
+        #[arg(long)]
+        no_strict: bool,
+        /// Run cliff's own cold deep prefill (N14) instead of deferring VRAM/host-memory sampling to bench's ramp.
+        #[arg(long)]
+        no_defer_deep_prefill: bool,
+        /// Skip N16 Prometheus / GPU telemetry and per-cell pressure scrapes.
+        #[arg(long)]
+        no_telemetry: bool,
+        /// Recipe name shown on charts and cards.
+        #[arg(long)]
+        recipe_name: Option<String>,
+        /// Release label (e.g. r3) shown in README progression tables.
+        #[arg(long)]
+        release: Option<String>,
+        /// One-line Markdown description of what the release changed.
+        #[arg(long)]
+        description: Option<String>,
+        /// Image reference as served (e.g. registry/repo:tag).
+        #[arg(long)]
+        image: Option<String>,
+        /// Exact image digest (`sha256:...`); required for a publishable receipt.
+        #[arg(long)]
+        image_digest: Option<String>,
+        /// A `kl compare` or `kl score` report (--json-out) attached to the receipt; repeatable.
+        #[arg(long, value_name = "[NAME=]PATH")]
+        kl_report: Vec<String>,
+        #[command(flatten)]
+        manifest: ManifestArgs,
+        /// Hardware fact for the receipt (CPU, interconnect, power policy); repeatable.
+        #[arg(long)]
+        hardware_note: Vec<String>,
+        /// Always send two dedicated greedy determinism requests instead of reusing compatible ceiling@c1 completions.
+        #[arg(long)]
+        no_reuse_determinism: bool,
+        /// Override bench.prefill_ramp with explicit token depths (comma-separated, e.g. 32k,64k,128k,256k,500k).
+        #[arg(long, value_name = "DEPTHS")]
+        prefill_ramp: Option<String>,
+        /// Atomically rewrite this JSON file after each qualify cell.
+        #[arg(long, value_name = "PATH")]
+        status_file: Option<PathBuf>,
+        /// Hard wall-clock seconds for the combined run.
         #[arg(long)]
         budget: Option<f64>,
     },
@@ -2169,6 +2268,7 @@ async fn run_gate(
     behaviour: bool,
     no_cliff: bool,
     no_telemetry: bool,
+    defer_deep_prefill: bool,
     smoke: bool,
     budget: Option<f64>,
     out: Output,
@@ -2217,7 +2317,11 @@ async fn run_gate(
         // The smoke keeps the whole cliff layer: at the defaults N15 costs about 8 s (a 1 s settle, a 32K-token cold
         // prefill of ~2.5 s at 13K tok/s, a 4 s recovery wait), under the ~10 s it can spare.
         if !no_cliff {
-            findings.extend(sonde_llm::cliff::run_cliff_opts(&ctx, smoke, no_telemetry).await);
+            if defer_deep_prefill {
+                findings.extend(sonde_llm::cliff::run_cliff_deferred(&ctx, smoke, no_telemetry).await.findings);
+            } else {
+                findings.extend(sonde_llm::cliff::run_cliff_opts(&ctx, smoke, no_telemetry).await);
+            }
         }
     }
     let report = GateReport::new(command, findings, started.elapsed().as_secs_f64(), out.strict, model);
@@ -2283,6 +2387,9 @@ struct BenchArgs {
     receipt_out: PathBuf,
     no_telemetry: bool,
     status_file: Option<PathBuf>,
+    no_reuse_determinism: bool,
+    sample_vram: bool,
+    prefill_ramp: Option<String>,
     budget: Option<f64>,
 }
 
@@ -2402,6 +2509,9 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         receipt_out,
         no_telemetry,
         status_file,
+        no_reuse_determinism,
+        sample_vram,
+        prefill_ramp,
         budget,
     } = a;
     let started = Instant::now();
@@ -2410,10 +2520,12 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     }
     sonde_llm::bench::receipt::check_release_note(release.as_deref(), description.as_deref())
         .map_err(|e| sonde_llm::schema::config_err(format!("--{e}")))?;
-    let gates = gate_report
-        .iter()
-        .map(|p| read_gate_report(p).map(|r| GateSummary::from(&r)))
-        .collect::<anyhow::Result<Vec<_>>>()?;
+    let ramp_override = prefill_ramp
+        .as_deref()
+        .map(|raw| sonde_llm::bench::parse_prefill_ramp(raw).map_err(sonde_llm::schema::config_err))
+        .transpose()?;
+    let mut loaded_gates: Vec<(PathBuf, GateReport)> =
+        gate_report.iter().map(|p| read_gate_report(p).map(|r| (p.clone(), r))).collect::<anyhow::Result<Vec<_>>>()?;
     let named = kl_report.iter().map(|a| kl_report_arg(a)).collect::<anyhow::Result<Vec<_>>>()?;
     for (i, (name, _)) in named.iter().enumerate() {
         if named[..i].iter().any(|(n, _)| n == name) {
@@ -2457,7 +2569,10 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         }
         (None, None) => None,
     };
-    let profile = load_profile(&target.profile, target.model.as_deref())?;
+    let mut profile = load_profile(&target.profile, target.model.as_deref())?;
+    if let Some(rungs) = ramp_override {
+        profile.get_or_insert_with(TargetProfile::default).bench.prefill_ramp = Some(rungs);
+    }
     // Built before the server is touched: a manifest that cannot be built must not cost a two-hour run.
     let manifest = build_manifest(image_digest.as_deref(), &manifest, boot_audit.as_deref(), profile.as_ref())?;
     let default_budget = match mode {
@@ -2480,9 +2595,34 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         description,
         ..Default::default()
     };
-    let opts =
-        sonde_llm::bench::BenchOptions { mode, recipe, hardware_notes: hardware_note, no_telemetry, status_file };
+    let vram_context = if sample_vram && mode == sonde_llm::bench::Mode::Qualify && !no_telemetry {
+        let before = sonde_llm::cliff::telemetry::snapshot(&ctx).await;
+        let sampler = sonde_llm::cliff::telemetry::Sampler::default();
+        Some((before, sampler))
+    } else {
+        None
+    };
+    let opts = sonde_llm::bench::BenchOptions {
+        mode,
+        recipe,
+        hardware_notes: hardware_note,
+        no_telemetry,
+        status_file,
+        reuse_determinism: !no_reuse_determinism,
+        vram_sampler: vram_context.as_ref().map(|(_, s)| s.clone()),
+    };
     let run = sonde_llm::bench::run_bench(&ctx, &opts).await?;
+    if let Some((before, sampler)) = vram_context {
+        let (gpu_row, host_row) = sonde_llm::cliff::telemetry::finish_gpu_and_host(&ctx, &before, &sampler).await;
+        for (path, report) in &mut loaded_gates {
+            if report.findings.iter().any(sonde_llm::cliff::telemetry::is_deferred) {
+                report.replace_finding(gpu_row.clone());
+                report.replace_finding(host_row.clone());
+                write_json(path, report)?;
+            }
+        }
+    }
+    let gates: Vec<GateSummary> = loaded_gates.iter().map(|(_, r)| GateSummary::from(r)).collect();
     let mut receipt = run.receipt;
     receipt.gates = gates;
     for k in &kl_reports {
@@ -2549,6 +2689,296 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     println!("receipt: {}", receipt_out.display());
     let errors = receipt.cells.iter().any(|c| c.errors > 0);
     Ok(if report.exit_code() != 0 || errors { 1 } else { 0 })
+}
+
+struct QualifyArgs {
+    target: Target,
+    out_dir: Option<PathBuf>,
+    boot_audit_out: Option<PathBuf>,
+    gate_out: Option<PathBuf>,
+    receipt_out: Option<PathBuf>,
+    boot_log: Option<PathBuf>,
+    boot_audit: Option<PathBuf>,
+    kv_pool: Option<u64>,
+    checkpoint: Option<PathBuf>,
+    no_replay: bool,
+    recorded: Option<PathBuf>,
+    behaviour: bool,
+    no_strict: bool,
+    no_defer_deep_prefill: bool,
+    no_telemetry: bool,
+    recipe_name: Option<String>,
+    release: Option<String>,
+    description: Option<String>,
+    image: Option<String>,
+    image_digest: Option<String>,
+    kl_report: Vec<String>,
+    manifest: ManifestArgs,
+    hardware_note: Vec<String>,
+    no_reuse_determinism: bool,
+    prefill_ramp: Option<String>,
+    status_file: Option<PathBuf>,
+    budget: Option<f64>,
+}
+
+async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
+    let QualifyArgs {
+        target,
+        out_dir,
+        boot_audit_out,
+        gate_out,
+        receipt_out,
+        boot_log,
+        boot_audit,
+        kv_pool,
+        checkpoint,
+        no_replay,
+        recorded,
+        behaviour,
+        no_strict,
+        no_defer_deep_prefill,
+        no_telemetry,
+        recipe_name,
+        release,
+        description,
+        image,
+        image_digest,
+        kl_report,
+        manifest,
+        hardware_note,
+        no_reuse_determinism,
+        prefill_ramp,
+        status_file,
+        budget,
+    } = a;
+    let started = Instant::now();
+    let strict = !no_strict;
+    let replay = !no_replay;
+    let defer_deep_prefill = !no_defer_deep_prefill;
+    if let Some(d) = image_digest.as_deref().filter(|d| !sonde_llm::release::is_digest(d)) {
+        return Err(sonde_llm::schema::config_err(format!("--image-digest {d} is not sha256:<64 hex>")));
+    }
+    sonde_llm::bench::receipt::check_release_note(release.as_deref(), description.as_deref())
+        .map_err(|e| sonde_llm::schema::config_err(format!("--{e}")))?;
+    let ramp_override = prefill_ramp
+        .as_deref()
+        .map(|raw| sonde_llm::bench::parse_prefill_ramp(raw).map_err(sonde_llm::schema::config_err))
+        .transpose()?;
+    let base_dir = out_dir.as_deref().unwrap_or(Path::new("."));
+    let boot_audit_out = boot_audit_out.or_else(|| boot_log.as_ref().map(|_| base_dir.join("boot-audit.json")));
+    let gate_out = gate_out.unwrap_or_else(|| base_dir.join("gate.json"));
+    let receipt_out = receipt_out.unwrap_or_else(|| base_dir.join("qualify.json"));
+
+    let mut profile = load_profile(&target.profile, target.model.as_deref())?.ok_or_else(|| {
+        sonde_llm::schema::config_err(
+            "qualify enforces a profile: pass --profile or --client-config (check describes a server)",
+        )
+    })?;
+    if let Some(rungs) = ramp_override {
+        profile.bench.prefill_ramp = Some(rungs);
+    }
+
+    // Optional boot-audit phase: write boot-audit.json and feed KV pool / engine args into the receipt.
+    let effective_boot_audit = if let Some(ref log_path) = boot_log {
+        let text = std::fs::read_to_string(log_path)
+            .map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", log_path.display())))?;
+        let audit = sonde_llm::bootaudit::audit(&text);
+        let out_path = boot_audit_out.as_ref().expect("boot_audit_out set when boot_log is Some");
+        write_json(out_path, &audit)?;
+        println!("boot-audit: {}", out_path.display());
+        Some(out_path.clone())
+    } else {
+        boot_audit
+    };
+
+    let named = kl_report.iter().map(|a| kl_report_arg(a)).collect::<anyhow::Result<Vec<_>>>()?;
+    for (i, (name, _)) in named.iter().enumerate() {
+        if named[..i].iter().any(|(n, _)| n == name) {
+            return Err(sonde_llm::schema::config_err(format!(
+                "--kl-report {name} is given twice: name each report (NAME=PATH)"
+            )));
+        }
+    }
+    let mut kl_reports = Vec::with_capacity(named.len());
+    for (name, p) in named {
+        let c = sonde_llm::kl::io::read_comparison(&p).map_err(sonde_llm::schema::config_err)?;
+        if let (Some(scored), Some(served)) = (&c.candidate_image_digest, &image_digest)
+            && scored != served
+        {
+            return Err(sonde_llm::schema::config_err(format!(
+                "{}: the KL report {name} scored image {scored}, not --image-digest {served}",
+                p.display()
+            )));
+        }
+        let mut summary = sonde_llm::kl::KlSummary::from(&c);
+        if sonde_llm::session::is_raw(c.text_tier) {
+            summary.corpus_sha256 = key_raw_attachment(&name, &p, &c.corpus_sha256)?;
+        }
+        kl_reports.push(sonde_llm::kl::NamedKl { name, summary });
+    }
+    let kv_pool_tokens = match (kv_pool, &effective_boot_audit) {
+        (Some(n), _) => Some(n),
+        (None, Some(p)) => {
+            let audit = read_boot_audit(p)?;
+            audit.kv.tokens
+        }
+        (None, None) => None,
+    };
+    // Only build a release manifest when a checkpoint is specified; --launcher alone is used by gate preflight.
+    let manifest_built = if manifest.checkpoint_revision.is_some() || manifest.checkpoint_dir.is_some() {
+        build_manifest(image_digest.as_deref(), &manifest, effective_boot_audit.as_deref(), Some(&profile))?
+    } else {
+        None
+    };
+
+    // Gate phase: preflight, discovery, live, replay, optional behaviour, and cliff (with optional deferred deep prefill).
+    let mut findings = preflight_rows(
+        &target.profile,
+        &profile,
+        manifest.launcher.as_deref(),
+        checkpoint.as_deref().or(manifest.checkpoint_dir.as_deref()),
+    )?;
+    let model = target.model.clone().or(profile.model.clone());
+    if findings.iter().any(|f| f.status == Status::Fail) {
+        let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, model);
+        write_json(&gate_out, &report)?;
+        print!("{}", report.terminal());
+        println!("qualify stopped after preflight: fix the FAIL rows before qualifying the server");
+        return Ok(report.exit_code());
+    }
+
+    let gate_budget = profile.live_budget_s
+        + if replay { profile.replay_budget_s } else { 0.0 }
+        + if behaviour { profile.behaviour.budget_s } else { 0.0 }
+        + profile.cliff.budget_s;
+    let total_budget = budget.unwrap_or(gate_budget + 7200.0);
+    let deadline = Deadline::after(total_budget);
+    let (ctx, discovery) = context(&target, Some(profile), deadline).await?;
+    findings.push(discovery);
+    let Some(ctx) = ctx else {
+        let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, model);
+        write_json(&gate_out, &report)?;
+        print!("{}", report.terminal());
+        return Ok(report.exit_code());
+    };
+    let served_model = ctx.client.model.clone();
+
+    findings.extend(check::run_check(&ctx, replay, recorded.as_deref(), deadline).await);
+    if behaviour {
+        findings.extend(check::run_behaviour(&ctx, deadline).await);
+    }
+    let deferred_before = if defer_deep_prefill {
+        let d = sonde_llm::cliff::run_cliff_deferred(&ctx, false, no_telemetry).await;
+        findings.extend(d.findings);
+        d.before
+    } else {
+        findings.extend(sonde_llm::cliff::run_cliff_opts(&ctx, false, no_telemetry).await);
+        None
+    };
+
+    // Stop early if any non-deferred gate row already failed (or warned under --strict).
+    let gate_failed = findings.iter().any(|f| {
+        !sonde_llm::cliff::telemetry::is_deferred(f)
+            && (f.status == Status::Fail || (strict && f.status == Status::Warn))
+    });
+    if gate_failed {
+        let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+        write_json(&gate_out, &report)?;
+        print!("{}", report.terminal());
+        println!("qualify stopped after gate: fix the failing rows before running bench");
+        return Ok(report.exit_code());
+    }
+
+    // Bench phase: attach the VRAM sampler around the deep prefill ramp when cliff deferred its deep prefill.
+    let vram_sampler =
+        if deferred_before.is_some() { Some(sonde_llm::cliff::telemetry::Sampler::default()) } else { None };
+    let recipe = Recipe {
+        name: recipe_name.unwrap_or_else(|| served_model.clone()),
+        image,
+        image_digest,
+        variant: ctx.profile.variant.clone(),
+        manifest: manifest_built,
+        release,
+        description,
+        ..Default::default()
+    };
+    let bench_opts = sonde_llm::bench::BenchOptions {
+        mode: sonde_llm::bench::Mode::Qualify,
+        recipe,
+        hardware_notes: hardware_note,
+        no_telemetry,
+        status_file,
+        reuse_determinism: !no_reuse_determinism,
+        vram_sampler: vram_sampler.clone(),
+    };
+    let run = sonde_llm::bench::run_bench(&ctx, &bench_opts).await?;
+
+    // Finalize deferred N16 gpu-health and host-memory rows using bench's deeper prefill VRAM watermark.
+    let mut gate_report =
+        GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model.clone()));
+    if let (Some(before), Some(sampler)) = (deferred_before, vram_sampler) {
+        let (gpu_row, host_row) = sonde_llm::cliff::telemetry::finish_gpu_and_host(&ctx, &before, &sampler).await;
+        gate_report.replace_finding(gpu_row);
+        gate_report.replace_finding(host_row);
+    }
+    write_json(&gate_out, &gate_report)?;
+    print!("{}", gate_report.terminal());
+
+    let mut receipt = run.receipt;
+    receipt.gates = vec![GateSummary::from(&gate_report)];
+    for k in &kl_reports {
+        let (name, s) = (&k.name, &k.summary);
+        if s.candidate_model != served_model {
+            receipt.notes.push(format!(
+                "the KL report {name} scored model {}, not the served {}",
+                s.candidate_model, served_model
+            ));
+        }
+        if s.candidate_image_digest.is_none() {
+            receipt.notes.push(format!(
+                "the KL report {name} names no image digest (kl record --image-digest): not tied to this image"
+            ));
+        }
+    }
+    receipt.kl_reports = kl_reports;
+    receipt.kv_pool_tokens = kv_pool_tokens;
+    receipt.validate().map_err(|e| anyhow::anyhow!("qualify produced an invalid receipt: {e}"))?;
+    write_json(&receipt_out, &receipt)?;
+
+    println!(
+        "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9}",
+        "cell", "ok", "err", "early", "decode p50", "decode agg", "burst", "prefill", "ttft p50", "ttft p99"
+    );
+    let num = |x: Option<f64>| x.map_or_else(|| "—".to_string(), |v| format!("{v:.1}"));
+    for c in &receipt.cells {
+        println!(
+            "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9}",
+            c.id,
+            c.requests,
+            c.errors,
+            c.early_stops,
+            num(c.decode_tok_s_p50),
+            num(c.decode_aggregate_tok_s),
+            num(c.burst_tok_s),
+            num(c.prefill_tok_s),
+            num(c.ttft_s_p50),
+            num(c.ttft_s_p99)
+        );
+    }
+    for n in &receipt.notes {
+        println!("note: {n}");
+    }
+    let bench_report =
+        GateReport::new("bench", run.findings, started.elapsed().as_secs_f64(), false, Some(served_model));
+    print!("{}", bench_report.terminal());
+    let why = receipt.unpublishable();
+    if !why.is_empty() {
+        println!("not publishable: {}", why.join("; "));
+    }
+    println!("gate: {}", gate_out.display());
+    println!("receipt: {}", receipt_out.display());
+    let cell_errors = receipt.cells.iter().any(|c| c.errors > 0);
+    Ok(if gate_report.exit_code() != 0 || bench_report.exit_code() != 0 || cell_errors { 1 } else { 0 })
 }
 
 #[derive(Args)]
@@ -4856,6 +5286,7 @@ fn main() -> ExitCode {
                 behaviour,
                 no_cliff,
                 no_telemetry,
+                defer_deep_prefill,
                 row,
                 smoke,
                 budget,
@@ -4872,6 +5303,7 @@ fn main() -> ExitCode {
                         behaviour,
                         no_cliff,
                         no_telemetry,
+                        defer_deep_prefill,
                         smoke,
                         budget,
                         out,
@@ -4896,6 +5328,9 @@ fn main() -> ExitCode {
                 receipt_out,
                 no_telemetry,
                 status_file,
+                no_reuse_determinism,
+                sample_vram,
+                prefill_ramp,
                 budget,
             } => {
                 run_bench(BenchArgs {
@@ -4914,6 +5349,69 @@ fn main() -> ExitCode {
                     hardware_note,
                     receipt_out,
                     no_telemetry,
+                    status_file,
+                    no_reuse_determinism,
+                    sample_vram,
+                    prefill_ramp,
+                    budget,
+                })
+                .await
+            }
+            Command::Qualify {
+                target,
+                out_dir,
+                boot_audit_out,
+                gate_out,
+                receipt_out,
+                boot_log,
+                boot_audit,
+                kv_pool,
+                checkpoint,
+                no_replay,
+                recorded,
+                behaviour,
+                no_strict,
+                no_defer_deep_prefill,
+                no_telemetry,
+                recipe_name,
+                release,
+                description,
+                image,
+                image_digest,
+                kl_report,
+                manifest,
+                hardware_note,
+                no_reuse_determinism,
+                prefill_ramp,
+                status_file,
+                budget,
+            } => {
+                run_qualify(QualifyArgs {
+                    target,
+                    out_dir,
+                    boot_audit_out,
+                    gate_out,
+                    receipt_out,
+                    boot_log,
+                    boot_audit,
+                    kv_pool,
+                    checkpoint,
+                    no_replay,
+                    recorded,
+                    behaviour,
+                    no_strict,
+                    no_defer_deep_prefill,
+                    no_telemetry,
+                    recipe_name,
+                    release,
+                    description,
+                    image,
+                    image_digest,
+                    kl_report,
+                    manifest,
+                    hardware_note,
+                    no_reuse_determinism,
+                    prefill_ramp,
                     status_file,
                     budget,
                 })

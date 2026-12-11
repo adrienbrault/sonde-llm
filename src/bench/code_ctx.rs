@@ -8,10 +8,10 @@
 use serde_json::{Value, json};
 
 use super::receipt::{Cell, CellKind};
-use super::{Plan, bench_request, pass, runner};
+use super::{Plan, bench_request, pass, patient, runner};
 use crate::check::Ctx;
 use crate::cliff;
-use crate::http::ApiError;
+use crate::http::{ApiError, ApiResult, Completion};
 use crate::workload::code_text;
 
 /// Sample size for measuring how many tokens a line of the synthetic code costs.
@@ -60,7 +60,14 @@ const CACHE_MISS: &str = "the prefix cache did not serve its prompt (cached toke
 /// `ceiling@c1` and, when the top level is higher, `ceiling@c{top}`: `ceiling_rounds` steady passes each, stream i
 /// always on prompt i. Every prompt is prefilled once first; a failed prefill counts as an error of the first cell,
 /// and a prompt that cannot be sized leaves every request unsent (errors), so the cells still appear.
-pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Vec<Cell> {
+/// When `capture_determinism` is true and `ceiling@c1` completes at least two identical greedy rounds without cache
+/// misses, also returns those two completions so `bench` can reuse them for N12 determinism.
+pub(crate) async fn ceiling_cells(
+    ctx: &Ctx,
+    plan: &Plan,
+    capture_determinism: bool,
+    notes: &mut Vec<String>,
+) -> (Vec<Cell>, Option<(Completion, Completion)>) {
     let cfg = &ctx.profile.bench;
     let gen_tokens = cfg.code_gen_tokens;
     let target = context_tokens(ctx);
@@ -68,16 +75,48 @@ pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String
         let lines = ((target as f64 / per_line.max(0.1)).floor() as usize).max(1);
         (0..plan.top).map(|i| code_prompt(lines, &format!("{}-ceiling-{i}", plan.seed))).collect()
     });
+    let probe_ids = capture_determinism && cfg.ceiling_rounds >= 2;
     // Cold prefill once, outside every timed pass, so the measured requests decode from their cached prefixes.
-    let warm = match &prompts {
-        Ok(p) => Some(pass::send(ctx, p.clone(), &bench_request(ctx, 1), None).await),
-        Err(_) => None,
+    // When capturing determinism from ceiling@c1, ask for `return_token_ids` on prompt 0's warm-up (falling back on
+    // 400/422) so we know whether the server streams token IDs before the timed cell starts.
+    let (warm_done, ask_token_ids): (Option<Vec<ApiResult<Completion>>>, bool) = match &prompts {
+        Ok(p) if probe_ids && !p.is_empty() => {
+            let base = bench_request(ctx, 1);
+            let mut with_ids = base.clone();
+            with_ids.insert("return_token_ids".into(), json!(true));
+            let tasks: Vec<_> = p
+                .iter()
+                .enumerate()
+                .map(|(i, prompt)| {
+                    let (ctx, prompt) = (ctx.clone(), prompt.clone());
+                    let extra = if i == 0 { with_ids.clone() } else { base.clone() };
+                    let fallback = base.clone();
+                    tokio::spawn(async move {
+                        let res = ctx.client.chat_opts(prompt.clone(), extra, patient(&ctx)).await;
+                        if i == 0 && matches!(&res, Err(e) if matches!(e.status(), Some(400 | 422))) {
+                            ctx.client.chat_opts(prompt, fallback, patient(&ctx)).await
+                        } else {
+                            res
+                        }
+                    })
+                })
+                .collect();
+            let mut done = Vec::with_capacity(tasks.len());
+            for t in tasks {
+                done.push(t.await.unwrap_or_else(|e| Err(ApiError::Transport(format!("stream task failed ({e})")))));
+            }
+            let has_ids = done[0].as_ref().is_ok_and(|c| c.token_ids.as_deref().is_some_and(|t| !t.is_empty()));
+            (Some(done), has_ids)
+        }
+        Ok(p) => (Some(pass::send(ctx, p.clone(), &bench_request(ctx, 1), None).await.done), false),
+        Err(_) => (None, false),
     };
     let mut levels = vec![1];
     if plan.top > 1 {
         levels.push(plan.top);
     }
     let mut cells = Vec::new();
+    let mut det_pair: Option<(Completion, Completion)> = None;
     for c in levels {
         let n = cfg.ceiling_rounds * c as usize;
         let id = format!("ceiling@c{c}");
@@ -93,8 +132,12 @@ pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String
                     failures: Vec::new(),
                     wall_s: 0.0,
                 };
-                for _ in 0..cfg.ceiling_rounds {
-                    let sent = pass::send(ctx, p[..c as usize].to_vec(), &bench_request(ctx, gen_tokens), None).await;
+                for round in 0..cfg.ceiling_rounds {
+                    let mut req = bench_request(ctx, gen_tokens);
+                    if c == 1 && ask_token_ids && round < 2 {
+                        req.insert("return_token_ids".into(), json!(true));
+                    }
+                    let sent = pass::send(ctx, p[..c as usize].to_vec(), &req, None).await;
                     run.wall_s += sent.ended_unix_s - sent.started_unix_s;
                     runner::keep(sent.done, &mut run.done, &mut run.failures);
                 }
@@ -102,6 +145,12 @@ pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String
                 let missed = run.done.iter().filter(|c| runner::cache_missed(c)).count();
                 run.done.retain(|c| !runner::cache_missed(c));
                 run.failures.extend(std::iter::repeat_n(CACHE_MISS.to_string(), missed));
+                if c == 1 && probe_ids {
+                    let ok: Vec<&Completion> = run.done.iter().filter(|c| c.terminal_ok()).collect();
+                    if ok.len() >= 2 {
+                        det_pair = Some((ok[0].clone(), ok[1].clone()));
+                    }
+                }
                 run
             }
             Err(e) => runner::Run::unsent(n, gen_tokens, format!("not sent: code prompt sizing failed ({e})")),
@@ -109,9 +158,8 @@ pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String
         cells.push(Cell { pressure, ..runner::finish(&id, CellKind::Ceiling, c, &run, notes) });
         runner::note_cache_misses(&id, "request(s)", &run.done, notes);
     }
-    if let Some(warm) = warm {
-        let failed: Vec<String> = warm
-            .done
+    if let Some(warm_done) = warm_done {
+        let failed: Vec<String> = warm_done
             .into_iter()
             .filter_map(|r| match r {
                 Ok(c) if c.terminal_ok() => None,
@@ -129,5 +177,5 @@ pub(crate) async fn ceiling_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String
             ));
         }
     }
-    cells
+    (cells, det_pair)
 }

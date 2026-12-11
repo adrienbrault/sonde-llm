@@ -204,7 +204,14 @@ pub(crate) fn long_context(ctx: &Ctx, c: u32) -> Result<u64, String> {
 
 /// The top level with one slot always decoding a cached high-context request. Needs the served window to size it.
 /// A cell whose long stream finished no request holds no high-context request: that request is one of its errors.
-pub(crate) async fn floor_long_cell(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> Option<Cell> {
+/// When `cached_prefix` already warmed a prefix at least as deep as `long`, reuses that prefix directly and skips
+/// the redundant cold prefill warm-up.
+pub(crate) async fn floor_long_cell(
+    ctx: &Ctx,
+    plan: &Plan,
+    cached_prefix: Option<&super::prefill::CachedRampPrefix>,
+    notes: &mut Vec<String>,
+) -> Option<Cell> {
     let cfg = &ctx.profile.bench;
     let c = plan.top;
     let long = match long_context(ctx, c) {
@@ -215,9 +222,16 @@ pub(crate) async fn floor_long_cell(ctx: &Ctx, plan: &Plan, notes: &mut Vec<Stri
         }
     };
     let id = format!("floor-long@c{c}");
-    let long_prompt = cliff::prompt(cliff::words_for(long, plan.tokens_per_word), &format!("{}-{id}-long", plan.seed));
-    // Cold prefill once, outside the timed window, so the long stream decodes from cache like a resumed session.
-    let warm = ctx.client.chat_opts(long_prompt.clone(), bench_request(ctx, 1), patient(ctx)).await;
+    let long_words = cliff::words_for(long, plan.tokens_per_word);
+    let reused = cached_prefix.filter(|cp| cp.max_tokens >= long && cp.max_words >= long_words);
+    let (long_prompt, warm) = if let Some(cp) = reused {
+        (super::prefill::ramp_prompt(long_words, &cp.seed), None)
+    } else {
+        let prompt = cliff::prompt(long_words, &format!("{}-{id}-long", plan.seed));
+        // Cold prefill once, outside the timed window, so the long stream decodes from cache like a resumed session.
+        let warm = ctx.client.chat_opts(prompt.clone(), bench_request(ctx, 1), patient(ctx)).await;
+        (prompt, Some(warm))
+    };
     let jobs = floor_jobs(ctx, plan, cfg.floor_requests.max(c as usize), &id);
     let watch = plan.pressure.start(ctx, notes).await;
     let run = runner::closed_loop(ctx, c as usize - 1, jobs, cfg.floor_max_tokens, Some(long_prompt)).await;
@@ -232,7 +246,9 @@ pub(crate) async fn floor_long_cell(ctx: &Ctx, plan: &Plan, notes: &mut Vec<Stri
         .collect();
     cell.long_prompt_tokens = median(&long_prompts);
     runner::note_cache_misses(&id, "long request(s)", &run.done[run.background_from..], notes);
-    runner::count_warmup(&mut cell, warm, notes);
+    if let Some(warm) = warm {
+        runner::count_warmup(&mut cell, warm, notes);
+    }
     Some(cell)
 }
 

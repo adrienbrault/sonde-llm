@@ -254,7 +254,7 @@ impl Sampled {
 
 /// Reads nvidia-smi about once a second on a task of its own while the deep prefill runs: a slow command (a remote
 /// shell) only yields fewer samples, and stopping abandons a read in flight, so sampling never delays a probe.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Sampler {
     stop: CancellationToken,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -309,6 +309,56 @@ pub async fn run(ctx: &Ctx, before: Snapshot, vram: &Sampler, f: &mut Findings) 
     f.items.push(server_row(ctx, &before, &after, warm));
     f.items.push(gpu_row(ctx, &before, &after, &vram.sampled()).await);
     f.items.push(host_row(ctx, &before, &after));
+}
+
+/// Marker text placed in deferred N16 placeholders so `qualify` / `bench --sample-vram` can detect and replace them.
+const DEFERRED_MARKER: &str = "deferred to bench deep prefill (--defer-deep-prefill)";
+
+/// Placeholder `cliff/gpu-health` row when `cliff` deferred its cold deep prefill to `bench`.
+/// Emits `Warn` (never `Pass`) when telemetry is enabled so an uncompleted deferred gate cannot be published.
+pub fn deferred_gpu_row(ctx: &Ctx) -> crate::schema::Finding {
+    let t = &ctx.profile.telemetry;
+    let fix = "Complete VRAM sampling with `sonde-llm qualify` or `sonde-llm bench --mode qualify --sample-vram \
+               --gate-report <gate.json>`.";
+    if !t.nvidia_smi && !t.xid_check {
+        return row(
+            "cliff",
+            "gpu-health",
+            "N16",
+            Status::Skip,
+            "not requested (telemetry.nvidia_smi, telemetry.xid_check)",
+            fix,
+        );
+    }
+    row("cliff", "gpu-health", "N16", Status::Warn, DEFERRED_MARKER, fix)
+}
+
+/// Placeholder `cliff/host-memory` row when `cliff` deferred its cold deep prefill to `bench`.
+pub fn deferred_host_row(ctx: &Ctx) -> crate::schema::Finding {
+    let fix = "Complete host-memory sampling with `sonde-llm qualify` or `sonde-llm bench --mode qualify \
+               --sample-vram --gate-report <gate.json>`.";
+    if !ctx.profile.telemetry.host_memory {
+        return row("cliff", "host-memory", "N16", Status::Skip, "not requested (telemetry.host_memory)", fix);
+    }
+    row("cliff", "host-memory", "N16", Status::Warn, DEFERRED_MARKER, fix)
+}
+
+/// Whether `f` is a deferred `cliff/gpu-health` or `cliff/host-memory` placeholder awaiting `bench --sample-vram`.
+pub fn is_deferred(f: &crate::schema::Finding) -> bool {
+    f.layer == "cliff" && matches!(f.id.as_str(), "gpu-health" | "host-memory") && f.detail.contains(DEFERRED_MARKER)
+}
+
+/// Completes the deferred `cliff/gpu-health` and `cliff/host-memory` rows using the `before` snapshot and the
+/// `Sampler` that ran during `bench`'s deep prefill ramp.
+pub async fn finish_gpu_and_host(
+    ctx: &Ctx,
+    before: &Snapshot,
+    vram: &Sampler,
+) -> (crate::schema::Finding, crate::schema::Finding) {
+    let after = snapshot(ctx).await;
+    let gpu = gpu_row(ctx, before, &after, &vram.sampled()).await;
+    let host = host_row(ctx, before, &after);
+    (gpu, host)
 }
 
 /// N16 on the host: RAM still available after the cliff, and swap taken during it within `swap_warn_mib`
@@ -458,7 +508,7 @@ pub(crate) async fn preemptions(ctx: &Ctx) -> Result<Option<f64>, String> {
 /// Prefix reuse on a warm turn, as an agent's resent history sees it: one prompt twice, with the second send's
 /// hits over its lookups read from the counters around it. The cliff traffic is mostly cold by design, so a rate
 /// over the whole run would describe the harness, not the server.
-async fn warm_hit_rate(ctx: &Ctx) -> Result<Option<f64>, String> {
+pub(crate) async fn warm_hit_rate(ctx: &Ctx) -> Result<Option<f64>, String> {
     let p = super::prompt(1500, &format!("{}-warm", crate::workload::nonce()));
     ctx.client.chat(p.clone(), super::request(ctx, 1)).await.map_err(|e| e.to_string())?;
     let m1 = scrape(ctx).await?;
@@ -471,7 +521,7 @@ async fn warm_hit_rate(ctx: &Ctx) -> Result<Option<f64>, String> {
     })
 }
 
-fn server_row(
+pub(crate) fn server_row(
     ctx: &Ctx,
     before: &Snapshot,
     after: &Snapshot,

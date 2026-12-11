@@ -235,6 +235,21 @@ impl GateReport {
         }
     }
 
+    /// Replaces a finding matching `(layer, id)` (or appends it if absent) and recomputes `counts`, `by_category`,
+    /// and `status`.
+    pub fn replace_finding(&mut self, replacement: Finding) {
+        if let Some(existing) =
+            self.findings.iter_mut().find(|f| f.layer == replacement.layer && f.id == replacement.id)
+        {
+            *existing = replacement;
+        } else {
+            self.findings.push(replacement);
+        }
+        self.counts = Counts::of(&self.findings);
+        self.status = self.counts.overall();
+        self.by_category = CategoryCounts::of(&self.findings);
+    }
+
     /// Terminal checklist: one line per finding, the fix under every non-PASS line.
     pub fn terminal(&self) -> String {
         let mut out = String::new();

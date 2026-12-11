@@ -73,7 +73,7 @@ impl FromStr for Mode {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct BenchOptions {
     pub mode: Mode,
     /// Recipe identity for the receipt; an empty model and an unknown window are filled from the listener.
@@ -85,6 +85,62 @@ pub struct BenchOptions {
     pub no_telemetry: bool,
     /// Rewrite this JSON file after each qualify cell or sweep level.
     pub status_file: Option<std::path::PathBuf>,
+    /// Reuse two identical greedy completions from `ceiling@c1` for the N12 determinism digest when
+    /// `bench.reference_digest` is unset, avoiding two redundant standalone greedy requests.
+    pub reuse_determinism: bool,
+    /// Optional `nvidia-smi` VRAM sampler attached directly around `prefill_cells` (the deep prefill ramp), so
+    /// `qualify` / `bench --sample-vram` records the max-context VRAM watermark in `cliff/gpu-health`.
+    pub vram_sampler: Option<cliff::telemetry::Sampler>,
+}
+
+impl Default for BenchOptions {
+    fn default() -> Self {
+        BenchOptions {
+            mode: Mode::default(),
+            recipe: Recipe::default(),
+            hardware_notes: Vec::new(),
+            no_telemetry: false,
+            status_file: None,
+            reuse_determinism: true,
+            vram_sampler: None,
+        }
+    }
+}
+
+/// Parses a CLI `--prefill-ramp` specification (`"32k,64k,128k,256k,500k"` or `"32768,65536"`, or `""` / `"legacy"`
+/// for the legacy single-length cold prefill cell).
+pub fn parse_prefill_ramp(raw: &str) -> Result<Vec<u64>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("legacy") {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for part in trimmed.split(',') {
+        let s = part.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let (num_str, mult) = if let Some(n) = s.strip_suffix(['k', 'K']) {
+            (n, 1024u64)
+        } else if let Some(n) = s.strip_suffix(['m', 'M']) {
+            (n, 1024u64 * 1024)
+        } else {
+            (s, 1u64)
+        };
+        let n: u64 = num_str
+            .trim()
+            .parse()
+            .map_err(|_| format!("invalid --prefill-ramp depth {s:?}: expected integer or <N>k / <N>m"))?;
+        if n == 0 {
+            return Err("invalid --prefill-ramp depth 0: depths must be positive".into());
+        }
+        let tokens = n.checked_mul(mult).ok_or_else(|| format!("--prefill-ramp depth {s:?} overflows u64"))?;
+        out.push(tokens);
+    }
+    if out.is_empty() {
+        return Err(format!("invalid --prefill-ramp {raw:?}: no depths given"));
+    }
+    Ok(out)
 }
 
 /// One bench run: the receipt, the determinism finding (layer `bench`, N12), and notes on anything skipped or
@@ -149,35 +205,58 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
     let plan = Plan { prompts, tokens_per_word, seed, top, pressure };
     let workload = fingerprint::qualify(ctx, &plan.prompts, &levels);
 
-    let (determinism, findings) = determinism::run(ctx).await;
     let progress = status::Progress::new(opts.status_file.clone(), "bench");
     let planned = qualify_plan(ctx, &levels);
-    let mut cells = Vec::new();
-    let wrote = |cells: &[receipt::Cell]| {
-        if let Some(last) = cells.last() {
-            let n = cells.len();
-            progress.tick(n, planned.max(n), &last.id, last.decode_tok_s_p50.or(last.step_ms_p50));
-        }
+    let mut completed = 0usize;
+    let mut tick = |cell: &receipt::Cell| {
+        completed += 1;
+        progress.tick(completed, planned.max(completed), &cell.id, cell.decode_tok_s_p50.or(cell.step_ms_p50));
     };
+
+    let mut floor_cells = Vec::with_capacity(levels.len());
     for &c in &levels {
-        cells.push(specbench::floor_cell(ctx, &plan, c, &mut notes).await);
-        wrote(&cells);
+        let cell = specbench::floor_cell(ctx, &plan, c, &mut notes).await;
+        tick(&cell);
+        floor_cells.push(cell);
     }
-    if let Some(cell) = specbench::floor_long_cell(ctx, &plan, &mut notes).await {
+
+    let reuse_det = opts.reuse_determinism && ctx.profile.bench.reference_digest.is_none();
+    let (ceiling_cells, det_pair) = code_ctx::ceiling_cells(ctx, &plan, reuse_det, &mut notes).await;
+    for cell in &ceiling_cells {
+        tick(cell);
+    }
+
+    if let Some(ref sampler) = opts.vram_sampler {
+        sampler.start(ctx);
+    }
+    let prefill_out = prefill::prefill_cells(ctx, &plan, &mut notes).await;
+    if let Some(ref sampler) = opts.vram_sampler {
+        sampler.stop().await;
+    }
+    for cell in &prefill_out.cells {
+        tick(cell);
+    }
+
+    let floor_long = specbench::floor_long_cell(ctx, &plan, prefill_out.cached_prefix.as_ref(), &mut notes).await;
+    if let Some(ref cell) = floor_long {
+        tick(cell);
+    }
+
+    // Keep exact presentation order: floor cells by level, floor-long, ceiling, prefill.
+    let mut cells = floor_cells;
+    if let Some(cell) = floor_long {
         cells.push(cell);
-        wrote(&cells);
     }
-    for cell in code_ctx::ceiling_cells(ctx, &plan, &mut notes).await {
-        cells.push(cell);
-        wrote(&cells);
-    }
-    for cell in prefill::prefill_cells(ctx, &plan, &mut notes).await {
-        cells.push(cell);
-        wrote(&cells);
-    }
+    cells.extend(ceiling_cells);
+    cells.extend(prefill_out.cells);
     if let Some(last) = cells.last() {
         progress.tick(cells.len(), cells.len(), &last.id, last.decode_tok_s_p50.or(last.step_ms_p50));
     }
+
+    let (determinism, findings) = match det_pair {
+        Some((a, b)) => determinism::from_pair(ctx, &a, &b),
+        None => determinism::run(ctx).await,
+    };
 
     let vision = if ctx.vision_expected() && ctx.client.deadline.left().is_ok() {
         let images = crate::check::vision::INGEST_IMAGES.min(ctx.profile.min_images.max(1));
@@ -378,5 +457,15 @@ mod tests {
         assert_eq!((g[0].vram_mib, g[0].power_limit_w), (32607, Some(575.0)));
         assert_eq!(g[1].power_limit_w, None);
         assert!(parse_gpus("only, two\n").is_err());
+    }
+
+    #[test]
+    fn parse_prefill_ramp_handles_suffixes_and_legacy() {
+        assert_eq!(parse_prefill_ramp("32k,64K,128k,262144").unwrap(), vec![32768, 65536, 131072, 262144]);
+        assert_eq!(parse_prefill_ramp("1m").unwrap(), vec![1_048_576]);
+        assert_eq!(parse_prefill_ramp("").unwrap(), Vec::<u64>::new());
+        assert_eq!(parse_prefill_ramp("legacy").unwrap(), Vec::<u64>::new());
+        assert!(parse_prefill_ramp("0").is_err());
+        assert!(parse_prefill_ramp("abc").is_err());
     }
 }
