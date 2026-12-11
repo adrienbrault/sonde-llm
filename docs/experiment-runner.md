@@ -15,6 +15,20 @@ sonde-llm experiment status --run-dir runs/drafter-r2
 
 - **`--keep-down` (chained windows):** when set and the run finishes cleanly with success (exit `0`), skips the final daily-restore step so a chained next experiment can start immediately without paying the restore+stop tax. Records `attempt_closed` with `outcome: "kept_down"` (`kept_down: true`) in the journal, `status.restoration: "kept_down"` (`status.kept_down: true`) in `report.json`, and prints `closed(kept_down)` / `kept_down: true` in `experiment status`. On any error, failure, non-PASS verdict, qualification failure, or signal/abort, always restores the daily as before.
 
+## Generic GPU-slot runner (`sonde-llm run`)
+
+For standalone CUDA microbenches and ad-hoc GPU scripts that need an exclusive GPU slot without writing a full experiment plan:
+
+```sh
+sonde-llm run --adapter ./host-adapter [--arm base] [--hold 1800] [--keep-down] [--json-out slot.json] -- ./my-bench.sh
+```
+
+1. Calls `verify` (pre-check hardware; refuses with exit `2` on failing checks).
+2. Calls `boot` to acquire the exclusive slot / stop the daily, then `verify` again.
+3. Executes `<CMD...>` in its own process group with stdout/stderr streamed live (`SONDE_LEASE` and `SONDE_BASE_URL` exported), bounded by the remaining hold and signal handlers.
+4. Calls `verify` (post-check hardware).
+5. If `--keep-down` is set and the command exited `0` with passing pre/post checks and no signal/timeout, leaves the daily down (`kept_down: true`); on any error, non-zero exit, failed check, timeout, or signal, always calls `restore`.
+
 - The run directory's name is the run id: letters, digits, `.`, `_`, `+` or `-`. Each attempt holds one lease, keyed `<run>.<nonce>.<attempt>`. The nonce is 16 random hex digits, drawn once when the journal is created, so two run directories that share a name never send the same key.
 - The profile and workload must be the plan's own (pinned by sha256). A blocked plan, one with no runnable cell, or a class `kernel` plan is refused.
 - `--pairs` is required: `0`, or at most the plan's `pairs_high`. On one boot per arm it is the pair count, fixed before the base boots, and refused when its known cost exceeds the plan's budget.

@@ -31,6 +31,7 @@ pub mod journal;
 pub mod looks;
 pub mod qualify;
 pub mod report;
+pub mod slot;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

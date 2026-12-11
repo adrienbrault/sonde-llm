@@ -540,6 +540,45 @@ enum Command {
     #[cfg(unix)]
     #[command(subcommand)]
     Experiment(ExperimentCmd),
+    /// Run an arbitrary command inside an exclusive GPU slot managed by a host adapter (`sonde-llm/host-adapter/v1`).
+    ///
+    /// Pre-checks hardware, acquires the slot / stops the daily, executes `<CMD...>` with stdout/stderr streamed live,
+    /// runs a post-check verify, and either leaves the daily down (`--keep-down` on clean exit 0) or restores the
+    /// daily on any error, failure, or signal.
+    #[cfg(unix)]
+    Run {
+        /// The host adapter executable; a relative path resolves against the cwd.
+        #[arg(long, value_parser = existing_path)]
+        adapter: PathBuf,
+        /// Arm label passed to the adapter's `boot` verb when acquiring the slot.
+        #[arg(long, default_value = "base")]
+        arm: String,
+        /// Seconds the lease holds the host, enforced host-side.
+        #[arg(long, value_name = "S", default_value_t = 3600.0)]
+        hold: f64,
+        /// Seconds acquiring the slot may wait in the host's queue.
+        #[arg(long, value_name = "S", default_value_t = 600.0)]
+        acquire_timeout: f64,
+        /// Seconds slot acquisition/boot may take once the host is acquired.
+        #[arg(long, value_name = "S", default_value_t = 1800.0)]
+        boot_timeout: f64,
+        /// Seconds each hardware verify call may take.
+        #[arg(long, value_name = "S", default_value_t = 60.0)]
+        verify_timeout: f64,
+        /// Seconds the daily restore may take.
+        #[arg(long, value_name = "S", default_value_t = 600.0)]
+        restore_timeout: f64,
+        /// On clean exit 0 with passing pre/post checks, skip the final daily-restore step (`kept_down: true`).
+        /// On any error, non-zero exit, failed check, timeout, or signal, always restore as before.
+        #[arg(long)]
+        keep_down: bool,
+        /// Write the structured run record (`sonde-llm/run/v1`) as JSON.
+        #[arg(long, value_name = "FILE")]
+        json_out: Option<PathBuf>,
+        /// Command and arguments to execute inside the acquired GPU slot (after `--`).
+        #[arg(last = true, required = true)]
+        cmd: Vec<String>,
+    },
     /// Compare two receipts cell by cell; exits 1 on a regression beyond the threshold.
     ///
     /// Under the header, a note when the receipts measured different workloads (naming each differing component with
@@ -4592,6 +4631,33 @@ fn main() -> ExitCode {
             Command::Plan(args) => run_plan(args),
             #[cfg(unix)]
             Command::Experiment(cmd) => Ok(run_experiment(cmd).await),
+            #[cfg(unix)]
+            Command::Run {
+                adapter,
+                arm,
+                hold,
+                acquire_timeout,
+                boot_timeout,
+                verify_timeout,
+                restore_timeout,
+                keep_down,
+                json_out,
+                cmd,
+            } => Ok(sonde_llm::experiment::slot::run(sonde_llm::experiment::slot::SlotArgs {
+                adapter,
+                arm,
+                hold_s: hold,
+                timeouts: sonde_llm::experiment::Timeouts {
+                    acquire_s: acquire_timeout,
+                    boot_s: boot_timeout,
+                    verify_s: verify_timeout,
+                    restore_s: restore_timeout,
+                },
+                keep_down,
+                json_out,
+                cmd,
+            })
+            .await),
             Command::Diff { base, new, threshold_pct, markdown_out } => {
                 run_diff(base, new, threshold_pct, markdown_out)
             }

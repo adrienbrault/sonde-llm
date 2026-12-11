@@ -2295,3 +2295,86 @@ fn keep_down_skips_restore_on_clean_success_and_always_restores_on_failure_or_si
     assert_eq!(lab.started("restore"), 1, "interrupted run with --keep-down must still restore");
     assert_eq!(first(&lab.journal(), "attempt_closed")["outcome"], "restored");
 }
+
+#[test]
+fn slot_run_handles_keep_down_command_failure_and_hardware_checks() {
+    let run_slot = |lab: &Lab, extra: &[&str], json_out: &std::path::Path, cmd: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+        c.args([
+            "run",
+            "--adapter",
+            lab.adapter.to_str().unwrap(),
+            "--hold",
+            "600",
+            "--json-out",
+            json_out.to_str().unwrap(),
+        ])
+        .args(extra)
+        .arg("--")
+        .args(cmd)
+        .env("SONDE_FAKE_SCENARIO", lab.root.join("scenario.json"))
+        .env("SONDE_FAKE_STATE", lab.root.join("host.json"));
+        out(c.output().unwrap())
+    };
+
+    // 1. Clean success with --keep-down: streams stdout, skips restore, records kept_down: true.
+    let lab = Lab::new("one-boot-per-arm", json!({"checks": checks()}));
+    let j1 = lab.root.join("slot1.json");
+    let (code, o, e) = run_slot(&lab, &["--keep-down"], &j1, &["sh", "-c", "echo slot-ran-ok"]);
+    assert_eq!(code, 0, "{o}{e}");
+    assert!(o.contains("slot-ran-ok") && o.contains("kept_down"), "{o}");
+    assert_eq!(lab.started("restore"), 0, "clean --keep-down must skip restore");
+    let r1: Value = serde_json::from_str(&std::fs::read_to_string(&j1).unwrap()).unwrap();
+    assert_eq!(
+        (
+            &r1["schema"],
+            &r1["exit_code"],
+            &r1["pre_check_ok"],
+            &r1["post_check_ok"],
+            &r1["kept_down"],
+            &r1["restoration"]
+        ),
+        (&json!("sonde-llm/run/v1"), &json!(0), &json!(true), &json!(true), &json!(true), &json!("kept_down"))
+    );
+
+    // 2. Non-zero command exit with --keep-down: ALWAYS restores daily and propagates exit code.
+    let lab = Lab::new("one-boot-per-arm", json!({"checks": checks()}));
+    let j2 = lab.root.join("slot2.json");
+    let (code, o, e) = run_slot(&lab, &["--keep-down"], &j2, &["sh", "-c", "exit 42"]);
+    assert_eq!(code, 42, "{o}{e}");
+    assert_eq!(lab.started("restore"), 1, "failed command must always restore");
+    let r2: Value = serde_json::from_str(&std::fs::read_to_string(&j2).unwrap()).unwrap();
+    assert_eq!(
+        (&r2["exit_code"], &r2["kept_down"], &r2["restoration"]),
+        (&json!(42), &json!(false), &json!("restored"))
+    );
+
+    // 3. Hardware pre-check failure: refuses (exit 2) before acquiring slot or running command.
+    let lab = Lab::new(
+        "one-boot-per-arm",
+        json!({"checks": checks(), "steps": [{"verb": "verify", "n": 1, "fail_checks": ["power"]}]}),
+    );
+    let j3 = lab.root.join("slot3.json");
+    let (code, o, e) = run_slot(&lab, &["--keep-down"], &j3, &["sh", "-c", "echo should-not-run"]);
+    assert_eq!(code, 2, "{o}{e}");
+    assert!(!o.contains("should-not-run"), "{o}");
+    assert_eq!(lab.started("boot"), 0, "pre-check failure must not acquire slot");
+    let r3: Value = serde_json::from_str(&std::fs::read_to_string(&j3).unwrap()).unwrap();
+    assert_eq!((&r3["pre_check_ok"], &r3["failed_checks"]), (&json!(false), &json!(["power"])));
+
+    // 4. Hardware post-check failure with --keep-down: exit 2 and ALWAYS restores daily.
+    let lab = Lab::new(
+        "one-boot-per-arm",
+        json!({"checks": checks(), "steps": [{"verb": "verify", "n": 3, "fail_checks": ["clocks"]}]}),
+    );
+    let j4 = lab.root.join("slot4.json");
+    let (code, o, e) = run_slot(&lab, &["--keep-down"], &j4, &["sh", "-c", "echo ran-before-post-check"]);
+    assert_eq!(code, 2, "{o}{e}");
+    assert!(o.contains("ran-before-post-check"), "{o}");
+    assert_eq!(lab.started("restore"), 1, "post-check failure must always restore");
+    let r4: Value = serde_json::from_str(&std::fs::read_to_string(&j4).unwrap()).unwrap();
+    assert_eq!(
+        (&r4["post_check_ok"], &r4["kept_down"], &r4["restoration"], &r4["failed_checks"]),
+        (&json!(false), &json!(false), &json!("restored"), &json!(["clocks"]))
+    );
+}
