@@ -2765,7 +2765,9 @@ struct NumericsArgs {
 
 async fn run_numerics(a: NumericsArgs) -> anyhow::Result<i32> {
     if a.save_ref.is_none() && a.refs.is_empty() {
-        return Err(sonde_llm::schema::config_err("numerics requires --save-ref <FILE> and/or at least one --ref <FILE>"));
+        return Err(sonde_llm::schema::config_err(
+            "numerics requires --save-ref <FILE> and/or at least one --ref <FILE>",
+        ));
     }
     if a.cand.is_some() && a.save_ref.is_some() {
         return Err(sonde_llm::schema::config_err("--cand (offline compare) cannot be combined with --save-ref"));
@@ -2773,10 +2775,10 @@ async fn run_numerics(a: NumericsArgs) -> anyhow::Result<i32> {
     let record = if let Some(cand_path) = &a.cand {
         sonde_llm::numerics::read_record(cand_path).map_err(sonde_llm::schema::config_err)?
     } else {
-        let base_url = a
-            .base_url
-            .or_else(|| std::env::var("SONDE_BASE_URL").ok().filter(|s| !s.trim().is_empty()))
-            .ok_or_else(|| sonde_llm::schema::config_err("--base-url (or $SONDE_BASE_URL) is required when capturing live"))?;
+        let base_url =
+            a.base_url.or_else(|| std::env::var("SONDE_BASE_URL").ok().filter(|s| !s.trim().is_empty())).ok_or_else(
+                || sonde_llm::schema::config_err("--base-url (or $SONDE_BASE_URL) is required when capturing live"),
+            )?;
         let opts = sonde_llm::numerics::CaptureOpts {
             base_url,
             model: a.model,

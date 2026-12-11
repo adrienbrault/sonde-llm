@@ -331,9 +331,7 @@ pub fn position_kl(ref_top: &[TopEntry], cand_top: &[TopEntry]) -> f64 {
 }
 
 fn argmax_token(top: &[TopEntry]) -> Option<&Token> {
-    top.iter()
-        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
-        .map(|e| &e.0)
+    top.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).map(|e| &e.0)
 }
 
 fn median(values: &[f64]) -> Option<f64> {
@@ -455,8 +453,7 @@ pub fn evaluate(
         candidate_pairs.push(compare(r, cand)?);
     }
 
-    let all_floor_identical =
-        !floor_pairs.is_empty() && floor_pairs.iter().all(|p| p.identical_streams == p.streams);
+    let all_floor_identical = !floor_pairs.is_empty() && floor_pairs.iter().all(|p| p.identical_streams == p.streams);
 
     let (mut max_mean_kl, mut min_top1_pct, mut min_median_fork, mut source) =
         if !floor_pairs.is_empty() && !all_floor_identical {
@@ -542,7 +539,12 @@ impl VerdictReport {
             .map(|c| {
                 format!(
                     "{}->{} KL {:.6} max {:.4} top-1 {:.2}% fork {}",
-                    c.r#ref, c.cand, c.mean_kl, c.max_kl, c.top1_pct, fmt_fork(c.effective_fork)
+                    c.r#ref,
+                    c.cand,
+                    c.mean_kl,
+                    c.max_kl,
+                    c.top1_pct,
+                    fmt_fork(c.effective_fork)
                 )
             })
             .collect();
@@ -576,10 +578,8 @@ fn parse_stream_reply(i: usize, gen_tokens: usize, resp: &Value) -> Result<Strea
     let mut ids = Vec::with_capacity(content.len());
     let mut top = Vec::with_capacity(content.len());
     for (pos, entry) in content.iter().enumerate() {
-        let tok_raw = entry
-            .get("token")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("stream {i} pos {pos}: missing token"))?;
+        let tok_raw =
+            entry.get("token").and_then(Value::as_str).ok_or_else(|| format!("stream {i} pos {pos}: missing token"))?;
         ids.push(Token::parse(tok_raw));
 
         let top_arr = entry
@@ -686,10 +686,8 @@ pub async fn capture(opts: &CaptureOpts) -> Result<CaptureRecord, String> {
             async move {
                 let req_id = format!("sonde-numerics-{label}-prime-{i}");
                 let body = chat_request_body(&model, &prompts[i], &req_id, &salts[i], 1, None);
-                let resp = client
-                    .post_json("/chat/completions", &body)
-                    .await
-                    .map_err(|e| format!("prime stream {i}: {e}"))?;
+                let resp =
+                    client.post_json("/chat/completions", &body).await.map_err(|e| format!("prime stream {i}: {e}"))?;
                 let pt = resp
                     .pointer("/usage/prompt_tokens")
                     .and_then(Value::as_u64)

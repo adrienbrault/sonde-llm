@@ -192,7 +192,12 @@ async fn numerics_save_ref_and_verdict_end_to_end() {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(out.status.success(), "expected WITHIN_FLOOR (exit 0), got {:?}\n{stdout}\n{}", out.status, String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "expected WITHIN_FLOOR (exit 0), got {:?}\n{stdout}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(stdout.contains("NUMERICS_VERDICT WITHIN_FLOOR"), "stdout: {stdout}");
     let rep: Value = serde_json::from_str(&std::fs::read_to_string(&good_json).unwrap()).unwrap();
     assert_eq!(rep["verdict"], "WITHIN_FLOOR");
