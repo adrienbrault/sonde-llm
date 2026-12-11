@@ -23,6 +23,7 @@ pub mod identity;
 pub mod init;
 pub mod kl;
 pub mod needs;
+pub mod numerics;
 pub mod preflight;
 pub mod profile;
 pub mod recipe;

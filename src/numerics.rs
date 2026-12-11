@@ -1,0 +1,931 @@
+//! `sonde-llm numerics`: deterministic multi-stream decode-path KL numerics gate.
+//!
+//! Captures greedy (`temperature = 0`, `ignore_eos = true`) multi-stream decode trajectories with top-k logprobs
+//! against an OpenAI-compatible server, saves a compact JSON reference (`--save-ref`), and/or compares against one
+//! or more baseline references (`--ref A1.json --ref A2.json`) along each stream's common prefix (up to and
+//! including the first token fork).
+//!
+//! Computes exact forward KL(P_ref || P_cand) in nats (mean, p95, max), top-1 agreement %, mean |delta logprob|,
+//! identical stream count, and median first-fork token, then emits an automatic `WITHIN_FLOOR` / `SHIFT` verdict.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Instant;
+
+use futures_util::stream::{self, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use crate::http::{Client, Deadline, round3};
+use crate::workload::code_text;
+
+pub const NUMERICS_SCHEMA: &str = "sonde-llm/numerics/v1";
+pub const VERDICT_SCHEMA: &str = "sonde-llm/numerics-verdict/v1";
+
+pub const DEFAULT_STREAMS: usize = 16;
+pub const DEFAULT_BATCH_SIZE: usize = 4;
+pub const DEFAULT_PRIME_CONCURRENCY: usize = 2;
+pub const DEFAULT_DEPTH_TOKENS: usize = 128_000;
+pub const DEFAULT_GEN_TOKENS: usize = 512;
+pub const DEFAULT_TOP_LOGPROBS: u32 = 20;
+pub const DEFAULT_SEED: &str = "numerics-v1";
+
+/// Default daily floor thresholds (16-stream 128K decode-KL gate) used when only one `--ref` is provided
+/// or when all baseline reference pairs are token-identical.
+pub const DEFAULT_MAX_MEAN_KL: f64 = 0.00637;
+pub const DEFAULT_MIN_TOP1_PCT: f64 = 97.98;
+pub const DEFAULT_MIN_MEDIAN_FORK: f64 = 18.5;
+
+const CHARS_PER_TOKEN: f64 = 4.07;
+
+const QUESTIONS: &[&str] = &[
+    "Explain how a ring all-reduce overlaps communication and computation across four GPUs.",
+    "Describe the trade-offs between paged KV caches and contiguous KV caches under variable batch sizes.",
+    "Summarize why speculative decoding acceptance drops at higher batch concurrency.",
+    "Write a concise technical explanation of CUDA graph capture constraints for dynamic shapes.",
+    "Compare FP8 E4M3 and E5M2 dynamic range and precision for transformer activations.",
+    "Explain why prefix caching requires deterministic prompt serialization and cache salts.",
+    "Describe how tensor parallelism splits attention heads and MLP projections across ranks.",
+    "Outline the steps needed to diagnose a sudden decode throughput cliff at long context lengths.",
+    "Explain the difference between teacher-forced prompt KL and autoregressive decode KL.",
+    "Describe how radix trees or block hashing identify reusable KV cache blocks.",
+    "Explain why greedy decoding can still diverge across runs on GPU floating-point reductions.",
+    "Summarize the memory bandwidth bottlenecks of low-batch transformer decode steps.",
+    "Describe how fused MoE kernels group tokens by expert to improve GPU utilization.",
+    "Explain the role of RMSNorm and rotary positional embeddings in modern decoder layers.",
+    "Compare continuous batching with static batching for mixed prefill and decode workloads.",
+    "Explain how chunked prefill reduces inter-token latency stalls for concurrent decode streams.",
+    "Describe how quantization group size affects both memory footprint and numerical drift.",
+    "Explain why warp-level reductions are sensitive to block scheduling order.",
+    "Outline how a scheduler balances speculative draft length against verification step cost.",
+    "Describe how KV cache eviction policies interact with multi-turn agentic sessions.",
+    "Explain the difference between forward KL divergence and Jensen-Shannon divergence.",
+    "Describe what causes PCIe Gen3 x16 all-reduce latency to scale with payload size.",
+    "Explain how top-k token selection behaves near probability ties during greedy decoding.",
+    "Summarize how asynchronous host-to-device transfers hide metadata overhead in serving loops.",
+    "Describe how flash attention tiles Q, K, and V blocks in SRAM to avoid HBM round-trips.",
+    "Explain why small-batch GEMMs are memory-bound while large-batch GEMMs are compute-bound.",
+    "Describe the invariants required for safe lock-free ring buffers in low-latency systems.",
+    "Explain how profiler step markers isolate steady-state decode kernels from warmup overhead.",
+    "Compare row-sharded and head-sharded attention indexing strategies at 128K context.",
+    "Describe how temperature-zero sampling selects tokens and why tie-breaking matters.",
+    "Explain how NVLink and PCIe peer-to-peer transfers differ for collective operations.",
+    "Summarize the verification steps needed before promoting a quantized serving checkpoint.",
+];
+
+/// A token identifier: numeric token ID when the server supports `return_tokens_as_token_ids`,
+/// falling back to the raw token string otherwise.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Token {
+    Id(i64),
+    Text(String),
+}
+
+impl Token {
+    pub fn parse(raw: &str) -> Self {
+        if let Some(rest) = raw.strip_prefix("token_id:")
+            && let Ok(id) = rest.trim().parse::<i64>()
+        {
+            return Token::Id(id);
+        }
+        Token::Text(raw.to_string())
+    }
+}
+
+/// One `(token, logprob)` entry in a position's top-k distribution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopEntry(pub Token, pub f64);
+
+/// One captured decode stream.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StreamRecord {
+    pub i: usize,
+    pub prompt_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached: Option<u64>,
+    pub ids: Vec<Token>,
+    pub top: Vec<Vec<TopEntry>>,
+}
+
+/// One decode batch's wall-clock timing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BatchMeta {
+    pub streams: Vec<usize>,
+    pub decode_wall_s: f64,
+}
+
+/// Compact JSON capture record (`sonde-llm/numerics/v1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CaptureRecord {
+    #[serde(default = "default_schema")]
+    pub schema: String,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub depth_tokens: usize,
+    pub max_tokens: usize,
+    pub top: u32,
+    #[serde(default)]
+    pub seed: String,
+    #[serde(default)]
+    pub prime_s: f64,
+    #[serde(default)]
+    pub batch: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batches: Vec<BatchMeta>,
+    #[serde(default)]
+    pub at: String,
+    pub streams: Vec<StreamRecord>,
+}
+
+fn default_schema() -> String {
+    NUMERICS_SCHEMA.to_string()
+}
+
+/// Capture options for live execution against `--base-url`.
+#[derive(Debug, Clone)]
+pub struct CaptureOpts {
+    pub base_url: String,
+    pub model: Option<String>,
+    pub api_key_env: Option<String>,
+    pub label: String,
+    pub streams: usize,
+    pub batch_size: usize,
+    pub prime_concurrency: usize,
+    pub depth_tokens: usize,
+    pub gen_tokens: usize,
+    pub top_logprobs: u32,
+    pub seed: String,
+    pub budget_s: f64,
+}
+
+/// Pairwise comparison metrics between a reference capture and a candidate capture.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PairComparison {
+    pub r#ref: String,
+    pub cand: String,
+    pub positions: usize,
+    pub mean_kl: f64,
+    pub p95_kl: f64,
+    pub max_kl: f64,
+    pub top1: f64,
+    pub top1_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_abs_dlogprob: Option<f64>,
+    pub identical_streams: usize,
+    pub streams: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub median_fork: Option<f64>,
+    pub effective_fork: f64,
+    pub forks: Vec<Option<usize>>,
+}
+
+/// Floor thresholds applied to candidate pairs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerdictBounds {
+    pub max_mean_kl: f64,
+    pub min_top1_pct: f64,
+    pub min_median_fork: f64,
+    pub source: String,
+}
+
+/// Optional explicit threshold overrides from CLI flags.
+#[derive(Debug, Clone, Default)]
+pub struct BoundsOverride {
+    pub max_mean_kl: Option<f64>,
+    pub min_top1_pct: Option<f64>,
+    pub min_median_fork: Option<f64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Verdict {
+    WithinFloor,
+    Shift,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Verdict::WithinFloor => "WITHIN_FLOOR",
+            Verdict::Shift => "SHIFT",
+        }
+    }
+}
+
+/// Full comparison and verdict report (`sonde-llm/numerics-verdict/v1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VerdictReport {
+    pub schema: String,
+    pub verdict: Verdict,
+    pub bounds: VerdictBounds,
+    pub floor_pairs: Vec<PairComparison>,
+    pub candidate_pairs: Vec<PairComparison>,
+}
+
+/// Build deterministic synthetic code prompts of ~`depth_tokens` tokens for `streams` slots.
+pub fn build_prompts(streams: usize, depth_tokens: usize, seed: &str) -> Vec<String> {
+    let target_chars = ((depth_tokens as f64) * CHARS_PER_TOKEN).round() as usize;
+    let prefix = if target_chars == 0 {
+        String::new()
+    } else {
+        // Generate a reusable deterministic code block (~12K chars) and repeat with part markers
+        // so building 128K-token prompts stays fast (<20 ms) while remaining 100% deterministic.
+        let chunk = code_text(220, &format!("{seed}:corpus"));
+        let mut body = String::with_capacity(target_chars + 128);
+        let mut part = 0usize;
+        while body.len() < target_chars {
+            body.push_str(&format!("\n# ---- part {part} ----\n"));
+            body.push_str(&chunk);
+            part += 1;
+        }
+        // Truncate safely on a UTF-8 char boundary.
+        let mut end = target_chars.min(body.len());
+        while end > 0 && !body.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("Repository source snapshot.\n{}", &body[..end])
+    };
+
+    (0..streams)
+        .map(|i| {
+            let q = QUESTIONS[i % QUESTIONS.len()];
+            if prefix.is_empty() {
+                format!("[slot {i}] {q}")
+            } else {
+                format!("{prefix}\n\n[slot {i}] Answer without referring to the code above.\n{q}")
+            }
+        })
+        .collect()
+}
+
+/// Deterministic per-slot cache salt (matches Opera's SHA-256 hex salt convention).
+pub fn cache_salt(seed: &str, depth_tokens: usize, slot: usize) -> String {
+    let input = format!("{seed}:L{depth_tokens}:{slot}");
+    hex::encode(Sha256::digest(input.as_bytes()))
+}
+
+/// Forward KL(P_ref || P_cand) in nats over `ref_top` plus one bucket for the remaining probability mass.
+///
+/// A reference token missing from `cand_top` receives `max(min(q_kth, q_rest / (|missing| + 1)), 1e-12)`,
+/// matching Opera's `decode_kl.py` (`indexer-shard-r2` / `indexer-depth-r3`).
+pub fn position_kl(ref_top: &[TopEntry], cand_top: &[TopEntry]) -> f64 {
+    if ref_top.is_empty() || cand_top.is_empty() {
+        return 0.0;
+    }
+    let mut p: Vec<(&Token, f64)> = Vec::with_capacity(ref_top.len());
+    let mut p_sum = 0.0;
+    for TopEntry(tok, lp) in ref_top {
+        let prob = lp.exp();
+        p.push((tok, prob));
+        p_sum += prob;
+    }
+
+    let mut q: HashMap<&Token, f64> = HashMap::with_capacity(cand_top.len());
+    let mut q_sum = 0.0;
+    let mut q_kth = f64::INFINITY;
+    for TopEntry(tok, lp) in cand_top {
+        let prob = lp.exp();
+        q.insert(tok, prob);
+        q_sum += prob;
+        if prob < q_kth {
+            q_kth = prob;
+        }
+    }
+    if !q_kth.is_finite() {
+        q_kth = 1e-12;
+    }
+
+    let q_rest = (1.0 - q_sum).max(0.0);
+    let missing_count = p.iter().filter(|(tok, _)| !q.contains_key(tok)).count();
+    let share = q_rest / (missing_count as f64 + 1.0);
+    let missing_prob = q_kth.min(share).max(1e-12);
+
+    let mut kl = 0.0;
+    let mut missing_mass = 0.0;
+    for (tok, pt) in &p {
+        let qt = match q.get(tok) {
+            Some(&v) => v.max(1e-12),
+            None => {
+                missing_mass += missing_prob;
+                missing_prob
+            }
+        };
+        if *pt > 0.0 {
+            kl += pt * (pt / qt).ln();
+        }
+    }
+
+    let p_rest = (1.0 - p_sum).max(0.0);
+    let q_left = (q_rest - missing_mass).max(1e-12);
+    if p_rest > 1e-9 {
+        kl += p_rest * (p_rest / q_left).ln();
+    }
+    kl.max(0.0)
+}
+
+fn argmax_token(top: &[TopEntry]) -> Option<&Token> {
+    top.iter()
+        .max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .map(|e| &e.0)
+}
+
+fn median(values: &[f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut s = values.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mid = s.len() / 2;
+    if s.len() % 2 == 1 { Some(s[mid]) } else { Some(0.5 * (s[mid - 1] + s[mid])) }
+}
+
+/// Compare two capture records stream by stream along their common prefix (up to and including each stream's first fork).
+pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<PairComparison, String> {
+    if ref_rec.streams.len() != cand_rec.streams.len() {
+        return Err(format!(
+            "stream count mismatch ({} has {}, {} has {})",
+            ref_rec.label,
+            ref_rec.streams.len(),
+            cand_rec.label,
+            cand_rec.streams.len()
+        ));
+    }
+    if ref_rec.streams.is_empty() {
+        return Err("records contain zero streams".into());
+    }
+
+    let mut kls = Vec::new();
+    let mut top1_matches = 0usize;
+    let mut dlps = Vec::new();
+    let mut forks = Vec::with_capacity(ref_rec.streams.len());
+
+    for (rs, cs) in ref_rec.streams.iter().zip(cand_rec.streams.iter()) {
+        if rs.prompt_tokens != cs.prompt_tokens {
+            return Err(format!(
+                "stream {}: prompt_tokens differ ({} vs {})",
+                rs.i, rs.prompt_tokens, cs.prompt_tokens
+            ));
+        }
+        let len = rs.ids.len().min(cs.ids.len()).min(rs.top.len()).min(cs.top.len());
+        let mut fork = None;
+        for j in 0..len {
+            let r_top = &rs.top[j];
+            let c_top = &cs.top[j];
+            kls.push(position_kl(r_top, c_top));
+            if argmax_token(r_top) == argmax_token(c_top) {
+                top1_matches += 1;
+            }
+            let chosen = &rs.ids[j];
+            if let Some(c_entry) = c_top.iter().find(|e| &e.0 == chosen) {
+                let r_lp = r_top.iter().find(|e| &e.0 == chosen).map(|e| e.1).unwrap_or(c_entry.1);
+                dlps.push((r_lp - c_entry.1).abs());
+            }
+            if rs.ids[j] != cs.ids[j] {
+                fork = Some(j);
+                break;
+            }
+        }
+        forks.push(fork);
+    }
+
+    if kls.is_empty() {
+        return Err("no comparable token positions found".into());
+    }
+
+    let mut kls_sorted = kls.clone();
+    kls_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let positions = kls.len();
+    let mean_kl = kls.iter().sum::<f64>() / positions as f64;
+    let p95_idx = ((0.95 * positions as f64) as usize).min(positions - 1);
+    let p95_kl = kls_sorted[p95_idx];
+    let max_kl = *kls_sorted.last().unwrap_or(&0.0);
+    let top1 = top1_matches as f64 / positions as f64;
+    let top1_pct = top1 * 100.0;
+    let mean_abs_dlogprob = if dlps.is_empty() { None } else { Some(dlps.iter().sum::<f64>() / dlps.len() as f64) };
+    let identical_streams = forks.iter().filter(|f| f.is_none()).count();
+    let forked_vals: Vec<f64> = forks.iter().filter_map(|f| f.map(|v| v as f64)).collect();
+    let median_fork = median(&forked_vals);
+    let fallback_len = ref_rec.max_tokens.max(1) as f64;
+    let effective_fork = median_fork.unwrap_or(fallback_len);
+
+    Ok(PairComparison {
+        r#ref: ref_rec.label.clone(),
+        cand: cand_rec.label.clone(),
+        positions,
+        mean_kl,
+        p95_kl,
+        max_kl,
+        top1,
+        top1_pct,
+        mean_abs_dlogprob,
+        identical_streams,
+        streams: forks.len(),
+        median_fork,
+        effective_fork,
+        forks,
+    })
+}
+
+/// Evaluate a candidate against one or more baseline references and produce a `WITHIN_FLOOR` / `SHIFT` verdict.
+pub fn evaluate(
+    refs: &[CaptureRecord],
+    cand: &CaptureRecord,
+    overrides: &BoundsOverride,
+) -> Result<VerdictReport, String> {
+    if refs.is_empty() {
+        return Err("at least one --ref is required to compute a verdict".into());
+    }
+
+    let mut floor_pairs = Vec::new();
+    for i in 0..refs.len() {
+        for j in (i + 1)..refs.len() {
+            floor_pairs.push(compare(&refs[i], &refs[j])?);
+        }
+    }
+
+    let mut candidate_pairs = Vec::with_capacity(refs.len());
+    for r in refs {
+        candidate_pairs.push(compare(r, cand)?);
+    }
+
+    let all_floor_identical =
+        !floor_pairs.is_empty() && floor_pairs.iter().all(|p| p.identical_streams == p.streams);
+
+    let (mut max_mean_kl, mut min_top1_pct, mut min_median_fork, mut source) =
+        if !floor_pairs.is_empty() && !all_floor_identical {
+            let worst_kl = floor_pairs.iter().map(|p| p.mean_kl).fold(0.0_f64, f64::max);
+            let worst_top1 = floor_pairs.iter().map(|p| p.top1).fold(1.0_f64, f64::min);
+            let worst_fork = floor_pairs.iter().map(|p| p.effective_fork).fold(f64::INFINITY, f64::min);
+            (1.5 * worst_kl, (worst_top1 - 0.01).max(0.0) * 100.0, 0.5 * worst_fork, "empirical_floor".to_string())
+        } else {
+            let src = if floor_pairs.is_empty() { "default_floor" } else { "default_floor_identical_refs" };
+            (DEFAULT_MAX_MEAN_KL, DEFAULT_MIN_TOP1_PCT, DEFAULT_MIN_MEDIAN_FORK, src.to_string())
+        };
+
+    let mut overridden = false;
+    if let Some(v) = overrides.max_mean_kl {
+        max_mean_kl = v;
+        overridden = true;
+    }
+    if let Some(v) = overrides.min_top1_pct {
+        min_top1_pct = v;
+        overridden = true;
+    }
+    if let Some(v) = overrides.min_median_fork {
+        min_median_fork = v;
+        overridden = true;
+    }
+    if overridden {
+        source.push_str("+override");
+    }
+
+    let bounds = VerdictBounds { max_mean_kl, min_top1_pct, min_median_fork, source };
+    let ok = candidate_pairs.iter().all(|c| {
+        c.mean_kl <= bounds.max_mean_kl
+            && c.top1_pct >= bounds.min_top1_pct
+            && c.effective_fork >= bounds.min_median_fork
+    });
+
+    Ok(VerdictReport {
+        schema: VERDICT_SCHEMA.into(),
+        verdict: if ok { Verdict::WithinFloor } else { Verdict::Shift },
+        bounds,
+        floor_pairs,
+        candidate_pairs,
+    })
+}
+
+fn fmt_fork(v: f64) -> String {
+    if (v - v.round()).abs() < 1e-9 { format!("{}", v.round() as i64) } else { format!("{v:.1}") }
+}
+
+impl PairComparison {
+    pub fn format_line(&self) -> String {
+        let dlp = self.mean_abs_dlogprob.map(|v| format!("{v:.5}")).unwrap_or_else(|| "n/a".into());
+        let fork = self.median_fork.map(fmt_fork).unwrap_or_else(|| "none".into());
+        format!(
+            "NUMERICS {} -> {}: {} positions, mean KL {:.6}, p95 {:.6}, max {:.4} nats, top-1 {:.2} %, |dlogprob| {}, identical {}/{}, median fork {}",
+            self.r#ref,
+            self.cand,
+            self.positions,
+            self.mean_kl,
+            self.p95_kl,
+            self.max_kl,
+            self.top1_pct,
+            dlp,
+            self.identical_streams,
+            self.streams,
+            fork
+        )
+    }
+}
+
+impl VerdictReport {
+    pub fn format_summary(&self) -> String {
+        let mut lines = Vec::new();
+        for p in &self.floor_pairs {
+            lines.push(format!("[floor] {}", p.format_line()));
+        }
+        for p in &self.candidate_pairs {
+            lines.push(format!("[cand]  {}", p.format_line()));
+        }
+        let cand_brief: Vec<String> = self
+            .candidate_pairs
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}->{} KL {:.6} max {:.4} top-1 {:.2}% fork {}",
+                    c.r#ref, c.cand, c.mean_kl, c.max_kl, c.top1_pct, fmt_fork(c.effective_fork)
+                )
+            })
+            .collect();
+        lines.push(format!(
+            "NUMERICS_VERDICT {}: bounds ({}) mean KL <= {:.6}, top-1 >= {:.2} %, median fork >= {}; {}",
+            self.verdict.as_str(),
+            self.bounds.source,
+            self.bounds.max_mean_kl,
+            self.bounds.min_top1_pct,
+            fmt_fork(self.bounds.min_median_fork),
+            cand_brief.join("; ")
+        ));
+        lines.join("\n") + "\n"
+    }
+}
+
+fn parse_stream_reply(i: usize, gen_tokens: usize, resp: &Value) -> Result<StreamRecord, String> {
+    let prompt_tokens = resp
+        .pointer("/usage/prompt_tokens")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("stream {i}: missing usage.prompt_tokens"))?;
+    let cached = resp.pointer("/usage/prompt_tokens_details/cached_tokens").and_then(Value::as_u64);
+    let content = resp
+        .pointer("/choices/0/logprobs/content")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("stream {i}: missing choices[0].logprobs.content"))?;
+    if content.len() != gen_tokens {
+        return Err(format!("stream {i}: got {} of {gen_tokens} positions", content.len()));
+    }
+
+    let mut ids = Vec::with_capacity(content.len());
+    let mut top = Vec::with_capacity(content.len());
+    for (pos, entry) in content.iter().enumerate() {
+        let tok_raw = entry
+            .get("token")
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("stream {i} pos {pos}: missing token"))?;
+        ids.push(Token::parse(tok_raw));
+
+        let top_arr = entry
+            .get("top_logprobs")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("stream {i} pos {pos}: missing top_logprobs"))?;
+        let mut entries = Vec::with_capacity(top_arr.len());
+        for t in top_arr {
+            let t_raw = t
+                .get("token")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("stream {i} pos {pos}: missing top_logprobs[].token"))?;
+            let lp = t
+                .get("logprob")
+                .and_then(Value::as_f64)
+                .ok_or_else(|| format!("stream {i} pos {pos}: missing top_logprobs[].logprob"))?;
+            entries.push(TopEntry(Token::parse(t_raw), lp));
+        }
+        if entries.is_empty() {
+            return Err(format!("stream {i} pos {pos}: empty top_logprobs"));
+        }
+        top.push(entries);
+    }
+
+    Ok(StreamRecord { i, prompt_tokens, cached, ids, top })
+}
+
+fn chat_request_body(
+    model: &str,
+    prompt: &str,
+    request_id: &str,
+    salt: &str,
+    max_tokens: usize,
+    top_logprobs: Option<u32>,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": [{"role": "user", "content": prompt}],
+        "request_id": request_id,
+        "cache_salt": salt,
+        "temperature": 0,
+        "seed": 7,
+        "ignore_eos": true,
+        "max_tokens": max_tokens,
+    });
+    if let Some(k) = top_logprobs {
+        let obj = body.as_object_mut().expect("object");
+        obj.insert("logprobs".into(), Value::Bool(true));
+        obj.insert("top_logprobs".into(), json!(k));
+        obj.insert("return_tokens_as_token_ids".into(), Value::Bool(true));
+    }
+    body
+}
+
+/// Run a live deterministic multi-stream decode capture against `opts.base_url`.
+pub async fn capture(opts: &CaptureOpts) -> Result<CaptureRecord, String> {
+    if opts.streams == 0 {
+        return Err("--streams must be >= 1".into());
+    }
+    if opts.gen_tokens == 0 {
+        return Err("--gen-tokens must be >= 1".into());
+    }
+    if opts.top_logprobs == 0 {
+        return Err("--top-logprobs must be >= 1".into());
+    }
+    let batch_size = opts.batch_size.max(1).min(opts.streams);
+    let prime_conc = opts.prime_concurrency.max(1).min(opts.streams);
+    let deadline = Deadline::after(opts.budget_s);
+
+    // Resolve model ID if not explicitly specified.
+    let probe_client = Client::new(&opts.base_url, "", opts.api_key_env.as_deref(), 60.0, deadline)
+        .map_err(|e| format!("client init: {e}"))?;
+    let model = match &opts.model {
+        Some(m) if !m.trim().is_empty() => m.clone(),
+        _ => {
+            let models = probe_client.models().await.map_err(|e| format!("discover /models: {e}"))?;
+            models
+                .into_iter()
+                .next()
+                .map(|m| m.id)
+                .ok_or_else(|| "server /models returned an empty list; pass --model".to_string())?
+        }
+    };
+
+    let read_timeout_s = opts.budget_s.min(1800.0).max(60.0);
+    let client = Arc::new(
+        Client::new(&opts.base_url, &model, opts.api_key_env.as_deref(), read_timeout_s, deadline)
+            .map_err(|e| format!("client init: {e}"))?,
+    );
+
+    let prompts = Arc::new(build_prompts(opts.streams, opts.depth_tokens, &opts.seed));
+    let salts: Arc<Vec<String>> =
+        Arc::new((0..opts.streams).map(|i| cache_salt(&opts.seed, opts.depth_tokens, i)).collect());
+
+    // 1. Prime all stream prefixes (max_tokens = 1, prime_conc in flight).
+    let prime_t0 = Instant::now();
+    let prime_results: Vec<Result<u64, String>> = stream::iter(0..opts.streams)
+        .map(|i| {
+            let client = Arc::clone(&client);
+            let prompts = Arc::clone(&prompts);
+            let salts = Arc::clone(&salts);
+            let model = model.clone();
+            let label = opts.label.clone();
+            async move {
+                let req_id = format!("sonde-numerics-{label}-prime-{i}");
+                let body = chat_request_body(&model, &prompts[i], &req_id, &salts[i], 1, None);
+                let resp = client
+                    .post_json("/chat/completions", &body)
+                    .await
+                    .map_err(|e| format!("prime stream {i}: {e}"))?;
+                let pt = resp
+                    .pointer("/usage/prompt_tokens")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| format!("prime stream {i}: missing usage.prompt_tokens"))?;
+                Ok(pt)
+            }
+        })
+        .buffer_unordered(prime_conc)
+        .collect()
+        .await;
+
+    let mut primed_tokens = Vec::with_capacity(opts.streams);
+    for r in prime_results {
+        primed_tokens.push(r?);
+    }
+    let prime_s = round3(prime_t0.elapsed().as_secs_f64());
+    let min_pt = primed_tokens.iter().copied().min().unwrap_or(0);
+    let max_pt = primed_tokens.iter().copied().max().unwrap_or(0);
+    eprintln!(
+        "NUMERICS {} primed {} contexts in {:.1} s (prompt tokens {}-{})",
+        opts.label, opts.streams, prime_s, min_pt, max_pt
+    );
+
+    // 2. Decode in batches of `batch_size` streams concurrently.
+    let mut streams_out = Vec::with_capacity(opts.streams);
+    let mut batches = Vec::new();
+    for b0 in (0..opts.streams).step_by(batch_size) {
+        let b1 = (b0 + batch_size).min(opts.streams);
+        let idx: Vec<usize> = (b0..b1).collect();
+        let t1 = Instant::now();
+
+        let mut futs = Vec::with_capacity(idx.len());
+        for &i in &idx {
+            let client = Arc::clone(&client);
+            let prompts = Arc::clone(&prompts);
+            let salts = Arc::clone(&salts);
+            let model = model.clone();
+            let label = opts.label.clone();
+            let gen_tokens = opts.gen_tokens;
+            let top_k = opts.top_logprobs;
+            futs.push(async move {
+                let req_id = format!("sonde-numerics-{label}-{i}");
+                let body = chat_request_body(&model, &prompts[i], &req_id, &salts[i], gen_tokens, Some(top_k));
+                let resp = client
+                    .post_json("/chat/completions", &body)
+                    .await
+                    .map_err(|e| format!("decode stream {i}: {e}"))?;
+                parse_stream_reply(i, gen_tokens, &resp)
+            });
+        }
+
+        let batch_res = futures_util::future::try_join_all(futs).await?;
+        let wall = round3(t1.elapsed().as_secs_f64());
+        eprintln!(
+            "NUMERICS {} batch {} streams {}-{} decoded in {:.2} s",
+            opts.label,
+            b0 / batch_size,
+            idx[0],
+            idx[idx.len() - 1],
+            wall
+        );
+        batches.push(BatchMeta { streams: idx, decode_wall_s: wall });
+        streams_out.extend(batch_res);
+    }
+
+    streams_out.sort_by_key(|s| s.i);
+    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    Ok(CaptureRecord {
+        schema: NUMERICS_SCHEMA.into(),
+        label: opts.label.clone(),
+        base_url: Some(opts.base_url.clone()),
+        model,
+        depth_tokens: opts.depth_tokens,
+        max_tokens: opts.gen_tokens,
+        top: opts.top_logprobs,
+        seed: opts.seed.clone(),
+        prime_s,
+        batch: batch_size,
+        batches,
+        at,
+        streams: streams_out,
+    })
+}
+
+/// Read a saved `CaptureRecord` JSON file.
+pub fn read_record(path: &Path) -> Result<CaptureRecord, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: invalid numerics record: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_top(pairs: &[(i64, f64)]) -> Vec<TopEntry> {
+        pairs.iter().map(|&(id, lp)| TopEntry(Token::Id(id), lp)).collect()
+    }
+
+    fn mk_record(label: &str, streams: Vec<StreamRecord>, max_tokens: usize) -> CaptureRecord {
+        CaptureRecord {
+            schema: NUMERICS_SCHEMA.into(),
+            label: label.into(),
+            base_url: None,
+            model: "test-model".into(),
+            depth_tokens: 128_000,
+            max_tokens,
+            top: 20,
+            seed: DEFAULT_SEED.into(),
+            prime_s: 1.0,
+            batch: 4,
+            batches: vec![],
+            at: "2026-12-11T00:00:00Z".into(),
+            streams,
+        }
+    }
+
+    #[test]
+    fn prompts_and_salts_are_deterministic() {
+        let p1 = build_prompts(4, 200, "seed-a");
+        let p2 = build_prompts(4, 200, "seed-a");
+        assert_eq!(p1, p2);
+        assert_eq!(p1.len(), 4);
+        assert_ne!(p1[0], p1[1]);
+        assert_eq!(cache_salt("seed-a", 128_000, 0), cache_salt("seed-a", 128_000, 0));
+        assert_ne!(cache_salt("seed-a", 128_000, 0), cache_salt("seed-a", 128_000, 1));
+    }
+
+    #[test]
+    fn token_parse_handles_vllm_ids_and_text() {
+        assert_eq!(Token::parse("token_id:12345"), Token::Id(12345));
+        assert_eq!(Token::parse("hello"), Token::Text("hello".into()));
+    }
+
+    #[test]
+    fn position_kl_zero_for_identical_distributions() {
+        let d = mk_top(&[(10, (0.7_f64).ln()), (20, (0.2_f64).ln()), (30, (0.05_f64).ln())]);
+        let kl = position_kl(&d, &d);
+        assert!(kl.abs() < 1e-12, "expected ~0 KL, got {kl}");
+    }
+
+    #[test]
+    fn position_kl_matches_exact_formula_with_missing_token() {
+        let r = mk_top(&[(1, (0.6_f64).ln()), (2, (0.3_f64).ln())]);
+        let c = mk_top(&[(1, (0.5_f64).ln()), (3, (0.4_f64).ln())]);
+        // p_rest = 0.1, q_rest = 0.1, missing = [2] (len 1), share = 0.1 / 2 = 0.05, q_kth = 0.4 -> qq[2] = 0.05
+        // q_left = 0.1 - 0.05 = 0.05
+        let expected = 0.6 * (0.6 / 0.5_f64).ln() + 0.3 * (0.3 / 0.05_f64).ln() + 0.1 * (0.1 / 0.05_f64).ln();
+        let got = position_kl(&r, &c);
+        assert!((got - expected).abs() < 1e-12, "got {got}, expected {expected}");
+    }
+
+    #[test]
+    fn compare_stops_at_first_fork_inclusive() {
+        let top_same = mk_top(&[(1, (0.9_f64).ln()), (2, (0.1_f64).ln())]);
+        let top_flip = mk_top(&[(2, (0.55_f64).ln()), (1, (0.45_f64).ln())]);
+        let top_wild = mk_top(&[(99, (0.99_f64).ln())]);
+
+        let s_ref = StreamRecord {
+            i: 0,
+            prompt_tokens: 1000,
+            cached: Some(1000),
+            ids: vec![Token::Id(1), Token::Id(1), Token::Id(1), Token::Id(1)],
+            top: vec![top_same.clone(), top_same.clone(), top_same.clone(), top_same.clone()],
+        };
+        let s_cand = StreamRecord {
+            i: 0,
+            prompt_tokens: 1000,
+            cached: Some(1000),
+            ids: vec![Token::Id(1), Token::Id(1), Token::Id(2), Token::Id(99)],
+            top: vec![top_same.clone(), top_same.clone(), top_flip.clone(), top_wild],
+        };
+
+        let cmp = compare(&mk_record("R", vec![s_ref], 4), &mk_record("C", vec![s_cand], 4)).unwrap();
+        // Positions 0, 1, 2 included (fork at index 2); position 3 (wild) excluded.
+        assert_eq!(cmp.positions, 3);
+        assert_eq!(cmp.forks, vec![Some(2)]);
+        assert_eq!(cmp.median_fork, Some(2.0));
+        assert_eq!(cmp.identical_streams, 0);
+        assert!((cmp.top1 - 2.0 / 3.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn verdict_empirical_floor_within_and_shift() {
+        // Construct two slightly differing refs (A1, A2) that fork at pos 20 with small KL,
+        // a good candidate (within floor), and a shifted candidate (large KL / early fork).
+        let make_stream = |i: usize, fork_at: Option<usize>, shift_p: f64| {
+            let mut ids = Vec::new();
+            let mut top = Vec::new();
+            for pos in 0..40 {
+                if fork_at == Some(pos) {
+                    ids.push(Token::Id(2));
+                    top.push(mk_top(&[(2, (0.5 + shift_p).ln()), (1, (0.5 - shift_p).ln())]));
+                } else {
+                    ids.push(Token::Id(1));
+                    top.push(mk_top(&[(1, (0.95 - shift_p).ln()), (2, (0.05 + shift_p).ln())]));
+                }
+            }
+            StreamRecord { i, prompt_tokens: 128_000, cached: Some(128_000), ids, top }
+        };
+
+        let a1 = mk_record("A1", (0..4).map(|i| make_stream(i, None, 0.0)).collect(), 40);
+        let a2 = mk_record("A2", (0..4).map(|i| make_stream(i, Some(24), 0.005)).collect(), 40);
+        let good = mk_record("GOOD", (0..4).map(|i| make_stream(i, Some(22), 0.004)).collect(), 40);
+        let bad = mk_record("BAD", (0..4).map(|i| make_stream(i, Some(2), 0.35)).collect(), 40);
+
+        let v_good = evaluate(&[a1.clone(), a2.clone()], &good, &BoundsOverride::default()).unwrap();
+        assert_eq!(v_good.verdict, Verdict::WithinFloor);
+        assert_eq!(v_good.bounds.source, "empirical_floor");
+
+        let v_bad = evaluate(&[a1, a2], &bad, &BoundsOverride::default()).unwrap();
+        assert_eq!(v_bad.verdict, Verdict::Shift);
+    }
+
+    #[test]
+    fn verdict_uses_default_opera_floor_when_single_ref_or_identical_refs() {
+        let top_a = mk_top(&[(1, (0.95_f64).ln()), (2, (0.05_f64).ln())]);
+        let s = StreamRecord {
+            i: 0,
+            prompt_tokens: 128_000,
+            cached: Some(128_000),
+            ids: vec![Token::Id(1); 32],
+            top: vec![top_a; 32],
+        };
+        let a1 = mk_record("A1", vec![s.clone()], 32);
+        let a2 = mk_record("A2", vec![s.clone()], 32);
+        let cand = mk_record("S", vec![s], 32);
+
+        let v_single = evaluate(std::slice::from_ref(&a1), &cand, &BoundsOverride::default()).unwrap();
+        assert_eq!(v_single.verdict, Verdict::WithinFloor);
+        assert_eq!(v_single.bounds.source, "default_floor");
+        assert!((v_single.bounds.max_mean_kl - DEFAULT_MAX_MEAN_KL).abs() < 1e-12);
+        assert!((v_single.bounds.min_top1_pct - DEFAULT_MIN_TOP1_PCT).abs() < 1e-12);
+        assert!((v_single.bounds.min_median_fork - DEFAULT_MIN_MEDIAN_FORK).abs() < 1e-12);
+
+        let v_ident = evaluate(&[a1, a2], &cand, &BoundsOverride::default()).unwrap();
+        assert_eq!(v_ident.verdict, Verdict::WithinFloor);
+        assert_eq!(v_ident.bounds.source, "default_floor_identical_refs");
+    }
+}

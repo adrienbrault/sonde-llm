@@ -603,6 +603,9 @@ enum Command {
     /// next-token distributions against a reference's.
     #[command(subcommand)]
     Kl(KlCmd),
+    /// Multi-stream decode-path KL numerics gate: capture greedy top-k logprob trajectories (`--save-ref`) and/or
+    /// compare against one or more baseline references (`--ref`) for a `WITHIN_FLOOR` / `SHIFT` verdict.
+    Numerics(NumericsArgs),
     /// Audit a vLLM or TabbyAPI boot log offline for phase timings, KV pool layout, and warning flags.
     ///
     /// Reads raw logs or `docker logs --timestamps`: phase timings (weights, compile, warmup, autotune, CUDA graphs,
@@ -2590,6 +2593,137 @@ struct ScoreArgs {
     markdown_out: Option<PathBuf>,
     out: Option<PathBuf>,
     force: bool,
+}
+
+#[derive(Args)]
+struct NumericsArgs {
+    /// Server base URL including /v1 (e.g. http://127.0.0.1:8001/v1); defaults to $SONDE_BASE_URL when capturing live.
+    #[arg(long)]
+    base_url: Option<String>,
+    /// Model ID; default: first model listed by /v1/models.
+    #[arg(long)]
+    model: Option<String>,
+    /// Name of an environment variable holding the API key.
+    #[arg(long)]
+    api_key_env: Option<String>,
+    /// Label stored in the capture record (e.g. D1, D2, S).
+    #[arg(long, default_value = "run")]
+    label: String,
+    /// Number of deterministic decode streams.
+    #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_STREAMS)]
+    streams: usize,
+    /// Concurrent streams decoded per batch after priming.
+    #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_BATCH_SIZE)]
+    batch_size: usize,
+    /// Concurrent streams primed in flight.
+    #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_PRIME_CONCURRENCY)]
+    prime_concurrency: usize,
+    /// Target prompt context depth in tokens per stream.
+    #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_DEPTH_TOKENS)]
+    depth_tokens: usize,
+    /// Generated tokens per stream (greedy, temperature=0, ignore_eos=true).
+    #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_GEN_TOKENS)]
+    gen_tokens: usize,
+    /// Number of top logprobs requested at each generated position.
+    #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_TOP_LOGPROBS)]
+    top_logprobs: u32,
+    /// Deterministic prompt/salt seed.
+    #[arg(long, default_value = sonde_llm::numerics::DEFAULT_SEED)]
+    seed: String,
+    /// Wall-clock budget in seconds for live capture.
+    #[arg(long, value_name = "S", default_value_t = 3600.0)]
+    budget: f64,
+    /// Save the captured compact JSON reference record here.
+    #[arg(long, value_name = "FILE")]
+    save_ref: Option<PathBuf>,
+    /// Baseline reference JSON file(s) to compare against (repeatable: --ref A1.json --ref A2.json).
+    #[arg(long = "ref", value_name = "FILE")]
+    refs: Vec<PathBuf>,
+    /// Compare an already-captured candidate JSON file offline instead of capturing live from --base-url.
+    #[arg(long, value_name = "FILE")]
+    cand: Option<PathBuf>,
+    /// Override max allowed mean KL (nats).
+    #[arg(long)]
+    max_mean_kl: Option<f64>,
+    /// Override min allowed top-1 agreement (%).
+    #[arg(long)]
+    min_top1_pct: Option<f64>,
+    /// Override min allowed median first-fork token position.
+    #[arg(long)]
+    min_median_fork: Option<f64>,
+    /// Write the structured comparison & verdict report (`sonde-llm/numerics-verdict/v1`) as JSON.
+    #[arg(long, value_name = "FILE")]
+    json_out: Option<PathBuf>,
+}
+
+async fn run_numerics(a: NumericsArgs) -> anyhow::Result<i32> {
+    if a.save_ref.is_none() && a.refs.is_empty() {
+        return Err(sonde_llm::schema::config_err("numerics requires --save-ref <FILE> and/or at least one --ref <FILE>"));
+    }
+    if a.cand.is_some() && a.save_ref.is_some() {
+        return Err(sonde_llm::schema::config_err("--cand (offline compare) cannot be combined with --save-ref"));
+    }
+    let record = if let Some(cand_path) = &a.cand {
+        sonde_llm::numerics::read_record(cand_path).map_err(sonde_llm::schema::config_err)?
+    } else {
+        let base_url = a
+            .base_url
+            .or_else(|| std::env::var("SONDE_BASE_URL").ok().filter(|s| !s.trim().is_empty()))
+            .ok_or_else(|| sonde_llm::schema::config_err("--base-url (or $SONDE_BASE_URL) is required when capturing live"))?;
+        let opts = sonde_llm::numerics::CaptureOpts {
+            base_url,
+            model: a.model,
+            api_key_env: a.api_key_env,
+            label: a.label,
+            streams: a.streams,
+            batch_size: a.batch_size,
+            prime_concurrency: a.prime_concurrency,
+            depth_tokens: a.depth_tokens,
+            gen_tokens: a.gen_tokens,
+            top_logprobs: a.top_logprobs,
+            seed: a.seed,
+            budget_s: a.budget,
+        };
+        let rec = sonde_llm::numerics::capture(&opts).await.map_err(|e| anyhow::anyhow!("{e}"))?;
+        if let Some(save_path) = &a.save_ref {
+            if let Some(dir) = save_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            let compact = serde_json::to_string(&rec)?;
+            std::fs::write(save_path, format!("{compact}\n"))?;
+            println!(
+                "NUMERICS_SAVED {}: {} x {} positions -> {}",
+                rec.label,
+                rec.streams.len(),
+                rec.max_tokens,
+                save_path.display()
+            );
+        }
+        rec
+    };
+
+    if a.refs.is_empty() {
+        return Ok(0);
+    }
+
+    let mut refs = Vec::with_capacity(a.refs.len());
+    for p in &a.refs {
+        refs.push(sonde_llm::numerics::read_record(p).map_err(sonde_llm::schema::config_err)?);
+    }
+    let overrides = sonde_llm::numerics::BoundsOverride {
+        max_mean_kl: a.max_mean_kl,
+        min_top1_pct: a.min_top1_pct,
+        min_median_fork: a.min_median_fork,
+    };
+    let report = sonde_llm::numerics::evaluate(&refs, &record, &overrides).map_err(sonde_llm::schema::config_err)?;
+    print!("{}", report.format_summary());
+    if let Some(out) = &a.json_out {
+        write_json(out, &report)?;
+    }
+    Ok(match report.verdict {
+        sonde_llm::numerics::Verdict::WithinFloor => 0,
+        sonde_llm::numerics::Verdict::Shift => 1,
+    })
 }
 
 #[derive(Subcommand)]
@@ -4695,6 +4829,7 @@ fn main() -> ExitCode {
             Command::Release(cmd) => run_release(cmd).await,
             Command::Identity(cmd) => run_identity(cmd).await,
             Command::Kl(cmd) => run_kl(cmd).await,
+            Command::Numerics(args) => run_numerics(args).await,
             Command::BootAudit { log, baseline, growth_pct, min_growth_s, json_out, json, strict } => {
                 run_boot_audit(BootAuditArgs {
                     log,
