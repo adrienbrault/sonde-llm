@@ -22,7 +22,7 @@ async fn start_mock(cfg: MockConfig) -> (String, Arc<Mutex<MockConfig>>) {
     let app = Router::new()
         .route(
             "/v1/models",
-            get(|| async { Json(json!({"object": "list", "data": [{"id": "mock-dsv41", "object": "model"}]})) }),
+            get(|| async { Json(json!({"object": "list", "data": [{"id": "mock-model", "object": "model"}]})) }),
         )
         .route("/v1/chat/completions", post(handle_chat))
         .with_state(Arc::clone(&state));

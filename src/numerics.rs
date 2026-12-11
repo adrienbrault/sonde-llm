@@ -265,7 +265,7 @@ pub fn build_prompts(streams: usize, depth_tokens: usize, seed: &str) -> Vec<Str
         .collect()
 }
 
-/// Deterministic per-slot cache salt (matches Opera's SHA-256 hex salt convention).
+/// Deterministic per-slot cache salt (SHA-256 hex digest of seed, depth, and slot index).
 pub fn cache_salt(seed: &str, depth_tokens: usize, slot: usize) -> String {
     let input = format!("{seed}:L{depth_tokens}:{slot}");
     hex::encode(Sha256::digest(input.as_bytes()))
@@ -273,8 +273,7 @@ pub fn cache_salt(seed: &str, depth_tokens: usize, slot: usize) -> String {
 
 /// Forward KL(P_ref || P_cand) in nats over `ref_top` plus one bucket for the remaining probability mass.
 ///
-/// A reference token missing from `cand_top` receives `max(min(q_kth, q_rest / (|missing| + 1)), 1e-12)`,
-/// matching Opera's `decode_kl.py` (`indexer-shard-r2` / `indexer-depth-r3`).
+/// A reference token missing from `cand_top` receives `max(min(q_kth, q_rest / (|missing| + 1)), 1e-12)`.
 pub fn position_kl(ref_top: &[TopEntry], cand_top: &[TopEntry]) -> f64 {
     if ref_top.is_empty() || cand_top.is_empty() {
         return 0.0;
@@ -902,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn verdict_uses_default_opera_floor_when_single_ref_or_identical_refs() {
+    fn verdict_uses_default_floor_when_single_ref_or_identical_refs() {
         let top_a = mk_top(&[(1, (0.95_f64).ln()), (2, (0.05_f64).ln())]);
         let s = StreamRecord {
             i: 0,
