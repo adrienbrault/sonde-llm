@@ -2378,3 +2378,104 @@ fn slot_run_handles_keep_down_command_failure_and_hardware_checks() {
         (&json!(false), &json!(false), &json!("restored"), &json!(["clocks"]))
     );
 }
+
+#[test]
+fn slot_run_pre_and_post_commands_restore_on_failure_and_surface_stderr_tail() {
+    let run_slot = |lab: &Lab, extra: &[&str], json_out: &std::path::Path, cmd: &[&str]| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+        c.args([
+            "run",
+            "--adapter",
+            lab.adapter.to_str().unwrap(),
+            "--hold",
+            "600",
+            "--json-out",
+            json_out.to_str().unwrap(),
+        ])
+        .args(extra)
+        .arg("--")
+        .args(cmd)
+        .env("SONDE_FAKE_SCENARIO", lab.root.join("scenario.json"))
+        .env("SONDE_FAKE_STATE", lab.root.join("host.json"));
+        out(c.output().unwrap())
+    };
+    let q = |p: &std::path::Path| format!("'{}'", p.display());
+
+    // 1. Pre writes a marker, the command sees it, post appends, and a clean run can stay down.
+    let lab = Lab::new("one-boot-per-arm", json!({"checks": checks()}));
+    let marker = lab.root.join("hook-marker.txt");
+    let pre = format!("echo pre-ok > {}", q(&marker));
+    let post = format!("echo post-ok >> {}", q(&marker));
+    let grep = format!("grep -q pre-ok {}", q(&marker));
+    let j1 = lab.root.join("slot-hooks.json");
+    let (code, o, e) =
+        run_slot(&lab, &["--keep-down", "--pre-cmd", &pre, "--post-cmd", &post], &j1, &["sh", "-c", &grep]);
+    assert_eq!(code, 0, "{o}{e}");
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "pre-ok\npost-ok\n");
+    assert_eq!(lab.started("restore"), 0, "clean hooks with --keep-down must skip restore");
+    let r1: Value = serde_json::from_str(&std::fs::read_to_string(&j1).unwrap()).unwrap();
+    assert_eq!(
+        (&r1["pre_exit"], &r1["cmd_exit"], &r1["post_exit"], &r1["restored"], &r1["kept_down"]),
+        (&json!(0), &json!(0), &json!(0), &json!(false), &json!(true))
+    );
+    assert!(r1["duration_s"].as_f64().is_some_and(|s| s >= 0.0), "{r1}");
+
+    // 2. A failing pre-cmd aborts before the main command and still restores.
+    let lab = Lab::new("one-boot-per-arm", json!({"checks": checks()}));
+    let j2 = lab.root.join("slot-pre-fail.json");
+    let (code, o, e) = run_slot(
+        &lab,
+        &["--keep-down", "--pre-cmd", "echo pre-boom-sentinel >&2; exit 7"],
+        &j2,
+        &["sh", "-c", "echo should-not-run"],
+    );
+    assert_eq!(code, 7, "{o}{e}");
+    assert!(!o.contains("should-not-run"), "{o}");
+    assert!(e.contains("pre-boom-sentinel") && e.contains("stderr tail"), "{e}");
+    assert_eq!(lab.started("restore"), 1, "a failed pre-cmd must restore");
+    let r2: Value = serde_json::from_str(&std::fs::read_to_string(&j2).unwrap()).unwrap();
+    assert_eq!(
+        (&r2["pre_exit"], &r2["cmd_exit"], &r2["post_exit"], &r2["restored"], &r2["exit_code"]),
+        (&json!(7), &json!(null), &json!(null), &json!(true), &json!(null))
+    );
+
+    // 3. The main command failing still runs post-cmd, records both exits, and restores.
+    let lab = Lab::new("one-boot-per-arm", json!({"checks": checks()}));
+    let posted = lab.root.join("post-ran.txt");
+    let post = format!("echo post-ran > {}", q(&posted));
+    let j3 = lab.root.join("slot-cmd-fail.json");
+    let (code, o, e) = run_slot(
+        &lab,
+        &["--keep-down", "--pre-cmd", ":", "--post-cmd", &post],
+        &j3,
+        &["sh", "-c", "echo cmd-fail-tail >&2; exit 3"],
+    );
+    assert_eq!(code, 3, "{o}{e}");
+    assert_eq!(std::fs::read_to_string(&posted).unwrap(), "post-ran\n");
+    assert!(e.contains("cmd-fail-tail") && e.contains("command stderr tail"), "{e}");
+    assert_eq!(lab.started("restore"), 1);
+    let r3: Value = serde_json::from_str(&std::fs::read_to_string(&j3).unwrap()).unwrap();
+    assert_eq!(
+        (&r3["pre_exit"], &r3["cmd_exit"], &r3["post_exit"], &r3["restored"], &r3["kept_down"]),
+        (&json!(0), &json!(3), &json!(0), &json!(true), &json!(false))
+    );
+
+    // 4. A failing post-cmd after a successful command prevents --keep-down and surfaces its stderr tail.
+    let lab = Lab::new("one-boot-per-arm", json!({"checks": checks()}));
+    let j4 = lab.root.join("slot-post-fail.json");
+    let (code, o, e) = run_slot(
+        &lab,
+        &["--keep-down", "--post-cmd", "echo post-boom >&2; exit 5"],
+        &j4,
+        &["sh", "-c", "echo main-ok"],
+    );
+    assert_eq!(code, 5, "{o}{e}");
+    assert!(o.contains("main-ok"), "{o}");
+    assert!(e.contains("post-boom") && e.contains("post-cmd stderr tail"), "{e}");
+    assert_eq!(lab.started("restore"), 1, "a failed post-cmd must restore even with --keep-down");
+    let r4: Value = serde_json::from_str(&std::fs::read_to_string(&j4).unwrap()).unwrap();
+    assert_eq!(
+        (&r4["cmd_exit"], &r4["post_exit"], &r4["restored"], &r4["kept_down"]),
+        (&json!(0), &json!(5), &json!(true), &json!(false))
+    );
+}

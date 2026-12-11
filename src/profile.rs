@@ -1,10 +1,11 @@
 //! `sonde-llm profile reduce`: offline PyTorch Kineto / Chrome-trace reducer.
 //!
 //! Reads one or more `.json` or `.json.gz` Chrome-trace files, aggregates GPU kernel durations (per step when
-//! `ProfilerStep` markers or `--steps` are present, else total), classifies kernels into standard generic buckets
-//! using configurable regex rules, and renders a Markdown bucket table + top-15 kernels table. Its JSON output
-//! (`sonde-llm/profile-reduce/v1`) carries top-level `step_ms`, `buckets`, and `top_kernels` so `--profile-hook` can
-//! write it directly to `$SONDE_OUT_DIR/profile-summary.json`.
+//! `ProfilerStep` markers or `--steps` are present, else total), and classifies kernels with regex rules.
+//! `--preset` selects an architecture map (`default`, `moe-sm80`, `moe-sm120`, `dense-cuda`); `--buckets` reads a
+//! custom JSON array of `{bucket, patterns}` in priority order. Without either, the legacy generic rules apply.
+//! JSON output (`sonde-llm/profile-reduce/v1`) carries `step_ms`, `buckets`, `bucket_rows` (`us`, `pct`, `count`,
+//! `top_kernels`) and `top_kernels`, so `--profile-hook` can write it to `$SONDE_OUT_DIR/profile-summary.json`.
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -20,6 +21,9 @@ use crate::http::round3;
 
 pub const PROFILE_SCHEMA: &str = "sonde-llm/profile-reduce/v1";
 const TOP_KERNELS: usize = 15;
+const TOP_BUCKET_KERNELS: usize = 3;
+/// Built-in `--preset` names, in help order.
+pub const PRESET_NAMES: &[&str] = &["default", "moe-sm80", "moe-sm120", "dense-cuda"];
 
 /// One regex classification rule: the first matching rule assigns the kernel to `bucket`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,9 +55,114 @@ pub fn default_rules() -> Vec<RuleSpec> {
     .collect()
 }
 
+/// One bucket in a `--buckets` file or a built-in preset: patterns are tried in order, then the next bucket.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BucketSpec {
+    bucket: String,
+    patterns: Vec<String>,
+}
+
+// Preset patterns are case-insensitive. Buckets are listed in priority order: the first match wins, so a name that
+// contains both `attn` and `indexer` stays an indexer, and an expert GEMM that also says `gemm` stays `moe_gemm`.
+const COMM: &[&str] = &[
+    r"nccl",
+    r"allreduce|all_reduce",
+    r"allgather|all_gather",
+    r"reduce_scatter|reducescatter",
+    r"all2all|all_to_all",
+    r"custom_all_reduce|triton_all_reduce",
+];
+const INDEXER: &[&str] = &[r"indexer", r"topk_softmax|topk_gating|moe_align", r"topk(?:_|$)"];
+const ATTENTION: &[&str] = &[
+    r"flash_?mla|flashmla",
+    r"flashinfer",
+    r"flash|fmha",
+    r"paged_attn",
+    r"attention|attn",
+    r"kv_cache|reshape_and_cache",
+];
+const SAMPLING: &[&str] = &[
+    r"spec_decode|speculative",
+    r"reject_sample|rejection_sampl",
+    r"eagle|mtp",
+    r"sampling|top_p|top_k|argmax|multinomial",
+];
+const NORM: &[&str] = &[r"rms_?norm|layernorm|layer_norm", r"silu|gelu|swiglu|act_and_mul", r"rope|rotary"];
+const DENSE: &[&str] = &[r"gemm|cutlass|cublas|nvjet|matmul", r"wmma"];
+const MEM: &[&str] = &[r"memcpy|memset", r"mem_copy|device_copy"];
+/// Explicit MoE / Triton expert kernels. Architecture presets add the quantized GEMMs that stack uses for experts.
+const MOE_EXPLICIT: &[&str] = &[r"fused_moe|grouped_gemm", r"triton_moe|_moe(?:_|$)"];
+/// Ampere MoE: MARLIN and FP8/w4a16/w8a8 expert GEMMs. NVFP4 is not an expert path here.
+const MOE_SM80_EXTRA: &[&str] = &[r"marlin", r"w4a16|w8a8", r"fp8_.*(?:moe|gemm)|(?:moe|gemm).*fp8"];
+/// Blackwell MoE: NVFP4/FP4 and SM120-tagged GEMMs. A plain FP8 GEMM without those tags stays dense.
+const MOE_SM120_EXTRA: &[&str] = &[r"marlin", r"nvfp4|fp4", r"sm120"];
+/// `default` is the union of both expert paths (MARLIN, FP8 GEMM, NVFP4) without treating every SM120 GEMM as MoE.
+const MOE_DEFAULT_EXTRA: &[&str] = &[r"marlin", r"nvfp4|fp4", r"w4a16|w8a8", r"fp8_.*(?:moe|gemm)|(?:moe|gemm).*fp8"];
+/// Dense CUDA files those same quantized GEMMs under `dense_gemm` unless the name is an explicit MoE kernel.
+const DENSE_QUANT: &[&str] = &[r"marlin", r"nvfp4|fp4|scaled_mm", r"w4a16|w8a8", r"fp8"];
+/// So an SM80 trace still puts NVFP4 somewhere clean (`dense_gemm`) instead of `other`.
+const DENSE_NVFP4: &[&str] = &[r"nvfp4|fp4|scaled_mm"];
+
+fn chain<'a>(parts: &[&'a [&'a str]]) -> Vec<&'a str> {
+    parts.iter().copied().flatten().copied().collect()
+}
+
+fn rules_from(rows: &[(&str, &[&str])]) -> Vec<RuleSpec> {
+    rows.iter()
+        .flat_map(|(bucket, patterns)| {
+            patterns.iter().map(|pattern| RuleSpec { bucket: (*bucket).to_string(), pattern: (*pattern).to_string() })
+        })
+        .collect()
+}
+
+fn preset_rows(name: &str) -> Result<Vec<RuleSpec>, String> {
+    let moe_default = chain(&[MOE_EXPLICIT, MOE_DEFAULT_EXTRA]);
+    let moe_sm80 = chain(&[MOE_EXPLICIT, MOE_SM80_EXTRA]);
+    let moe_sm120 = chain(&[MOE_EXPLICIT, MOE_SM120_EXTRA]);
+    let dense_quant = chain(&[DENSE, DENSE_QUANT]);
+    let dense_sm80 = chain(&[DENSE, DENSE_NVFP4]);
+    // Quantized GEMMs that are not this preset's expert path still need a clean bucket, so they are appended to
+    // `dense_gemm` instead of falling through to `other`.
+    match name {
+        "default" => Ok(shared_preset(&moe_default, DENSE)),
+        "moe-sm80" => Ok(shared_preset(&moe_sm80, &dense_sm80)),
+        "moe-sm120" => Ok(shared_preset(&moe_sm120, DENSE)),
+        "dense-cuda" => Ok(shared_preset(MOE_EXPLICIT, &dense_quant)),
+        other => Err(format!("unknown profile preset {other:?}; expected {}", PRESET_NAMES.join(", "))),
+    }
+}
+
+fn shared_preset(moe: &[&str], dense: &[&str]) -> Vec<RuleSpec> {
+    rules_from(&[
+        ("allreduce_comm", COMM),
+        ("indexer_topk", INDEXER),
+        ("moe_gemm", moe),
+        ("attention", ATTENTION),
+        ("sampling_spec", SAMPLING),
+        ("norm_rope_act", NORM),
+        ("dense_gemm", dense),
+        ("mem_copy", MEM),
+    ])
+}
+
+/// Regex rules for a built-in architecture preset. Names are `default`, `moe-sm80`, `moe-sm120`, `dense-cuda`.
+pub fn preset_rules(name: &str) -> Result<Vec<RuleSpec>, String> {
+    let specs = preset_rows(name)?;
+    compile_rules(&specs)?;
+    Ok(specs)
+}
+
 struct CompiledRule {
     bucket: String,
     re: Regex,
+}
+
+#[derive(Default)]
+struct KernelAcc {
+    count: u64,
+    us: f64,
+    kernels: Vec<(String, u64, f64)>,
 }
 
 fn compile_rules(specs: &[RuleSpec]) -> Result<Vec<CompiledRule>, String> {
@@ -90,14 +199,66 @@ pub fn read_rules(path: &Path) -> Result<Vec<RuleSpec>, String> {
     Ok(specs)
 }
 
+/// Read a `--buckets` file: a JSON array of `{"bucket", "patterns"}` (or `{"buckets": [...]}`), priority order.
+pub fn read_buckets(path: &Path) -> Result<Vec<RuleSpec>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let v: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    let specs: Vec<BucketSpec> = if v.is_array() {
+        serde_json::from_value(v).map_err(|e| format!("{}: {e}", path.display()))?
+    } else if let Some(arr) = v.get("buckets") {
+        serde_json::from_value(arr.clone()).map_err(|e| format!("{}: {e}", path.display()))?
+    } else {
+        return Err(format!(
+            "{}: expected a JSON array of {{bucket, patterns}} or {{\"buckets\": [...]}}",
+            path.display()
+        ));
+    };
+    if specs.is_empty() {
+        return Err(format!("{}: buckets file has no buckets", path.display()));
+    }
+    let mut rules = Vec::new();
+    for spec in specs {
+        if spec.bucket.trim().is_empty() {
+            return Err(format!("{}: bucket name must be non-empty", path.display()));
+        }
+        if spec.patterns.is_empty() {
+            return Err(format!("{}: bucket {:?} needs a non-empty patterns array", path.display(), spec.bucket));
+        }
+        for pattern in spec.patterns {
+            rules.push(RuleSpec { bucket: spec.bucket.clone(), pattern });
+        }
+    }
+    compile_rules(&rules)?;
+    Ok(rules)
+}
+
+/// One kernel inside a bucket's top-3, by GPU time.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BucketKernel {
+    pub name: String,
+    pub count: u64,
+    /// Sum of Chrome-trace `dur` (microseconds).
+    pub us: f64,
+    pub total_ms: f64,
+    /// Share of total GPU time, in percent.
+    pub pct: f64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BucketRow {
     pub bucket: String,
     pub count: u64,
+    /// Sum of Chrome-trace `dur` (microseconds).
+    pub us: f64,
+    /// Share of total GPU time, in percent. Same value as `share_pct`.
+    pub pct: f64,
     pub total_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub per_step_ms: Option<f64>,
     pub share_pct: f64,
+    /// The three longest kernels in this bucket.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_kernels: Vec<BucketKernel>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,14 +289,37 @@ impl ProfileReport {
             _ => format!("### GPU Profile ({} trace(s), {:.3} ms total)\n\n", self.traces, self.total_gpu_ms),
         };
         out.push_str(&header);
-        out.push_str("| Bucket | Calls | Total ms | ms/step | Share |\n");
-        out.push_str("|---|---:|---:|---:|---:|\n");
+        out.push_str("| Bucket | Calls | us | Total ms | ms/step | Share |\n");
+        out.push_str("|---|---:|---:|---:|---:|---:|\n");
         for b in &self.bucket_rows {
             let ps = b.per_step_ms.map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
             out.push_str(&format!(
-                "| {} | {} | {:.3} | {} | {:.1}% |\n",
-                b.bucket, b.count, b.total_ms, ps, b.share_pct
+                "| {} | {} | {} | {:.3} | {} | {:.1}% |\n",
+                b.bucket,
+                b.count,
+                fmt_us(b.us),
+                b.total_ms,
+                ps,
+                b.share_pct
             ));
+        }
+        if self.bucket_rows.iter().any(|b| !b.top_kernels.is_empty()) {
+            out.push_str("\n### Top Kernels By Bucket\n\n");
+            out.push_str("| Bucket | Kernel | Calls | us | Share |\n");
+            out.push_str("|---|---|---:|---:|---:|\n");
+            for b in &self.bucket_rows {
+                for k in &b.top_kernels {
+                    let name = k.name.replace('|', "\\|");
+                    out.push_str(&format!(
+                        "| {} | `{}` | {} | {} | {:.1}% |\n",
+                        b.bucket,
+                        name,
+                        k.count,
+                        fmt_us(k.us),
+                        k.pct
+                    ));
+                }
+            }
         }
         out.push_str("\n### Top Kernels\n\n");
         out.push_str("| Kernel | Bucket | Calls | Total ms | ms/step | Share |\n");
@@ -192,8 +376,21 @@ fn is_step_marker(ev: &Value) -> bool {
     name.starts_with("ProfilerStep") || (cat == "user_annotation" && name.starts_with("step"))
 }
 
-fn classify<'a>(rules: &'a [CompiledRule], name: &str) -> &'a str {
-    rules.iter().find(|r| r.re.is_match(name)).map_or("Other", |r| r.bucket.as_str())
+fn pct_of(part: f64, total: f64) -> f64 {
+    if total > 0.0 { round3(part * 100.0 / total) } else { 0.0 }
+}
+
+fn fmt_us(us: f64) -> String {
+    if us.fract() == 0.0 && us.abs() < 1e15 { format!("{us:.0}") } else { format!("{us:.3}") }
+}
+
+/// Legacy rules use title-case labels (`MoE`, `Other`). Architecture presets and snake_case custom buckets use `other`.
+fn unmatched_bucket(rules: &[RuleSpec]) -> &'static str {
+    if rules.iter().any(|r| r.bucket.chars().any(|c| c.is_ascii_uppercase())) { "Other" } else { "other" }
+}
+
+fn classify<'a>(rules: &'a [CompiledRule], name: &str, unmatched: &'a str) -> &'a str {
+    rules.iter().find(|r| r.re.is_match(name)).map(|r| r.bucket.as_str()).unwrap_or(unmatched)
 }
 
 /// Reduce one or more Kineto / Chrome trace files (`.json` or `.json.gz`) into bucket and top-kernel summaries.
@@ -206,6 +403,8 @@ pub fn reduce_files(
         return Err("profile reduce needs at least one trace file".into());
     }
     let compiled = compile_rules(rules)?;
+    let unmatched = unmatched_bucket(rules);
+    // (name, bucket) -> (count, microseconds). Chrome-trace `dur` is already microseconds.
     let mut kernels: BTreeMap<(String, String), (u64, f64)> = BTreeMap::new();
     let mut detected_steps: u64 = 0;
 
@@ -227,53 +426,77 @@ pub fn reduce_files(
             let Some(name) = ev.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()) else {
                 continue;
             };
-            let dur_ms = ev.get("dur").and_then(Value::as_f64).unwrap_or(0.0) / 1000.0;
-            let bucket = classify(&compiled, name).to_string();
+            let dur_us = ev.get("dur").and_then(Value::as_f64).unwrap_or(0.0);
+            let bucket = classify(&compiled, name, unmatched).to_string();
             let e = kernels.entry((name.to_string(), bucket)).or_insert((0, 0.0));
             e.0 += 1;
-            e.1 += dur_ms;
+            e.1 += dur_us;
         }
     }
 
     let steps = steps_override.or_else(|| (detected_steps > 0).then_some(detected_steps));
-    let total_gpu_ms: f64 = kernels.values().map(|(_, ms)| *ms).sum();
+    let total_us: f64 = kernels.values().map(|(_, us)| *us).sum();
+    let total_gpu_ms = total_us / 1000.0;
     let step_ms = steps.filter(|&s| s > 0).map(|s| round3(total_gpu_ms / s as f64));
+    let per_step = |us: f64| steps.filter(|&s| s > 0).map(|s| round3(us / 1000.0 / s as f64));
 
-    let mut by_bucket: BTreeMap<String, (u64, f64)> = BTreeMap::new();
-    for ((_, bucket), (count, ms)) in &kernels {
-        let e = by_bucket.entry(bucket.clone()).or_insert((0, 0.0));
-        e.0 += *count;
-        e.1 += *ms;
+    let mut grouped: BTreeMap<String, KernelAcc> = BTreeMap::new();
+    for ((name, bucket), (count, us)) in kernels {
+        let e = grouped.entry(bucket).or_default();
+        e.count += count;
+        e.us += us;
+        e.kernels.push((name, count, us));
     }
 
-    let mut bucket_rows: Vec<BucketRow> = by_bucket
-        .into_iter()
-        .map(|(bucket, (count, ms))| BucketRow {
-            bucket,
-            count,
-            total_ms: round3(ms),
-            per_step_ms: steps.filter(|&s| s > 0).map(|s| round3(ms / s as f64)),
-            share_pct: if total_gpu_ms > 0.0 { round3(ms * 100.0 / total_gpu_ms) } else { 0.0 },
-        })
-        .collect();
-    bucket_rows.sort_by(|a, b| b.total_ms.total_cmp(&a.total_ms).then_with(|| a.bucket.cmp(&b.bucket)));
-
-    let buckets: BTreeMap<String, f64> =
-        bucket_rows.iter().map(|b| (b.bucket.clone(), b.per_step_ms.unwrap_or(b.total_ms))).collect();
-
-    let mut top_kernels: Vec<KernelStat> = kernels
-        .into_iter()
-        .map(|((name, bucket), (count, ms))| KernelStat {
-            name,
-            bucket,
-            count,
-            total_ms: round3(ms),
-            per_step_ms: steps.filter(|&s| s > 0).map(|s| round3(ms / s as f64)),
-            share_pct: Some(if total_gpu_ms > 0.0 { round3(ms * 100.0 / total_gpu_ms) } else { 0.0 }),
+    let mut top_kernels: Vec<KernelStat> = grouped
+        .iter()
+        .flat_map(|(bucket, acc)| {
+            acc.kernels.iter().map(|(name, count, us)| KernelStat {
+                name: name.clone(),
+                bucket: bucket.clone(),
+                count: *count,
+                total_ms: round3(us / 1000.0),
+                per_step_ms: per_step(*us),
+                share_pct: Some(pct_of(*us, total_us)),
+            })
         })
         .collect();
     top_kernels.sort_by(|a, b| b.total_ms.total_cmp(&a.total_ms).then_with(|| a.name.cmp(&b.name)));
     top_kernels.truncate(TOP_KERNELS);
+
+    let mut bucket_rows: Vec<BucketRow> = grouped
+        .into_iter()
+        .map(|(bucket, mut acc)| {
+            acc.kernels.sort_by(|a, b| b.2.total_cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+            acc.kernels.truncate(TOP_BUCKET_KERNELS);
+            let pct = pct_of(acc.us, total_us);
+            let top = acc
+                .kernels
+                .into_iter()
+                .map(|(name, count, us)| BucketKernel {
+                    name,
+                    count,
+                    us: round3(us),
+                    total_ms: round3(us / 1000.0),
+                    pct: pct_of(us, total_us),
+                })
+                .collect();
+            BucketRow {
+                bucket,
+                count: acc.count,
+                us: round3(acc.us),
+                pct,
+                total_ms: round3(acc.us / 1000.0),
+                per_step_ms: per_step(acc.us),
+                share_pct: pct,
+                top_kernels: top,
+            }
+        })
+        .collect();
+    bucket_rows.sort_by(|a, b| b.us.total_cmp(&a.us).then_with(|| a.bucket.cmp(&b.bucket)));
+
+    let buckets: BTreeMap<String, f64> =
+        bucket_rows.iter().map(|b| (b.bucket.clone(), b.per_step_ms.unwrap_or(b.total_ms))).collect();
 
     Ok(ProfileReport {
         schema: PROFILE_SCHEMA.into(),
@@ -353,5 +576,200 @@ mod tests {
         let report = reduce_files(&[tp], &rules, Some(2)).unwrap();
         assert_eq!(report.buckets.get("CustomBucket"), Some(&1.25));
         assert_eq!(report.top_kernels[0].bucket, "CustomBucket");
+    }
+
+    fn kern(name: &str, dur_us: u64) -> Value {
+        json!({"name": name, "cat": "kernel", "ph": "X", "ts": 0, "dur": dur_us})
+    }
+
+    fn reduce_preset(preset: &str, events: Vec<Value>) -> ProfileReport {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.json");
+        std::fs::write(&path, serde_json::to_vec(&json!({"traceEvents": events})).unwrap()).unwrap();
+        reduce_files(&[path], &preset_rules(preset).unwrap(), None).unwrap()
+    }
+
+    fn kernel_bucket<'a>(report: &'a ProfileReport, name: &str) -> &'a str {
+        if let Some(k) = report.top_kernels.iter().find(|k| k.name == name) {
+            return k.bucket.as_str();
+        }
+        for b in &report.bucket_rows {
+            if b.top_kernels.iter().any(|k| k.name == name) {
+                return b.bucket.as_str();
+            }
+        }
+        panic!("{name} not in {report:?}");
+    }
+
+    fn row<'a>(report: &'a ProfileReport, bucket: &str) -> &'a BucketRow {
+        report.bucket_rows.iter().find(|b| b.bucket == bucket).unwrap_or_else(|| panic!("no {bucket} in {report:?}"))
+    }
+
+    #[test]
+    fn every_named_preset_compiles_and_unknown_names_fail() {
+        for name in PRESET_NAMES {
+            assert!(preset_rules(name).is_ok(), "{name}");
+        }
+        assert!(preset_rules("sm90").unwrap_err().contains("moe-sm80"));
+    }
+
+    #[test]
+    fn architecture_presets_split_quantized_gemms_by_arch() {
+        // Same kernel, four presets. Explicit MoE stays moe_gemm everywhere; MARLIN / FP8 / NVFP4 / SM120 tags move.
+        let cases = [
+            ("fused_moe_kernel", "moe_gemm", "moe_gemm", "moe_gemm", "moe_gemm"),
+            ("triton_moe_fused_experts", "moe_gemm", "moe_gemm", "moe_gemm", "moe_gemm"),
+            ("marlin_qqq_gemm", "moe_gemm", "moe_gemm", "moe_gemm", "dense_gemm"),
+            ("cutlass_fp8_gemm", "moe_gemm", "moe_gemm", "dense_gemm", "dense_gemm"),
+            ("nvfp4_scaled_mm", "moe_gemm", "dense_gemm", "moe_gemm", "dense_gemm"),
+            ("cutlass_gemm_sm120", "dense_gemm", "dense_gemm", "moe_gemm", "dense_gemm"),
+            ("cublas_hgemm", "dense_gemm", "dense_gemm", "dense_gemm", "dense_gemm"),
+            ("flash_mla_fwd_kernel", "attention", "attention", "attention", "attention"),
+            ("flashinfer_batch_prefill", "attention", "attention", "attention", "attention"),
+            ("sparse_attn_indexer", "indexer_topk", "indexer_topk", "indexer_topk", "indexer_topk"),
+            ("topk_softmax_kernel", "indexer_topk", "indexer_topk", "indexer_topk", "indexer_topk"),
+            ("ncclDevKernel_AllReduce_Sum", "allreduce_comm", "allreduce_comm", "allreduce_comm", "allreduce_comm"),
+            ("triton_poi_fused_add_rms_norm", "norm_rope_act", "norm_rope_act", "norm_rope_act", "norm_rope_act"),
+            ("rotary_embedding_kernel", "norm_rope_act", "norm_rope_act", "norm_rope_act", "norm_rope_act"),
+            ("silu_and_mul_kernel", "norm_rope_act", "norm_rope_act", "norm_rope_act", "norm_rope_act"),
+            ("rejection_sampler_kernel", "sampling_spec", "sampling_spec", "sampling_spec", "sampling_spec"),
+            ("spec_decode_reject_sample", "sampling_spec", "sampling_spec", "sampling_spec", "sampling_spec"),
+            ("memcpy_async_kernel", "mem_copy", "mem_copy", "mem_copy", "mem_copy"),
+            ("mystery_custom_op", "other", "other", "other", "other"),
+        ];
+        for (name, default_b, sm80, sm120, dense) in cases {
+            let event = vec![kern(name, 1000)];
+            assert_eq!(kernel_bucket(&reduce_preset("default", event.clone()), name), default_b, "{name}");
+            assert_eq!(kernel_bucket(&reduce_preset("moe-sm80", event.clone()), name), sm80, "{name}");
+            assert_eq!(kernel_bucket(&reduce_preset("moe-sm120", event.clone()), name), sm120, "{name}");
+            assert_eq!(kernel_bucket(&reduce_preset("dense-cuda", event), name), dense, "{name}");
+        }
+    }
+
+    #[test]
+    fn preset_moe_sm80_summary_has_us_pct_count_and_top_kernels() {
+        let report = reduce_preset(
+            "moe-sm80",
+            vec![
+                kern("marlin_qqq_gemm", 5000),
+                kern("cutlass_fp8_gemm", 3000),
+                kern("triton_moe_fused_experts", 1500),
+                kern("w4a16_marlin_kernel", 800),
+                kern("cublas_hgemm", 2200),
+                kern("nvfp4_scaled_mm", 1800),
+                kern("flash_fwd_splitkv_kernel", 2500),
+                kern("ncclDevKernel_AllReduce_Sum", 2100),
+                kern("rms_norm_kernel", 300),
+                kern("rotary_embedding_kernel", 150),
+                kern("rejection_sampler_kernel", 80),
+                kern("memcpy_async_kernel", 40),
+                kern("mystery_custom_op", 60),
+            ],
+        );
+        let moe = row(&report, "moe_gemm");
+        assert_eq!((moe.count, moe.us), (4, 10300.0));
+        assert_eq!(moe.pct, moe.share_pct);
+        assert_eq!(
+            moe.top_kernels.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
+            vec!["marlin_qqq_gemm", "cutlass_fp8_gemm", "triton_moe_fused_experts"]
+        );
+        assert!(moe.top_kernels.iter().all(|k| k.name != "w4a16_marlin_kernel"));
+        assert_eq!(kernel_bucket(&report, "nvfp4_scaled_mm"), "dense_gemm");
+        assert_eq!(kernel_bucket(&report, "w4a16_marlin_kernel"), "moe_gemm");
+        assert_eq!(row(&report, "other").us, 60.0);
+        assert_eq!(row(&report, "mem_copy").us, 40.0);
+        let v = serde_json::to_value(&report).unwrap();
+        let json_row = v["bucket_rows"].as_array().unwrap().iter().find(|r| r["bucket"] == "moe_gemm").unwrap();
+        assert_eq!(json_row["us"], json!(10300.0));
+        assert_eq!(json_row["count"], json!(4));
+        assert!(json_row["pct"].is_number());
+        assert_eq!(json_row["top_kernels"].as_array().unwrap().len(), 3);
+        let summary = report.markdown().split("### Top").next().unwrap().to_string();
+        let moe_at = summary.find("| moe_gemm |").unwrap();
+        let dense_at = summary.find("| dense_gemm |").unwrap();
+        assert!(moe_at < dense_at, "buckets are sorted by time\n{summary}");
+        assert!(summary.contains("| us |"), "{summary}");
+    }
+
+    #[test]
+    fn preset_moe_sm120_buckets_nvfp4_flashmla_and_indexer() {
+        let report = reduce_preset(
+            "moe-sm120",
+            vec![
+                kern("nvfp4_grouped_gemm", 8000),
+                kern("cutlass_gemm_sm120", 2500),
+                kern("fused_moe_kernel", 1000),
+                kern("flash_mla_fwd_kernel", 3000),
+                kern("flashinfer_batch_prefill", 1200),
+                kern("sparse_attn_indexer", 700),
+                kern("ncclDevKernel_AllGather_RING", 900),
+                kern("fused_add_rms_norm", 250),
+                kern("silu_and_mul_kernel", 150),
+                kern("spec_decode_reject_sample", 120),
+                kern("cuda_memcpy_kernel", 40),
+                kern("cutlass_fp8_gemm", 2000),
+            ],
+        );
+        assert_eq!(kernel_bucket(&report, "nvfp4_grouped_gemm"), "moe_gemm");
+        assert_eq!(kernel_bucket(&report, "cutlass_gemm_sm120"), "moe_gemm");
+        assert_eq!(kernel_bucket(&report, "cutlass_fp8_gemm"), "dense_gemm");
+        assert_eq!(kernel_bucket(&report, "flash_mla_fwd_kernel"), "attention");
+        assert_eq!(kernel_bucket(&report, "flashinfer_batch_prefill"), "attention");
+        assert_eq!(kernel_bucket(&report, "sparse_attn_indexer"), "indexer_topk");
+        assert_eq!(kernel_bucket(&report, "ncclDevKernel_AllGather_RING"), "allreduce_comm");
+        assert_eq!(kernel_bucket(&report, "fused_add_rms_norm"), "norm_rope_act");
+        assert_eq!(kernel_bucket(&report, "silu_and_mul_kernel"), "norm_rope_act");
+        assert_eq!(kernel_bucket(&report, "spec_decode_reject_sample"), "sampling_spec");
+        assert_eq!(kernel_bucket(&report, "cuda_memcpy_kernel"), "mem_copy");
+        let moe = row(&report, "moe_gemm");
+        assert_eq!((moe.count, moe.us), (3, 11500.0));
+        assert_eq!(moe.top_kernels.len(), 3);
+        assert_eq!(report.bucket_rows[0].bucket, "moe_gemm");
+        let md = report.markdown();
+        assert!(md.find("| moe_gemm |").unwrap() < md.find("| attention |").unwrap(), "{md}");
+    }
+
+    #[test]
+    fn custom_buckets_json_is_priority_order_and_keeps_top3() {
+        let dir = tempfile::tempdir().unwrap();
+        let buckets = dir.path().join("buckets.json");
+        std::fs::write(
+            &buckets,
+            r#"[
+                {"bucket": "alpha", "patterns": ["alpha_", "shared_"]},
+                {"bucket": "beta", "patterns": ["beta_", "shared_"]}
+            ]"#,
+        )
+        .unwrap();
+        let rules = read_buckets(&buckets).unwrap();
+        let trace = json!({"traceEvents": [
+            {"name": "alpha_a", "cat": "kernel", "ph": "X", "ts": 0, "dur": 1000},
+            {"name": "alpha_b", "cat": "kernel", "ph": "X", "ts": 0, "dur": 4000},
+            {"name": "alpha_c", "cat": "kernel", "ph": "X", "ts": 0, "dur": 3000},
+            {"name": "alpha_d", "cat": "kernel", "ph": "X", "ts": 0, "dur": 2000},
+            {"name": "shared_op", "cat": "kernel", "ph": "X", "ts": 0, "dur": 500},
+            {"name": "beta_kernel", "cat": "kernel", "ph": "X", "ts": 0, "dur": 5000},
+            {"name": "unknown_op", "cat": "kernel", "ph": "X", "ts": 0, "dur": 1000}
+        ]});
+        let tp = dir.path().join("t.json");
+        std::fs::write(&tp, serde_json::to_vec(&trace).unwrap()).unwrap();
+        let report = reduce_files(&[tp], &rules, None).unwrap();
+        assert_eq!(kernel_bucket(&report, "shared_op"), "alpha");
+        assert_eq!(kernel_bucket(&report, "beta_kernel"), "beta");
+        assert_eq!(kernel_bucket(&report, "unknown_op"), "other");
+        let alpha = row(&report, "alpha");
+        // 1000+4000+3000+2000+500. The 500us shared kernel is outside the top 3, and so is the 1000us one.
+        assert_eq!((alpha.count, alpha.us, alpha.pct), (5, 10500.0, pct_of(10500.0, 16500.0)));
+        assert_eq!(
+            alpha.top_kernels.iter().map(|k| k.name.as_str()).collect::<Vec<_>>(),
+            vec!["alpha_b", "alpha_c", "alpha_d"]
+        );
+        assert_eq!(row(&report, "beta").us, 5000.0);
+        assert_eq!(report.bucket_rows[0].bucket, "alpha");
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, r#"[{"bucket": "x", "patterns": ["("]}]"#).unwrap();
+        assert!(read_buckets(&bad).unwrap_err().contains("invalid regex"));
+        std::fs::write(&bad, r#"{"nope": true}"#).unwrap();
+        assert!(read_buckets(&bad).unwrap_err().contains("patterns"));
     }
 }

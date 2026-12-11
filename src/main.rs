@@ -543,9 +543,9 @@ enum Command {
     Experiment(ExperimentCmd),
     /// Run an arbitrary command inside an exclusive GPU slot managed by a host adapter (`sonde-llm/host-adapter/v1`).
     ///
-    /// Pre-checks hardware, acquires the slot / stops the daily, executes `<CMD...>` with stdout/stderr streamed live,
-    /// runs a post-check verify, and either leaves the daily down (`--keep-down` on clean exit 0) or restores the
-    /// daily on any error, failure, or signal.
+    /// Pre-checks hardware, acquires the slot / stops the daily, runs optional `--pre-cmd`, executes `<CMD...>` with
+    /// stdout/stderr streamed live, runs optional `--post-cmd`, runs a post-check verify, and either leaves the daily
+    /// down (`--keep-down` on clean exit 0) or restores the daily on any error, failure, or signal.
     #[cfg(unix)]
     Run {
         /// The host adapter executable; a relative path resolves against the cwd.
@@ -573,7 +573,15 @@ enum Command {
         /// On any error, non-zero exit, failed check, timeout, or signal, always restore as before.
         #[arg(long)]
         keep_down: bool,
-        /// Write the structured run record (`sonde-llm/run/v1`) as JSON.
+        /// Shell command (`sh -c`) run inside the slot before the main command. Non-zero aborts it and restores.
+        #[arg(long, value_name = "CMD")]
+        pre_cmd: Option<String>,
+        /// Shell command (`sh -c`) run after the main command, before release. Also runs when the main command
+        /// exits non-zero, so a runtime toggle can be reset; skipped on timeout or signal.
+        #[arg(long, value_name = "CMD")]
+        post_cmd: Option<String>,
+        /// Write the structured run record (`sonde-llm/run/v1`) as JSON, including `pre_exit`, `cmd_exit`,
+        /// `post_exit`, `duration_s`, and `restored`.
         #[arg(long, value_name = "FILE")]
         json_out: Option<PathBuf>,
         /// Command and arguments to execute inside the acquired GPU slot (after `--`).
@@ -2734,12 +2742,27 @@ async fn run_numerics(a: NumericsArgs) -> anyhow::Result<i32> {
 
 #[derive(Subcommand)]
 enum ProfileCmd {
-    /// Reduce one or more Kineto / Chrome-trace JSON (or `.json.gz`) files into GPU kernel bucket and top-15 tables.
+    /// Reduce one or more Kineto / Chrome-trace JSON (or `.json.gz`) files into GPU kernel bucket and top-kernel tables.
+    ///
+    /// `--preset` selects `default`, `moe-sm80`, `moe-sm120`, or `dense-cuda`. `--buckets` reads a custom JSON array.
+    /// Without either, the legacy generic rules are used. `--json-out` includes per-bucket `us`, `pct`, `count`, and
+    /// `top_kernels` (the three longest kernels in that bucket).
     Reduce {
         /// Chrome-trace `.json` or `.json.gz` files to aggregate.
         #[arg(required = true)]
         traces: Vec<PathBuf>,
-        /// Custom regex classification rules JSON (`[{"bucket": "...", "pattern": "..."}]` or `{"rules": [...]}`).
+        /// Built-in architecture map: `default`, `moe-sm80`, `moe-sm120`, or `dense-cuda`.
+        #[arg(
+            long,
+            value_name = "NAME",
+            conflicts_with_all = ["rules", "buckets"],
+            value_parser = ["default", "moe-sm80", "moe-sm120", "dense-cuda"]
+        )]
+        preset: Option<String>,
+        /// Custom buckets JSON: `[{"bucket": name, "patterns": [regex, ...]}]` in priority order (first match wins).
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["rules", "preset"])]
+        buckets: Option<PathBuf>,
+        /// Legacy regex rules JSON (`[{"bucket": "...", "pattern": "..."}]` or `{"rules": [...]}`).
         #[arg(long, value_name = "FILE")]
         rules: Option<PathBuf>,
         /// Override step count for ms/step normalization (default: auto-detected from ProfilerStep events).
@@ -2753,10 +2776,15 @@ enum ProfileCmd {
 
 fn run_profile(cmd: ProfileCmd) -> anyhow::Result<i32> {
     match cmd {
-        ProfileCmd::Reduce { traces, rules, steps, json_out } => {
-            let specs = match rules {
-                Some(p) => sonde_llm::profile::read_rules(&p).map_err(sonde_llm::schema::config_err)?,
-                None => sonde_llm::profile::default_rules(),
+        ProfileCmd::Reduce { traces, preset, buckets, rules, steps, json_out } => {
+            let specs = if let Some(path) = buckets {
+                sonde_llm::profile::read_buckets(&path).map_err(sonde_llm::schema::config_err)?
+            } else if let Some(name) = preset {
+                sonde_llm::profile::preset_rules(&name).map_err(sonde_llm::schema::config_err)?
+            } else if let Some(path) = rules {
+                sonde_llm::profile::read_rules(&path).map_err(sonde_llm::schema::config_err)?
+            } else {
+                sonde_llm::profile::default_rules()
             };
             let report =
                 sonde_llm::profile::reduce_files(&traces, &specs, steps).map_err(sonde_llm::schema::config_err)?;
@@ -4793,6 +4821,8 @@ fn main() -> ExitCode {
                 verify_timeout,
                 restore_timeout,
                 keep_down,
+                pre_cmd,
+                post_cmd,
                 json_out,
                 cmd,
             } => Ok(sonde_llm::experiment::slot::run(sonde_llm::experiment::slot::SlotArgs {
@@ -4806,6 +4836,8 @@ fn main() -> ExitCode {
                     restore_s: restore_timeout,
                 },
                 keep_down,
+                pre_cmd,
+                post_cmd,
                 json_out,
                 cmd,
             })
