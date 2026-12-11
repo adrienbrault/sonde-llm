@@ -664,7 +664,7 @@ pub async fn capture(opts: &CaptureOpts) -> Result<CaptureRecord, String> {
         }
     };
 
-    let read_timeout_s = opts.budget_s.min(1800.0).max(60.0);
+    let read_timeout_s = opts.budget_s.clamp(60.0, 1800.0);
     let client = Arc::new(
         Client::new(&opts.base_url, &model, opts.api_key_env.as_deref(), read_timeout_s, deadline)
             .map_err(|e| format!("client init: {e}"))?,
