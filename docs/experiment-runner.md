@@ -9,9 +9,11 @@ sonde-llm experiment adapter-test --adapter ./host-adapter --out adapter-test/ [
 sonde-llm experiment run --plan plan/plan.json --profile p.yaml --workload workload.json \
   --adapter ./host-adapter --run-dir runs/drafter-r1 --pairs 0 [--hold 3600] \
   [--acquire-timeout 600] [--boot-timeout 1800] [--verify-timeout 60] [--restore-timeout 600]
-sonde-llm experiment run ... --run-dir runs/drafter-r2 --pairs 6 --hold 7200 [--qualify]
+sonde-llm experiment run ... --run-dir runs/drafter-r2 --pairs 6 --hold 7200 [--qualify] [--keep-down]
 sonde-llm experiment status --run-dir runs/drafter-r2
 ```
+
+- **`--keep-down` (chained windows):** when set and the run finishes cleanly with success (exit `0`), skips the final daily-restore step so a chained next experiment can start immediately without paying the restore+stop tax. Records `attempt_closed` with `outcome: "kept_down"` (`kept_down: true`) in the journal, `status.restoration: "kept_down"` (`status.kept_down: true`) in `report.json`, and prints `closed(kept_down)` / `kept_down: true` in `experiment status`. On any error, failure, non-PASS verdict, qualification failure, or signal/abort, always restores the daily as before.
 
 - The run directory's name is the run id: letters, digits, `.`, `_`, `+` or `-`. Each attempt holds one lease, keyed `<run>.<nonce>.<attempt>`. The nonce is 16 random hex digits, drawn once when the journal is created, so two run directories that share a name never send the same key.
 - The profile and workload must be the plan's own (pinned by sha256). A blocked plan, one with no runnable cell, or a class `kernel` plan is refused.

@@ -878,3 +878,239 @@ async fn inboot_pairs_interleaves_toggles_stamps_shared_boot_and_scrapes_telemet
     assert!(lines.iter().any(|l| l.starts_with("base=off@1")));
     assert!(lines.iter().any(|l| l.starts_with("candidate=on@1")));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn warm_append_contention_measures_all_reps_and_gates_on_logprob_kl() {
+    use axum::{
+        Json, Router,
+        response::IntoResponse,
+        routing::{get, post},
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let corrupt = Arc::new(AtomicBool::new(false));
+    let non_stream_calls = Arc::new(AtomicUsize::new(0));
+    let corrupt_c = corrupt.clone();
+    let calls_c = non_stream_calls.clone();
+
+    let app = Router::new()
+        .route(
+            "/v1/models",
+            get(|| async { Json(json!({"data": [{"id": "mock-model", "max_model_len": 8192}]})) }),
+        )
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let corrupt = corrupt_c.clone();
+                let calls = calls_c.clone();
+                async move {
+                    let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+                    if !stream {
+                        let n = calls.fetch_add(1, Ordering::SeqCst);
+                        let is_ref = n < 2; // first 2 non-stream logprob calls are idle references (append_reps=2)
+                        let want_lp = body.get("logprobs").and_then(Value::as_bool).unwrap_or(false);
+                        let (tok, top) = if !want_lp {
+                            ("ok", json!([]))
+                        } else if is_ref {
+                            ("a", json!([{"token": "a", "logprob": -0.70}, {"token": "b", "logprob": -0.7001}]))
+                        } else if corrupt.load(Ordering::SeqCst) {
+                            ("z", json!([{"token": "z", "logprob": -0.01}, {"token": "y", "logprob": -6.0}]))
+                        } else {
+                            // Exact tie flip: argmax changed "a" -> "b", but KL is ~0.0000 nats!
+                            ("b", json!([{"token": "b", "logprob": -0.70}, {"token": "a", "logprob": -0.7001}]))
+                        };
+                        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+                        return Json(json!({
+                            "choices": [{
+                                "message": {"role": "assistant", "content": tok},
+                                "finish_reason": "length",
+                                "logprobs": {"content": [{"token": tok, "logprob": -0.70, "top_logprobs": top}]}
+                            }],
+                            "usage": {"prompt_tokens": 64, "completion_tokens": 1}
+                        }))
+                        .into_response();
+                    }
+                    // Streaming background decode or prefill: emit frames every 10ms.
+                    let max_toks = body.get("max_tokens").and_then(Value::as_u64).unwrap_or(32).min(200);
+                    let mut frames = Vec::new();
+                    for i in 1..=max_toks {
+                        frames.push(format!(
+                            "data: {}\n\n",
+                            json!({
+                                "choices": [{"delta": {"content": "w "}, "finish_reason": if i == max_toks { json!("length") } else { Value::Null }}],
+                                "usage": {"prompt_tokens": 32, "completion_tokens": i}
+                            })
+                        ));
+                    }
+                    frames.push("data: [DONE]\n\n".to_string());
+                    let stream = futures_util::stream::unfold(frames.into_iter(), |mut iter| async move {
+                        let next = iter.next()?;
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                        Some((Ok::<_, std::convert::Infallible>(next), iter))
+                    });
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        axum::body::Body::from_stream(stream),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let profile_dir = tempfile::tempdir().unwrap();
+    let profile_path = profile_dir.path().join("profile.json");
+    let shape_cfg = json!({
+        "id": "warm-append@c2",
+        "kind": "warm_append_contention",
+        "concurrency": 2,
+        "context_tokens": 32,
+        "content": "prose",
+        "answer_tokens": 32,
+        "passes": 2,
+        "append_tokens": 16,
+        "append_reps": 2,
+        "max_kl": 0.05,
+        "top_logprobs": 2
+    });
+    let p = measure_profile(json!([shape_cfg]), json!({}));
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+
+    // 1. Tie-flip case: passes KL tolerance across all 4 reps (2 passes x 2 reps).
+    let out1 = profile_dir.path().join("ok.json");
+    let args1: Vec<String> = [
+        "measure",
+        "--base-url",
+        base.as_str(),
+        "--profile",
+        profile_path.to_str().unwrap(),
+        "--seed",
+        "ct1",
+        "--block",
+        "0",
+        "--arm",
+        "base",
+        "--class",
+        "identical",
+        "--receipt-out",
+        out1.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let (code, stdout, stderr) = cli(args1).await;
+    assert_eq!(code, 0, "tie flip should pass KL gate: {stdout}\n{stderr}");
+    assert!(stdout.contains("contention (4 reps)"), "{stdout}");
+    let r1: Value = serde_json::from_str(&std::fs::read_to_string(&out1).unwrap()).unwrap();
+    let ct = &r1["measure"]["shapes"][0]["contention"];
+    assert_eq!(ct["reps"], json!(4));
+    assert_eq!(ct["kl_checked"], json!(4));
+    assert_eq!(ct["kl_ok"], json!(true));
+    assert!(ct["max_kl"].as_f64().unwrap() < 0.001, "{ct}");
+    assert!(ct["append_ttft_s_p50"].as_f64().unwrap() > 0.0, "{ct}");
+    assert!(ct["bg_decode_pace_p50"].as_f64().unwrap() > 0.0, "{ct}");
+
+    // 2. Corrupted logprobs case: fails KL gate and marks shape void (kl_breach).
+    non_stream_calls.store(0, Ordering::SeqCst);
+    corrupt.store(true, Ordering::SeqCst);
+    let out2 = profile_dir.path().join("bad.json");
+    let args2: Vec<String> = [
+        "measure",
+        "--base-url",
+        base.as_str(),
+        "--profile",
+        profile_path.to_str().unwrap(),
+        "--seed",
+        "ct1",
+        "--block",
+        "0",
+        "--arm",
+        "candidate",
+        "--class",
+        "identical",
+        "--receipt-out",
+        out2.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let (code, stdout, stderr) = cli(args2).await;
+    assert_eq!(code, 1, "corrupted logprobs must fail measure: {stdout}\n{stderr}");
+    let r2: Value = serde_json::from_str(&std::fs::read_to_string(&out2).unwrap()).unwrap();
+    let sh2 = &r2["measure"]["shapes"][0];
+    assert_eq!(sh2["contention"]["kl_ok"], json!(false));
+    assert!(sh2["void"].as_str().unwrap_or("").starts_with("kl_breach"), "{sh2}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screen_selects_top_cells_runs_inboot_and_scores_with_kl_canary() {
+    let server = load_mock(Load { token_ms: STEP_MS, ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile_path = dir.path().join("profile.json");
+    let p = measure_profile(
+        json!([
+            shape("small@c1", 1, "prose", 32, 2),
+            shape("mid@c1", 1, "prose", 32, 2),
+            shape("big@c1", 1, "prose", 32, 2)
+        ]),
+        json!({}),
+    );
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let workload_path = dir.path().join("workload.json");
+    let wl = json!({
+        "schema": "sonde-llm/workload/v1",
+        "name": "screen-test",
+        "objective": "improvement",
+        "min_coverage": 0.5,
+        "weights": {"small@c1": 50.0, "mid@c1": 200.0, "big@c1": 800.0}
+    });
+    std::fs::write(&workload_path, serde_json::to_string(&wl).unwrap()).unwrap();
+    let toggle_file = dir.path().join("flag");
+    let run_dir = dir.path().join("blocks");
+    let json_out = dir.path().join("screen.json");
+
+    let args: Vec<String> = [
+        "screen",
+        "--base-url",
+        server.base.as_str(),
+        "--profile",
+        profile_path.to_str().unwrap(),
+        "--workload-profile",
+        workload_path.to_str().unwrap(),
+        "--top-cells",
+        "2",
+        "--inboot-pairs",
+        "2",
+        "--toggle-file",
+        toggle_file.to_str().unwrap(),
+        "--metric",
+        "step-ms",
+        "--run-dir",
+        run_dir.to_str().unwrap(),
+        "--json-out",
+        json_out.to_str().unwrap(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let (code, stdout, stderr) = cli(args).await;
+    // On an identical mock server, screen decides ESCALATE (3) or KEEP/KILL (0/1), never config error (2).
+    assert!(matches!(code, 0 | 1 | 3), "unexpected exit {code}\n{stdout}\n{stderr}");
+    assert!(stdout.contains("workload time"), "{stdout}");
+    assert!(stdout.contains("KL canary: skipped"), "{stdout}");
+    let rep: Value = serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+    assert_eq!(rep["schema"], json!("sonde-llm/screen/v1"));
+    assert_eq!(rep["pairs"], json!(2));
+    // Only the top 2 highest-weight cells (big@c1 and mid@c1) were run, never small@c1.
+    let cell_ids: Vec<&str> = rep["cells"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
+    assert_eq!(cell_ids, vec!["big@c1", "mid@c1"]);
+    assert!(toggle_file.exists());
+}

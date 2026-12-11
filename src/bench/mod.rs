@@ -18,6 +18,7 @@ pub(crate) mod pressure;
 pub mod receipt;
 pub(crate) mod runner;
 pub mod score;
+pub mod screen;
 pub mod specbench;
 pub mod sweep;
 pub mod verdict;

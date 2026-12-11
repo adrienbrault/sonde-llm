@@ -53,6 +53,26 @@ For every pass, `measure` reconstructs the engine's **step clock** from stream f
   - `bunched_frames`: >5% of window frames arrived without a distinct step on the clock.
   - `skipped_frames`: >1% double-step gaps across single-stream passes (pooled per shape).
 - **GPU state** (`telemetry.nvidia_smi: true`): records power limit, draw, temperature, SM/memory clocks, throttle reasons, driver version, GPU UUIDs/bus IDs, pstate, and PCIe link generation/width once before and once after each block (never mid-pass).
+- **Prometheus block telemetry** (`--telemetry` or `--metrics-url URL`): scrapes `/metrics` before and after each block to record `block.telemetry`: mean engine `step_ms` (from vLLM/generic step or ITL duration `_sum`/`_count` deltas), speculative `accepted_per_step`, `kv_cache_usage`, and `preemptions` (dropping counter deltas if `process_start_time_seconds` changed).
+
+### In-boot interleaved capture (`measure --inboot-pairs`)
+
+For runtime-togglable features against one already-running server, `measure --inboot-pairs N --run-dir DIR` captures `N` interleaved OFF/ON pairs in the seed's randomized arm order without restarting or re-priming:
+
+```sh
+sonde-llm measure --base-url http://127.0.0.1:8000/v1 --profile p.yaml --seed s1 --class identical \
+  --inboot-pairs 3 --toggle-file /run/flag --off-val 0 --on-val 1 --telemetry --run-dir out/
+```
+
+- `--toggle-file PATH` writes `--off-val` (base) / `--on-val` (candidate) before each block; `--toggle-cmd CMD` runs `sh -c CMD` with `SONDE_ARM`, `SONDE_VAL`, and `SONDE_BLOCK` in the environment.
+- Every block is stamped with one shared `boot_id` and `inboot: true`, reuses one sizing pass, and aborts if `process_start_time_seconds` changes mid-run.
+
+### Warm-append contention shape (`kind: warm_append_contention`)
+
+A `bench.shapes` entry with `"kind": "warm_append_contention"` holds `concurrency` cached decode streams while injecting repeated warm-append prefill requests (`append_tokens`, default `256`; `append_reps`, default `3`):
+
+- Measures append TTFT (`append_ttft_s_p50`) and background decode pace (`bg_decode_pace_p50`, `bg_pace_ratio_p50`) as the **median across all observed reps** across all passes.
+- Gates correctness via first-token top-k logprob forward KL (`top_logprobs`, default `5`; `max_kl`, default `0.05` nats) against an idle reference rather than 1-token greedy ID equality, so exact ties never false-fail while corrupted attention/KV fails cleanly (`kl_breach`).
 
 A flagged shape automatically falls back from step time to decode rate (except `skipped_frames`, which `verdict` tests across block pairs for chance).
 
@@ -85,6 +105,8 @@ Blocks measured before `prefix` was recorded are read in memory and never rewrit
 ### Experimental design (inferred from `boot_id`)
 
 - **Same-boot design** (runtime switch): both arms share one `boot_id`, so boot-to-boot variance cancels within every pair.
+- **In-boot sequential mode** (`verdict --inboot`, or auto-detected when every block carries `inboot: true`): requires `same-boot`, drops cross-boot floors, and starts sequential looks at `min_pairs = 2` so 2–3 short interleaved pairs can decide 1–2 % wins without stalling on `MORE`.
+- **Metric override** (`verdict --metric step-ms|engine-step-ms|decode-tok-s|ttft`): decides every shape directly on the chosen metric. `step-ms` (per-shape `step_ms_ex_stalls`) and `engine-step-ms` (`block.telemetry.step_ms` from `/metrics`) decide directly on step time without speculative acceptance variance masking wins.
 - **One-boot-per-arm design** (build or flag change): one `boot_id` per arm; requires `bench.verdict.boot_floors` per shape. Multiple boots within one arm are refused.
 - Blocks without a `boot_id` require `--assume-same-boot` or `--assume-different-boots`.
 
@@ -129,6 +151,19 @@ Enable **regression guard** mode either in the profile (`bench.verdict.guard: tr
 - Under **`--class numerics`** (drafter, draft-width, or numerics changes), **per-stream decode rate (`tok/s`)** decides directly at the guard margin so changes that trade slower steps for higher acceptance pass when net decode speeds up.
 - Under **`--class kernel`**, step time decides like `identical`; tokens per step is reported and never blocks, decode rate refuses a `PASS` only on a credible regression past the margin, and `verdict --kl-report` gates the `PASS`.
 - Kernel or graph changes smaller than ~4% still belong to an op microbenchmark or a fixed-draft step-time benchmark outside `sonde-llm`.
+
+## Fast workload screen (`screen`)
+
+`sonde-llm screen` runs a fast workload-weighted screening pass over the top-weight cells of a private `sonde-llm/workload/v1` profile:
+
+```sh
+sonde-llm screen --base-url http://127.0.0.1:8000/v1 --profile p.yaml --workload-profile workload.json \
+  --top-cells 3 --inboot-pairs 2 --toggle-file /run/flag --telemetry --metric step-ms \
+  --kl-canary 64 --kl-ref ref.json --json-out screen.json
+```
+
+- Selects the top `--top-cells` (default `3`) highest-weight shapes present in both `bench.shapes` and the workload profile, captures `--inboot-pairs` interleaved blocks, and optionally runs a fast teacher-forced KL canary (`--kl-canary <positions>` against `--kl-ref`, gated by `--max-kl` / `--max-pos-kl`).
+- Scores the paired deltas (`step-ms`, `engine-step-ms`, `decode-tok-s`, or `ttft`) directly against the workload weights and prints one headline line (`KEEP` exit `0`, `KILL` exit `1`, or `ESCALATE` exit `3`) with `+X.XX% workload time (±Y.YY%)` and KL canary mean/max nats.
 
 ## Workload score (`score`)
 

@@ -363,6 +363,38 @@ pub struct MeasuredShape {
     /// it was recorded: `verdict` then reads the eviction note `measure` wrote for the shape.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix: Option<PrefixCheck>,
+    /// For `kind: warm_append_contention`: warm-append TTFT, background decode pace across all observed reps (median),
+    /// and first-token top-k logprob KL correctness check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contention: Option<ContentionSummary>,
+}
+
+/// Summary of a `warm_append_contention` shape across all observed warm-append injections.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ContentionSummary {
+    /// Total warm-append injections observed across all passes (every observed rep counted).
+    pub reps: usize,
+    /// Median warm-append TTFT (s) across all observed reps.
+    pub append_ttft_s_p50: f64,
+    /// Median background decode pace (`tok/s` or `steps/s`) during the append windows across all observed reps.
+    pub bg_decode_pace_p50: f64,
+    /// Median ratio of background decode pace during append vs pre-append baseline across all observed reps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg_pace_ratio_p50: Option<f64>,
+    /// Unit of `bg_decode_pace_p50`: `"tok/s"` or `"steps/s"`.
+    pub bg_pace_unit: String,
+    /// Maximum forward KL (nats) at the injected append's first token against the idle reference across all reps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_kl: Option<f64>,
+    /// Mean forward KL (nats) at the injected append's first token across all reps.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_kl: Option<f64>,
+    /// KL tolerance threshold used (nats).
+    pub max_kl_limit: f64,
+    /// Number of reps whose first-token top-k logprobs were compared.
+    pub kl_checked: usize,
+    /// True when every checked rep stayed within `max_kl_limit`.
+    pub kl_ok: bool,
 }
 
 /// Why a shape is void: timed passes that stopped after at least one completed (`partial`, its summary over those), the
@@ -1460,6 +1492,7 @@ mod tests {
                 void: None,
                 void_kind: None,
                 prefix: None,
+                contention: None,
             }],
         });
         r

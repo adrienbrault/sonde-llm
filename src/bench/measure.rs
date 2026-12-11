@@ -15,9 +15,9 @@ use sha2::{Digest, Sha256};
 
 use super::pass::{self, BUNCHED_SHARE, DOUBLE_SHARE, Sent, round6};
 use super::receipt::{
-    Block, Boot, ChangeClass, Comparability, CounterCheck, FLAG_BUNCHED, FLAG_COUNTERS, FLAG_MERGED, FLAG_SKIPPED,
-    GpuInfo, GpuState, Hardware, MeasuredShape, PassRecord, PassStats, PrefixCheck, Receipt, Recipe, ShapeSummary,
-    VoidKind, pooled_double_share, valid_variant,
+    Block, Boot, ChangeClass, Comparability, ContentionSummary, CounterCheck, FLAG_BUNCHED, FLAG_COUNTERS, FLAG_MERGED,
+    FLAG_SKIPPED, GpuInfo, GpuState, Hardware, MeasuredShape, PassRecord, PassStats, PrefixCheck, Receipt, Recipe,
+    ShapeSummary, VoidKind, pooled_double_share, valid_variant,
 };
 use super::runner;
 use super::score::sha256_bytes;
@@ -26,7 +26,7 @@ use super::{bench_request, code_ctx, now_utc, prompt_set_id, prompts, receipt_fo
 use crate::check::Ctx;
 use crate::cliff::{self, telemetry};
 use crate::http::{error_category, round3};
-use crate::schema::{ContentKind, GUARD_MARGIN, ShapeConfig, TOOL_BUILD, TargetProfile, config_err};
+use crate::schema::{ContentKind, GUARD_MARGIN, ShapeConfig, ShapeKind, TOOL_BUILD, TargetProfile, config_err};
 use crate::stats::{cv, mean, median};
 use crate::workload::{code_text, filler};
 
@@ -469,7 +469,12 @@ async fn run_with(
 }
 
 /// Apply an in-boot arm toggle before measuring a block.
-async fn apply_toggle(toggle: &InbootToggle, arm: &str, is_candidate: bool, block: u32) -> anyhow::Result<()> {
+pub(crate) async fn apply_inboot_toggle(
+    toggle: &InbootToggle,
+    arm: &str,
+    is_candidate: bool,
+    block: u32,
+) -> anyhow::Result<()> {
     match toggle {
         InbootToggle::None => Ok(()),
         InbootToggle::File { path, off_val, on_val } => {
@@ -561,7 +566,7 @@ pub async fn run_inboot(ctx: &Ctx, opts: &InbootOptions) -> anyhow::Result<Vec<(
             crate::stats::rule::ArmOrder::CandidateFirst => [(&opts.candidate_arm, true), (&opts.base_arm, false)],
         };
         for (arm, is_candidate) in order {
-            apply_toggle(&opts.toggle, arm, is_candidate, k).await?;
+            apply_inboot_toggle(&opts.toggle, arm, is_candidate, k).await?;
             // Guard against an unexpected mid-run server restart when the server exports process_start_time_seconds.
             if let Some(t0) = initial_proc_start
                 && let Ok(now) = telemetry::scrape(ctx).await
@@ -725,6 +730,7 @@ async fn measure_shape(
         void: None,
         void_kind: None,
         prefix: None,
+        contention: None,
     };
     let units = match units {
         Ok(u) => u,
@@ -734,6 +740,9 @@ async fn measure_shape(
         }
     };
     m.context_units = units;
+    if shape.kind == ShapeKind::WarmAppendContention {
+        return measure_warm_append_contention(ctx, job, m, units, notes).await;
+    }
     let c = shape.concurrency as usize;
     // `identical` and `kernel` reuse one prompt set, so nothing prefills again; `numerics` draws a set per pass.
     let set_of = |p: usize| match opts.class {
@@ -871,6 +880,307 @@ async fn measure_shape(
         m.void = Some(format!("partial: {} of {} timed passes ({why})", done.len(), shape.passes));
         (m.summary, m.void_kind) = (Some(summarize(&done)), Some(VoidKind::Partial));
     }
+    m
+}
+
+/// Extract first-token top-k logprobs from a completion as `kl::Alt` entries.
+fn first_token_alts(c: &crate::http::Completion) -> Vec<crate::kl::Alt> {
+    let Some(first) = c.logprobs.as_ref().and_then(|v| v.first()) else {
+        return Vec::new();
+    };
+    if !first.top.is_empty() {
+        return first
+            .top
+            .iter()
+            .map(|(tok, lp)| crate::kl::Alt { id: None, text: Some(tok.clone()), logprob: *lp })
+            .collect();
+    }
+    first
+        .logprob
+        .map(|lp| vec![crate::kl::Alt { id: None, text: Some(first.token.clone()), logprob: lp }])
+        .unwrap_or_default()
+}
+
+/// Build a non-streaming 1-token greedy request with top-k logprobs for a warm-append injection.
+fn append_request(ctx: &Ctx, shape: &ShapeConfig, top_k: u32) -> Map<String, Value> {
+    let mut r = request(ctx, shape, 1);
+    r.insert("stream".into(), Value::Bool(false));
+    r.insert("temperature".into(), json!(0.0));
+    r.insert("logprobs".into(), Value::Bool(true));
+    r.insert("top_logprobs".into(), json!(top_k));
+    r.remove("stream_options");
+    r
+}
+
+/// Executes a `kind: warm_append_contention` shape: holds `c` concurrent cached decode streams while injecting
+/// repeated warm-append prefill requests, measuring append TTFT and background decode pace across ALL observed reps
+/// (median) and gating correctness via first-token top-k logprob KL against the idle reference.
+async fn measure_warm_append_contention(
+    ctx: &Ctx,
+    job: &Job<'_>,
+    mut m: MeasuredShape,
+    units: usize,
+    notes: &mut Vec<String>,
+) -> MeasuredShape {
+    use tokio_util::sync::CancellationToken;
+
+    let (shape, opts) = (job.shape, job.opts);
+    let c = shape.concurrency as usize;
+    let append_tokens = shape.append_tokens.unwrap_or(256);
+    let append_reps = shape.append_reps.unwrap_or(3);
+    let max_kl_limit = shape.max_kl.unwrap_or(0.05);
+    let top_k = shape.top_logprobs.unwrap_or(5);
+    let strata = Strata::new(job.dataset);
+
+    let bg_prompts: Vec<Value> = (0..c)
+        .map(|i| {
+            let question = strata.nth(i).expect("a dataset holds prompts");
+            prompt(shape.content, units, &tag(&opts.seed, opts.block, &shape.id, 0, i), question)
+        })
+        .collect();
+    let append_base_tag = tag(&opts.seed, opts.block, &shape.id, 1, 0);
+    let append_base_text = match shape.content {
+        ContentKind::Prose => filler(units, &append_base_tag),
+        ContentKind::Code => code_text(units, &append_base_tag),
+    };
+    let append_units =
+        ((append_tokens as f64) * (units as f64) / (shape.context_tokens.max(1) as f64)).ceil().max(1.0) as usize;
+    let append_prompts: Vec<Value> = (0..append_reps)
+        .map(|r| {
+            let suffix_tag = tag(&opts.seed, opts.block, &shape.id, 2, r);
+            let suffix = match shape.content {
+                ContentKind::Prose => filler(append_units, &suffix_tag),
+                ContentKind::Code => code_text(append_units, &suffix_tag),
+            };
+            json!([{"role": "user", "content": format!("{append_base_text}\n\n{suffix}")}])
+        })
+        .collect();
+
+    let mut digest = Sha256::new();
+    digest.update(serde_json::to_vec(&bg_prompts).unwrap_or_default());
+    digest.update(serde_json::to_vec(&append_prompts).unwrap_or_default());
+    m.prompts_sha256 = format!("sha256:{}", hex::encode(digest.finalize()));
+
+    // Prefill background decode prompts and the shared warm-append base prefix.
+    let pre_bg = pass::send(ctx, bg_prompts.clone(), &request(ctx, shape, 1), Some(job.ids)).await;
+    if let Err(why) = pass::complete(&pre_bg.done, 1) {
+        m.unmeasured = Some(format!("prefill of background prompts: {why}"));
+        return m;
+    }
+    let base_prompt = json!([{"role": "user", "content": append_base_text}]);
+    if let Err(e) = ctx.client.chat(base_prompt, request(ctx, shape, 1)).await {
+        m.unmeasured = Some(format!("prefill of warm-append base prefix: {e}"));
+        return m;
+    }
+
+    // Idle reference: record first-token top-k logprobs for each append rep without contention.
+    let app_req = append_request(ctx, shape, top_k);
+    let mut ref_tops: Vec<Vec<crate::kl::Alt>> = Vec::with_capacity(append_reps);
+    for (r, p) in append_prompts.iter().enumerate() {
+        match ctx.client.chat(p.clone(), app_req.clone()).await {
+            Ok(comp) => ref_tops.push(first_token_alts(&comp)),
+            Err(e) => {
+                m.unmeasured = Some(format!("idle reference for append rep {r}: {e}"));
+                return m;
+            }
+        }
+    }
+
+    let bg_req = request(ctx, shape, shape.answer_tokens.saturating_mul(8).max(256));
+    let mut all_ttfts = Vec::new();
+    let mut all_bg_paces = Vec::new();
+    let mut all_bg_ratios = Vec::new();
+    let mut all_kls = Vec::new();
+    let mut pace_unit = "steps/s".to_string();
+    let mut prompt_tokens = Vec::new();
+
+    for p in 0..shape.passes {
+        let pass_started = pass::unix_now();
+        let stop = CancellationToken::new();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut handles = Vec::with_capacity(c);
+        for bg in &bg_prompts {
+            let client = ctx.client.clone();
+            let prompt = bg.clone();
+            let req = bg_req.clone();
+            let opts_bg =
+                crate::http::SendOpts { stop: Some(stop.clone()), first: Some(tx.clone()), ..Default::default() };
+            handles.push(tokio::spawn(async move { client.chat_opts(prompt, req, opts_bg).await }));
+        }
+        drop(tx);
+        // Wait for all c background streams to emit their first token.
+        let mut started_count = 0usize;
+        let wait_limit = std::time::Duration::from_secs(60);
+        let _ = tokio::time::timeout(wait_limit, async {
+            while rx.recv().await.is_some() {
+                started_count += 1;
+                if started_count >= c {
+                    break;
+                }
+            }
+        })
+        .await;
+        if started_count < c {
+            stop.cancel();
+            for h in handles {
+                let _ = h.await;
+            }
+            m.unmeasured = Some(format!("pass {p}: only {started_count} of {c} background decode streams started"));
+            return m;
+        }
+        // Brief steady baseline decode window before injecting warm appends.
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+
+        let mut rep_windows: Vec<(f64, f64, f64)> = Vec::with_capacity(append_reps);
+        for (r, ap) in append_prompts.iter().enumerate() {
+            match ctx.client.chat(ap.clone(), app_req.clone()).await {
+                Ok(comp) => {
+                    let ttft = comp.ttft_s.unwrap_or(comp.wall_s);
+                    let w0 = comp.t_submit;
+                    let w1 = comp.t_submit + comp.wall_s.max(1e-6);
+                    if let Some(pt) = comp.prompt_tokens() {
+                        prompt_tokens.push(pt as f64);
+                    }
+                    let got = first_token_alts(&comp);
+                    if let Some(kl_val) = crate::kl::position_kl(&ref_tops[r], &got, top_k as usize) {
+                        all_kls.push(kl_val);
+                    }
+                    rep_windows.push((w0, w1, ttft));
+                }
+                Err(e) => {
+                    notes.push(format!("{}: pass {p} append rep {r} failed ({e})", shape.id));
+                }
+            }
+        }
+        stop.cancel();
+        let mut bg_done = Vec::with_capacity(c);
+        for h in handles {
+            if let Ok(Ok(comp)) = h.await {
+                bg_done.push(comp);
+            }
+        }
+        let pass_ended = pass::unix_now();
+        if rep_windows.is_empty() || bg_done.is_empty() {
+            m.passes.push(PassRecord {
+                index: p,
+                started_unix_s: round3(pass_started),
+                ended_unix_s: round3(pass_ended),
+                stats: None,
+                unmeasured: Some("no warm-append rep or background stream completed".into()),
+            });
+            m.unmeasured = Some(format!("pass {p}: no warm-append rep or background stream completed"));
+            return m;
+        }
+
+        let first_w0 = rep_windows[0].0;
+        let mut pass_ttfts = Vec::with_capacity(rep_windows.len());
+        let mut pass_paces = Vec::with_capacity(rep_windows.len());
+        let mut pass_steps = 0u64;
+        for &(w0, w1, ttft) in &rep_windows {
+            pass_ttfts.push(ttft);
+            all_ttfts.push(ttft);
+            let mut stream_paces = Vec::new();
+            let mut stream_ratios = Vec::new();
+            for d in &bg_done {
+                let first_t = d.step_times.first().copied().unwrap_or(first_w0);
+                let (b_steps, b_toks) =
+                    cliff::contention::pace(&d.step_times, &d.step_tokens, first_t + 0.05, first_w0);
+                let (m_steps, m_toks) = cliff::contention::pace(&d.step_times, &d.step_tokens, w0, w1);
+                let (base, mixed) = match (b_toks, m_toks) {
+                    (Some(b), Some(mx)) => {
+                        pace_unit = "tok/s".into();
+                        (Some(b), Some(mx))
+                    }
+                    _ => (b_steps, m_steps.or(Some(0.0))),
+                };
+                if let Some(mx) = mixed {
+                    stream_paces.push(mx);
+                }
+                if let (Some(b), Some(mx)) = (base, mixed)
+                    && b > 0.0
+                {
+                    stream_ratios.push(mx / b);
+                }
+                pass_steps += d.step_times.len() as u64;
+            }
+            if let Some(mp) = median(&stream_paces) {
+                pass_paces.push(mp);
+                all_bg_paces.push(mp);
+            }
+            if let Some(mr) = median(&stream_ratios) {
+                all_bg_ratios.push(mr);
+            }
+        }
+        let p_ttft = median(&pass_ttfts).unwrap_or(0.0);
+        let p_pace = median(&pass_paces).unwrap_or(0.0);
+        let step_ms = if p_pace > 0.0 { 1000.0 / p_pace } else { 0.0 };
+        let stats = PassStats {
+            window_s: round6(pass_ended - pass_started),
+            gaps: rep_windows.len() as u32,
+            step_ms: round6(step_ms),
+            step_ms_p50: round6(step_ms),
+            stalls: 0,
+            step_ms_ex_stalls: round6(step_ms),
+            clocks: 1,
+            missing_frames: 0.0,
+            double_gaps: 0.0,
+            lone_gaps: Some(rep_windows.len() as u32),
+            bunched: 0.0,
+            tokens_per_step: 1.0,
+            tokens_per_step_exact: false,
+            decode_tok_s_p50: round6(p_pace),
+            decode_in_window: true,
+            decode_aggregate_tok_s: Some(round6(p_pace * bg_done.len() as f64)),
+            tail_share: 0.0,
+            ttft_s_p50: round6(p_ttft),
+            gen_tokens: pass_steps,
+            frames: pass_steps as u32,
+            stream_steps: pass_steps.max(1),
+        };
+        m.passes.push(PassRecord {
+            index: p,
+            started_unix_s: round3(pass_started),
+            ended_unix_s: round3(pass_ended),
+            stats: Some(stats),
+            unmeasured: None,
+        });
+    }
+
+    let append_ttft_s_p50 = round6(median(&all_ttfts).unwrap_or(0.0));
+    let bg_decode_pace_p50 = round6(median(&all_bg_paces).unwrap_or(0.0));
+    let bg_pace_ratio_p50 = median(&all_bg_ratios).map(round6);
+    let max_kl = all_kls.iter().copied().reduce(f64::max).map(round6);
+    let mean_kl = mean(&all_kls).map(round6);
+    let kl_checked = all_kls.len();
+    let kl_ok = max_kl.is_none_or(|k| k <= max_kl_limit);
+    if !kl_ok {
+        let mk = max_kl.unwrap_or(0.0);
+        m.void = Some(format!("kl_breach (max KL {mk:.4} nats > {max_kl_limit:.4} nats across {kl_checked} reps)"));
+        notes.push(format!(
+            "{}: warm-append first-token KL breached tolerance: max {mk:.4} nats > {max_kl_limit:.4} nats",
+            shape.id
+        ));
+    }
+    m.prompt_tokens_p50 = median(&prompt_tokens);
+    let done: Vec<&PassStats> = m.passes.iter().filter_map(|p| p.stats.as_ref()).collect();
+    if !done.is_empty() {
+        let mut s = summarize(&done);
+        s.ttft_s_p50 = append_ttft_s_p50;
+        s.decode_tok_s = bg_decode_pace_p50;
+        m.summary = Some(s);
+    }
+    m.contention = Some(ContentionSummary {
+        reps: all_ttfts.len(),
+        append_ttft_s_p50,
+        bg_decode_pace_p50,
+        bg_pace_ratio_p50,
+        bg_pace_unit: pace_unit,
+        max_kl,
+        mean_kl,
+        max_kl_limit,
+        kl_checked,
+        kl_ok,
+    });
     m
 }
 
@@ -1333,6 +1643,23 @@ pub fn terminal(b: &Block) -> String {
         }
         if let Some(why) = &m.void {
             out.push_str(&format!("{}: VOID: {why}\n", s.id));
+        }
+        if let Some(ct) = &m.contention {
+            let ratio = ct.bg_pace_ratio_p50.map_or_else(|| "—".to_string(), |r| format!("{r:.2}x"));
+            let kl = match (ct.mean_kl, ct.max_kl) {
+                (Some(mean_k), Some(max_k)) => {
+                    format!(
+                        "kl mean={mean_k:.4} max={max_k:.4} (limit {:.4}, {})",
+                        ct.max_kl_limit,
+                        if ct.kl_ok { "ok" } else { "BREACH" }
+                    )
+                }
+                _ => "kl unchecked".to_string(),
+            };
+            out.push_str(&format!(
+                "{}: contention ({} reps): append_ttft_p50={:.3}s, bg_pace_p50={:.1} {} ({ratio}), {kl}\n",
+                s.id, ct.reps, ct.append_ttft_s_p50, ct.bg_decode_pace_p50, ct.bg_pace_unit
+            ));
         }
     }
     if let Some(t) = &b.telemetry {

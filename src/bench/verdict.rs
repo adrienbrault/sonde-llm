@@ -2693,6 +2693,7 @@ mod tests {
                     void: None,
                     void_kind: None,
                     prefix: None,
+                    contention: None,
                 }
             })
             .collect();

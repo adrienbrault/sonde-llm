@@ -790,6 +790,24 @@ pub enum ContentKind {
     Code,
 }
 
+/// Execution mode of a `bench.shapes` entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShapeKind {
+    /// Standard synchronized steady-state decode shape.
+    #[default]
+    Steady,
+    /// Holds `concurrency` cached decode streams while injecting repeated warm-append prefill requests, measuring
+    /// append TTFT, background decode pace (median across all observed reps), and first-token top-k logprob KL.
+    WarmAppendContention,
+}
+
+impl ShapeKind {
+    pub fn is_steady(&self) -> bool {
+        *self == ShapeKind::Steady
+    }
+}
+
 /// One shape of `sonde-llm measure`: c streams on c distinct prompts, each `context_tokens` of `content` long,
 /// forced to `answer_tokens`; one untimed warm-up pass, then `passes` timed ones per block.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -797,6 +815,9 @@ pub enum ContentKind {
 pub struct ShapeConfig {
     /// Stable key, e.g. `decode@c4`: blocks pair shapes by it.
     pub id: String,
+    /// Shape execution kind (default `steady`); omitted when steady so existing `shapes_sha256` digests are unchanged.
+    #[serde(default, skip_serializing_if = "ShapeKind::is_steady")]
+    pub kind: ShapeKind,
     pub concurrency: u32,
     /// Context before the task, sized with the server's tokenizer.
     pub context_tokens: u64,
@@ -810,6 +831,19 @@ pub struct ShapeConfig {
     /// Extra request fields for this shape, applied after `bench.request`.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub request: Map<String, Value>,
+    /// For `warm_append_contention`: new tokens appended on top of the cached prefix per injection (default 256).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_tokens: Option<u64>,
+    /// For `warm_append_contention`: number of warm-append injections per pass (default 3, range 1..=32).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub append_reps: Option<usize>,
+    /// For `warm_append_contention`: max allowed forward KL (nats) on the injected append's first-token top-k
+    /// logprobs against the idle reference (default 0.05).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_kl: Option<f64>,
+    /// For `warm_append_contention`: top-k logprobs requested on the injected append's first token (default 5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_logprobs: Option<u32>,
 }
 
 fn d_answer_tokens() -> u64 {
@@ -850,6 +884,18 @@ impl BenchConfig {
                 s.request.keys().find(|k| RESERVED.contains(&k.as_str()) || k.as_str() == "return_token_ids")
             {
                 return Err(format!("bench.shapes.{id}.request must not set the reserved field {k}"));
+            }
+            if s.append_tokens == Some(0) {
+                return Err(format!("bench.shapes.{id}.append_tokens must be at least 1"));
+            }
+            if s.append_reps.is_some_and(|r| !(1..=32).contains(&r)) {
+                return Err(format!("bench.shapes.{id}.append_reps must be in 1..=32"));
+            }
+            if s.max_kl.is_some_and(|k| !(k.is_finite() && k >= 0.0)) {
+                return Err(format!("bench.shapes.{id}.max_kl must be a finite number >= 0"));
+            }
+            if s.top_logprobs.is_some_and(|k| !(2..=20).contains(&k)) {
+                return Err(format!("bench.shapes.{id}.top_logprobs must be in 2..=20"));
             }
         }
         Ok(())

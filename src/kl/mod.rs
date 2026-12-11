@@ -667,6 +667,88 @@ pub fn same_tier(a: Option<Tier>, b: Option<Tier>, what: &str) -> Result<Option<
 
 /// Compares a candidate record with a reference. Records of another corpus or tier, or tokenized differently
 /// (another token count, or another token at any position where both name it), are not comparable: an error.
+/// Forward KL(P_ref || P_cand) in nats for a single position's top-k logprobs, matching by token ID when both sides
+/// carry IDs, else by token text.
+pub fn position_kl(reference: &[Alt], candidate: &[Alt], k: usize) -> Option<f64> {
+    if reference.is_empty() || candidate.is_empty() || k == 0 {
+        return None;
+    }
+    let use_ids = reference.iter().all(|a| a.id.is_some()) && candidate.iter().all(|a| a.id.is_some());
+    let p = distribution(reference, k, use_ids)?;
+    let q = distribution(candidate, k, use_ids)?;
+    Some(kl_divergence(&p, &q))
+}
+
+/// Fast KL canary: scores only enough built-in corpus items to cover `max_positions` scored positions against a
+/// reference [`Record`], then trims both records to those positions and compares them.
+pub async fn canary(
+    ctx: &Ctx,
+    reference: &Record,
+    max_positions: usize,
+    thresholds: Thresholds,
+) -> Result<Result<Comparison, String>, ApiError> {
+    if max_positions == 0 {
+        return Ok(Err("kl canary needs max_positions >= 1".into()));
+    }
+    let k = reference.top_logprobs.max(MIN_TOP_LOGPROBS);
+    let mut ref_items = Vec::new();
+    let mut cand_items = Vec::new();
+    let mut scored_total = 0usize;
+    let method = if reference.method == ECHO { ECHO } else { PROMPT_LOGPROBS };
+    for ri in &reference.items {
+        if scored_total >= max_positions {
+            break;
+        }
+        let Some(&(_, _, text)) = CORPUS.iter().find(|(id, _, _)| *id == ri.id.as_str()) else {
+            return Ok(Err(format!(
+                "reference item {:?} is not in the built-in KL corpus (fast canary requires a built-in corpus ref)",
+                ri.id
+            )));
+        };
+        let mut cand_positions = match score(ctx, text, method, k).await? {
+            Ok(ps) => ps,
+            Err(reason) => return Ok(Err(format!("{}: {reason}", ri.id))),
+        };
+        let mut ref_positions = ri.positions.clone();
+        // Keep enough positions in this item so total scored positions (those with non-empty top-k) <= max_positions.
+        let remaining = max_positions - scored_total;
+        let mut kept = 0usize;
+        let mut cut = ref_positions.len().min(cand_positions.len());
+        for (idx, pos) in ref_positions.iter().take(cut).enumerate() {
+            if !pos.top.is_empty() {
+                kept += 1;
+                if kept == remaining {
+                    cut = idx + 1;
+                    break;
+                }
+            }
+        }
+        ref_positions.truncate(cut);
+        cand_positions.truncate(cut);
+        scored_total += kept;
+        ref_items.push(Item { id: ri.id.clone(), category: ri.category.clone(), positions: ref_positions });
+        cand_items.push(Item { id: ri.id.clone(), category: ri.category.clone(), positions: cand_positions });
+    }
+    let mut ref_trimmed = reference.clone();
+    ref_trimmed.items = ref_items;
+    let cand_record = Record {
+        schema: SCHEMA.into(),
+        tool: ToolInfo::default(),
+        created_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        model: ctx.client.model.clone(),
+        label: Some("canary".into()),
+        image_digest: None,
+        method: method.into(),
+        corpus_sha256: reference.corpus_sha256.clone(),
+        top_logprobs: k,
+        items: cand_items,
+        producer: Some(producer(ctx, method).await),
+        text_tier: reference.text_tier,
+        unknown_fields: Vec::new(),
+    };
+    Ok(compare(&ref_trimmed, &cand_record, thresholds))
+}
+
 pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, String> {
     for (x, which) in [(r, "reference"), (c, "candidate")] {
         if !io::RECORD_SCHEMAS.contains(&x.schema.as_str()) {
@@ -1174,5 +1256,19 @@ mod tests {
         let kinds: std::collections::BTreeSet<&str> = CORPUS.iter().map(|c| c.1).collect();
         assert_eq!(kinds.into_iter().collect::<Vec<_>>(), ["code", "math", "prose", "structured"]);
         assert!(corpus_sha256().starts_with("sha256:"));
+    }
+
+    #[test]
+    fn position_kl_accepts_exact_ties_and_flags_divergent_distributions() {
+        let alt = |tok: &str, lp: f64| Alt { id: None, text: Some(tok.into()), logprob: lp };
+        // Exact tie where greedy argmax flips from "a" to "b": KL is essentially 0.
+        let r = vec![alt("a", -0.70), alt("b", -0.7001), alt("c", -10.0)];
+        let tie_flip = vec![alt("b", -0.70), alt("a", -0.7001), alt("c", -10.0)];
+        let kl_tie = position_kl(&r, &tie_flip, 3).unwrap();
+        assert!(kl_tie < 1e-4, "tie flip must have near-zero KL, got {kl_tie}");
+        // Corrupted distribution where mass shifts to an unrelated token: high KL.
+        let corrupt = vec![alt("z", -0.01), alt("y", -5.0), alt("x", -8.0)];
+        let kl_bad = position_kl(&r, &corrupt, 3).unwrap();
+        assert!(kl_bad > 1.0, "corrupt distribution must have high KL, got {kl_bad}");
     }
 }

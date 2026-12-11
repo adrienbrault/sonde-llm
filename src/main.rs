@@ -389,6 +389,13 @@ enum Command {
         #[arg(long)]
         budget: Option<f64>,
     },
+    /// Fast workload-weighted screen over the top-weight shapes of a private workload profile.
+    ///
+    /// Runs only the top `--top-cells` highest-weight shapes (default 3) using interleaved in-boot pairs (with
+    /// optional `--toggle-file`/`--toggle-cmd` and `--telemetry`), plus an optional fast teacher-forced KL canary
+    /// (`--kl-canary <positions>` against `--kl-ref`), scores the result directly against the workload weights, and
+    /// prints one decision line (`KEEP` / `KILL` / `ESCALATE`). Exits 0 KEEP, 1 KILL, 2 invalid input, 3 ESCALATE.
+    Screen(ScreenArgs),
     /// Decide a paired sequential A/B speed comparison offline from `measure` blocks.
     ///
     /// Pairs blocks of two arms by block index, shape by shape. Reads receipts only. A pair whose cell either arm's
@@ -2714,6 +2721,126 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
     Ok(if block.shapes.iter().all(|s| s.summary.is_some() && s.void.is_none()) { 0 } else { 1 })
 }
 
+#[derive(Args)]
+struct ScreenArgs {
+    #[command(flatten)]
+    target: Target,
+    /// Private workload profile (`sonde-llm/workload/v1`): exact shape IDs to baseline request-seconds per hour.
+    #[arg(long, alias = "workload", value_name = "PATH")]
+    workload_profile: PathBuf,
+    /// Run only the top N highest-weight shapes from the workload profile.
+    #[arg(long, default_value_t = sonde_llm::bench::screen::DEFAULT_TOP_CELLS)]
+    top_cells: usize,
+    /// Prompt seed for deterministic paired prompts.
+    #[arg(long, default_value = "screen")]
+    seed: String,
+    /// Change class for the screen blocks (`identical`, `numerics`, or `kernel`).
+    #[arg(long, default_value = "identical")]
+    class: sonde_llm::bench::receipt::ChangeClass,
+    /// Interleaved in-boot pairs to measure (at least 2).
+    #[arg(long, default_value_t = 2)]
+    inboot_pairs: usize,
+    /// Base (OFF) arm label.
+    #[arg(long, default_value = "base")]
+    base_arm: String,
+    /// Candidate (ON) arm label.
+    #[arg(long, default_value = "candidate")]
+    candidate_arm: String,
+    /// Write --off-val / --on-val to this file before each arm's block.
+    #[arg(long, conflicts_with = "toggle_cmd")]
+    toggle_file: Option<PathBuf>,
+    /// Run `sh -c CMD` (with SONDE_ARM, SONDE_VAL, SONDE_BLOCK) before each arm's block.
+    #[arg(long, conflicts_with = "toggle_file")]
+    toggle_cmd: Option<String>,
+    /// Value written or passed in SONDE_VAL for the base (OFF) arm.
+    #[arg(long, default_value = "0")]
+    off_val: String,
+    /// Value written or passed in SONDE_VAL for the candidate (ON) arm.
+    #[arg(long, default_value = "1")]
+    on_val: String,
+    /// Scrape Prometheus /metrics before and after each block.
+    #[arg(long)]
+    telemetry: bool,
+    /// Explicit Prometheus /metrics URL (implies --telemetry).
+    #[arg(long)]
+    metrics_url: Option<String>,
+    /// Override the deciding metric (`step-ms`, `engine-step-ms`, `decode-tok-s`, or `ttft`).
+    #[arg(long, value_enum)]
+    metric: Option<sonde_llm::bench::verdict::MetricOverride>,
+    /// Explicit shared boot ID; default process_start_time_seconds or a synthetic in-boot ID.
+    #[arg(long)]
+    boot_id: Option<String>,
+    /// Keep block receipts in this directory (default: temporary directory).
+    #[arg(long, value_name = "DIR")]
+    run_dir: Option<PathBuf>,
+    /// Overwrite existing block files in --run-dir.
+    #[arg(long, requires = "run_dir")]
+    force: bool,
+    /// Fast teacher-forced KL canary: score up to N positions against --kl-ref (e.g. 64).
+    #[arg(long, value_name = "POSITIONS", requires = "kl_ref")]
+    kl_canary: Option<usize>,
+    /// Reference KL record (`sonde-llm/kl/v1`) for --kl-canary.
+    #[arg(long, value_name = "PATH")]
+    kl_ref: Option<PathBuf>,
+    /// Mean KL tolerance in nats for --kl-canary.
+    #[arg(long, default_value_t = sonde_llm::bench::screen::DEFAULT_CANARY_MAX_KL)]
+    max_kl: f64,
+    /// Optional per-position max KL tolerance in nats for --kl-canary.
+    #[arg(long)]
+    max_pos_kl: Option<f64>,
+    /// Write the structured screen report (`sonde-llm/screen/v1`) as JSON.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Hard wall-clock seconds; default 30 min.
+    #[arg(long)]
+    budget: Option<f64>,
+}
+
+async fn run_screen(a: ScreenArgs) -> anyhow::Result<i32> {
+    let started = Instant::now();
+    let profile = load_profile(&a.target.profile, a.target.model.as_deref())?
+        .ok_or_else(|| sonde_llm::schema::config_err("screen reads its shapes from a profile: pass --profile"))?;
+    let toggle = match (a.toggle_file, a.toggle_cmd) {
+        (Some(path), _) => sonde_llm::bench::measure::InbootToggle::File { path, off_val: a.off_val, on_val: a.on_val },
+        (_, Some(cmd)) => sonde_llm::bench::measure::InbootToggle::Cmd { cmd, off_val: a.off_val, on_val: a.on_val },
+        (None, None) => sonde_llm::bench::measure::InbootToggle::None,
+    };
+    let (ctx, discovery) = context(&a.target, Some(profile), Deadline::after(a.budget.unwrap_or(1800.0))).await?;
+    let Some(ctx) = ctx else {
+        let report = GateReport::new("screen", vec![discovery], started.elapsed().as_secs_f64(), false, None);
+        print!("{}", report.terminal());
+        return Ok(1);
+    };
+    let opts = sonde_llm::bench::screen::ScreenOptions {
+        workload_path: a.workload_profile,
+        top_cells: a.top_cells,
+        seed: a.seed,
+        class: a.class,
+        inboot_pairs: a.inboot_pairs,
+        base_arm: a.base_arm,
+        candidate_arm: a.candidate_arm,
+        toggle,
+        telemetry: a.telemetry,
+        metrics_url: a.metrics_url,
+        metric: a.metric,
+        boot_id: a.boot_id,
+        run_dir: a.run_dir,
+        force: a.force,
+        kl_canary: a.kl_canary,
+        kl_ref: a.kl_ref,
+        max_kl: a.max_kl,
+        max_pos_kl: a.max_pos_kl,
+        recipe: Recipe { name: ctx.client.model.clone(), variant: ctx.profile.variant.clone(), ..Default::default() },
+        hardware_notes: Vec::new(),
+    };
+    let report = sonde_llm::bench::screen::run(&ctx, &opts).await?;
+    print!("{}", report.terminal());
+    if let Some(path) = &a.json_out {
+        write_json(path, &report)?;
+    }
+    Ok(report.decision.exit_code())
+}
+
 fn run_verdict(
     paths: Vec<PathBuf>,
     run_dir: Option<PathBuf>,
@@ -4327,6 +4454,7 @@ fn main() -> ExitCode {
                 };
                 run_measure(target, args).await
             }
+            Command::Screen(args) => run_screen(args).await,
             Command::Verdict {
                 blocks,
                 seed,
