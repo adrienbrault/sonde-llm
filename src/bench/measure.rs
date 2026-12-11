@@ -16,8 +16,8 @@ use sha2::{Digest, Sha256};
 use super::pass::{self, BUNCHED_SHARE, DOUBLE_SHARE, Sent, round6};
 use super::receipt::{
     Block, Boot, ChangeClass, Comparability, ContentionSummary, CounterCheck, FLAG_BUNCHED, FLAG_COUNTERS, FLAG_MERGED,
-    FLAG_SKIPPED, GpuInfo, GpuState, Hardware, MeasuredShape, PassRecord, PassStats, PrefixCheck, Receipt, Recipe,
-    ShapeSummary, VoidKind, pooled_double_share, valid_variant,
+    FLAG_SKIPPED, GpuInfo, GpuState, Hardware, MeasuredShape, PassRecord, PassStats, PrefixCheck, ProfileSummary,
+    Receipt, Recipe, ShapeSummary, VoidKind, pooled_double_share, valid_variant,
 };
 use super::runner;
 use super::score::sha256_bytes;
@@ -77,6 +77,9 @@ pub struct MeasureOptions {
     pub telemetry: bool,
     /// Explicit Prometheus `/metrics` URL (implies `telemetry: true`); default `<server root>/metrics`.
     pub metrics_url: Option<String>,
+    /// Optional white-box profile hook invoked before/after each shape (`SONDE_PHASE=before|after`, `SONDE_SHAPE`,
+    /// `SONDE_ARM`, `SONDE_BLOCK`, `SONDE_OUT_DIR`); reads `$SONDE_OUT_DIR/profile-summary.json` if written.
+    pub profile_hook: Option<String>,
 }
 
 /// How an interleaved in-boot A/B run flips between the base (OFF) and candidate (ON) arm on one running server.
@@ -109,6 +112,7 @@ pub struct InbootOptions {
     pub toggle: InbootToggle,
     pub telemetry: bool,
     pub metrics_url: Option<String>,
+    pub profile_hook: Option<String>,
 }
 
 /// Every output frame of one timed request, in seconds from its pass's submission (`--raw-out`, one JSON line each).
@@ -407,7 +411,29 @@ async fn run_with(
     let ids = pass::RequestIds::new();
     for shape in &cfg.shapes {
         let job = Job { opts, dataset, shape, counters_on, ids: &ids };
-        shapes.push(measure_shape(ctx, &job, sizing.units(shape), &mut raw, &mut notes).await);
+        let hook_dir = if opts.profile_hook.is_some() { tempfile::tempdir().ok() } else { None };
+        if let (Some(cmd), Some(dir)) = (&opts.profile_hook, &hook_dir)
+            && let Err(e) = run_profile_hook(cmd, "before", &shape.id, &opts.arm, opts.block, dir.path()).await
+        {
+            notes.push(format!("{}: profile-hook (before) failed: {e}", shape.id));
+        }
+        let mut measured = measure_shape(ctx, &job, sizing.units(shape), &mut raw, &mut notes).await;
+        if let (Some(cmd), Some(dir)) = (&opts.profile_hook, &hook_dir) {
+            if let Err(e) = run_profile_hook(cmd, "after", &shape.id, &opts.arm, opts.block, dir.path()).await {
+                notes.push(format!("{}: profile-hook (after) failed: {e}", shape.id));
+            }
+            let summary_path = dir.path().join("profile-summary.json");
+            if summary_path.is_file() {
+                match std::fs::read_to_string(&summary_path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|s| serde_json::from_str::<ProfileSummary>(&s).map_err(|e| e.to_string()))
+                {
+                    Ok(ps) => measured.profile = Some(ps),
+                    Err(e) => notes.push(format!("{}: invalid profile-summary.json: {e}", shape.id)),
+                }
+            }
+        }
+        shapes.push(measured);
     }
     let ended_unix_s = pass::unix_now();
     let block_telem = if let Some(before) = telem_before {
@@ -466,6 +492,32 @@ async fn run_with(
         shapes,
     });
     Ok(MeasureRun { receipt, raw })
+}
+
+/// Run the optional white-box `--profile-hook` before or after a shape.
+async fn run_profile_hook(
+    cmd: &str,
+    phase: &str,
+    shape: &str,
+    arm: &str,
+    block: u32,
+    out_dir: &Path,
+) -> Result<(), String> {
+    let out = tokio::process::Command::new("sh")
+        .args(["-c", cmd])
+        .env("SONDE_PHASE", phase)
+        .env("SONDE_SHAPE", shape)
+        .env("SONDE_ARM", arm)
+        .env("SONDE_BLOCK", block.to_string())
+        .env("SONDE_OUT_DIR", out_dir)
+        .output()
+        .await
+        .map_err(|e| format!("could not start: {e}"))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("exited {} ({})", out.status, stderr.trim()));
+    }
+    Ok(())
 }
 
 /// Apply an in-boot arm toggle before measuring a block.
@@ -592,6 +644,7 @@ pub async fn run_inboot(ctx: &Ctx, opts: &InbootOptions) -> anyhow::Result<Vec<(
                 inboot: true,
                 telemetry: opts.telemetry,
                 metrics_url: opts.metrics_url.clone(),
+                profile_hook: opts.profile_hook.clone(),
             };
             let pre = precheck_kept(&dataset, &ctx.profile, &mopts)?;
             let run = run_with(ctx, &mopts, &dataset, pre, &sizing, Some(shared_boot.clone())).await?;
@@ -731,6 +784,7 @@ async fn measure_shape(
         void_kind: None,
         prefix: None,
         contention: None,
+        profile: None,
     };
     let units = match units {
         Ok(u) => u,
@@ -1660,6 +1714,20 @@ pub fn terminal(b: &Block) -> String {
                 "{}: contention ({} reps): append_ttft_p50={:.3}s, bg_pace_p50={:.1} {} ({ratio}), {kl}\n",
                 s.id, ct.reps, ct.append_ttft_s_p50, ct.bg_decode_pace_p50, ct.bg_pace_unit
             ));
+        }
+        if let Some(p) = &m.profile {
+            let mut parts = Vec::new();
+            if let Some(ms) = p.step_ms {
+                parts.push(format!("step_ms={ms:.3}"));
+            }
+            let mut bs: Vec<(&String, &f64)> = p.buckets.iter().collect();
+            bs.sort_by(|a, b| b.1.total_cmp(a.1));
+            for (k, v) in bs.into_iter().take(4) {
+                parts.push(format!("{k}={v:.3}ms"));
+            }
+            if !parts.is_empty() {
+                out.push_str(&format!("{}: profile: {}\n", s.id, parts.join(", ")));
+            }
         }
     }
     if let Some(t) = &b.telemetry {

@@ -74,6 +74,11 @@ A `bench.shapes` entry with `"kind": "warm_append_contention"` holds `concurrenc
 - Measures append TTFT (`append_ttft_s_p50`) and background decode pace (`bg_decode_pace_p50`, `bg_pace_ratio_p50`) as the **median across all observed reps** across all passes.
 - Gates correctness via first-token top-k logprob forward KL (`top_logprobs`, default `5`; `max_kl`, default `0.05` nats) against an idle reference rather than 1-token greedy ID equality, so exact ties never false-fail while corrupted attention/KV fails cleanly (`kl_breach`).
 
+### White-box profiling (`--profile-hook` and `profile reduce`)
+
+- `measure --profile-hook CMD` and `screen --profile-hook CMD` run `sh -c CMD` before and after each measured shape with `SONDE_PHASE=before|after`, `SONDE_SHAPE`, `SONDE_ARM`, `SONDE_BLOCK`, and `SONDE_OUT_DIR` in the environment. If the hook writes `$SONDE_OUT_DIR/profile-summary.json` (`step_ms`, `buckets`, `top_kernels`), it is attached to the shape receipt.
+- `sonde-llm profile reduce <trace.json[.gz]...> [--rules rules.json] [--steps N] [--json-out summary.json]` reduces PyTorch Kineto / Chrome traces offline into generic kernel buckets (MoE, Dense GEMM, Collectives/All-Reduce, All-Gather, Attention/Indexer, Drafter/Sampling, Norms/Elementwise, Other) and top-15 kernels by GPU ms. Its `--json-out` schema feeds directly into `$SONDE_OUT_DIR/profile-summary.json`.
+
 A flagged shape automatically falls back from step time to decode rate (except `skipped_frames`, which `verdict` tests across block pairs for chance).
 
 ## How `verdict` decides

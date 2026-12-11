@@ -2694,6 +2694,7 @@ mod tests {
                     void_kind: None,
                     prefix: None,
                     contention: None,
+                    profile: None,
                 }
             })
             .collect();

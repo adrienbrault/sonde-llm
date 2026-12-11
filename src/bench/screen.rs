@@ -59,6 +59,7 @@ pub struct ScreenOptions {
     pub toggle: InbootToggle,
     pub telemetry: bool,
     pub metrics_url: Option<String>,
+    pub profile_hook: Option<String>,
     pub metric: Option<MetricOverride>,
     pub boot_id: Option<String>,
     pub run_dir: Option<PathBuf>,
@@ -342,6 +343,7 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
         toggle: opts.toggle.clone(),
         telemetry: opts.telemetry,
         metrics_url: opts.metrics_url.clone(),
+        profile_hook: opts.profile_hook.clone(),
     };
     let runs = measure::run_inboot(&filtered_ctx, &inboot_opts).await?;
     let inputs: Vec<verdict::Input> = runs
@@ -529,6 +531,7 @@ mod tests {
                     void_kind: None,
                     prefix: None,
                     contention: None,
+                    profile: None,
                 }],
             },
             gpus: Vec::new(),

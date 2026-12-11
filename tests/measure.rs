@@ -1114,3 +1114,81 @@ async fn screen_selects_top_cells_runs_inboot_and_scores_with_kl_canary() {
     assert_eq!(cell_ids, vec!["big@c1", "mid@c1"]);
     assert!(toggle_file.exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_reduce_cli_and_measure_profile_hook_compose_end_to_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace_path = dir.path().join("trace.json");
+    let trace = json!({
+        "traceEvents": [
+            {"name": "ProfilerStep#1", "cat": "user_annotation", "ph": "X", "ts": 0, "dur": 10000},
+            {"name": "fused_moe_kernel_fp8", "cat": "kernel", "ph": "X", "ts": 100, "dur": 6000},
+            {"name": "ncclDevKernel_AllReduce_Sum_bf16", "cat": "kernel", "ph": "X", "ts": 6200, "dur": 2500},
+            {"name": "flash_fwd_splitkv_kernel", "cat": "kernel", "ph": "X", "ts": 8800, "dur": 1500}
+        ]
+    });
+    std::fs::write(&trace_path, serde_json::to_vec(&trace).unwrap()).unwrap();
+
+    // 1. Offline CLI: `sonde-llm profile reduce trace.json --json-out out.json`
+    let json_out = dir.path().join("reduced.json");
+    let (code, stdout, stderr) = cli(vec![
+        "profile".into(),
+        "reduce".into(),
+        trace_path.to_str().unwrap().into(),
+        "--json-out".into(),
+        json_out.to_str().unwrap().into(),
+    ])
+    .await;
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("| MoE |") && stdout.contains("fused_moe_kernel_fp8"), "{stdout}");
+    let reduced: Value = serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+    assert_eq!(reduced["schema"], json!("sonde-llm/profile-reduce/v1"));
+    assert_eq!(reduced["step_ms"], json!(10.0));
+    assert_eq!(reduced["buckets"]["MoE"], json!(6.0));
+
+    // 2. End-to-end `measure --profile-hook` invoking `sonde-llm profile reduce` on SONDE_PHASE=after.
+    let server = load_mock(Load { token_ms: STEP_MS, ..Default::default() }).await;
+    let profile_path = dir.path().join("profile.json");
+    let p = measure_profile(json!([shape("decode@c1", 1, "prose", 32, 2)]), json!({}));
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let hook_log = dir.path().join("hook.log");
+    let receipt_out = dir.path().join("block.json");
+    let bin = env!("CARGO_BIN_EXE_sonde-llm");
+    let hook_cmd = format!(
+        "printf '%s:%s:%s:%s\\n' \"$SONDE_PHASE\" \"$SONDE_SHAPE\" \"$SONDE_ARM\" \"$SONDE_BLOCK\" >> {}; \
+         if [ \"$SONDE_PHASE\" = after ]; then {} profile reduce {} --json-out \"$SONDE_OUT_DIR/profile-summary.json\" >/dev/null; fi",
+        hook_log.display(),
+        bin,
+        trace_path.display()
+    );
+    let (code, stdout, stderr) = cli(vec![
+        "measure".into(),
+        "--base-url".into(),
+        server.base.clone(),
+        "--profile".into(),
+        profile_path.to_str().unwrap().into(),
+        "--seed".into(),
+        "ph1".into(),
+        "--block".into(),
+        "0".into(),
+        "--arm".into(),
+        "base".into(),
+        "--class".into(),
+        "identical".into(),
+        "--profile-hook".into(),
+        hook_cmd,
+        "--receipt-out".into(),
+        receipt_out.to_str().unwrap().into(),
+    ])
+    .await;
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+    assert!(stdout.contains("decode@c1: profile: step_ms=10.000"), "{stdout}");
+    let log = std::fs::read_to_string(&hook_log).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines, vec!["before:decode@c1:base:0", "after:decode@c1:base:0"]);
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt_out).unwrap()).unwrap();
+    let prof = &saved["measure"]["shapes"][0]["profile"];
+    assert_eq!(prof["step_ms"], json!(10.0));
+    assert_eq!(prof["buckets"]["MoE"], json!(6.0));
+    assert_eq!(prof["top_kernels"][0]["name"], json!("fused_moe_kernel_fp8"));
+}

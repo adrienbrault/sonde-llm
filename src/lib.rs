@@ -24,6 +24,7 @@ pub mod init;
 pub mod kl;
 pub mod needs;
 pub mod preflight;
+pub mod profile;
 pub mod recipe;
 pub mod release;
 #[cfg(feature = "render")]

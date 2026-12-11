@@ -1,6 +1,8 @@
 //! `receipt.json`: everything a published recipe claims, from one run against one image digest. Rendered charts,
 //! cards and tables are pure functions of receipts, so no number is ever typed by hand.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -367,6 +369,34 @@ pub struct MeasuredShape {
     /// and first-token top-k logprob KL correctness check.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contention: Option<ContentionSummary>,
+    /// White-box GPU profile summary attached by `--profile-hook` (`$SONDE_OUT_DIR/profile-summary.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<ProfileSummary>,
+}
+
+/// One GPU kernel's aggregated duration in a profile summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KernelStat {
+    pub name: String,
+    pub bucket: String,
+    pub count: u64,
+    pub total_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_step_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_pct: Option<f64>,
+}
+
+/// White-box GPU profile summary attached to a measured shape (written by `--profile-hook` at
+/// `$SONDE_OUT_DIR/profile-summary.json`, or produced by `sonde-llm profile reduce --json-out`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProfileSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub buckets: BTreeMap<String, f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub top_kernels: Vec<KernelStat>,
 }
 
 /// Summary of a `warm_append_contention` shape across all observed warm-append injections.
@@ -1493,6 +1523,7 @@ mod tests {
                 void_kind: None,
                 prefix: None,
                 contention: None,
+                profile: None,
             }],
         });
         r

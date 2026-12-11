@@ -348,6 +348,11 @@ enum Command {
         /// Explicit Prometheus /metrics URL (implies --telemetry); default <server root>/metrics.
         #[arg(long)]
         metrics_url: Option<String>,
+        /// Optional white-box profile hook invoked before/after each measured shape (`SONDE_PHASE=before|after`,
+        /// `SONDE_SHAPE`, `SONDE_ARM`, `SONDE_BLOCK`, `SONDE_OUT_DIR`); attaches `$SONDE_OUT_DIR/profile-summary.json`
+        /// to the shape receipt when written.
+        #[arg(long, value_name = "CMD")]
+        profile_hook: Option<String>,
         /// What the change may move, named before the data: `identical` (one prompt set per block; decided on step
         /// time), `numerics` (new prompts per pass; decided on decode rate), or `kernel` (a kernel or graph change: one
         /// prompt set per block, step time decides, tokens per step reported apart, and verdict --kl-report gates PASS).
@@ -699,6 +704,9 @@ enum Command {
     /// (docs/replay.md).
     #[command(subcommand)]
     Replay(ReplayCmd),
+    /// Offline GPU profile reduction (Kineto / Chrome traces).
+    #[command(subcommand)]
+    Profile(ProfileCmd),
     /// Scan a tree (and the commit messages that touched it) for credentials and private patterns.
     Hygiene {
         #[arg(default_value = ".")]
@@ -2545,6 +2553,43 @@ struct ScoreArgs {
     force: bool,
 }
 
+#[derive(Subcommand)]
+enum ProfileCmd {
+    /// Reduce one or more Kineto / Chrome-trace JSON (or `.json.gz`) files into GPU kernel bucket and top-15 tables.
+    Reduce {
+        /// Chrome-trace `.json` or `.json.gz` files to aggregate.
+        #[arg(required = true)]
+        traces: Vec<PathBuf>,
+        /// Custom regex classification rules JSON (`[{"bucket": "...", "pattern": "..."}]` or `{"rules": [...]}`).
+        #[arg(long, value_name = "FILE")]
+        rules: Option<PathBuf>,
+        /// Override step count for ms/step normalization (default: auto-detected from ProfilerStep events).
+        #[arg(long)]
+        steps: Option<u64>,
+        /// Also write the structured profile summary (`sonde-llm/profile-reduce/v1`) as JSON.
+        #[arg(long, value_name = "FILE")]
+        json_out: Option<PathBuf>,
+    },
+}
+
+fn run_profile(cmd: ProfileCmd) -> anyhow::Result<i32> {
+    match cmd {
+        ProfileCmd::Reduce { traces, rules, steps, json_out } => {
+            let specs = match rules {
+                Some(p) => sonde_llm::profile::read_rules(&p).map_err(sonde_llm::schema::config_err)?,
+                None => sonde_llm::profile::default_rules(),
+            };
+            let report =
+                sonde_llm::profile::reduce_files(&traces, &specs, steps).map_err(sonde_llm::schema::config_err)?;
+            print!("{}", report.markdown());
+            if let Some(out) = json_out {
+                write_json(&out, &report)?;
+            }
+            Ok(0)
+        }
+    }
+}
+
 struct MeasureArgs {
     seed: String,
     block: Option<u32>,
@@ -2558,6 +2603,7 @@ struct MeasureArgs {
     on_val: String,
     telemetry: bool,
     metrics_url: Option<String>,
+    profile_hook: Option<String>,
     class: sonde_llm::bench::receipt::ChangeClass,
     boot_id: Option<String>,
     recipe_name: Option<String>,
@@ -2611,6 +2657,7 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
             toggle: toggle.clone(),
             telemetry: a.telemetry,
             metrics_url: a.metrics_url.clone(),
+            profile_hook: a.profile_hook.clone(),
         };
         sonde_llm::bench::measure::precheck_inboot(&profile, &pre_opts)?;
         let default_budget = (pairs as f64) * 2.0 * 900.0;
@@ -2688,6 +2735,7 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
         inboot: false,
         telemetry: a.telemetry,
         metrics_url: a.metrics_url,
+        profile_hook: a.profile_hook,
     };
     let run = sonde_llm::bench::measure::run(&ctx, &opts).await?;
     run.receipt.validate().map_err(|e| anyhow::anyhow!("measure produced an invalid receipt: {e}"))?;
@@ -2764,6 +2812,9 @@ struct ScreenArgs {
     /// Explicit Prometheus /metrics URL (implies --telemetry).
     #[arg(long)]
     metrics_url: Option<String>,
+    /// Optional white-box profile hook invoked before/after each measured shape.
+    #[arg(long, value_name = "CMD")]
+    profile_hook: Option<String>,
     /// Override the deciding metric (`step-ms`, `engine-step-ms`, `decode-tok-s`, or `ttft`).
     #[arg(long, value_enum)]
     metric: Option<sonde_llm::bench::verdict::MetricOverride>,
@@ -2822,6 +2873,7 @@ async fn run_screen(a: ScreenArgs) -> anyhow::Result<i32> {
         toggle,
         telemetry: a.telemetry,
         metrics_url: a.metrics_url,
+        profile_hook: a.profile_hook,
         metric: a.metric,
         boot_id: a.boot_id,
         run_dir: a.run_dir,
@@ -4413,6 +4465,7 @@ fn main() -> ExitCode {
                 on_val,
                 telemetry,
                 metrics_url,
+                profile_hook,
                 class,
                 boot_id,
                 recipe_name,
@@ -4439,6 +4492,7 @@ fn main() -> ExitCode {
                     on_val,
                     telemetry,
                     metrics_url,
+                    profile_hook,
                     class,
                     boot_id,
                     recipe_name,
@@ -4588,6 +4642,7 @@ fn main() -> ExitCode {
             Command::Session(cmd) => run_session(cmd),
             Command::Replay(cmd @ ReplayCmd::Pair { .. }) => run_replay_pair(cmd),
             Command::Replay(cmd) => run_replay(cmd).await,
+            Command::Profile(cmd) => run_profile(cmd),
             Command::Hygiene { root, deny_file, git_history } => run_hygiene(root, deny_file, git_history),
             Command::JudgePython { .. } => unreachable!("handled above"),
         }
