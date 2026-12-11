@@ -1,5 +1,5 @@
-//! Receipts to publishable artefacts: SVG charts (light and dark), a PNG recipe card, Markdown tables and the data of
-//! a recipe-cards card.
+//! Receipts to publishable artefacts: SVG charts (light and dark), a PNG recipe card, Markdown tables, the data of
+//! a recipe-cards card, and a multi-arm comparison report.
 //!
 //! Every artefact is a pure function of validated receipts. The same receipt gives the same bytes on every run (no
 //! clock, no random ids, no map iteration order), and every number on a page is formatted from a receipt field.
@@ -7,6 +7,7 @@
 pub mod card;
 pub mod card_data;
 pub mod charts;
+pub mod compare;
 pub mod history;
 pub mod history_chart;
 pub mod markdown;

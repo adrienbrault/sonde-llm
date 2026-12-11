@@ -605,6 +605,37 @@ enum Command {
         #[arg(long)]
         markdown_out: Option<PathBuf>,
     },
+    /// Compare two or more qualify receipts in one self-contained dark-mode HTML report.
+    ///
+    /// The first `--arm` is the baseline. Each arm is `LABEL=PATH` to a qualify or receipt JSON file. `--kl
+    /// LABEL=PATH` and `--eval LABEL=PATH` attach a KL report and an external benchmark file for that arm. The HTML
+    /// embeds its CSS and SVG (decode throughput by concurrency, the prefill ramp, and a Pareto of decode speed
+    /// against mean KL or the primary eval score) and a table of absolute values and percent deltas versus the
+    /// baseline. The same inputs always produce the same files.
+    #[cfg(feature = "render")]
+    Compare {
+        /// Arm label and its qualify or receipt JSON (`LABEL=PATH`). Repeat for each arm; the first is the baseline.
+        #[arg(long, value_name = "LABEL=RECEIPT_JSON", value_parser = pair, required = true)]
+        arm: Vec<(String, String)>,
+        /// KL report JSON for an arm (`LABEL=PATH`). Mean KL, top-1 agreement and decode agreement are read when present.
+        #[arg(long, value_name = "LABEL=KL_JSON", value_parser = pair)]
+        kl: Vec<(String, String)>,
+        /// External eval JSON for an arm (`LABEL=PATH`): `{"metrics": {"name": 0.85}}` or a flat numeric object.
+        #[arg(long, value_name = "LABEL=EVAL_JSON", value_parser = pair)]
+        eval: Vec<(String, String)>,
+        /// Write the self-contained HTML report here.
+        #[arg(long)]
+        html: PathBuf,
+        /// Also write the comparison table as Markdown.
+        #[arg(long)]
+        markdown_out: Option<PathBuf>,
+        /// Also write the comparison table as JSON (`sonde-llm/compare/v1`).
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+        /// Report title. Default: the arm labels joined with " vs ".
+        #[arg(long)]
+        title: Option<String>,
+    },
     /// Token-level identity of greedy output (N12): record a frozen prompt set, then compare two records.
     #[command(subcommand)]
     Identity(IdentityCmd),
@@ -1808,6 +1839,39 @@ enum Release {
         docker: DockerArgs,
         #[arg(long, default_value = "publish.json")]
         record_out: PathBuf,
+    },
+    /// Render charts, refresh the README numbers block, extend the history chart and lint, in one step.
+    ///
+    /// Writes the receipt's decode and prefill charts into `--chart-out` (default `<repo>/docs/img`) and rewrites the
+    /// README numbers block (default `<repo>/README.md`) through the same path as `render --readme`, so a declared
+    /// `receipt=` is checked against the receipt file before anything is written. When `--history-spec` or
+    /// `<repo>/bench/history-chart.json` exists, renders that history chart from `--results-dir` (default
+    /// `<repo>/bench/results`) into `--chart-out`. Then runs `recipe lint` and exits 1 when it finds anything.
+    /// `--dry-run` prints each step and does not touch the repository. Exits 2 when the receipt, README or history
+    /// spec cannot be used, writing nothing.
+    #[cfg(feature = "render")]
+    Ship {
+        /// Recipe repository root.
+        #[arg(long)]
+        repo: PathBuf,
+        /// The qualify receipt the charts and the numbers block are rendered from.
+        #[arg(long)]
+        receipt: PathBuf,
+        /// History chart spec. Default: `<repo>/bench/history-chart.json` when that file exists.
+        #[arg(long)]
+        history_spec: Option<PathBuf>,
+        /// README whose numbers block is updated. Default: `<repo>/README.md`.
+        #[arg(long)]
+        readme: Option<PathBuf>,
+        /// Directory for the decode, prefill and history charts. Default: `<repo>/docs/img`.
+        #[arg(long)]
+        chart_out: Option<PathBuf>,
+        /// Results directory the history chart reads. Default: `<repo>/bench/results`.
+        #[arg(long)]
+        results_dir: Option<PathBuf>,
+        /// Print the steps without writing files.
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -3718,6 +3782,41 @@ impl From<RenderTheme> for sonde_llm::render::ThemeChoice {
 }
 
 #[cfg(feature = "render")]
+fn run_compare(
+    arm: Vec<(String, String)>,
+    kl: Vec<(String, String)>,
+    eval: Vec<(String, String)>,
+    html: PathBuf,
+    markdown_out: Option<PathBuf>,
+    json_out: Option<PathBuf>,
+    title: Option<String>,
+) -> anyhow::Result<i32> {
+    use sonde_llm::render::compare::{self, Sources};
+    use sonde_llm::schema::config_err;
+    let files =
+        |pairs: Vec<(String, String)>| pairs.into_iter().map(|(label, file)| (label, PathBuf::from(file))).collect();
+    let report =
+        compare::load(&Sources { title, arms: files(arm), kl: files(kl), eval: files(eval) }).map_err(config_err)?;
+    write_rendered(&html, report.html.as_bytes())?;
+    if let Some(path) = &markdown_out {
+        write_rendered(path, report.markdown.as_bytes())?;
+    }
+    if let Some(path) = &json_out {
+        write_json(path, &report.to_json())?;
+    }
+    println!("compared {} arms (baseline {}): {}", report.arms.len(), report.baseline, html.display());
+    Ok(0)
+}
+
+#[cfg(feature = "render")]
+fn write_rendered(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, bytes)?;
+    Ok(())
+}
+
 #[cfg(feature = "render")]
 struct RenderArgs {
     receipt: PathBuf,
@@ -4053,6 +4152,23 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 rec.repo_digest.as_deref().unwrap_or("(dry run)")
             );
             Ok(0)
+        }
+        #[cfg(feature = "render")]
+        Release::Ship { repo, receipt, history_spec, readme, chart_out, results_dir, dry_run } => {
+            let summary = sonde_llm::release::ship::ship(&sonde_llm::release::ship::Options {
+                repo,
+                receipt,
+                history_spec,
+                readme,
+                chart_out,
+                results_dir,
+                dry_run,
+            })
+            .map_err(sonde_llm::schema::config_err)?;
+            for line in &summary.lines {
+                println!("{line}");
+            }
+            Ok(summary.code)
         }
     }
 }
@@ -4844,6 +4960,10 @@ fn main() -> ExitCode {
             .await),
             Command::Diff { base, new, threshold_pct, markdown_out } => {
                 run_diff(base, new, threshold_pct, markdown_out)
+            }
+            #[cfg(feature = "render")]
+            Command::Compare { arm, kl, eval, html, markdown_out, json_out, title } => {
+                run_compare(arm, kl, eval, html, markdown_out, json_out, title)
             }
             #[cfg(feature = "render")]
             Command::Render {
