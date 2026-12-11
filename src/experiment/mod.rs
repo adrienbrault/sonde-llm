@@ -84,6 +84,9 @@ pub struct RunArgs {
     pub timeouts: Timeouts,
     /// Qualify an eligible candidate.
     pub qualify: bool,
+    /// On clean success, skip the final daily-restore step so a chained next experiment can start immediately;
+    /// on any error, failure, or signal/abort, always restore as before.
+    pub keep_down: bool,
 }
 
 /// The plan fields the runner reads; never `decision.objective_best`.
@@ -246,6 +249,7 @@ struct Setup {
     workload_path: PathBuf,
     workload: score::Profile,
     qualify: bool,
+    keep_down: bool,
     header: Value,
     /// 0: the conformance run.
     pairs: usize,
@@ -352,7 +356,8 @@ fn setup(a: &RunArgs, run: &str) -> Result<Setup, String> {
         // Last, so a pin mismatch names the field that changed before the plan's whole hash.
         "plan_sha256": sha256_bytes(&plan_bytes),
     });
-    let (profile_path, workload_path, qualify) = (a.profile.clone(), a.workload.clone(), a.qualify);
+    let (profile_path, workload_path, qualify, keep_down) =
+        (a.profile.clone(), a.workload.clone(), a.qualify, a.keep_down);
     Ok(Setup {
         plan,
         plan_bytes,
@@ -361,6 +366,7 @@ fn setup(a: &RunArgs, run: &str) -> Result<Setup, String> {
         workload_path,
         workload,
         qualify,
+        keep_down,
         header,
         pairs,
         schedule,
@@ -1000,9 +1006,19 @@ impl Runner {
         self.note("failure", rec);
     }
 
+    /// Closes an attempt without restoring the daily (`--keep-down` on clean success), recording `kept_down` in the
+    /// journal so a chained next experiment can start immediately.
+    pub(super) fn keep_down_close(&mut self, a: &Attempt) -> bool {
+        say!("attempt {}: kept_down (daily restore skipped by --keep-down)", a.n);
+        let closed = json!({"attempt": a.n, "outcome": "kept_down", "route_verified": false, "kept_down": true});
+        self.note("attempt_closed", closed);
+        !self.broken
+    }
+
     /// One attempt, new or the one reconcile continued: the conformance run or the blocks, score on a PASS and, one
-    /// boot per arm, qualification on the candidate's live boot; then a restore on every path. `pre` is a stop found
-    /// before any step, with which a continued attempt is restored. A measuring run ends in [`Runner::conclude`].
+    /// boot per arm, qualification on the candidate's live boot; then a restore on every path (skipped only on clean
+    /// success when `--keep-down` is set). `pre` is a stop found before any step, with which a continued attempt is
+    /// restored. A measuring run ends in [`Runner::conclude`].
     async fn attempt(&mut self, s: &Setup, continued: Option<Attempt>, pre: Option<Fail>) -> i32 {
         let a = match continued.map_or_else(|| self.open(s, "measure"), Ok) {
             Ok(a) => a,
@@ -1026,7 +1042,27 @@ impl Runner {
         if let Err(f) = &outcome {
             self.failed(&a, f);
         }
-        let clean = self.restore(&a).await;
+        // Only skip the final restore when `--keep-down` is set AND the run finished cleanly (success) with no signal,
+        // error, failure, or pending same-boot qualification attempt that needs a fresh lease.
+        let needs_same_boot_qualify = s.pairs > 0
+            && s.qualify
+            && s.plan.inputs.boot_layout == Layout::SameBoot
+            && self.qualification.is_none()
+            && matches!(outcome, Ok(m) if self.eligible(s, m));
+        let clean_success = matches!(outcome, Ok(Measured::Complete))
+            && !self.interrupted
+            && self.sig.pending().is_none()
+            && !self.broken
+            && self.aborted.is_none()
+            && self.qualification != Some(false)
+            && (s.pairs == 0
+                || (self.look.as_ref().is_some_and(|v| v.outcome == Outcome::Pass)
+                    && s.plan.decision.readiness == "decidable"));
+        let clean = if s.keep_down && clean_success && !needs_same_boot_qualify {
+            self.keep_down_close(&a)
+        } else {
+            self.restore(&a).await
+        };
         if let Some(x) = journal::attempts(&self.j.records).ok().and_then(|v| v.into_iter().find(|x| x.n == a.n)) {
             say!("attempt {}: {} (seq {})", a.n, x.state.label(), x.seq);
         }
@@ -1103,7 +1139,15 @@ impl Runner {
 
     /// Journals and prints the exit, and the next action when this run knows it (with `qualify`, how on stderr).
     fn finish(&mut self, code: i32, next: Option<&str>) -> i32 {
-        self.note("run_finished", json!({"exit": code, "next": next}));
+        let kept_down = journal::attempts(&self.j.records)
+            .ok()
+            .and_then(|v| v.last().map(|a| a.state == State::Closed("kept_down".into())))
+            .unwrap_or(false);
+        let mut rec = json!({"exit": code, "next": next});
+        if kept_down {
+            rec["kept_down"] = true.into();
+        }
+        self.note("run_finished", rec);
         let code = if self.broken { EXIT_OUTSTANDING } else { code };
         if let Some(next) = next {
             say!("next: {next}");
@@ -1286,7 +1330,11 @@ pub fn status(run_dir: &Path) -> i32 {
     }
     let outstanding = attempts.iter().filter(|a| matches!(a.state, State::Outstanding(_))).count();
     let open = attempts.iter().filter(|a| !matches!(a.state, State::Closed(_) | State::Outstanding(_))).count();
+    let kept_down = attempts.last().is_some_and(|a| a.state == State::Closed("kept_down".into()));
     say!("outstanding: {outstanding}");
+    if kept_down {
+        say!("kept_down: true");
+    }
     if open > 0 && !live {
         // A crashed runner: the host may still be held until a reconcile restores it.
         say!("reconcile needed: {open} attempt(s) left open");

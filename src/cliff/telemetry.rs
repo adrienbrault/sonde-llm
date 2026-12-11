@@ -27,6 +27,21 @@ const GENERATED: &[&str] = &["vllm:generation_tokens_total"];
 const OUTPUTS: &[&str] = &["vllm:inter_token_latency_seconds_count", "vllm:time_per_output_token_seconds_count"];
 /// When the serving process started (prometheus_client's process collector): one value per boot.
 const PROCESS_START: &[&str] = &["process_start_time_seconds"];
+/// Duration histogram `(sum, count)` pairs for engine step / inter-token time, in preference order.
+const STEP_DURATION_PAIRS: &[(&str, &str)] = &[
+    ("vllm:engine_step_duration_seconds_sum", "vllm:engine_step_duration_seconds_count"),
+    ("vllm:step_duration_seconds_sum", "vllm:step_duration_seconds_count"),
+    ("vllm:iteration_duration_seconds_sum", "vllm:iteration_duration_seconds_count"),
+    ("engine_step_duration_seconds_sum", "engine_step_duration_seconds_count"),
+    ("vllm:inter_token_latency_seconds_sum", "vllm:inter_token_latency_seconds_count"),
+    ("vllm:time_per_output_token_seconds_sum", "vllm:time_per_output_token_seconds_count"),
+];
+/// Speculative decoding `(accepted_tokens, draft_steps)` counter pairs, in preference order.
+const SPEC_ACCEPTED_PAIRS: &[(&str, &str)] = &[
+    ("vllm:spec_decode_num_accepted_tokens_total", "vllm:spec_decode_num_drafts_total"),
+    ("vllm:spec_decode_num_accepted_tokens", "vllm:spec_decode_num_drafts"),
+    ("spec_decode_accepted_tokens_total", "spec_decode_steps_total"),
+];
 
 const NVIDIA_QUERY: &str = "index,name,memory.total,memory.free,ecc.errors.uncorrected.volatile.total,power.limit,clocks_throttle_reasons.active";
 
@@ -358,10 +373,73 @@ pub(crate) fn process_start(s: &Samples) -> Option<f64> {
 }
 
 pub(crate) async fn scrape(ctx: &Ctx) -> Result<Samples, String> {
-    match ctx.client.get_url(&metrics_url(ctx)).await {
+    scrape_url(ctx, &metrics_url(ctx)).await
+}
+
+pub(crate) async fn scrape_url(ctx: &Ctx, url: &str) -> Result<Samples, String> {
+    match ctx.client.get_url(url).await {
         Ok((200, Value::String(text))) => parse_metrics(&text, metrics_model(ctx)),
         Ok((status, _)) => Err(format!("metrics endpoint returned HTTP {status}")),
         Err(e) => Err(e.to_string()),
+    }
+}
+
+/// Computes before/after Prometheus delta telemetry for a `measure` block. If `process_start_time_seconds` changed
+/// between the two scrapes (the server restarted mid-block), counter deltas are omitted.
+pub fn block_telemetry(
+    url: Option<String>,
+    before: &Samples,
+    after: &Samples,
+) -> crate::bench::receipt::BlockTelemetry {
+    let kv_cache_usage = match (kv_usage(before), kv_usage(after)) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let restarted = match (process_start(before), process_start(after)) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+    if restarted {
+        return crate::bench::receipt::BlockTelemetry { metrics_url: url, kv_cache_usage, ..Default::default() };
+    }
+    let delta = |name: &str| -> Option<f64> {
+        let d = after.get(name).copied()? - before.get(name).copied()?;
+        (d.is_finite() && d >= 0.0).then_some(d)
+    };
+    let mut step_ms = None;
+    let mut step_metric = None;
+    let mut step_count = None;
+    for &(sum_name, count_name) in STEP_DURATION_PAIRS {
+        if let (Some(ds), Some(dc)) = (delta(sum_name), delta(count_name))
+            && dc > 0.0
+        {
+            step_ms = Some((ds / dc) * 1000.0);
+            step_metric = Some(sum_name.strip_suffix("_sum").unwrap_or(sum_name).to_string());
+            step_count = Some(dc);
+            break;
+        }
+    }
+    let mut accepted_per_step = None;
+    for &(acc_name, drafts_name) in SPEC_ACCEPTED_PAIRS {
+        if let (Some(da), Some(dd)) = (delta(acc_name), delta(drafts_name))
+            && dd > 0.0
+        {
+            accepted_per_step = Some(da / dd);
+            break;
+        }
+    }
+    let preemptions = match (preemption_count(before), preemption_count(after)) {
+        (Some(b), Some(a)) if a >= b => Some(a - b),
+        _ => None,
+    };
+    crate::bench::receipt::BlockTelemetry {
+        metrics_url: url,
+        step_ms,
+        step_metric,
+        step_count,
+        accepted_per_step,
+        kv_cache_usage,
+        preemptions,
     }
 }
 
@@ -662,5 +740,83 @@ mod tests {
     fn xids() {
         let log = "kernel: NVRM: Xid (PCI:0000:01:00): 79, pid=1, GPU has fallen off the bus.\nkernel: other\n";
         assert_eq!(xid_lines(log).len(), 1);
+    }
+
+    #[test]
+    fn block_telemetry_computes_step_ms_spec_kv_and_preemptions() {
+        let before_txt = "\
+# TYPE vllm:engine_step_duration_seconds histogram
+vllm:engine_step_duration_seconds_bucket{model_name=\"m\",le=\"0.01\"} 5
+vllm:engine_step_duration_seconds_bucket{model_name=\"m\",le=\"+Inf\"} 10
+vllm:engine_step_duration_seconds_sum{model_name=\"m\"} 0.100
+vllm:engine_step_duration_seconds_count{model_name=\"m\"} 10
+# TYPE vllm:spec_decode_num_accepted_tokens_total counter
+vllm:spec_decode_num_accepted_tokens_total{model_name=\"m\"} 20
+# TYPE vllm:spec_decode_num_drafts_total counter
+vllm:spec_decode_num_drafts_total{model_name=\"m\"} 10
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{model_name=\"m\"} 0.25
+# TYPE vllm:num_preemptions_total counter
+vllm:num_preemptions_total{model_name=\"m\"} 1
+process_start_time_seconds 1000
+";
+        let after_txt = "\
+# TYPE vllm:engine_step_duration_seconds histogram
+vllm:engine_step_duration_seconds_bucket{model_name=\"m\",le=\"0.01\"} 15
+vllm:engine_step_duration_seconds_bucket{model_name=\"m\",le=\"+Inf\"} 30
+vllm:engine_step_duration_seconds_sum{model_name=\"m\"} 0.350
+vllm:engine_step_duration_seconds_count{model_name=\"m\"} 30
+# TYPE vllm:spec_decode_num_accepted_tokens_total counter
+vllm:spec_decode_num_accepted_tokens_total{model_name=\"m\"} 70
+# TYPE vllm:spec_decode_num_drafts_total counter
+vllm:spec_decode_num_drafts_total{model_name=\"m\"} 30
+# TYPE vllm:kv_cache_usage_perc gauge
+vllm:kv_cache_usage_perc{model_name=\"m\"} 0.42
+# TYPE vllm:num_preemptions_total counter
+vllm:num_preemptions_total{model_name=\"m\"} 3
+process_start_time_seconds 1000
+";
+        let b = parse_metrics(before_txt, "m").unwrap();
+        let a = parse_metrics(after_txt, "m").unwrap();
+        let t = block_telemetry(Some("http://127.0.0.1:8000/metrics".into()), &b, &a);
+        // (0.350 - 0.100) / (30 - 10) * 1000 = 12.5 ms
+        assert!((t.step_ms.unwrap() - 12.5).abs() < 1e-6, "{t:?}");
+        assert_eq!(t.step_metric.as_deref(), Some("vllm:engine_step_duration_seconds"));
+        assert_eq!(t.step_count, Some(20.0));
+        // (70 - 20) / (30 - 10) = 2.5
+        assert!((t.accepted_per_step.unwrap() - 2.5).abs() < 1e-6, "{t:?}");
+        assert_eq!(t.kv_cache_usage, Some(0.42));
+        assert_eq!(t.preemptions, Some(2.0));
+    }
+
+    #[test]
+    fn block_telemetry_falls_back_to_itl_and_drops_deltas_on_restart() {
+        let before = parse_metrics(
+            "vllm:inter_token_latency_seconds_sum 1.0\nvllm:inter_token_latency_seconds_count 100\n\
+             process_start_time_seconds 100\nvllm:kv_cache_usage_perc 0.3\n",
+            "m",
+        )
+        .unwrap();
+        let after = parse_metrics(
+            "vllm:inter_token_latency_seconds_sum 1.5\nvllm:inter_token_latency_seconds_count 150\n\
+             process_start_time_seconds 100\nvllm:kv_cache_usage_perc 0.2\n",
+            "m",
+        )
+        .unwrap();
+        let t = block_telemetry(None, &before, &after);
+        assert!((t.step_ms.unwrap() - 10.0).abs() < 1e-6, "{t:?}");
+        assert_eq!(t.step_metric.as_deref(), Some("vllm:inter_token_latency_seconds"));
+        assert_eq!(t.kv_cache_usage, Some(0.3));
+
+        let restarted = parse_metrics(
+            "vllm:inter_token_latency_seconds_sum 0.2\nvllm:inter_token_latency_seconds_count 20\n\
+             process_start_time_seconds 200\nvllm:kv_cache_usage_perc 0.1\n",
+            "m",
+        )
+        .unwrap();
+        let t2 = block_telemetry(None, &before, &restarted);
+        assert_eq!(t2.step_ms, None);
+        assert_eq!(t2.preemptions, None);
+        assert_eq!(t2.kv_cache_usage, Some(0.3));
     }
 }

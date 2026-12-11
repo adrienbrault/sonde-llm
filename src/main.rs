@@ -311,12 +311,43 @@ enum Command {
         /// With --block, fixes every prompt: the same seed and block send byte-identical prompts in both arms.
         #[arg(long)]
         seed: String,
-        /// The block's index; blocks with different indexes share no prompt prefix.
+        /// The block's index; blocks with different indexes share no prompt prefix. With --inboot-pairs, the first
+        /// pair's index (default 0).
+        #[arg(long, required_unless_present = "inboot_pairs")]
+        block: Option<u32>,
+        /// The arm's label, e.g. base or candidate. Not used with --inboot-pairs (use --base-arm / --candidate-arm).
+        #[arg(long, required_unless_present = "inboot_pairs", conflicts_with = "inboot_pairs")]
+        arm: Option<String>,
+        /// Run N interleaved OFF/ON pairs against one already-running server without restarting or re-priming,
+        /// stamping every block with one shared boot_id and `inboot: true`. Writes <base>-b<k>.json and
+        /// <candidate>-b<k>.json into --run-dir in the seed's randomized pair order.
+        #[arg(long, value_name = "N", requires = "run_dir", conflicts_with = "receipt_out")]
+        inboot_pairs: Option<usize>,
+        /// Base (OFF) arm label for --inboot-pairs.
+        #[arg(long, default_value = "base")]
+        base_arm: String,
+        /// Candidate (ON) arm label for --inboot-pairs.
+        #[arg(long, default_value = "candidate")]
+        candidate_arm: String,
+        /// Write --off-val / --on-val to this file before each arm's block in --inboot-pairs.
+        #[arg(long, requires = "inboot_pairs", conflicts_with = "toggle_cmd")]
+        toggle_file: Option<PathBuf>,
+        /// Run `sh -c CMD` (with SONDE_ARM, SONDE_VAL, SONDE_BLOCK) before each arm's block in --inboot-pairs.
+        #[arg(long, requires = "inboot_pairs", conflicts_with = "toggle_file")]
+        toggle_cmd: Option<String>,
+        /// Value written or passed in SONDE_VAL for the base (OFF) arm in --inboot-pairs.
+        #[arg(long, default_value = "0")]
+        off_val: String,
+        /// Value written or passed in SONDE_VAL for the candidate (ON) arm in --inboot-pairs.
+        #[arg(long, default_value = "1")]
+        on_val: String,
+        /// Scrape Prometheus /metrics before and after each block to record step_ms, accepted_per_step,
+        /// kv_cache_usage and preemptions in the block receipt.
         #[arg(long)]
-        block: u32,
-        /// The arm's label, e.g. base or candidate.
+        telemetry: bool,
+        /// Explicit Prometheus /metrics URL (implies --telemetry); default <server root>/metrics.
         #[arg(long)]
-        arm: String,
+        metrics_url: Option<String>,
         /// What the change may move, named before the data: `identical` (one prompt set per block; decided on step
         /// time), `numerics` (new prompts per pass; decided on decode rate), or `kernel` (a kernel or graph change: one
         /// prompt set per block, step time decides, tokens per step reported apart, and verdict --kl-report gates PASS).
@@ -393,6 +424,14 @@ enum Command {
         /// Blocks that carry no boot id ran one boot per arm.
         #[arg(long)]
         assume_different_boots: bool,
+        /// Use the tighter in-boot sequential noise model (min_pairs = 2, no cross-boot floor); auto-detected when
+        /// all blocks carry `inboot: true`.
+        #[arg(long, conflicts_with = "assume_different_boots")]
+        inboot: bool,
+        /// Override the deciding metric (e.g. `step-ms` or `engine-step-ms` to decide directly on step time without
+        /// speculative acceptance variance masking wins).
+        #[arg(long, value_enum, conflicts_with = "seed")]
+        metric: Option<sonde_llm::bench::verdict::MetricOverride>,
         /// Read the blocks as a regression guard even under a flatness rule: every margin at least 4 %; under `class
         /// identical`, step time decides and tokens per step / decode rate refuse a PASS only on a credible loss; under
         /// `class numerics`, per-stream decode rate decides directly; under `class kernel`, step time decides, tokens
@@ -912,6 +951,10 @@ enum ExperimentCmd {
         /// under a new lease (same boot).
         #[arg(long)]
         qualify: bool,
+        /// On clean success, skip the final daily-restore step so a chained next experiment can start immediately;
+        /// on any error, failure, or signal/abort, always restore as before.
+        #[arg(long)]
+        keep_down: bool,
     },
     /// Make each of a host adapter's itemized checks fail on its own, before any downtime: `verify` once clean, then
     /// once per check it lists with `inject: <id>`. Only `verify`, on a lease key no run uses: no lease, no boot, no
@@ -2497,8 +2540,17 @@ struct ScoreArgs {
 
 struct MeasureArgs {
     seed: String,
-    block: u32,
-    arm: String,
+    block: Option<u32>,
+    arm: Option<String>,
+    inboot_pairs: Option<usize>,
+    base_arm: String,
+    candidate_arm: String,
+    toggle_file: Option<PathBuf>,
+    toggle_cmd: Option<String>,
+    off_val: String,
+    on_val: String,
+    telemetry: bool,
+    metrics_url: Option<String>,
     class: sonde_llm::bench::receipt::ChangeClass,
     boot_id: Option<String>,
     recipe_name: Option<String>,
@@ -2524,11 +2576,77 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
     for n in profile.bench.verdict.never_flat() {
         eprintln!("note: {n}");
     }
+    if let Some(pairs) = a.inboot_pairs {
+        let run_dir =
+            a.run_dir.clone().ok_or_else(|| sonde_llm::schema::config_err("--inboot-pairs requires --run-dir"))?;
+        let toggle = match (a.toggle_file, a.toggle_cmd) {
+            (Some(path), _) => {
+                sonde_llm::bench::measure::InbootToggle::File { path, off_val: a.off_val, on_val: a.on_val }
+            }
+            (_, Some(cmd)) => {
+                sonde_llm::bench::measure::InbootToggle::Cmd { cmd, off_val: a.off_val, on_val: a.on_val }
+            }
+            (None, None) => sonde_llm::bench::measure::InbootToggle::None,
+        };
+        let pre_opts = sonde_llm::bench::measure::InbootOptions {
+            seed: a.seed.clone(),
+            start_block: a.block.unwrap_or(0),
+            pairs,
+            base_arm: a.base_arm.clone(),
+            candidate_arm: a.candidate_arm.clone(),
+            class: a.class,
+            recipe: Recipe::default(),
+            hardware_notes: a.hardware_note.clone(),
+            boot_id: a.boot_id.clone(),
+            run_dir: run_dir.clone(),
+            run: a.run.clone(),
+            force: a.force,
+            toggle: toggle.clone(),
+            telemetry: a.telemetry,
+            metrics_url: a.metrics_url.clone(),
+        };
+        sonde_llm::bench::measure::precheck_inboot(&profile, &pre_opts)?;
+        let default_budget = (pairs as f64) * 2.0 * 900.0;
+        let (ctx, discovery) =
+            context(&target, Some(profile), Deadline::after(a.budget.unwrap_or(default_budget))).await?;
+        let Some(ctx) = ctx else {
+            let report = GateReport::new("measure", vec![discovery], started.elapsed().as_secs_f64(), false, None);
+            print!("{}", report.terminal());
+            return Ok(1);
+        };
+        let opts = sonde_llm::bench::measure::InbootOptions {
+            recipe: Recipe {
+                name: a.recipe_name.unwrap_or_else(|| ctx.client.model.clone()),
+                image: a.image,
+                image_digest: a.image_digest,
+                variant: ctx.profile.variant.clone(),
+                ..Default::default()
+            },
+            ..pre_opts
+        };
+        let runs = sonde_llm::bench::measure::run_inboot(&ctx, &opts).await?;
+        let mut ok = true;
+        for (path, run) in &runs {
+            let block = run.block();
+            println!("=== {} block {} ===", block.arm, block.block);
+            print!("{}", sonde_llm::bench::measure::terminal(block));
+            for n in &run.receipt.notes {
+                println!("note: {n}");
+            }
+            println!("receipt: {}", path.display());
+            if !block.shapes.iter().all(|s| s.summary.is_some() && s.void.is_none()) {
+                ok = false;
+            }
+        }
+        return Ok(if ok { 0 } else { 1 });
+    }
+    let block_idx = a.block.ok_or_else(|| sonde_llm::schema::config_err("measure needs --block"))?;
+    let arm = a.arm.ok_or_else(|| sonde_llm::schema::config_err("measure needs --arm"))?;
     // A run directory is checked against the blocks already in it before discovery: a refusal costs no GPU time.
     let pre = sonde_llm::bench::measure::MeasureOptions {
         seed: a.seed.clone(),
-        block: a.block,
-        arm: a.arm.clone(),
+        block: block_idx,
+        arm: arm.clone(),
         class: a.class,
         run_dir: a.run_dir.clone(),
         run: a.run.clone(),
@@ -2544,8 +2662,8 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
     };
     let opts = sonde_llm::bench::measure::MeasureOptions {
         seed: a.seed,
-        block: a.block,
-        arm: a.arm,
+        block: block_idx,
+        arm,
         class: a.class,
         recipe: Recipe {
             name: a.recipe_name.unwrap_or_else(|| ctx.client.model.clone()),
@@ -2560,6 +2678,9 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
         run: a.run,
         force: a.force,
         failures: None,
+        inboot: false,
+        telemetry: a.telemetry,
+        metrics_url: a.metrics_url,
     };
     let run = sonde_llm::bench::measure::run(&ctx, &opts).await?;
     run.receipt.validate().map_err(|e| anyhow::anyhow!("measure produced an invalid receipt: {e}"))?;
@@ -2666,6 +2787,7 @@ fn run_score(a: ScoreArgs) -> anyhow::Result<i32> {
         assume: a.assume,
         guard: a.guard,
         fidelity: None,
+        ..Default::default()
     };
     if let Some(path) = &a.kl_report {
         let comparison = sonde_llm::kl::io::read_comparison(path).map_err(config_err)?;
@@ -4029,6 +4151,7 @@ async fn run_experiment(cmd: ExperimentCmd) -> i32 {
             verify_timeout,
             restore_timeout,
             qualify,
+            keep_down,
         } => {
             let timeouts = experiment::Timeouts {
                 acquire_s: acquire_timeout,
@@ -4046,6 +4169,7 @@ async fn run_experiment(cmd: ExperimentCmd) -> i32 {
                 hold_s: hold,
                 timeouts,
                 qualify,
+                keep_down,
             };
             experiment::run(args).await
         }
@@ -4153,6 +4277,15 @@ fn main() -> ExitCode {
                 seed,
                 block,
                 arm,
+                inboot_pairs,
+                base_arm,
+                candidate_arm,
+                toggle_file,
+                toggle_cmd,
+                off_val,
+                on_val,
+                telemetry,
+                metrics_url,
                 class,
                 boot_id,
                 recipe_name,
@@ -4170,6 +4303,15 @@ fn main() -> ExitCode {
                     seed,
                     block,
                     arm,
+                    inboot_pairs,
+                    base_arm,
+                    candidate_arm,
+                    toggle_file,
+                    toggle_cmd,
+                    off_val,
+                    on_val,
+                    telemetry,
+                    metrics_url,
                     class,
                     boot_id,
                     recipe_name,
@@ -4195,6 +4337,8 @@ fn main() -> ExitCode {
                 waive_gpu_state,
                 assume_same_boot,
                 assume_different_boots,
+                inboot,
+                metric,
                 guard,
                 kl_report,
                 markdown_out,
@@ -4206,8 +4350,17 @@ fn main() -> ExitCode {
                     (_, true) => Some(BootAssumption::DifferentBoots),
                     _ => None,
                 };
-                let opts =
-                    Options { base, candidate, allow_request_diff, waive_gpu_state, assume, guard, fidelity: None };
+                let opts = Options {
+                    base,
+                    candidate,
+                    allow_request_diff,
+                    waive_gpu_state,
+                    assume,
+                    guard,
+                    fidelity: None,
+                    inboot,
+                    metric,
+                };
                 run_verdict(blocks, run_dir, seed, opts, kl_report, markdown_out, json_out)
             }
             Command::Score {

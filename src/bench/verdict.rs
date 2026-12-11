@@ -50,6 +50,35 @@ pub enum BootAssumption {
     DifferentBoots,
 }
 
+/// Metric override for `verdict --metric`: decides every shape on this metric instead of the class default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum MetricOverride {
+    /// Stall-free step time (ms), deciding directly on step time without speculative acceptance variance blocking PASS.
+    StepMs,
+    /// Engine step time (ms) from Prometheus `/metrics` deltas (`block.telemetry.step_ms`).
+    EngineStepMs,
+    /// Per-stream decode throughput (tok/s).
+    DecodeTokS,
+    /// Time to first token p50 (s).
+    Ttft,
+}
+
+impl MetricOverride {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            MetricOverride::StepMs => "step-ms",
+            MetricOverride::EngineStepMs => "engine-step-ms",
+            MetricOverride::DecodeTokS => "decode-tok-s",
+            MetricOverride::Ttft => "ttft",
+        }
+    }
+
+    pub fn is_step_time(self) -> bool {
+        matches!(self, MetricOverride::StepMs | MetricOverride::EngineStepMs)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Options {
     /// The base arm's label; the blocks' other label is the candidate.
@@ -66,6 +95,11 @@ pub struct Options {
     /// A judged KL comparison (`verdict --kl-report`): shown beside the outcome for every class, and a PASS's
     /// condition under class `kernel`.
     pub fidelity: Option<FidelityEvidence>,
+    /// Use the tighter in-boot sequential noise model (`min_pairs = 2`, no cross-boot floor); auto-enabled when every
+    /// block carries `inboot: true`.
+    pub inboot: bool,
+    /// Override the deciding metric (e.g., `step-ms` to decide directly on step time regardless of acceptance).
+    pub metric: Option<MetricOverride>,
 }
 
 impl Default for Options {
@@ -78,6 +112,8 @@ impl Default for Options {
             assume: None,
             guard: false,
             fidelity: None,
+            inboot: false,
+            metric: None,
         }
     }
 }
@@ -195,6 +231,10 @@ pub enum Statistic {
     StepMsExStalls,
     /// Per-stream decode rate (class `numerics`, or frames that may not be steps): higher is faster.
     DecodeTokS,
+    /// Mean engine step time from Prometheus `/metrics` deltas (`--metric engine-step-ms`): lower is faster.
+    EngineStepMs,
+    /// Time to first token p50 (`--metric ttft`): lower is faster.
+    TtftSP50,
 }
 
 impl Statistic {
@@ -202,18 +242,27 @@ impl Statistic {
         match self {
             Statistic::StepMsExStalls => "step ms ex-stalls",
             Statistic::DecodeTokS => "decode tok/s",
+            Statistic::EngineStepMs => "engine step ms",
+            Statistic::TtftSP50 => "ttft p50 s",
         }
     }
     fn faster(self) -> Faster {
         match self {
-            Statistic::StepMsExStalls => Faster::Lower,
+            Statistic::StepMsExStalls | Statistic::EngineStepMs | Statistic::TtftSP50 => Faster::Lower,
             Statistic::DecodeTokS => Faster::Higher,
         }
     }
-    fn of(self, s: &ShapeSummary) -> f64 {
+    fn of_block(self, b: &Block, id: &str) -> Result<f64, String> {
         match self {
-            Statistic::StepMsExStalls => s.step_ms_ex_stalls,
-            Statistic::DecodeTokS => s.decode_tok_s,
+            Statistic::StepMsExStalls => Ok(summary(b, id).step_ms_ex_stalls),
+            Statistic::DecodeTokS => Ok(summary(b, id).decode_tok_s),
+            Statistic::TtftSP50 => Ok(summary(b, id).ttft_s_p50),
+            Statistic::EngineStepMs => b.telemetry.as_ref().and_then(|t| t.step_ms).ok_or_else(|| {
+                format!(
+                    "arm {} block {}: missing telemetry.step_ms (measure with --telemetry or --metrics-url)",
+                    b.arm, b.block
+                )
+            }),
         }
     }
 }
@@ -392,6 +441,12 @@ pub struct Verdict {
     pub seed: String,
     pub class: ChangeClass,
     pub design: Design,
+    /// True when evaluated with the tighter in-boot sequential model (`--inboot` or all blocks stamped `inboot: true`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inboot: bool,
+    /// Explicit deciding metric override (`verdict --metric ...`), when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metric: Option<MetricOverride>,
     /// The regression guard the blocks were read under; null for the flatness rule.
     pub guard: Option<Guard>,
     /// `verdict --kl-report`: shown beside the outcome for every class; under class `kernel` a PASS needs it judged
@@ -474,6 +529,16 @@ struct Prepared<'a> {
     pairs: usize,
     design: Design,
     boots: Boots,
+    inboot: bool,
+}
+
+fn shape_rule(cfg: &VerdictConfig, shape: &str, inboot: bool, different_boots: bool) -> Result<Rule, String> {
+    if inboot {
+        let margin = cfg.shape_margins.get(shape).copied().unwrap_or(cfg.margin);
+        Rule::inboot(margin, cfg.alpha, cfg.max_pairs)
+    } else {
+        cfg.rule(shape, different_boots)
+    }
 }
 
 fn prepare<'a>(inputs: &'a [Input], opts: &Options) -> Result<Prepared<'a>, String> {
@@ -490,12 +555,28 @@ fn prepare<'a>(inputs: &'a [Input], opts: &Options) -> Result<Prepared<'a>, Stri
     let own = rule_of(inputs)?;
     let ids: Vec<&str> = first.shapes.iter().map(|m| m.shape.id.as_str()).collect();
     own.validate(&ids).map_err(|e| format!("the blocks' rule: {e}"))?;
-    let (cfg, guard) = read_as(own, opts.guard);
+    let (mut cfg, guard) = read_as(own, opts.guard);
     let pairs = base.len().min(cand.len());
     same_prompts(&base[..pairs], &cand[..pairs])?;
-    let (design, boots) = design(&base, &cand, opts.assume)?;
+    let inboot = opts.inboot || inputs.iter().all(|i| i.block.inboot);
+    let assume = match (opts.assume, inboot) {
+        (Some(a), _) => Some(a),
+        (None, true) if inputs.iter().any(|i| i.block.boot.is_none()) => Some(BootAssumption::SameBoot),
+        (None, _) => None,
+    };
+    let (design, boots) = design(&base, &cand, assume)?;
+    if inboot && design != Design::SameBoot {
+        return Err(format!(
+            "in-boot verdict requires both arms on one boot (base {}, candidate {})",
+            boots.base.as_deref().unwrap_or("?"),
+            boots.candidate.as_deref().unwrap_or("?")
+        ));
+    }
+    if inboot {
+        cfg.min_pairs = 2;
+    }
     one_image(&base, &cand, design)?;
-    Ok(Prepared { first, candidate, base, cand, warnings, ids, cfg, guard, pairs, design, boots })
+    Ok(Prepared { first, candidate, base, cand, warnings, ids, cfg, guard, pairs, design, boots, inboot })
 }
 
 /// The design `verdict` reads from these blocks after every check it makes before reading a shape: when `verdict`
@@ -515,17 +596,18 @@ pub fn lacks_floor(inputs: &[Input], opts: &Options) -> bool {
 
 /// The comparison, or why these blocks cannot be compared.
 pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
-    let Prepared { first, candidate, base, cand, warnings, ids, cfg, guard, pairs, design, boots } =
+    let Prepared { first, candidate, base, cand, warnings, ids, cfg, guard, pairs, design, boots, inboot } =
         prepare(inputs, opts)?;
     let arms = Arms { base: blocks(&base), cand: blocks(&cand), pairs };
     let mut shapes = Vec::new();
     let mut shadows = Vec::new();
     for id in &ids {
-        let rule = cfg.rule(id, design == Design::OneBootPerArm).map_err(|e| floor_missing(id, &boots, e))?;
-        let same = cfg.rule(id, false)?;
-        shapes.push(shape_verdict(id, &cfg, &rule, &same, first.class, &arms, false)?);
+        let rule =
+            shape_rule(&cfg, id, inboot, design == Design::OneBootPerArm).map_err(|e| floor_missing(id, &boots, e))?;
+        let same = shape_rule(&cfg, id, inboot, false)?;
+        shapes.push(shape_verdict(id, &cfg, &rule, &same, first.class, opts.metric, &arms, false)?);
         // The same read over every paired block, void cells' kept summaries included: a PASS must survive it too.
-        shadows.push(shape_verdict(id, &cfg, &rule, &same, first.class, &arms, true)?);
+        shadows.push(shape_verdict(id, &cfg, &rule, &same, first.class, opts.metric, &arms, true)?);
     }
     let arm_gap_s = (design == Design::OneBootPerArm).then(|| {
         (0..pairs).map(|k| (arms.cand[k].started_unix_s - arms.base[k].started_unix_s).abs()).fold(0.0, f64::max)
@@ -550,6 +632,8 @@ pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
         seed: first.seed.clone(),
         class: first.class,
         design,
+        inboot,
+        metric: opts.metric,
         guard,
         fidelity: None,
         speed: None,
@@ -1338,12 +1422,14 @@ fn skips_more(more: &[&Block], less: &[&Block], pairs: usize, id: &str) -> bool 
 
 /// `rule` decides the shape (with the boot floor across boots); `same` is the rule within one boot, for tokens per
 /// step.
+#[allow(clippy::too_many_arguments)]
 fn shape_verdict(
     id: &str,
     cfg: &VerdictConfig,
     rule: &Rule,
     same: &Rule,
     class: ChangeClass,
+    metric: Option<MetricOverride>,
     a: &Arms,
     include_void: bool,
 ) -> Result<ShapeVerdict, String> {
@@ -1376,10 +1462,17 @@ fn shape_verdict(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    // Class `identical` decides on stall-free step time (unless frames are flagged); class `numerics` (drafter,
-    // draft-width, or numerics changes) always decides on per-stream decode rate, including under the regression guard,
-    // because drafting more tokens can slow each step while speeding up net decode.
-    let (statistic, statistic_reason) = if !any.is_empty() {
+    // Explicit `--metric` overrides the class default (e.g. `step-ms` decides directly on step time without
+    // speculative acceptance variance masking wins); otherwise class `identical`/`kernel` decide on stall-free step
+    // time (unless frames are flagged) and class `numerics` decides on per-stream decode rate.
+    let (statistic, statistic_reason) = if let Some(m) = metric {
+        match m {
+            MetricOverride::StepMs => (Statistic::StepMsExStalls, "--metric step-ms".to_string()),
+            MetricOverride::EngineStepMs => (Statistic::EngineStepMs, "--metric engine-step-ms".to_string()),
+            MetricOverride::DecodeTokS => (Statistic::DecodeTokS, "--metric decode-tok-s".to_string()),
+            MetricOverride::Ttft => (Statistic::TtftSP50, "--metric ttft".to_string()),
+        }
+    } else if !any.is_empty() {
         let names = any.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
         (Statistic::DecodeTokS, format!("frames flagged {names}: frames may not be steps"))
     } else {
@@ -1391,10 +1484,18 @@ fn shape_verdict(
             ChangeClass::Kernel => (Statistic::StepMsExStalls, "class kernel".to_string()),
         }
     };
-    let reads_step = matches!(class, ChangeClass::Identical | ChangeClass::Kernel);
+    let reads_step = metric.is_none() && matches!(class, ChangeClass::Identical | ChangeClass::Kernel);
     // Step time is read until a flag appears; one that appears after block 0 changes every look.
     let switched = reads_step.then(|| first_flagged(a, id, &chance_flags)).flatten().filter(|f| f.block > 0);
-    let d = ratios(&p, id, |s| statistic.of(s), statistic.faster())?;
+    let d: Vec<f64> = (0..p.pairs)
+        .map(|k| {
+            let b = statistic.of_block(p.base[k], id)?;
+            let c = statistic.of_block(p.cand[k], id)?;
+            speed_log_ratio(b, c, statistic.faster()).ok_or_else(|| {
+                format!("block {k}, shape {id}: a non-positive value ({b} against {c}) cannot be compared")
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let gain_shape = cfg.gain_shapes.iter().any(|g| g == id);
     let decision = if gain_shape { rule.seeking_gain(&d) } else { rule.sequential(&d) };
     let cap = |x: &[f64]| x[..x.len().min(rule.max_pairs())].to_vec();
@@ -1413,8 +1514,12 @@ fn shape_verdict(
     let stalls = |x: &[&Block]| x.iter().map(|b| u64::from(summary(b, id).stalls)).sum::<u64>();
     let floor = cfg.boot_floors.get(id).filter(|_| rule.boot_floor() > 0.0);
     // Under the guard, or for a kernel change, stepped time decides while interpolation cannot see a net decode loss;
-    // the decode-rate look refuses a PASS on a credible regression past the margin.
-    let decode_rate = match (cfg.guard || class == ChangeClass::Kernel) && statistic == Statistic::StepMsExStalls {
+    // the decode-rate look refuses a PASS on a credible regression past the margin. When `--metric step-ms` or
+    // `engine-step-ms` is explicit, step time decides directly without decode-rate/acceptance masking wins.
+    let decode_rate = match metric.is_none_or(|m| !m.is_step_time())
+        && (cfg.guard || class == ChangeClass::Kernel)
+        && statistic == Statistic::StepMsExStalls
+    {
         true => rule.look(&cap(&ratios(&p, id, |s| s.decode_tok_s, Faster::Higher)?)).map(LookRecord::from),
         false => None,
     };
@@ -1492,7 +1597,7 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms, shadows: &[ShapeVerdic
                 split.join(", ")
             ));
         }
-        blockers.extend(pass_blockers(s, s.d.len(), cfg.guard, v.class));
+        blockers.extend(pass_blockers(s, s.d.len(), cfg.guard, v.class, v.metric));
         // A disturbance the candidate causes cannot be dropped without the change being blamed.
         let (bv, cv) = (s.void.base.len(), s.void.candidate.len());
         if cv > bv {
@@ -1527,7 +1632,9 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms, shadows: &[ShapeVerdic
     let pending: Vec<&ShapeVerdict> =
         v.shapes.iter().filter(|s| matches!(decision(s), None | Some(Decision::Undecided))).collect();
     // Class identical decides on step time, so tokens per step must show no loss before a PASS: more pairs can settle
-    // an undecided look. The guard asks only for no credible loss.
+    // an undecided look. The guard asks only for no credible loss, and explicit `--metric step-ms` / `engine-step-ms`
+    // decides directly on step time without speculative acceptance variance stalling on MORE.
+    let step_override = v.metric.is_some_and(MetricOverride::is_step_time);
     let unsettled: Vec<&ShapeVerdict> = v
         .shapes
         .iter()
@@ -1535,6 +1642,7 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms, shadows: &[ShapeVerdic
             matches!(decision(s), Some(Decision::Flat | Decision::Gain))
                 && v.class == ChangeClass::Identical
                 && !cfg.guard
+                && !step_override
                 && s.acceptance.is_none_or(|l| l.decision == Decision::Undecided)
         })
         .collect();
@@ -1710,7 +1818,13 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms, shadows: &[ShapeVerdic
 /// margin, later pairs whose mean fell past the margin after the decision froze, frames flags only the candidate
 /// shows (outside the guard), and under class identical or the guard a credible loss of tokens per step; under the
 /// guard, a credible loss of decode rate.
-fn pass_blockers(s: &ShapeVerdict, pairs: usize, guard: bool, class: ChangeClass) -> Vec<String> {
+fn pass_blockers(
+    s: &ShapeVerdict,
+    pairs: usize,
+    guard: bool,
+    class: ChangeClass,
+    metric: Option<MetricOverride>,
+) -> Vec<String> {
     let mut out = Vec::new();
     let c = s.concurrency;
     // One engine stall is one stall per step clock, and streams on separate clocks have one each: at most c.
@@ -1765,9 +1879,9 @@ fn pass_blockers(s: &ShapeVerdict, pairs: usize, guard: bool, class: ChangeClass
     if !guard {
         out.extend(candidate_only_flags(s));
     }
-    // Under class kernel the tokens-per-step look is reported and never blocks: a kernel change may trade acceptance
-    // for step time, and the decode-rate look below sees the net effect.
-    if class != ChangeClass::Kernel {
+    // Under class kernel or explicit `--metric step-ms` / `engine-step-ms`, tokens per step is reported and never
+    // blocks a step-time decision.
+    if class != ChangeClass::Kernel && !metric.is_some_and(MetricOverride::is_step_time) {
         match s.acceptance.filter(|l| l.decision == Decision::Regression) {
             Some(acc) if guard => out.push(format!(
                 "{}: tokens per step fell {} ±{:.2} %, past the {:.2} % margin: step time, which decides, cannot see \
@@ -1826,7 +1940,7 @@ fn shadow_blockers(v: &Verdict, cfg: &VerdictConfig, shadows: &[ShapeVerdict]) -
             _ => {}
         }
         let prefix = format!("{}: ", s.id);
-        for b in pass_blockers(s, s.d.len(), cfg.guard, v.class) {
+        for b in pass_blockers(s, s.d.len(), cfg.guard, v.class, v.metric) {
             why.push(b.strip_prefix(&prefix).unwrap_or(&b).to_string());
         }
         if let (Some(f), Some(all)) = (s.decision, s.all_pairs)
@@ -1886,7 +2000,7 @@ fn shadow_control_drift(
     let rules = shadows
         .iter()
         .zip(&tests_for)
-        .map(|(s, tests)| cfg.rule(&s.id, false)?.shared_among(shadows.len() * tests))
+        .map(|(s, tests)| shape_rule(cfg, &s.id, v.inboot, false)?.shared_among(shadows.len() * tests))
         .collect::<Result<Vec<_>, _>>()?;
     for (label, blocks) in &arms {
         for (s, rule) in shadows.iter().zip(&rules) {
@@ -1907,11 +2021,9 @@ fn shadow_control_drift(
                 .zip(late)
                 .take(rule.max_pairs())
                 .map(|(x, y)| {
-                    speed_log_ratio(
-                        s.statistic.of(summary(x, &s.id)),
-                        s.statistic.of(summary(y, &s.id)),
-                        s.statistic.faster(),
-                    )
+                    let bx = s.statistic.of_block(x, &s.id).ok()?;
+                    let by = s.statistic.of_block(y, &s.id).ok()?;
+                    speed_log_ratio(bx, by, s.statistic.faster())
                 })
                 .collect::<Option<Vec<f64>>>()
                 .and_then(|d| rule.look(&d))
@@ -1993,7 +2105,7 @@ fn controls(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String
         .shapes
         .iter()
         .zip(&tests_for)
-        .map(|(s, tests)| cfg.rule(&s.id, false)?.shared_among(v.shapes.len() * tests))
+        .map(|(s, tests)| shape_rule(cfg, &s.id, v.inboot, false)?.shared_among(v.shapes.len() * tests))
         .collect::<Result<Vec<_>, _>>()?;
     for (label, blocks) in &arms {
         for (s, rule) in v.shapes.iter().zip(&rules) {
@@ -2009,14 +2121,13 @@ fn controls(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String
                 .zip(late)
                 .take(rule.max_pairs())
                 .map(|(x, y)| {
-                    speed_log_ratio(
-                        s.statistic.of(summary(x, &s.id)),
-                        s.statistic.of(summary(y, &s.id)),
-                        s.statistic.faster(),
-                    )
+                    let bx = s.statistic.of_block(x, &s.id)?;
+                    let by = s.statistic.of_block(y, &s.id)?;
+                    speed_log_ratio(bx, by, s.statistic.faster()).ok_or_else(|| {
+                        format!("{label} blocks, shape {}: a non-positive value cannot be compared", s.id)
+                    })
                 })
-                .collect::<Option<Vec<f64>>>()
-                .ok_or_else(|| format!("{label} blocks, shape {}: a non-positive value cannot be compared", s.id))?;
+                .collect::<Result<Vec<f64>, _>>()?;
             let Some(look) = rule.look(&d).map(LookRecord::from) else { continue };
             match look.decision {
                 Decision::Gain | Decision::Regression => drift.push(format!(
@@ -2353,6 +2464,12 @@ fn header(v: &Verdict) -> String {
         v.min_pairs,
         v.max_pairs
     );
+    if v.inboot {
+        h.push_str("; in-boot mode");
+    }
+    if let Some(m) = v.metric {
+        h.push_str(&format!("; metric {}", m.as_str()));
+    }
     if !v.gain_shapes.is_empty() {
         h.push_str(&format!("; gain shapes {}", v.gain_shapes.join(", ")));
     }
@@ -2608,6 +2725,8 @@ mod tests {
             },
             verdict: Some(cfg.clone()),
             boot: Some(Boot { id: "boot-1".into(), source: "argument".into() }),
+            inboot: false,
+            telemetry: None,
             started_unix_s: started,
             ended_unix_s: started + 6.0,
             skip_steps: 16,

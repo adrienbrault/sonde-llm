@@ -71,6 +71,44 @@ pub struct MeasureOptions {
     pub force: bool,
     /// Receives each failed request as it fails: private, since its `reply` is the server's.
     pub failures: Option<tokio::sync::mpsc::UnboundedSender<Value>>,
+    /// Mark this block as captured in an interleaved in-boot A/B run.
+    pub inboot: bool,
+    /// Scrape Prometheus `/metrics` before and after the block and record delta telemetry.
+    pub telemetry: bool,
+    /// Explicit Prometheus `/metrics` URL (implies `telemetry: true`); default `<server root>/metrics`.
+    pub metrics_url: Option<String>,
+}
+
+/// How an interleaved in-boot A/B run flips between the base (OFF) and candidate (ON) arm on one running server.
+#[derive(Debug, Clone, Default)]
+pub enum InbootToggle {
+    /// No external toggle (e.g. an in-boot A/A sanity check).
+    #[default]
+    None,
+    /// Write `off_val` (base) or `on_val` (candidate) to `path` before each block.
+    File { path: PathBuf, off_val: String, on_val: String },
+    /// Run `sh -c cmd` with `SONDE_ARM`, `SONDE_VAL` and `SONDE_BLOCK` in the environment before each block.
+    Cmd { cmd: String, off_val: String, on_val: String },
+}
+
+/// Options for interleaved in-boot A/B capture (`measure --inboot-pairs N`).
+#[derive(Debug, Clone)]
+pub struct InbootOptions {
+    pub seed: String,
+    pub start_block: u32,
+    pub pairs: usize,
+    pub base_arm: String,
+    pub candidate_arm: String,
+    pub class: ChangeClass,
+    pub recipe: Recipe,
+    pub hardware_notes: Vec<String>,
+    pub boot_id: Option<String>,
+    pub run_dir: PathBuf,
+    pub run: Option<String>,
+    pub force: bool,
+    pub toggle: InbootToggle,
+    pub telemetry: bool,
+    pub metrics_url: Option<String>,
 }
 
 /// Every output frame of one timed request, in seconds from its pass's submission (`--raw-out`, one JSON line each).
@@ -318,14 +356,34 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
     if opts.arm.trim().is_empty() || opts.seed.trim().is_empty() {
         return Err(config_err("measure needs a non-empty --seed and --arm"));
     }
-    let created_utc = now_utc();
-    let mut notes = cfg.verdict.never_flat();
     let dataset = prompts(ctx)?;
     // Library callers reach this after discovery; the CLI refuses a run directory before it contacts the server.
     let pre = precheck_kept(&dataset, &ctx.profile, opts)?;
-    notes.extend(pre.notes);
     let sizing = Sizing::new(ctx, &cfg.shapes).await;
+    run_with(ctx, opts, &dataset, pre, &sizing, None).await
+}
+
+async fn run_with(
+    ctx: &Ctx,
+    opts: &MeasureOptions,
+    dataset: &[BenchPrompt],
+    pre: Precheck,
+    sizing: &Sizing,
+    boot_override: Option<Boot>,
+) -> anyhow::Result<MeasureRun> {
+    let cfg = &ctx.profile.bench;
+    let created_utc = now_utc();
+    let mut notes = cfg.verdict.never_flat();
+    notes.extend(pre.notes);
+    let want_telemetry = opts.telemetry || opts.metrics_url.is_some();
+    let telemetry_url = opts.metrics_url.clone().unwrap_or_else(|| telemetry::metrics_url(ctx));
+    let same_url = opts.metrics_url.is_none() || telemetry_url == telemetry::metrics_url(ctx);
     let first = telemetry::scrape(ctx).await;
+    let telem_before = if want_telemetry {
+        if same_url { Some(first.clone()) } else { Some(telemetry::scrape_url(ctx, &telemetry_url).await) }
+    } else {
+        None
+    };
     let counts = first.as_ref().ok().map(telemetry::EngineCounts::of);
     let counters_on = counts.is_some_and(|c| c.generated.is_some() || c.outputs.is_some());
     if !counters_on {
@@ -334,12 +392,13 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
             Err(e) => format!("no Prometheus counters ({e}): frames checked against steps by timing only"),
         });
     }
-    let boot = match (&opts.boot_id, &first) {
-        (Some(id), _) => Some(Boot { id: id.clone(), source: "argument".into() }),
-        (None, Ok(s)) => {
+    let boot = match (boot_override, &opts.boot_id, &first) {
+        (Some(b), _, _) => Some(b),
+        (None, Some(id), _) => Some(Boot { id: id.clone(), source: "argument".into() }),
+        (None, None, Ok(s)) => {
             telemetry::process_start(s).map(|t| Boot { id: t.to_string(), source: "process_start_time_seconds".into() })
         }
-        (None, Err(_)) => None,
+        (None, None, Err(_)) => None,
     };
     let gpus_before = gpu_state(ctx, "before", &mut notes).await;
     let started_unix_s = pass::unix_now();
@@ -347,10 +406,26 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
     let mut raw = Vec::new();
     let ids = pass::RequestIds::new();
     for shape in &cfg.shapes {
-        let job = Job { opts, dataset: &dataset, shape, counters_on, ids: &ids };
+        let job = Job { opts, dataset, shape, counters_on, ids: &ids };
         shapes.push(measure_shape(ctx, &job, sizing.units(shape), &mut raw, &mut notes).await);
     }
     let ended_unix_s = pass::unix_now();
+    let block_telem = if let Some(before) = telem_before {
+        let after = telemetry::scrape_url(ctx, &telemetry_url).await;
+        match (before, after) {
+            (Ok(b), Ok(a)) => Some(telemetry::block_telemetry(Some(telemetry_url), &b, &a)),
+            (Err(e), _) => {
+                notes.push(format!("telemetry before block unavailable at {telemetry_url} ({e})"));
+                None
+            }
+            (_, Err(e)) => {
+                notes.push(format!("telemetry after block unavailable at {telemetry_url} ({e})"));
+                None
+            }
+        }
+    } else {
+        None
+    };
     let gpus_after = gpu_state(ctx, "after", &mut notes).await;
     notes.extend(unchecked_gpus(ctx, &gpus_before, &gpus_after));
     for m in &shapes {
@@ -369,9 +444,9 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
     };
     let hardware =
         Hardware { gpus: gpus_before.iter().map(|(g, _)| g.clone()).collect(), notes: opts.hardware_notes.clone() };
-    let prompt_set = Some(specbench::prompt_set(&prompt_set_id(&ctx.profile), &dataset));
+    let prompt_set = Some(specbench::prompt_set(&prompt_set_id(&ctx.profile), dataset));
     let mut receipt = receipt_for(ctx, &opts.recipe, "measure", created_utc, hardware, notes, prompt_set);
-    receipt.workload = Some(super::fingerprint::measure(ctx, &dataset, opts.class));
+    receipt.workload = Some(super::fingerprint::measure(ctx, dataset, opts.class));
     receipt.measure = Some(Block {
         seed: opts.seed.clone(),
         block: opts.block,
@@ -381,6 +456,8 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
         key,
         verdict: Some(cfg.verdict.clone()),
         boot,
+        inboot: opts.inboot,
+        telemetry: block_telem,
         started_unix_s: round3(started_unix_s),
         ended_unix_s: round3(ended_unix_s),
         skip_steps: cfg.skip_steps,
@@ -389,6 +466,139 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
         shapes,
     });
     Ok(MeasureRun { receipt, raw })
+}
+
+/// Apply an in-boot arm toggle before measuring a block.
+async fn apply_toggle(toggle: &InbootToggle, arm: &str, is_candidate: bool, block: u32) -> anyhow::Result<()> {
+    match toggle {
+        InbootToggle::None => Ok(()),
+        InbootToggle::File { path, off_val, on_val } => {
+            let val = if is_candidate { on_val } else { off_val };
+            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            std::fs::write(path, val).map_err(|e| anyhow::anyhow!("toggle file {}: {e}", path.display()))?;
+            Ok(())
+        }
+        InbootToggle::Cmd { cmd, off_val, on_val } => {
+            let val = if is_candidate { on_val } else { off_val };
+            let out = tokio::process::Command::new("sh")
+                .args(["-c", cmd])
+                .env("SONDE_ARM", arm)
+                .env("SONDE_VAL", val)
+                .env("SONDE_BLOCK", block.to_string())
+                .output()
+                .await
+                .map_err(|e| anyhow::anyhow!("--toggle-cmd could not start: {e}"))?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                return Err(anyhow::anyhow!(
+                    "--toggle-cmd failed for arm {arm} block {block} ({}): {}",
+                    out.status,
+                    stderr.trim()
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Precheck an interleaved in-boot run before contacting the server: validates arms, pairs, and run-dir compatibility
+/// for every block that will be written.
+pub fn precheck_inboot(profile: &TargetProfile, opts: &InbootOptions) -> anyhow::Result<()> {
+    if opts.pairs == 0 {
+        return Err(config_err("--inboot-pairs must be at least 1"));
+    }
+    if opts.base_arm.trim().is_empty() || opts.candidate_arm.trim().is_empty() || opts.base_arm == opts.candidate_arm {
+        return Err(config_err("--base-arm and --candidate-arm must be distinct non-empty labels"));
+    }
+    if opts.seed.trim().is_empty() {
+        return Err(config_err("measure needs a non-empty --seed"));
+    }
+    let kept = super::prompts_for(profile)?;
+    for offset in 0..opts.pairs {
+        let block = opts.start_block + offset as u32;
+        for arm in [&opts.base_arm, &opts.candidate_arm] {
+            let m = MeasureOptions {
+                seed: opts.seed.clone(),
+                block,
+                arm: arm.clone(),
+                class: opts.class,
+                run_dir: Some(opts.run_dir.clone()),
+                run: opts.run.clone(),
+                force: opts.force,
+                ..Default::default()
+            };
+            precheck_kept(&kept, profile, &m)?;
+        }
+    }
+    Ok(())
+}
+
+/// Run `opts.pairs` interleaved OFF/ON pairs against one already-running server in the seed's balanced arm order,
+/// stamping every block with one shared `boot_id` and `inboot: true`, without restarting or re-priming.
+pub async fn run_inboot(ctx: &Ctx, opts: &InbootOptions) -> anyhow::Result<Vec<(PathBuf, MeasureRun)>> {
+    let cfg = &ctx.profile.bench;
+    if cfg.shapes.is_empty() {
+        return Err(config_err("bench.shapes lists no shape: measure needs at least one"));
+    }
+    precheck_inboot(&ctx.profile, opts)?;
+    let dataset = prompts(ctx)?;
+    let sizing = Sizing::new(ctx, &cfg.shapes).await;
+    let initial_scrape = telemetry::scrape(ctx).await.ok();
+    let initial_proc_start = initial_scrape.as_ref().and_then(telemetry::process_start);
+    let shared_boot = match (&opts.boot_id, initial_proc_start) {
+        (Some(id), _) => Boot { id: id.clone(), source: "argument".into() },
+        (None, Some(t)) => Boot { id: t.to_string(), source: "process_start_time_seconds".into() },
+        (None, None) => Boot { id: format!("inboot-{}", crate::workload::nonce()), source: "inboot".into() },
+    };
+    std::fs::create_dir_all(&opts.run_dir)?;
+    let mut results = Vec::with_capacity(opts.pairs * 2);
+    for offset in 0..opts.pairs {
+        let k = opts.start_block + offset as u32;
+        let order = match crate::stats::rule::pair_order(&opts.seed, k as usize) {
+            crate::stats::rule::ArmOrder::BaseFirst => [(&opts.base_arm, false), (&opts.candidate_arm, true)],
+            crate::stats::rule::ArmOrder::CandidateFirst => [(&opts.candidate_arm, true), (&opts.base_arm, false)],
+        };
+        for (arm, is_candidate) in order {
+            apply_toggle(&opts.toggle, arm, is_candidate, k).await?;
+            // Guard against an unexpected mid-run server restart when the server exports process_start_time_seconds.
+            if let Some(t0) = initial_proc_start
+                && let Ok(now) = telemetry::scrape(ctx).await
+                && let Some(t1) = telemetry::process_start(&now)
+                && t1 != t0
+            {
+                return Err(anyhow::anyhow!(
+                    "server restarted during in-boot measurement (process_start_time_seconds changed from {t0} to {t1})"
+                ));
+            }
+            let mopts = MeasureOptions {
+                seed: opts.seed.clone(),
+                block: k,
+                arm: arm.clone(),
+                class: opts.class,
+                recipe: opts.recipe.clone(),
+                hardware_notes: opts.hardware_notes.clone(),
+                boot_id: Some(shared_boot.id.clone()),
+                run_dir: Some(opts.run_dir.clone()),
+                run: opts.run.clone(),
+                force: opts.force,
+                failures: None,
+                inboot: true,
+                telemetry: opts.telemetry,
+                metrics_url: opts.metrics_url.clone(),
+            };
+            let pre = precheck_kept(&dataset, &ctx.profile, &mopts)?;
+            let run = run_with(ctx, &mopts, &dataset, pre, &sizing, Some(shared_boot.clone())).await?;
+            run.receipt.validate().map_err(|e| anyhow::anyhow!("measure produced an invalid receipt: {e}"))?;
+            let path = block_path(&opts.run_dir, arm, k);
+            let mut text = serde_json::to_string_pretty(&run.receipt)?;
+            text.push('\n');
+            std::fs::write(&path, text)?;
+            results.push((path, run));
+        }
+    }
+    Ok(results)
 }
 
 /// Tokens per filler word and per code line on this server, measured once per block on a fixed text.
@@ -1123,6 +1333,25 @@ pub fn terminal(b: &Block) -> String {
         }
         if let Some(why) = &m.void {
             out.push_str(&format!("{}: VOID: {why}\n", s.id));
+        }
+    }
+    if let Some(t) = &b.telemetry {
+        let mut parts = Vec::new();
+        if let Some(ms) = t.step_ms {
+            let src = t.step_metric.as_deref().unwrap_or("metrics");
+            parts.push(format!("step_ms={ms:.3} ({src})"));
+        }
+        if let Some(acc) = t.accepted_per_step {
+            parts.push(format!("accepted/step={acc:.3}"));
+        }
+        if let Some(kv) = t.kv_cache_usage {
+            parts.push(format!("kv={:.1}%", kv * 100.0));
+        }
+        if let Some(p) = t.preemptions {
+            parts.push(format!("preemptions={p:.0}"));
+        }
+        if !parts.is_empty() {
+            out.push_str(&format!("telemetry: {}\n", parts.join(", ")));
         }
     }
     out.push_str(

@@ -773,3 +773,108 @@ async fn the_cli_writes_a_run_block_and_refuses_an_incomparable_one_before_disco
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("--arm"), "{err}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inboot_pairs_interleaves_toggles_stamps_shared_boot_and_scrapes_telemetry() {
+    use axum::{Router, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    let server = load_mock(Load { token_ms: STEP_MS, ..Default::default() }).await;
+    // Start a tiny Prometheus /metrics server that advances step duration, spec decode, kv, and preemptions on each scrape.
+    let scrapes = Arc::new(AtomicU64::new(0));
+    let scrapes_clone = scrapes.clone();
+    let metrics_app = Router::new().route(
+        "/metrics",
+        get(move || {
+            let n = scrapes_clone.fetch_add(1, Ordering::SeqCst);
+            async move {
+                let steps = (n + 1) * 20;
+                let dur_sum = (steps as f64) * 0.012; // 12.0 ms/step
+                let acc = steps * 2;
+                format!(
+                    "# TYPE vllm:engine_step_duration_seconds histogram\n\
+                     vllm:engine_step_duration_seconds_sum{{model_name=\"mock-model\"}} {dur_sum:.6}\n\
+                     vllm:engine_step_duration_seconds_count{{model_name=\"mock-model\"}} {steps}\n\
+                     vllm:spec_decode_num_accepted_tokens_total{{model_name=\"mock-model\"}} {acc}\n\
+                     vllm:spec_decode_num_drafts_total{{model_name=\"mock-model\"}} {steps}\n\
+                     vllm:kv_cache_usage_perc{{model_name=\"mock-model\"}} 0.35\n\
+                     vllm:num_preemptions_total{{model_name=\"mock-model\"}} {n}\n\
+                     process_start_time_seconds 1700000000\n"
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let metrics_url = format!("http://{}/metrics", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        axum::serve(listener, metrics_app).await.unwrap();
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let profile_dir = tempfile::tempdir().unwrap();
+    let profile_path = profile_dir.path().join("profile.json");
+    let p = measure_profile(json!([shape("decode@c1", 1, "prose", 32, 2)]), json!({}));
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let toggle_log = profile_dir.path().join("toggle.log");
+    let toggle_cmd =
+        format!("printf '%s=%s@%s\\n' \"$SONDE_ARM\" \"$SONDE_VAL\" \"$SONDE_BLOCK\" >> {}", toggle_log.display());
+
+    let args: Vec<String> = [
+        "measure",
+        "--base-url",
+        server.base.as_str(),
+        "--profile",
+        profile_path.to_str().unwrap(),
+        "--seed",
+        "inboot-s1",
+        "--class",
+        "identical",
+        "--inboot-pairs",
+        "2",
+        "--toggle-cmd",
+        toggle_cmd.as_str(),
+        "--off-val",
+        "off",
+        "--on-val",
+        "on",
+        "--metrics-url",
+        metrics_url.as_str(),
+        "--run-dir",
+        dir.path().to_str().unwrap(),
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let (code, out, err) = cli(args).await;
+    assert_eq!(code, 0, "exit {code}\n{out}\n{err}");
+    assert!(out.contains("telemetry: step_ms=12.000"), "{out}");
+
+    // 4 blocks written (2 pairs) with one shared boot_id, inboot: true, and delta telemetry.
+    let mut boot_ids = std::collections::BTreeSet::new();
+    for k in 0..2u32 {
+        for arm in ["base", "candidate"] {
+            let path = block_path(dir.path(), arm, k);
+            assert!(path.exists(), "missing {}", path.display());
+            let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let m = &v["measure"];
+            assert_eq!(m["inboot"], json!(true));
+            boot_ids.insert(m["boot"]["id"].as_str().unwrap().to_string());
+            let t = &m["telemetry"];
+            assert!((t["step_ms"].as_f64().unwrap() - 12.0).abs() < 1e-3, "{t}");
+            assert!((t["accepted_per_step"].as_f64().unwrap() - 2.0).abs() < 1e-3, "{t}");
+            assert_eq!(t["kv_cache_usage"], json!(0.35));
+            assert!(t["preemptions"].as_f64().unwrap() >= 1.0, "{t}");
+        }
+    }
+    assert_eq!(boot_ids.len(), 1, "all in-boot blocks must share one boot_id: {boot_ids:?}");
+    let log = std::fs::read_to_string(&toggle_log).unwrap();
+    let lines: Vec<&str> = log.lines().collect();
+    assert_eq!(lines.len(), 4, "expected 4 toggle invocations: {log}");
+    assert!(lines.iter().any(|l| l.starts_with("base=off@0")));
+    assert!(lines.iter().any(|l| l.starts_with("candidate=on@0")));
+    assert!(lines.iter().any(|l| l.starts_with("base=off@1")));
+    assert!(lines.iter().any(|l| l.starts_with("candidate=on@1")));
+}

@@ -194,6 +194,38 @@ impl Rule {
         max_pairs: usize,
         boot_floor: f64,
     ) -> Result<Self, String> {
+        // Two pairs leave one degree of freedom: t is then Cauchy and its critical value runs into the dozens.
+        if min_pairs < 3 || max_pairs < min_pairs {
+            return Err("looks need min_pairs >= 3 and max_pairs >= min_pairs".into());
+        }
+        Self::build(margin, alpha_look, min_pairs, max_pairs, boot_floor)
+    }
+
+    /// Tighter in-boot sequential rule (`min_pairs = 2`, `boot_floor = 0.0`) for short interleaved OFF/ON pairs on one
+    /// running server, where boot-to-boot variance cancels within every pair.
+    pub fn inboot(margin: f64, alpha: f64, max_pairs: usize) -> Result<Self, String> {
+        if !(alpha.is_finite() && alpha > 0.0 && alpha < 0.5) {
+            return Err("alpha must be in (0, 0.5)".into());
+        }
+        let max_pairs = max_pairs.max(2);
+        // Per-look level scaled for 2..=max_pairs looks (Pocock-style for common small caps, Bonferroni fallback).
+        let per_look = match max_pairs {
+            2 => alpha,
+            3..=4 => (alpha * 0.44).min(alpha),
+            5..=8 => (alpha * 0.30).min(alpha),
+            9..=12 => (alpha * 0.23).min(alpha),
+            _ => alpha / (max_pairs - 1) as f64,
+        };
+        Self::build(margin, per_look, 2, max_pairs, 0.0)
+    }
+
+    fn build(
+        margin: f64,
+        alpha_look: f64,
+        min_pairs: usize,
+        max_pairs: usize,
+        boot_floor: f64,
+    ) -> Result<Self, String> {
         if !(margin.is_finite() && margin > 0.0) {
             return Err("margin must be a positive finite log ratio".into());
         }
@@ -203,9 +235,8 @@ impl Rule {
         if !(alpha_look > 0.0 && alpha_look < 0.5) {
             return Err("per-look level must be in (0, 0.5)".into());
         }
-        // Two pairs leave one degree of freedom: t is then Cauchy and its critical value runs into the dozens.
-        if min_pairs < 3 || max_pairs < min_pairs {
-            return Err("looks need min_pairs >= 3 and max_pairs >= min_pairs".into());
+        if min_pairs < 2 || max_pairs < min_pairs {
+            return Err("looks need min_pairs >= 2 and max_pairs >= min_pairs".into());
         }
         let critical_t = (min_pairs..=max_pairs).map(|n| t_upper(alpha_look, (n - 1) as f64)).collect();
         let floor_z = Normal::standard().inverse_cdf(1.0 - alpha_look);
@@ -215,7 +246,7 @@ impl Rule {
     /// The same looks with the per-look level shared among `tests` tests (Bonferroni), and no boot floor: for checks
     /// run once per shape and arm, whose false alarms would otherwise add up.
     pub fn shared_among(&self, tests: usize) -> Result<Rule, String> {
-        Self::with_alpha_look(self.margin, self.alpha_look / tests.max(1) as f64, self.min_pairs, self.max_pairs(), 0.0)
+        Self::build(self.margin, self.alpha_look / tests.max(1) as f64, self.min_pairs, self.max_pairs(), 0.0)
     }
 
     pub fn margin(&self) -> f64 {
@@ -855,5 +886,22 @@ mod tests {
         assert!(out[3].flat > 0.8 && out[4].regression > 0.85 && out[5].undecided < 0.01);
         assert!(out[6].flat > 0.45 && out[7].regression > 0.95 && out[8].flat > 0.25);
         assert!(out[9].undecided > 0.8);
+    }
+
+    #[test]
+    fn inboot_rule_decides_small_wins_in_two_or_three_pairs_without_boot_floor() {
+        let rule = Rule::inboot(0.01, 0.05, 6).unwrap();
+        assert_eq!((rule.min_pairs(), rule.max_pairs(), rule.boot_floor()), (2, 6, 0.0));
+        // Tight in-boot 1.5 % win: decides Gain at 2 pairs.
+        let d2 = [0.0148, 0.0152];
+        let l2 = rule.sequential(&d2).expect("look at 2 pairs");
+        assert_eq!((l2.summary.n, l2.decision), (2, Decision::Gain));
+        // Slightly noisier 1.5 % win: decides Gain by 3 pairs.
+        let d3 = [0.013, 0.016, 0.015];
+        let l3 = rule.sequential(&d3).expect("look at 3 pairs");
+        assert_eq!(l3.decision, Decision::Gain);
+        // Shared_among works at min_pairs = 2.
+        let shared = rule.shared_among(2).unwrap();
+        assert_eq!(shared.min_pairs(), 2);
     }
 }

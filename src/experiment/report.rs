@@ -221,11 +221,16 @@ impl Runner {
             Some("clear_cleanup") | None => vec![],
             Some(_) => vec![&i.base, &i.candidate],
         };
+        let kept_down = attempts.last().is_some_and(|a| a["restore"] == "kept_down");
+        let mut status = json!({"measurement": st.measurement, "stopped_by": st.stopped_by,
+            "verdict": look.map(|v| v.outcome.as_str()), "qualification": st.qualification,
+            "restoration": attempts.last().map(|a| &a["restore"]), "outstanding": outstanding});
+        if kept_down {
+            status["kept_down"] = true.into();
+        }
         json!({"schema": REPORT_SCHEMA, "coverage": coverage, "readiness": s.plan.decision.readiness,
             "plan_sha256": self.j.header()["plan_sha256"], "eligible": st.eligible,
-            "status": {"measurement": st.measurement, "stopped_by": st.stopped_by,
-                "verdict": look.map(|v| v.outcome.as_str()), "qualification": st.qualification,
-                "restoration": attempts.last().map(|a| &a["restore"]), "outstanding": outstanding},
+            "status": status,
             "next": st.next.map(|n| json!({"action": n, "labels": labels})),
             "baseline": arm(&i.base), "candidate": arm(&i.candidate), "verdict": verdict, "guards": guards,
             "score": score, "minutes": self.minutes(s), "attempts": attempts, "qualification": qualification})

@@ -166,6 +166,12 @@ pub struct Block {
     /// Which boot served the block; absent when neither given nor exported, so no design is assumed from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boot: Option<Boot>,
+    /// True when this block was captured as part of an interleaved in-boot A/B run against one running server.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inboot: bool,
+    /// Delta Prometheus telemetry scraped before and after the block (`measure --telemetry` / `--metrics-url`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<BlockTelemetry>,
     /// Seconds since the Unix epoch.
     pub started_unix_s: f64,
     pub ended_unix_s: f64,
@@ -177,6 +183,32 @@ pub struct Block {
     #[serde(default)]
     pub gpu_after: Vec<GpuState>,
     pub shapes: Vec<MeasuredShape>,
+}
+
+/// Prometheus `/metrics` delta telemetry scraped just before and just after a `measure` block.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BlockTelemetry {
+    /// The Prometheus metrics URL scraped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_url: Option<String>,
+    /// Mean engine step time (ms) from before/after duration counter deltas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_ms: Option<f64>,
+    /// The Prometheus metric family that supplied `step_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_metric: Option<String>,
+    /// Observation count delta behind `step_ms`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_count: Option<f64>,
+    /// Speculative decoding accepted tokens per draft step from before/after counter deltas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_per_step: Option<f64>,
+    /// KV-cache usage fraction (0..=1, max of before/after scrapes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache_usage: Option<f64>,
+    /// Preemption counter delta over the block.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preemptions: Option<f64>,
 }
 
 impl Block {
@@ -1401,6 +1433,8 @@ mod tests {
             },
             verdict: Some(crate::schema::VerdictConfig::default()),
             boot: None,
+            inboot: false,
+            telemetry: None,
             started_unix_s: 1.0,
             ended_unix_s: 9.0,
             skip_steps: 16,

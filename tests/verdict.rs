@@ -1091,3 +1091,63 @@ async fn verdict_reads_a_kl_report_and_binds_a_kernel_pass_to_it() {
     assert!(r.out.contains("paired candidate block") && r.out.contains("name no image digest"), "{r}");
     assert!(r.out.contains("speed: PASS"), "{r}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inboot_verdict_decides_two_pairs_and_metric_step_ms_ignores_acceptance_variance() {
+    let (base, cand) = (mock(steady(STEP_MS, 1.0)).await, mock(steady(STEP_MS, 1.0)).await);
+    let dir = tempfile::tempdir().unwrap();
+    let p = verdict_profile(64, json!({}));
+    let (b, c) = (
+        Arm { label: "base", server: &base, boot: Some("inboot-shared") },
+        Arm { label: "candidate", server: &cand, boot: Some("inboot-shared") },
+    );
+    let paths = pairs(dir.path(), &p, &b, &c, 0, 2).await;
+    // Stamp inboot: true and give candidate a clean ~2% step-time win (and noisy acceptance) + telemetry.step_ms.
+    for (k, step_b, step_c, tps_c) in [(0usize, 10.00, 9.80, 1.80), (1, 10.01, 9.81, 2.30)] {
+        let bp = &paths[2 * k];
+        let cp = &paths[2 * k + 1];
+        let (base_file, cand_file) = if bp.contains("base-") { (bp, cp) } else { (cp, bp) };
+        rewrite_measure(base_file, |m| {
+            m["inboot"] = json!(true);
+            m["telemetry"] = json!({"step_ms": step_b, "step_metric": "vllm:engine_step_duration_seconds"});
+            m["shapes"][0]["summary"]["step_ms"] = json!(step_b);
+            m["shapes"][0]["summary"]["step_ms_ex_stalls"] = json!(step_b);
+            m["shapes"][0]["summary"]["tokens_per_step"] = json!(2.0);
+            m["shapes"][0]["summary"]["decode_tok_s"] = json!(2000.0 / step_b);
+        });
+        rewrite_measure(cand_file, |m| {
+            m["inboot"] = json!(true);
+            m["telemetry"] = json!({"step_ms": step_c, "step_metric": "vllm:engine_step_duration_seconds"});
+            m["shapes"][0]["summary"]["step_ms"] = json!(step_c);
+            m["shapes"][0]["summary"]["step_ms_ex_stalls"] = json!(step_c);
+            m["shapes"][0]["summary"]["tokens_per_step"] = json!(tps_c);
+            m["shapes"][0]["summary"]["decode_tok_s"] = json!(tps_c * 1000.0 / step_c);
+        });
+    }
+    // Auto-detected in-boot + --metric step-ms: decides PASS (gain) in 2 pairs despite noisy tokens_per_step.
+    let js = dir.path().join("verdict-step.json");
+    let r = verdict(&paths, &["--metric", "step-ms", "--json-out", js.to_str().unwrap()]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("in-boot mode") && r.out.contains("metric step-ms"), "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&js).unwrap()).unwrap();
+    assert_eq!(saved["inboot"], json!(true));
+    assert_eq!(saved["metric"], json!("step-ms"));
+    assert_eq!(saved["shapes"][0]["decision"]["decision"], json!("gain"));
+    assert_eq!(saved["shapes"][0]["decision"]["pairs"], json!(2));
+
+    // --metric engine-step-ms reads block.telemetry.step_ms directly.
+    let js2 = dir.path().join("verdict-engine.json");
+    let r2 = verdict(&paths, &["--inboot", "--metric", "engine-step-ms", "--json-out", js2.to_str().unwrap()]).await;
+    assert_eq!(r2.code, 0, "{r2}");
+    let saved2: Value = serde_json::from_str(&std::fs::read_to_string(&js2).unwrap()).unwrap();
+    assert_eq!(saved2["shapes"][0]["statistic"], json!("engine_step_ms"));
+    assert_eq!(saved2["shapes"][0]["decision"]["decision"], json!("gain"));
+
+    // --inboot refuses blocks from different boots.
+    let cand_file = if paths[0].contains("candidate-") { &paths[0] } else { &paths[1] };
+    rewrite_measure(cand_file, |m| {
+        m["boot"]["id"] = json!("other-boot");
+    });
+    let r3 = verdict(&paths, &["--inboot", "--metric", "step-ms"]).await;
+    assert_eq!(r3.code, 2, "{r3}");
+}

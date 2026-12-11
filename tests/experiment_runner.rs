@@ -2245,3 +2245,53 @@ fn adapter_test_interrupted_kills_the_adapter_and_exits_4() {
         std::thread::sleep(Duration::from_millis(20));
     }
 }
+
+#[test]
+fn keep_down_skips_restore_on_clean_success_and_always_restores_on_failure_or_signal() {
+    // 1. Clean conformance success with --keep-down: skips restore, records kept_down in journal & status.
+    let lab = conformance(json!([]));
+    let mut cmd = lab.command(HOLD);
+    cmd.arg("--keep-down");
+    let (code, o, e) = out(cmd.output().unwrap());
+    assert_eq!(code, 0, "{o}{e}");
+    assert_eq!(lab.started("restore"), 0, "clean --keep-down must skip restore");
+    let j = lab.journal();
+    let closed = first(&j, "attempt_closed");
+    assert_eq!((&closed["outcome"], &closed["kept_down"]), (&json!("kept_down"), &json!(true)));
+    let finished = first(&j, "run_finished");
+    assert_eq!(finished["kept_down"], json!(true));
+    let (scode, so, se) = lab.status();
+    assert_eq!(scode, 0, "{so}{se}");
+    assert!(so.contains("closed(kept_down)") && so.contains("kept_down: true"), "{so}");
+
+    // 2. Clean measuring PASS with --keep-down: skips restore and records kept_down in report.json.
+    let lab = deciding(json!({"same_boot": true}), &[]);
+    let mut cmd = lab.command(HOLD);
+    cmd.arg("--keep-down");
+    let (code, o, e) = out(cmd.output().unwrap());
+    assert_eq!(code, 0, "{o}{e}");
+    assert_eq!(lab.started("restore"), 0, "clean passing run with --keep-down must skip restore");
+    let r = lab.report().0;
+    assert_eq!((&r["status"]["restoration"], &r["status"]["kept_down"]), (&json!("kept_down"), &json!(true)));
+
+    // 3. Failure with --keep-down: ALWAYS restores daily as before.
+    let lab = conformance(json!([{"verb": "verify", "n": 2, "fail_checks": ["power"]}]));
+    let mut cmd = lab.command(HOLD);
+    cmd.arg("--keep-down");
+    let (code, o, e) = out(cmd.output().unwrap());
+    assert_ne!(code, 0, "{o}{e}");
+    assert_eq!(lab.started("restore"), 1, "failing run with --keep-down must still restore");
+    assert_eq!(first(&lab.journal(), "attempt_closed")["outcome"], "restored");
+
+    // 4. Signal (SIGINT) with --keep-down: ALWAYS restores daily as before.
+    let lab = conformance(json!([{"verb": "verify", "n": 2, "delay_s": 3}]));
+    let mut cmd = lab.command(HOLD);
+    cmd.arg("--keep-down");
+    let child = cmd.spawn().unwrap();
+    lab.wait_log(|e| e["phase"] == "start" && e["verb"] == "verify" && e["n"] == 2);
+    signal(&child, libc::SIGINT);
+    let (code, o, e) = out(child.wait_with_output().unwrap());
+    assert_eq!(code, 4, "{o}{e}");
+    assert_eq!(lab.started("restore"), 1, "interrupted run with --keep-down must still restore");
+    assert_eq!(first(&lab.journal(), "attempt_closed")["outcome"], "restored");
+}

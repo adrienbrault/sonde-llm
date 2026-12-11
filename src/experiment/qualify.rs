@@ -133,6 +133,16 @@ impl Runner {
             self.aborted.get_or_insert(f.kind);
             self.failed(&a, f);
         }
-        self.restore(&a).await;
+        if s.keep_down
+            && r.is_ok()
+            && self.qualification == Some(true)
+            && !self.interrupted
+            && self.sig.pending().is_none()
+            && !self.broken
+        {
+            self.keep_down_close(&a);
+        } else {
+            self.restore(&a).await;
+        }
     }
 }
