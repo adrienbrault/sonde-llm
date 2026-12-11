@@ -1206,7 +1206,8 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
             plan_src.content.insert(0, w);
         }
     }
-    // bold_every_other: every other completion request answers in markdown bold (a near-tie the matcher rejects).
+    // bold_every_other: every other completion request wraps its answer in markdown bold. The known-answer
+    // check strips that emphasis, so a bold Canberra still passes.
     if mode.has("bold_every_other") && nth % 2 == 1 {
         if let Some(w) = plan_src.content.first_mut() {
             w.insert_str(0, "**");
@@ -1215,6 +1216,10 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
             let end = w.trim_end().len();
             w.insert_str(end, "**");
         }
+    }
+    // wrong_every_other: every other completion request names the wrong city.
+    if mode.has("wrong_every_other") && nth % 2 == 1 {
+        plan_src.content = vec!["Sydney".into()];
     }
     if batched {
         plan_src.content.insert(0, format!("b{nth} "));

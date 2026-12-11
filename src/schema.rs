@@ -665,6 +665,9 @@ impl Default for AnthropicConfig {
     }
 }
 
+/// Swap growth (MiB) `host-memory` allows when a profile omits `telemetry.swap_warn_mib`.
+pub const DEFAULT_SWAP_WARN_MIB: u64 = 64;
+
 /// N16 invariants.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -688,6 +691,9 @@ pub struct TelemetryConfig {
     pub host_memory: bool,
     /// With host_memory: the least available RAM (MiB) the host may have after the cliff.
     pub min_host_available_mib: Option<u64>,
+    /// Swap growth during the cliff, in MiB, above which `host-memory` warns. Absent means 64. `0` warns on any
+    /// growth, which is what a little idle swap trips.
+    pub swap_warn_mib: Option<u64>,
 }
 
 impl Default for TelemetryConfig {
@@ -703,7 +709,15 @@ impl Default for TelemetryConfig {
             command_prefix: Vec::new(),
             host_memory: false,
             min_host_available_mib: None,
+            swap_warn_mib: None,
         }
+    }
+}
+
+impl TelemetryConfig {
+    /// MiB of swap growth `host-memory` allows. Absent means [`DEFAULT_SWAP_WARN_MIB`]; `0` warns on any growth.
+    pub fn swap_warn_limit(&self) -> u64 {
+        self.swap_warn_mib.unwrap_or(DEFAULT_SWAP_WARN_MIB)
     }
 }
 
@@ -1891,7 +1905,11 @@ mod tests {
         let p = TargetProfile::default();
         assert_eq!(p.concurrency, 4);
         assert_eq!(p.min_images, 32);
+        assert_eq!(p.telemetry.swap_warn_limit(), DEFAULT_SWAP_WARN_MIB);
         assert!(p.validate().is_ok());
+        let strict: TargetProfile =
+            serde_json::from_value(serde_json::json!({"telemetry": {"swap_warn_mib": 0}})).unwrap();
+        assert_eq!(strict.telemetry.swap_warn_limit(), 0);
         let mut q = p.clone();
         q.vision = Some(false);
         assert!(q.validate().is_err());

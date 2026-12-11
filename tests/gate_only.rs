@@ -54,7 +54,7 @@ fn requests(v: &Value) -> Vec<&Value> {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fault_on_every_other_request_fails_half_the_repeats_with_their_answers() {
-    let (r, v, _) = replay(&["bold_every_other"], &["--repeats", "4", "--concurrency", "2"]).await;
+    let (r, v, _) = replay(&["wrong_every_other"], &["--repeats", "4", "--concurrency", "2"]).await;
     assert_eq!(r.code, 1, "{}", r.out);
     assert_eq!((v["schema"].as_str(), v["command"].as_str()), (Some(row_replay::SCHEMA), Some("gate --only")));
     assert_eq!(
@@ -68,7 +68,7 @@ async fn a_fault_on_every_other_request_fails_half_the_repeats_with_their_answer
     for run in v["runs"].as_array().unwrap() {
         let answer = run["requests"][0]["answer"].as_str().unwrap();
         match run["status"].as_str().unwrap() {
-            "FAIL" => assert_eq!(answer, "**Canberra**", "{run}"),
+            "FAIL" => assert_eq!(answer, "Sydney", "{run}"),
             _ => assert_eq!(answer, "Canberra", "{run}"),
         }
         assert!(run["detail"].as_str().unwrap().contains("Known answer"), "{run}");
@@ -77,7 +77,11 @@ async fn a_fault_on_every_other_request_fails_half_the_repeats_with_their_answer
     assert!(t["p50"].as_f64().is_some() && t["p90"].as_f64() <= t["max"].as_f64(), "{t}");
     assert!(r.out.contains("FAIL: 2 of 4 repeats passed; finish stop 4"), "{}", r.out);
     assert!(r.out.lines().last().unwrap().contains("row replay: never gate evidence"), "{}", r.out);
-    assert!(r.out.contains("answer \"**Canberra**\""), "{}", r.out);
+    assert!(r.out.contains("answer \"Sydney\""), "{}", r.out);
+
+    // Markdown emphasis on the right city is still the known answer.
+    let (r, v, _) = replay(&["bold_every_other"], &["--repeats", "4", "--concurrency", "2"]).await;
+    assert_eq!((r.code, v["summary"]["passed"].as_u64()), (0, Some(4)), "{}", r.out);
 
     // Every repeat passing exits 0.
     let (r, v, _) = replay(&[], &["--repeats", "3"]).await;

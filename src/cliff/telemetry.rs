@@ -311,9 +311,10 @@ pub async fn run(ctx: &Ctx, before: Snapshot, vram: &Sampler, f: &mut Findings) 
     f.items.push(host_row(ctx, &before, &after));
 }
 
-/// N16 on the host: RAM still available after the cliff and no swap taken during it. An engine that pins host
-/// memory (offload tiers, pinned buffers) can push the host into swap, which slows every request without any GPU
-/// counter showing it.
+/// N16 on the host: RAM still available after the cliff, and swap taken during it within `swap_warn_mib`
+/// (default 64 MiB; `0` warns on any growth). An engine that pins host memory (offload tiers, pinned buffers)
+/// can push the host into swap, which slows every request without any GPU counter showing it. A little idle
+/// swap is not that.
 fn host_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot) -> crate::schema::Finding {
     let t = &ctx.profile.telemetry;
     let fix = "Leave host RAM headroom: lower the engine's host-memory tiers or pinned buffers, or the container's \
@@ -328,6 +329,7 @@ fn host_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot) -> crate::schema::Fi
         }
     };
     let grew = a.swap_used_mib().saturating_sub(b.swap_used_mib());
+    let limit = t.swap_warn_limit();
     let mut detail = format!(
         "host RAM available {} MiB before, {} MiB after; swap used {} MiB before, {} MiB after",
         b.available_mib,
@@ -339,16 +341,21 @@ fn host_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot) -> crate::schema::Fi
     let status = if let Some(m) = low {
         detail.push_str(&format!(" (< {m} MiB)"));
         Status::Fail
-    } else if grew > 0 {
+    } else if grew > limit {
         detail.push_str(&format!("; the host swapped {grew} MiB during the cliff"));
         Status::Warn
     } else {
+        // At or under the allowance still names the MiB, so a passing receipt shows the idle swap it accepted.
+        if grew > 0 {
+            detail.push_str(&format!("; swap grew {grew} MiB during the cliff (within {limit} MiB)"));
+        }
         Status::Pass
     };
     let mut r = row("cliff", "host-memory", "N16", status, detail, fix);
     r.metrics = Some(json!({
         "available_mib_before": b.available_mib, "available_mib_after": a.available_mib,
         "swap_used_mib_before": b.swap_used_mib(), "swap_used_mib_after": a.swap_used_mib(),
+        "swap_grew_mib": grew, "swap_warn_mib": limit,
         "min_host_available_mib": t.min_host_available_mib,
     }));
     r
@@ -673,6 +680,37 @@ async fn gpu_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot, sampled: &Sampl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn host_memory_row(before_used: u64, after_used: u64, swap_warn_mib: Option<u64>) -> crate::schema::Finding {
+        use crate::check::Ctx;
+        use crate::http::{Client, Deadline};
+        use crate::schema::TargetProfile;
+        let mem = |used: u64| HostMemory { available_mib: 8192, swap_total_mib: 8192, swap_free_mib: 8192 - used };
+        let snap =
+            |used| Snapshot { epoch_s: 0, metrics: Err("not read".into()), gpus: None, host: Some(Ok(mem(used))) };
+        let mut profile = TargetProfile::default();
+        profile.telemetry.swap_warn_mib = swap_warn_mib;
+        let client = Client::new("http://127.0.0.1:9/v1", "m", None, 30.0, Deadline::after(5.0)).unwrap();
+        let ctx = Ctx::new(client, profile, false, None);
+        host_row(&ctx, &snap(before_used), &snap(after_used))
+    }
+
+    #[test]
+    fn swap_at_or_under_the_allowance_passes_and_names_the_mib() {
+        let pass = host_memory_row(0, 1, None);
+        assert_eq!(pass.status, Status::Pass, "{}", pass.detail);
+        assert!(pass.detail.contains("swap grew 1 MiB") && pass.detail.contains("within 64 MiB"), "{}", pass.detail);
+        assert_eq!(pass.metrics.as_ref().unwrap()["swap_warn_mib"], 64);
+        let edge = host_memory_row(0, 64, None);
+        assert_eq!(edge.status, Status::Pass, "{}", edge.detail);
+        let warn = host_memory_row(0, 128, None);
+        assert_eq!(warn.status, Status::Warn, "{}", warn.detail);
+        assert!(warn.detail.contains("swapped 128 MiB"), "{}", warn.detail);
+        let strict = host_memory_row(0, 1, Some(0));
+        assert_eq!(strict.status, Status::Warn, "{}", strict.detail);
+        assert!(strict.detail.contains("swapped 1 MiB"), "{}", strict.detail);
+        assert_eq!(strict.metrics.as_ref().unwrap()["swap_warn_mib"], 0);
+    }
 
     #[test]
     fn meminfo_gives_available_ram_and_swap() {

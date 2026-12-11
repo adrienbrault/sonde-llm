@@ -290,7 +290,8 @@ enum Command {
         /// Hardware fact for the receipt (CPU, interconnect, power policy); repeatable.
         #[arg(long)]
         hardware_note: Vec<String>,
-        #[arg(long, default_value = "receipt.json")]
+        /// Where the receipt is written. `--out` is the same flag.
+        #[arg(long, alias = "out", default_value = "receipt.json")]
         receipt_out: PathBuf,
         /// Read no Prometheus metrics (a server behind a shared gateway, or no scrapes beside the timed requests):
         /// qualify cells carry no cache pressure and a sweep does not use its preemptions stop rule; the receipt
@@ -634,6 +635,10 @@ enum Command {
         /// Exit 1 on any warn flag.
         #[arg(long)]
         strict: bool,
+        /// Target profile (JSON or YAML). Optional. When set, its settings are read (`telemetry.swap_warn_mib` is
+        /// the cliff's host-memory swap allowance). Omitted, the audit is unchanged.
+        #[arg(long, value_name = "PATH")]
+        profile: Option<PathBuf>,
     },
     /// Render SVG charts, a 1600x900 recipe card PNG, Markdown tables, `card-data.json`, and README managed blocks.
     #[cfg(feature = "render")]
@@ -1776,7 +1781,8 @@ enum Release {
     },
     /// Tag the qualified image ID with a date and `latest`, push both, record the registry digest.
     Publish {
-        #[arg(long)]
+        /// The image ID. `--image` is the same flag.
+        #[arg(long, alias = "image")]
         image_id: String,
         /// Repository without a tag, e.g. registry.example/org/recipe.
         #[arg(long)]
@@ -3607,6 +3613,15 @@ struct BootAuditArgs {
     json_out: Option<PathBuf>,
     json: bool,
     strict: bool,
+    profile: Option<PathBuf>,
+}
+
+/// A boot log has no swap counter. `telemetry.swap_warn_mib` is the allowance `gate` and `cliff` apply to
+/// `host-memory`; loading the profile here rejects a file those commands would reject, and reads that allowance.
+fn boot_swap_warn_mib(path: &Path) -> anyhow::Result<u64> {
+    let profile = TargetProfile::load(path)?;
+    profile.validate()?;
+    Ok(profile.telemetry.swap_warn_limit())
 }
 
 fn read_text(path: &Path) -> anyhow::Result<String> {
@@ -3616,6 +3631,9 @@ fn read_text(path: &Path) -> anyhow::Result<String> {
 
 fn run_boot_audit(a: BootAuditArgs) -> anyhow::Result<i32> {
     use sonde_llm::bootaudit::{Audit, SCHEMA, audit};
+    if let Some(path) = &a.profile {
+        let _swap_warn_mib = boot_swap_warn_mib(path)?;
+    }
     let mut report = audit(&read_text(&a.log)?);
     if let Some(path) = &a.baseline {
         let text = read_text(path)?;
@@ -4830,7 +4848,7 @@ fn main() -> ExitCode {
             Command::Identity(cmd) => run_identity(cmd).await,
             Command::Kl(cmd) => run_kl(cmd).await,
             Command::Numerics(args) => run_numerics(args).await,
-            Command::BootAudit { log, baseline, growth_pct, min_growth_s, json_out, json, strict } => {
+            Command::BootAudit { log, baseline, growth_pct, min_growth_s, json_out, json, strict, profile } => {
                 run_boot_audit(BootAuditArgs {
                     log,
                     baseline,
@@ -4838,6 +4856,7 @@ fn main() -> ExitCode {
                     json_out,
                     json,
                     strict,
+                    profile,
                 })
             }
             Command::Session(cmd) => run_session(cmd),
@@ -4854,5 +4873,64 @@ fn main() -> ExitCode {
             eprintln!("{}: {e:#}", if is_config(&e) { "invalid input" } else { "FAIL" });
             ExitCode::from(if is_config(&e) { 2 } else { 1 })
         }
+    }
+}
+
+#[cfg(test)]
+mod cli_parse_tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Cli {
+        Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{args:?}: {e}"))
+    }
+
+    #[test]
+    fn release_publish_accepts_image_as_image_id() {
+        for flag in ["--image-id", "--image"] {
+            let cli = parse(&[
+                "sonde-llm",
+                "release",
+                "publish",
+                flag,
+                "sha256:abc",
+                "--repo",
+                "registry.example/org/recipe",
+                "--allow-unqualified",
+                "--dry-run",
+            ]);
+            let Command::Release(Release::Publish { image_id, repo, dry_run, .. }) = cli.command else {
+                panic!("parsed a different command");
+            };
+            assert_eq!(
+                (image_id.as_str(), repo.as_str(), dry_run),
+                ("sha256:abc", "registry.example/org/recipe", true)
+            );
+        }
+    }
+
+    #[test]
+    fn bench_accepts_out_as_receipt_out() {
+        for flag in ["--receipt-out", "--out"] {
+            let cli = parse(&["sonde-llm", "bench", "--base-url", "http://127.0.0.1:9/v1", flag, "block.json"]);
+            let Command::Bench { receipt_out, .. } = cli.command else {
+                panic!("parsed a different command");
+            };
+            assert_eq!(receipt_out, PathBuf::from("block.json"));
+        }
+    }
+
+    #[test]
+    fn boot_audit_profile_is_optional() {
+        let bare = parse(&["sonde-llm", "boot-audit", "boot.log"]);
+        let Command::BootAudit { profile, log, .. } = bare.command else {
+            panic!("parsed a different command");
+        };
+        assert!(profile.is_none());
+        assert_eq!(log, PathBuf::from("boot.log"));
+        let with = parse(&["sonde-llm", "boot-audit", "boot.log", "--profile", "profile.json"]);
+        let Command::BootAudit { profile, .. } = with.command else {
+            panic!("parsed a different command");
+        };
+        assert_eq!(profile, Some(PathBuf::from("profile.json")));
     }
 }

@@ -253,13 +253,13 @@ Motivation: Throughput regressions traced to KV preemption and to GPUs stuck aft
 
 VRAM is read during the load, not only after it: with `telemetry.nvidia_smi`, a task of its own samples nvidia-smi about once a second from N14's cold long prefill until the deep prefix reuse ends (a slow command only yields fewer samples), and each GPU's lowest free memory over the samples must stay at or above `telemetry.min_free_mib`, besides the reading after the cliff. No usable sample is WARN, never a PASS on the reading after alone.
 
-Any uncorrected volatile ECC error on a board fails `gpu-health`; a board that reports no ECC (most consumer cards) is named in the detail, never counted as clean. With `telemetry.host_memory`, `host-memory` reads the host's /proc/meminfo (through `telemetry.command_prefix`) before and after the cliff: RAM still available after it below `telemetry.min_host_available_mib` fails, and swap taken during it warns, since a host that swaps slows every request while every GPU counter looks healthy.
+Any uncorrected volatile ECC error on a board fails `gpu-health`; a board that reports no ECC (most consumer cards) is named in the detail, never counted as clean. With `telemetry.host_memory`, `host-memory` reads the host's /proc/meminfo (through `telemetry.command_prefix`) before and after the cliff: RAM still available after it below `telemetry.min_host_available_mib` fails, and swap taken during it above `telemetry.swap_warn_mib` (default 64 MiB; `0` warns on any growth) warns, since a host that swaps slows every request while every GPU counter looks healthy. Growth at or under the allowance passes and the detail records the MiB.
 
 `boot-audit` flags what a boot log shows of the same health: an out-of-memory event (even one an autotuner recovered from), host memory that could not be pinned, KV memory lost to layer padding, and, against a baseline boot, a smaller KV pool.
 
 Checks: cliff: `telemetry`, `gpu-health`, `host-memory`; boot: `pinned-memory`, `oom`, `kv-padding`, `kv-pool-shrank`.
 
-Profile fields: `telemetry.metrics_url`, `telemetry.metrics_model`, `telemetry.max_preemptions`, `telemetry.cache_hit_floor`, `telemetry.nvidia_smi`, `telemetry.min_free_mib`, `telemetry.xid_check`, `telemetry.host_memory`, `telemetry.min_host_available_mib`.
+Profile fields: `telemetry.metrics_url`, `telemetry.metrics_model`, `telemetry.max_preemptions`, `telemetry.cache_hit_floor`, `telemetry.nvidia_smi`, `telemetry.min_free_mib`, `telemetry.xid_check`, `telemetry.host_memory`, `telemetry.min_host_available_mib`, `telemetry.swap_warn_mib`.
 
 ## Operations
 

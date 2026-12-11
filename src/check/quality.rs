@@ -18,6 +18,12 @@ fn re(p: &str) -> regex::Regex {
     regex::Regex::new(p).expect("static regex")
 }
 
+/// A one-word answer with trivial markdown emphasis and surrounding space or punctuation removed.
+/// `**Canberra**.` is Canberra; a sentence is not surrounding punctuation, so it still fails the check.
+fn plain_answer(text: &str) -> String {
+    text.trim().trim_matches(|c: char| c.is_ascii_punctuation()).trim().to_string()
+}
+
 fn known(name: &str, text: &str) -> bool {
     static R: OnceLock<Vec<(&'static str, regex::Regex)>> = OnceLock::new();
     let rs = R.get_or_init(|| {
@@ -29,6 +35,14 @@ fn known(name: &str, text: &str) -> bool {
             ("chat-reverse", re(r"(?i)^\s*TNAHPELE[.!]?\s*$")),
         ]
     });
+    // Bold, italic and inline code are how a model writes the one word, not a different answer.
+    let normalized;
+    let text = if name == "chat-canberra" {
+        normalized = plain_answer(text);
+        normalized.as_str()
+    } else {
+        text
+    };
     rs.iter().find(|(n, _)| *n == name).is_some_and(|(_, r)| r.is_match(text))
 }
 
@@ -203,5 +217,22 @@ async fn fib_behaves(c: &Ctx, prompt: &str, mut r: Completion) -> Result<Probe, 
             Ok(Probe::new(Status::Fail, format!("{detail}; repeated text in the body"), metrics))
         }
         Ok(_) => Ok(Probe::new(Status::Pass, detail, metrics)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_canberra_strips_markdown_emphasis() {
+        for answer in
+            ["Canberra", "**Canberra**", "**Canberra**.", "*Canberra*", "`Canberra`", "__Canberra__", "  Canberra! "]
+        {
+            assert!(known("chat-canberra", answer), "{answer}");
+        }
+        assert!(!known("chat-canberra", "Sydney"));
+        assert!(!known("chat-canberra", "**Sydney**"));
+        assert!(!known("chat-canberra", "The capital is Canberra"));
     }
 }
