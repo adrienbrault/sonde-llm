@@ -1883,6 +1883,9 @@ enum Release {
         /// The qualify receipt the charts and the numbers block are rendered from.
         #[arg(long)]
         receipt: PathBuf,
+        /// Ship config JSON. Default: `<repo>/bench/ship.json` when that file exists.
+        #[arg(long)]
+        config: Option<PathBuf>,
         /// History chart spec. Default: `<repo>/bench/history-chart.json` when that file exists.
         #[arg(long)]
         history_spec: Option<PathBuf>,
@@ -1895,6 +1898,18 @@ enum Release {
         /// Results directory the history chart reads. Default: `<repo>/bench/results`.
         #[arg(long)]
         results_dir: Option<PathBuf>,
+        /// External recipe-cards JSON to sync measured fields into from the receipt.
+        #[arg(long)]
+        card_recipe: Option<PathBuf>,
+        /// Shell command (`sh -c`) to render an external recipe card PNG (supports `{card_out}` or `--card-out-src`).
+        #[arg(long)]
+        card_cmd: Option<String>,
+        /// File path written by `--card-cmd` (hashed into `docs/img/recipe-card-<sha8>.png`).
+        #[arg(long)]
+        card_out_src: Option<PathBuf>,
+        /// Decode/prefill chart theme (`dark`, `light`, or `both`; default `both` unless set in `bench/ship.json`).
+        #[arg(long, value_enum)]
+        theme: Option<ShipThemeArg>,
         /// Print the steps without writing files.
         #[arg(long)]
         dry_run: bool,
@@ -3857,6 +3872,25 @@ impl From<RenderTheme> for sonde_llm::render::ThemeChoice {
 }
 
 #[cfg(feature = "render")]
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum ShipThemeArg {
+    Dark,
+    Light,
+    Both,
+}
+
+#[cfg(feature = "render")]
+impl From<ShipThemeArg> for sonde_llm::release::ship::ShipTheme {
+    fn from(t: ShipThemeArg) -> Self {
+        match t {
+            ShipThemeArg::Dark => Self::Dark,
+            ShipThemeArg::Light => Self::Light,
+            ShipThemeArg::Both => Self::Both,
+        }
+    }
+}
+
+#[cfg(feature = "render")]
 fn run_compare(
     arm: Vec<(String, String)>,
     kl: Vec<(String, String)>,
@@ -3940,7 +3974,11 @@ fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
         Some(path) => {
             let current = std::fs::read_to_string(path).map_err(|e| config_err(format!("{}: {e}", path.display())))?;
             let scanned = a.history_dir.as_deref().map(hist::scan).transpose().map_err(config_err)?;
-            let card = a.card.as_deref().map(std::fs::read).transpose()?;
+            let card = match a.card.as_deref() {
+                Some(p) => Some(std::fs::read(p)?),
+                None if r.sweep.is_none() => Some(render::card::png_with_theme(&r, &waivers, a.theme.into())?),
+                None => None,
+            };
             let opts = readme::Options {
                 receipt: &r,
                 receipt_bytes: &bytes,
@@ -4229,14 +4267,32 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             Ok(0)
         }
         #[cfg(feature = "render")]
-        Release::Ship { repo, receipt, history_spec, readme, chart_out, results_dir, dry_run } => {
+        Release::Ship {
+            repo,
+            receipt,
+            config,
+            history_spec,
+            readme,
+            chart_out,
+            results_dir,
+            card_recipe,
+            card_cmd,
+            card_out_src,
+            theme,
+            dry_run,
+        } => {
             let summary = sonde_llm::release::ship::ship(&sonde_llm::release::ship::Options {
                 repo,
                 receipt,
+                config,
                 history_spec,
                 readme,
                 chart_out,
                 results_dir,
+                card_recipe,
+                card_cmd,
+                card_out_src,
+                theme: theme.map(Into::into),
                 dry_run,
             })
             .map_err(sonde_llm::schema::config_err)?;

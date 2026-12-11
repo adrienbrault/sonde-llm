@@ -6,23 +6,59 @@
 //! the real run commits.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use regex::Regex;
 
 use crate::bench::receipt::Receipt;
 use crate::recipe::{blocks, lint};
 use crate::render::history::{self};
-use crate::render::{self, ThemeChoice, charts, readme};
+use crate::render::{self, ThemeChoice, card, card_data, charts, readme};
 use crate::schema::TOOL_BUILD;
 
 const HISTORY_CHARTS: [&str; 3] = ["release-history.svg", "release-history-wide.svg", "release-history-wide.png"];
 
+static CARD_PNG_REF: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"recipe-card-[0-9a-f]{8}\.png").expect("pattern"));
+
 /// A file staged for `--chart-out`: its name in that directory, and the bytes to write.
 type ChartFile = (String, Vec<u8>);
+
+/// Chart theme selection for `release ship`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShipTheme {
+    /// Only the dark canonical charts (`decode.svg`, `prefill.svg`).
+    Dark,
+    /// Only the light canonical charts (`decode.svg`, `prefill.svg`).
+    Light,
+    /// Dark canonical charts plus `-light.svg` counterparts (the historical default).
+    #[default]
+    Both,
+}
+
+/// Optional repo-local defaults loaded from `<repo>/bench/ship.json` (or `--config <PATH>`).
+/// Relative paths are resolved against `--repo`; CLI flags always take precedence.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShipConfig {
+    pub history_spec: Option<PathBuf>,
+    pub readme: Option<PathBuf>,
+    pub chart_out: Option<PathBuf>,
+    pub results_dir: Option<PathBuf>,
+    pub card_recipe: Option<PathBuf>,
+    pub card_cmd: Option<String>,
+    pub card_out_src: Option<PathBuf>,
+    pub theme: Option<ShipTheme>,
+}
 
 /// Arguments of `sonde-llm release ship`.
 #[derive(Debug, Clone)]
 pub struct Options {
     pub repo: PathBuf,
     pub receipt: PathBuf,
+    /// Overrides `<repo>/bench/ship.json`. `None` reads that file when it exists.
+    pub config: Option<PathBuf>,
     /// Overrides `<repo>/bench/history-chart.json`. `None` uses that file when it exists and skips history otherwise.
     pub history_spec: Option<PathBuf>,
     /// Overrides `<repo>/README.md`.
@@ -31,6 +67,14 @@ pub struct Options {
     pub chart_out: Option<PathBuf>,
     /// Overrides `<repo>/bench/results`, the directory the history chart reads.
     pub results_dir: Option<PathBuf>,
+    /// External recipe-cards JSON to sync measured fields into before running `card_cmd`.
+    pub card_recipe: Option<PathBuf>,
+    /// Shell command (`sh -c`) to render an external recipe card PNG.
+    pub card_cmd: Option<String>,
+    /// File path written by `card_cmd` (alternative to `{card_out}` in `card_cmd`).
+    pub card_out_src: Option<PathBuf>,
+    /// Decode/prefill chart theme (`dark`, `light`, or `both`).
+    pub theme: Option<ShipTheme>,
     pub dry_run: bool,
 }
 
@@ -47,20 +91,54 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
     if !opts.repo.is_dir() {
         return Err(format!("{}: not a directory", opts.repo.display()));
     }
-    let readme_path = opts.readme.clone().unwrap_or_else(|| opts.repo.join("README.md"));
-    let chart_out = opts.chart_out.clone().unwrap_or_else(|| opts.repo.join("docs/img"));
-    let results = opts.results_dir.clone().unwrap_or_else(|| opts.repo.join("bench/results"));
-    let spec = resolve_spec(opts)?;
+    let cfg = load_config(opts)?;
+    let readme_path = opts
+        .readme
+        .clone()
+        .or_else(|| cfg.readme.map(|p| resolve_repo_path(&opts.repo, p)))
+        .unwrap_or_else(|| opts.repo.join("README.md"));
+    let chart_out = opts
+        .chart_out
+        .clone()
+        .or_else(|| cfg.chart_out.map(|p| resolve_repo_path(&opts.repo, p)))
+        .unwrap_or_else(|| opts.repo.join("docs/img"));
+    let results = opts
+        .results_dir
+        .clone()
+        .or_else(|| cfg.results_dir.map(|p| resolve_repo_path(&opts.repo, p)))
+        .unwrap_or_else(|| opts.repo.join("bench/results"));
+    let spec_override =
+        opts.history_spec.clone().or_else(|| cfg.history_spec.map(|p| resolve_repo_path(&opts.repo, p)));
+    let spec = resolve_spec(&opts.repo, spec_override.as_deref())?;
+    let card_recipe_path =
+        opts.card_recipe.clone().or_else(|| cfg.card_recipe.map(|p| resolve_repo_path(&opts.repo, p)));
+    let card_cmd = opts.card_cmd.clone().or(cfg.card_cmd);
+    let card_out_src = opts.card_out_src.clone().or_else(|| cfg.card_out_src.map(|p| resolve_repo_path(&opts.repo, p)));
+    let theme = opts.theme.or(cfg.theme).unwrap_or_default();
+
+    if let Some(cmd) = &card_cmd
+        && !cmd.contains("{card_out}")
+        && card_out_src.is_none()
+    {
+        return Err(
+            "--card-cmd requires either a {card_out} placeholder in the command or --card-out-src <PATH>".into()
+        );
+    }
 
     let bytes = std::fs::read(&opts.receipt).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
     let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
     receipt.validate().map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
 
-    let charts = decode_prefill(&receipt, &bytes);
+    let card_recipe_plan = match &card_recipe_path {
+        Some(path) => Some(plan_card_recipe(path, &receipt, &bytes)?),
+        None => None,
+    };
+
+    let charts = decode_prefill(&receipt, &bytes, theme);
     let current = std::fs::read_to_string(&readme_path).map_err(|e| format!("{}: {e}", readme_path.display()))?;
     require_receipt_attr(&current)?;
     let only = vec!["numbers".to_string()];
-    let plan = readme::plan(
+    let mut plan = readme::plan(
         &readme_path,
         &current,
         &readme::Options {
@@ -79,6 +157,19 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
 
     let verb = if opts.dry_run { "would write" } else { "wrote" };
     let mut lines = Vec::new();
+    if let Some((path, _, changed)) = &card_recipe_plan {
+        let status = match (opts.dry_run, *changed) {
+            (_, false) => "unchanged",
+            (true, true) => "would update",
+            (false, true) => "updated",
+        };
+        lines.push(format!("[card-recipe] {status} {}", path.display()));
+    }
+    if let Some(cmd) = &card_cmd
+        && opts.dry_run
+    {
+        lines.push(format!("[card] would run {cmd}"));
+    }
     if charts.is_empty() {
         lines.push("[charts] no decode or prefill chart in this receipt".into());
     }
@@ -103,6 +194,29 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         lines.push(format!("[lint] would run recipe lint on {}", opts.repo.display()));
         lines.push("[ship] dry-run".into());
         return Ok(Summary { lines, code: 0 });
+    }
+
+    if let Some((path, merged_bytes, changed)) = &card_recipe_plan
+        && *changed
+    {
+        std::fs::write(path, merged_bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+
+    if let Some(cmd) = &card_cmd {
+        let png_bytes = run_card_cmd(&opts.repo, cmd, card_out_src.as_deref())?;
+        let card_name = card::file_name(&png_bytes);
+        std::fs::create_dir_all(&chart_out).map_err(|e| format!("{}: {e}", chart_out.display()))?;
+        let card_dest = chart_out.join(&card_name);
+        std::fs::write(&card_dest, &png_bytes).map_err(|e| format!("{}: {e}", card_dest.display()))?;
+        lines.push(format!("[card] wrote {}", card_dest.display()));
+        for old in remove_stale_cards(&chart_out, &card_name)? {
+            lines.push(format!("[card] removed {}", old.display()));
+        }
+        let updated = CARD_PNG_REF.replace_all(&plan.readme, card_name.as_str());
+        if updated != plan.readme {
+            plan.readme = updated.into_owned();
+            lines.push(format!("[card] updated README card reference to {card_name}"));
+        }
     }
 
     if !charts.is_empty() || history_files.is_some() {
@@ -140,14 +254,100 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
     Ok(Summary { lines, code })
 }
 
-fn resolve_spec(opts: &Options) -> Result<Option<PathBuf>, String> {
-    if let Some(path) = &opts.history_spec {
+fn resolve_repo_path(repo: &Path, path: PathBuf) -> PathBuf {
+    if path.is_absolute() { path } else { repo.join(path) }
+}
+
+fn load_config(opts: &Options) -> Result<ShipConfig, String> {
+    let path = match &opts.config {
+        Some(p) => {
+            if !p.is_file() {
+                return Err(format!("{}: ship config not found", p.display()));
+            }
+            p.clone()
+        }
+        None => {
+            let default = opts.repo.join("bench/ship.json");
+            if !default.is_file() {
+                return Ok(ShipConfig::default());
+            }
+            default
+        }
+    };
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn plan_card_recipe(path: &Path, receipt: &Receipt, receipt_bytes: &[u8]) -> Result<(PathBuf, Vec<u8>, bool), String> {
+    let existing_bytes = std::fs::read(path).map_err(|e| format!("--card-recipe {}: {e}", path.display()))?;
+    let existing: serde_json::Value =
+        serde_json::from_slice(&existing_bytes).map_err(|e| format!("--card-recipe {}: {e}", path.display()))?;
+    let card = card_data::data(receipt, receipt_bytes)
+        .map_err(|e| format!("--card-recipe {}: {e}", path.display()))?
+        .ok_or_else(|| {
+        format!("--card-recipe {}: card data comes from a qualify receipt, not mode {}", path.display(), receipt.mode)
+    })?;
+    let merged = card_data::merge(existing, &card).map_err(|e| format!("--card-recipe {}: {e}", path.display()))?;
+    let mut merged_bytes = serde_json::to_vec_pretty(&merged).map_err(|e| format!("--card-recipe: {e}"))?;
+    merged_bytes.push(b'\n');
+    let changed = merged_bytes != existing_bytes;
+    Ok((path.to_path_buf(), merged_bytes, changed))
+}
+
+fn run_card_cmd(repo: &Path, cmd: &str, out_src: Option<&Path>) -> Result<Vec<u8>, String> {
+    let _tmp = match out_src {
+        Some(_) => None,
+        None => Some(tempfile::tempdir().map_err(|e| format!("card-cmd tempdir: {e}"))?),
+    };
+    let src_path = match out_src {
+        Some(p) => p.to_path_buf(),
+        None => _tmp.as_ref().expect("created above").path().join("card.png"),
+    };
+    let expanded = cmd.replace("{card_out}", &src_path.to_string_lossy());
+    let output = Command::new("sh")
+        .arg("-c")
+        .arg(&expanded)
+        .current_dir(repo)
+        .output()
+        .map_err(|e| format!("--card-cmd: {e}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!("--card-cmd exited with {}: {}", output.status, stderr.trim()));
+    }
+    let png = std::fs::read(&src_path).map_err(|e| format!("--card-cmd output {}: {e}", src_path.display()))?;
+    if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err(format!("--card-cmd output {} is not a PNG file", src_path.display()));
+    }
+    Ok(png)
+}
+
+fn remove_stale_cards(chart_out: &Path, keep: &str) -> Result<Vec<PathBuf>, String> {
+    let mut removed = Vec::new();
+    let entries = std::fs::read_dir(chart_out).map_err(|e| format!("{}: {e}", chart_out.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", chart_out.display()))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with("recipe-card-") && name.ends_with(".png") && name != keep {
+            let path = entry.path();
+            if path.is_file() {
+                std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                removed.push(path);
+            }
+        }
+    }
+    removed.sort();
+    Ok(removed)
+}
+
+fn resolve_spec(repo: &Path, spec_override: Option<&Path>) -> Result<Option<PathBuf>, String> {
+    if let Some(path) = spec_override {
         if !path.is_file() {
             return Err(format!("{}: history spec not found", path.display()));
         }
-        return Ok(Some(path.clone()));
+        return Ok(Some(path.to_path_buf()));
     }
-    let default = opts.repo.join("bench/history-chart.json");
+    let default = repo.join("bench/history-chart.json");
     if default.is_file() { Ok(Some(default)) } else { Ok(None) }
 }
 
@@ -162,11 +362,18 @@ fn require_receipt_attr(readme: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn decode_prefill(receipt: &Receipt, bytes: &[u8]) -> Vec<ChartFile> {
+fn decode_prefill(receipt: &Receipt, bytes: &[u8], theme: ShipTheme) -> Vec<ChartFile> {
     let stamp = render::Stamp::of(TOOL_BUILD, bytes);
-    charts::all(receipt, ThemeChoice::Dark, &stamp)
+    let choice = match theme {
+        ShipTheme::Light => ThemeChoice::Light,
+        ShipTheme::Dark | ShipTheme::Both => ThemeChoice::Dark,
+    };
+    charts::all(receipt, choice, &stamp)
         .into_iter()
-        .filter(|(name, _)| is_decode_or_prefill(name))
+        .filter(|(name, _)| match theme {
+            ShipTheme::Both => is_decode_or_prefill(name),
+            ShipTheme::Dark | ShipTheme::Light => name == "decode.svg" || name == "prefill.svg",
+        })
         .map(|(name, svg)| (name, svg.into_bytes()))
         .collect()
 }
@@ -216,10 +423,15 @@ mod tests {
         let opts = Options {
             repo: repo.clone(),
             receipt: repo.join("bench/receipt.json"),
+            config: None,
             history_spec: None,
             readme: None,
             chart_out: None,
             results_dir: None,
+            card_recipe: None,
+            card_cmd: None,
+            card_out_src: None,
+            theme: None,
             dry_run: false,
         };
         (tmp, opts)
@@ -330,5 +542,101 @@ mod tests {
         let err = ship(&opts).unwrap_err();
         assert!(err.contains("history spec not found"), "{err}");
         assert!(!opts.repo.join("docs/img").exists());
+    }
+
+    const CARD_RECIPE: &str = include_str!("../../tests/fixtures/render/card_recipe.json");
+
+    /// Minimal valid 1x1 PNG bytes for testing external card commands.
+    fn tiny_png() -> Vec<u8> {
+        let mut pixmap = resvg::tiny_skia::Pixmap::new(1, 1).unwrap();
+        pixmap.fill(resvg::tiny_skia::Color::from_rgba8(20, 27, 38, 255));
+        pixmap.encode_png().unwrap()
+    }
+
+    #[test]
+    fn card_recipe_syncs_measured_fields_and_dry_run_leaves_it_untouched() {
+        let (_tmp, mut opts) = fixture(false);
+        let recipe_path = opts.repo.join("card-recipe.json");
+        std::fs::write(&recipe_path, CARD_RECIPE).unwrap();
+        opts.card_recipe = Some(recipe_path.clone());
+
+        opts.dry_run = true;
+        let summary = ship(&opts).unwrap();
+        assert_eq!(summary.code, 0, "{}", joined(&summary));
+        assert!(joined(&summary).contains("[card-recipe] would update"), "{}", joined(&summary));
+        assert_eq!(std::fs::read_to_string(&recipe_path).unwrap(), CARD_RECIPE);
+
+        opts.dry_run = false;
+        let summary = ship(&opts).unwrap();
+        assert_eq!(summary.code, 0, "{}", joined(&summary));
+        assert!(joined(&summary).contains("[card-recipe] updated"), "{}", joined(&summary));
+        let updated: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&recipe_path).unwrap()).unwrap();
+        let sha = hex::encode(Sha256::digest(RECEIPT.as_bytes()));
+        assert_eq!(updated["provenance"]["receiptSha256"], json!(sha));
+        assert_eq!(updated["many"]["agents"], json!(8));
+        assert_eq!(updated["many"]["sum"], json!(331.7));
+        assert_eq!(updated["one"]["rate"], json!(88.4));
+        // Non-measured keys are preserved.
+        assert_eq!(updated["provenance"]["sourceRun"], json!("kept run"));
+    }
+
+    #[test]
+    fn card_cmd_hashes_png_removes_stale_card_and_updates_readme() {
+        let (_tmp, mut opts) = fixture(false);
+        let png = tiny_png();
+        let expected_name = card::file_name(&png);
+        let src_png = opts.repo.join("out/rendered.png");
+        std::fs::create_dir_all(src_png.parent().unwrap()).unwrap();
+        std::fs::write(&src_png, &png).unwrap();
+
+        let img_dir = opts.repo.join("docs/img");
+        std::fs::create_dir_all(&img_dir).unwrap();
+        let old_card = img_dir.join("recipe-card-00000000.png");
+        std::fs::write(&old_card, b"stale").unwrap();
+
+        let readme_path = opts.repo.join("README.md");
+        let with_card = format!(
+            "![Recipe card](docs/img/recipe-card-00000000.png)\n\n{}",
+            std::fs::read_to_string(&readme_path).unwrap()
+        );
+        std::fs::write(&readme_path, with_card).unwrap();
+
+        opts.card_cmd = Some("true".into());
+        opts.card_out_src = Some(src_png);
+
+        let summary = ship(&opts).unwrap();
+        assert_eq!(summary.code, 0, "{}", joined(&summary));
+        let text = joined(&summary);
+        assert!(text.contains(&expected_name), "{text}");
+        assert!(text.contains("RECIPE_LINT_OK"), "{text}");
+        assert!(img_dir.join(&expected_name).is_file());
+        assert!(!old_card.exists());
+        let readme = std::fs::read_to_string(&readme_path).unwrap();
+        assert!(readme.contains(&format!("docs/img/{expected_name}")), "{readme}");
+        assert!(!readme.contains("recipe-card-00000000.png"), "{readme}");
+    }
+
+    #[test]
+    fn ship_json_provides_defaults_and_cli_flags_override() {
+        let (_tmp, mut opts) = fixture(false);
+        let recipe_path = opts.repo.join("card-recipe.json");
+        std::fs::write(&recipe_path, CARD_RECIPE).unwrap();
+        std::fs::write(opts.repo.join("bench/ship.json"), r#"{"card_recipe":"card-recipe.json","theme":"dark"}"#)
+            .unwrap();
+
+        let summary = ship(&opts).unwrap();
+        assert_eq!(summary.code, 0, "{}", joined(&summary));
+        assert!(joined(&summary).contains("[card-recipe] updated"), "{}", joined(&summary));
+        let img = opts.repo.join("docs/img");
+        assert!(img.join("decode.svg").is_file());
+        assert!(!img.join("decode-light.svg").exists(), "theme=dark should not emit decode-light.svg");
+        assert!(std::fs::read_to_string(img.join("decode.svg")).unwrap().contains(render::DARK.surface));
+
+        // CLI --theme light overrides ship.json's theme=dark.
+        opts.theme = Some(ShipTheme::Light);
+        let summary = ship(&opts).unwrap();
+        assert_eq!(summary.code, 0, "{}", joined(&summary));
+        let decode_svg = std::fs::read_to_string(img.join("decode.svg")).unwrap();
+        assert!(decode_svg.contains(render::LIGHT.surface), "CLI --theme light must override ship.json");
     }
 }

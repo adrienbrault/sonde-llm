@@ -80,7 +80,7 @@ pub fn artefacts_with(
         .collect();
     // The card advertises a recipe's headline numbers; a sweep has none and is never published.
     if receipt.sweep.is_none() {
-        let png = card::png_with(receipt, waivers)?;
+        let png = card::png_with_theme(receipt, waivers, theme)?;
         out.push(Artefact { file_name: card::file_name(&png), bytes: png });
     }
     let md = markdown::render_with(receipt, history, waivers);

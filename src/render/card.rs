@@ -9,8 +9,8 @@ use svg::node::element::path::Data;
 use svg::node::element::{Circle, Group, Line, Path, Rectangle};
 
 use super::{
-    FONT, FONT_FAMILY, Headline, LIGHT, Set, ellipsize, fit_size, fmt_num, hardware_line, measured_on, px, streams,
-    text, text_width,
+    DARK, FONT, FONT_FAMILY, Headline, LIGHT, Set, Theme, ThemeChoice, ellipsize, fit_size, fmt_num, hardware_line,
+    measured_on, px, streams, text, text_width,
 };
 use crate::bench::receipt::Receipt;
 use crate::release::waiver::{self, Waiver};
@@ -40,7 +40,12 @@ pub fn png(r: &Receipt) -> anyhow::Result<Vec<u8>> {
 
 /// [`png`] with the waivers that apply to the receipt (see [`svg_with`]).
 pub fn png_with(r: &Receipt, waivers: &[Waiver]) -> anyhow::Result<Vec<u8>> {
-    rasterize(&svg_with(r, waivers))
+    png_with_theme(r, waivers, ThemeChoice::Light)
+}
+
+/// [`png_with`] rendered in `theme` ([`DARK`] or [`LIGHT`]).
+pub fn png_with_theme(r: &Receipt, waivers: &[Waiver], theme: ThemeChoice) -> anyhow::Result<Vec<u8>> {
+    rasterize(&svg_with_theme(r, waivers, theme))
 }
 
 pub(super) fn rasterize(source: &str) -> anyhow::Result<Vec<u8>> {
@@ -67,7 +72,15 @@ pub fn svg(r: &Receipt) -> String {
 /// [`svg`] with the waivers that apply to the receipt: each waived row is shown FAIL with its reason, the badge reads
 /// `Gates FAIL, waived` (never green) when only waived rows failed, and the reasons left are listed as before.
 pub fn svg_with(r: &Receipt, waivers: &[Waiver]) -> String {
-    let t = &LIGHT;
+    svg_with_theme(r, waivers, ThemeChoice::Light)
+}
+
+/// [`svg_with`] rendered in `theme` ([`DARK`] or [`LIGHT`]).
+pub fn svg_with_theme(r: &Receipt, waivers: &[Waiver], theme: ThemeChoice) -> String {
+    let t = match theme {
+        ThemeChoice::Dark => &DARK,
+        ThemeChoice::Light => &LIGHT,
+    };
     let (w, h) = (f64::from(WIDTH), f64::from(HEIGHT));
     let mut doc = Document::new()
         .set("width", WIDTH)
@@ -85,7 +98,7 @@ pub fn svg_with(r: &Receipt, waivers: &[Waiver]) -> String {
                 .set("ry", 20)
                 .set("fill", t.surface)
                 .set("stroke", t.border)
-                .set("stroke-opacity", 0.1)
+                .set("stroke-opacity", t.border_opacity)
                 .set("stroke-width", 2),
         );
 
@@ -96,10 +109,14 @@ pub fn svg_with(r: &Receipt, waivers: &[Waiver]) -> String {
     let left = r.gates.iter().map(|g| g.status_waiving(&waived)).max();
     let (badge, badge_left) = match headline.gate {
         Some(Status::Fail) if left.is_some_and(|s| s < Status::Fail) => {
-            gate_badge(Some(Status::Warn), "Gates FAIL, waived".into(), RIGHT, 120.0)
+            gate_badge(Some(Status::Warn), "Gates FAIL, waived".into(), RIGHT, 120.0, t)
         }
-        Some(Status::Pass) if !why.is_empty() => gate_badge(Some(Status::Warn), "Not publishable".into(), RIGHT, 120.0),
-        gate => gate_badge(gate, gate.map_or_else(|| "No gate report".into(), |s| format!("Gates {s}")), RIGHT, 120.0),
+        Some(Status::Pass) if !why.is_empty() => {
+            gate_badge(Some(Status::Warn), "Not publishable".into(), RIGHT, 120.0, t)
+        }
+        gate => {
+            gate_badge(gate, gate.map_or_else(|| "No gate report".into(), |s| format!("Gates {s}")), RIGHT, 120.0, t)
+        }
     };
     doc = doc.add(badge);
     let name_w = badge_left - 40.0 - LEFT;
@@ -208,12 +225,12 @@ fn rule(x1: f64, y1: f64, x2: f64, y2: f64, stroke: &str) -> Line {
 }
 
 /// Status pill ending at `right`: icon plus label, never colour alone. Returns the group and its left edge.
-fn gate_badge(status: Option<Status>, label: String, right: f64, cy: f64) -> (Group, f64) {
+fn gate_badge(status: Option<Status>, label: String, right: f64, cy: f64, t: &Theme) -> (Group, f64) {
     let (colour, mark) = match status {
         Some(Status::Pass) => (GOOD, "#ffffff"),
         Some(Status::Warn) => (WARNING, "#0b0b0b"),
         Some(Status::Fail) => (CRITICAL, "#ffffff"),
-        Some(Status::Skip) | None => (LIGHT.ink2, "#ffffff"),
+        Some(Status::Skip) | None => (t.ink2, "#ffffff"),
     };
     let width = px(56.0 + text_width(&label, 26.0) + 26.0);
     let left = px(right - width);
@@ -255,5 +272,39 @@ fn gate_badge(status: Option<Status>, label: String, right: f64, cy: f64) -> (Gr
     if status == Some(Status::Warn) {
         badge = badge.add(Circle::new().set("cx", ix).set("cy", iy + 7.0).set("r", 2.2).set("fill", mark));
     }
-    (badge.add(text(left + 56.0, cy + 9.0, 26.0, LIGHT.ink, label)), left)
+    (badge.add(text(left + 56.0, cy + 9.0, 26.0, t.ink, label)), left)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Receipt {
+        serde_json::from_str(include_str!("../../tests/fixtures/sample_receipt.json")).unwrap()
+    }
+
+    #[test]
+    fn dark_theme_card_uses_dark_palette_and_rasterizes_to_png() {
+        let r = sample();
+        let dark_svg = svg_with_theme(&r, &[], ThemeChoice::Dark);
+        let light_svg = svg_with_theme(&r, &[], ThemeChoice::Light);
+        assert_eq!(light_svg, svg(&r));
+        assert!(
+            dark_svg.contains(&format!(r#"fill="{}""#, DARK.page)),
+            "dark SVG missing page background {}",
+            DARK.page
+        );
+        assert!(dark_svg.contains(&format!(r#"fill="{}""#, DARK.surface)), "dark SVG missing surface {}", DARK.surface);
+        assert!(dark_svg.contains(DARK.ink), "dark SVG missing ink {}", DARK.ink);
+        assert!(!dark_svg.contains(&format!(r#"fill="{}""#, LIGHT.surface)), "dark SVG leaked light surface");
+        assert!(!dark_svg.contains(LIGHT.page), "dark SVG leaked light page");
+        assert!(light_svg.contains(LIGHT.page) && light_svg.contains(LIGHT.surface));
+        assert_ne!(dark_svg, light_svg);
+
+        let dark_png = png_with_theme(&r, &[], ThemeChoice::Dark).unwrap();
+        let light_png = png(&r).unwrap();
+        assert!(dark_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(dark_png, light_png);
+        assert_ne!(file_name(&dark_png), file_name(&light_png));
+    }
 }

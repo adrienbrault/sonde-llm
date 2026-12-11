@@ -108,3 +108,129 @@ fn lint_failure_is_exit_one_after_the_writes() {
     assert!(repo.join("docs/img/decode.svg").is_file());
     assert!(!repo.join("docs/img/release-history.svg").exists());
 }
+
+const CARD_RECIPE: &str = include_str!("fixtures/render/card_recipe.json");
+
+#[test]
+fn card_recipe_and_card_cmd_end_to_end_via_cli() {
+    let (_tmp, repo) = fixture(false);
+    let recipe_path = repo.join("card-recipe.json");
+    std::fs::write(&recipe_path, CARD_RECIPE).unwrap();
+
+    // Seed a stale card and a README referencing it.
+    let img_dir = repo.join("docs/img");
+    std::fs::create_dir_all(&img_dir).unwrap();
+    let stale = img_dir.join("recipe-card-deadbeef.png");
+    std::fs::write(&stale, b"stale").unwrap();
+    let readme_path = repo.join("README.md");
+    let readme_text = format!(
+        "![Recipe card](docs/img/recipe-card-deadbeef.png)\n\n{}",
+        std::fs::read_to_string(&readme_path).unwrap()
+    );
+    std::fs::write(&readme_path, &readme_text).unwrap();
+
+    // Prepare a real PNG for the external command to copy into {card_out}.
+    let receipt: sonde_llm::bench::receipt::Receipt = serde_json::from_str(RECEIPT).unwrap();
+    let png = sonde_llm::render::card::png_with_theme(&receipt, &[], sonde_llm::render::ThemeChoice::Dark).unwrap();
+    let expected_name = sonde_llm::render::card::file_name(&png);
+    let src_png = repo.join("out/rendered.png");
+    std::fs::create_dir_all(src_png.parent().unwrap()).unwrap();
+    std::fs::write(&src_png, &png).unwrap();
+
+    // Dry-run leaves card-recipe.json and README.md untouched and does not run card_cmd.
+    let (code, out, err) = sonde_llm(&[
+        "release",
+        "ship",
+        "--repo",
+        s(&repo),
+        "--receipt",
+        s(&repo.join("bench/receipt.json")),
+        "--card-recipe",
+        s(&recipe_path),
+        "--card-cmd",
+        "exit 1",
+        "--card-out-src",
+        s(&src_png),
+        "--dry-run",
+    ]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    assert!(out.contains("[card-recipe] would update") && out.contains("[card] would run"), "{out}");
+    assert_eq!(std::fs::read_to_string(&recipe_path).unwrap(), CARD_RECIPE);
+    assert!(stale.is_file());
+
+    // Real run using --card-out-src syncs card-recipe.json, hashes PNG, removes stale card, updates README, lints clean.
+    let (code, out, err) = sonde_llm(&[
+        "release",
+        "ship",
+        "--repo",
+        s(&repo),
+        "--receipt",
+        s(&repo.join("bench/receipt.json")),
+        "--card-recipe",
+        s(&recipe_path),
+        "--card-cmd",
+        "true",
+        "--card-out-src",
+        s(&src_png),
+    ]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    assert!(out.contains("RECIPE_LINT_OK") && out.contains(&expected_name), "{out}");
+    assert!(img_dir.join(&expected_name).is_file());
+    assert!(!stale.exists());
+    let updated_readme = std::fs::read_to_string(&readme_path).unwrap();
+    assert!(updated_readme.contains(&format!("docs/img/{expected_name}")), "{updated_readme}");
+    assert!(!updated_readme.contains("recipe-card-deadbeef.png"), "{updated_readme}");
+    let updated_recipe: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&recipe_path).unwrap()).unwrap();
+    assert_eq!(updated_recipe["many"]["sum"], serde_json::json!(331.7));
+
+    // Also verify {card_out} placeholder works without --card-out-src.
+    let cmd = format!("cp '{}' '{{card_out}}'", src_png.display());
+    let (code, out, err) = sonde_llm(&[
+        "release",
+        "ship",
+        "--repo",
+        s(&repo),
+        "--receipt",
+        s(&repo.join("bench/receipt.json")),
+        "--card-cmd",
+        &cmd,
+    ]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    assert!(out.contains("RECIPE_LINT_OK") && out.contains(&expected_name), "{out}");
+}
+
+#[test]
+fn ship_json_auto_discovery_and_cli_override_via_cli() {
+    let (_tmp, repo) = fixture(false);
+    let recipe_path = repo.join("card-recipe.json");
+    std::fs::write(&recipe_path, CARD_RECIPE).unwrap();
+    std::fs::write(repo.join("bench/ship.json"), r#"{"card_recipe":"card-recipe.json","theme":"dark"}"#).unwrap();
+
+    // Zero extra flags: bench/ship.json drives card_recipe and theme=dark.
+    let (code, out, err) =
+        sonde_llm(&["release", "ship", "--repo", s(&repo), "--receipt", s(&repo.join("bench/receipt.json"))]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    assert!(out.contains("[card-recipe] updated") && out.contains("RECIPE_LINT_OK"), "{out}");
+    assert!(repo.join("docs/img/decode.svg").is_file());
+    assert!(!repo.join("docs/img/decode-light.svg").exists());
+    assert!(
+        std::fs::read_to_string(repo.join("docs/img/decode.svg")).unwrap().contains(sonde_llm::render::DARK.surface)
+    );
+
+    // CLI --theme light overrides bench/ship.json.
+    let (code, out, err) = sonde_llm(&[
+        "release",
+        "ship",
+        "--repo",
+        s(&repo),
+        "--receipt",
+        s(&repo.join("bench/receipt.json")),
+        "--theme",
+        "light",
+    ]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    assert!(
+        std::fs::read_to_string(repo.join("docs/img/decode.svg")).unwrap().contains(sonde_llm::render::LIGHT.surface)
+    );
+}
