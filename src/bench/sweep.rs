@@ -782,6 +782,7 @@ pub(crate) async fn run(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchR
         end_at: now_s() + budget - (budget * 0.1).min(2.0),
     };
     let need = cfg.settle_s + cfg.window_min_s;
+    let progress = crate::bench::status::Progress::new(opts.status_file.clone(), "bench");
     let mut counter = Preemptions { last: None, off: opts.no_telemetry };
     if opts.no_telemetry {
         notes.push("sweep: metrics not read (--no-telemetry); the preemptions stop rule was not used".into());
@@ -810,6 +811,7 @@ pub(crate) async fn run(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchR
         let (cur, before) = (live(&span), prev.map(|p| live(&spans[p])));
         let done = verdict(&cur, span.cut.as_ref(), before.as_ref(), cfg, i + 1 == cfg.levels.len());
         spans.push(span);
+        progress.tick(spans.len(), cfg.levels.len().max(spans.len()), &format!("c{c}"), cur.decode_tok_s_p50);
         if let Some(v) = done {
             (stop, stop_at) = (v, Some(spans.len() - 1));
             break;
@@ -839,6 +841,7 @@ pub(crate) async fn run(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchR
                 ));
             }
             spans.push(span);
+            progress.tick(spans.len(), cfg.levels.len().max(spans.len()), &format!("c{mid}"), None);
         }
     }
 
@@ -853,6 +856,9 @@ pub(crate) async fn run(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchR
     let mut book = lock(&sw.book);
     book.close_open(t_end);
     let (levels, tpfs): (Vec<SweepLevel>, Vec<Tpf>) = spans.iter().map(|s| numbers(&book, s, t_end)).unzip();
+    if let Some(last) = levels.last() {
+        progress.tick(levels.len(), levels.len(), &format!("c{}", last.concurrency), last.decode_tok_s_p50);
+    }
     note_level_quality(&spans, &levels, cfg, &mut notes);
     note_tokens_per_frame(&book, &spans, &tpfs, &mut notes);
     note_requests(&book, cfg.max_tokens, &mut notes);

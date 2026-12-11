@@ -1,7 +1,9 @@
 //! `sonde-llm measure`: one block of a comparison. Every shape of `bench.shapes` prefills all of its prompt sets, runs
 //! one short untimed warm-up pass, then its timed steady passes ([`super::pass`]). Every prompt is a function of
 //! (seed, block, shape, pass, stream), so two arms measured with the same seed and block send byte-identical prompts,
-//! and blocks with other indexes share no prefix a cache could serve. GPU state is read once before and once after
+//! and blocks with other indexes share no prefix a cache could serve. `--inboot-pairs` can reuse one prefix across
+//! pairs (`--reuse-prefix`, the default) while the block index on disk still advances, so a verdict can pair them.
+//! GPU state is read once before and once after
 //! the block, never during a pass; engine counters are read just around each timed pass to check that frames are
 //! steps.
 
@@ -16,8 +18,8 @@ use sha2::{Digest, Sha256};
 use super::pass::{self, BUNCHED_SHARE, DOUBLE_SHARE, Sent, round6};
 use super::receipt::{
     Block, Boot, ChangeClass, Comparability, ContentionSummary, CounterCheck, FLAG_BUNCHED, FLAG_COUNTERS, FLAG_MERGED,
-    FLAG_SKIPPED, GpuInfo, GpuState, Hardware, MeasuredShape, PassRecord, PassStats, PrefixCheck, ProfileSummary,
-    Receipt, Recipe, ShapeSummary, VoidKind, pooled_double_share, valid_variant,
+    FLAG_SHORT_OVERLAP, FLAG_SKIPPED, GpuInfo, GpuState, Hardware, MeasuredShape, PassRecord, PassStats, PrefixCheck,
+    ProfileSummary, Receipt, Recipe, ShapeSummary, VoidKind, pooled_double_share, valid_variant,
 };
 use super::runner;
 use super::score::sha256_bytes;
@@ -80,6 +82,14 @@ pub struct MeasureOptions {
     /// Optional white-box profile hook invoked before/after each shape (`SONDE_PHASE=before|after`, `SONDE_SHAPE`,
     /// `SONDE_ARM`, `SONDE_BLOCK`, `SONDE_OUT_DIR`); reads `$SONDE_OUT_DIR/profile-summary.json` if written.
     pub profile_hook: Option<String>,
+    /// Block index mixed into the prompt prefix. `None` uses [`Self::block`]. In-boot prefix reuse sets this to the
+    /// first pair's index so later pairs keep that prefix while their receipts keep distinct block numbers.
+    pub prefix_block: Option<u32>,
+    /// Warn when a concurrent shape's steady overlap is shorter than this many seconds. `0` disables the warning.
+    /// The CLI default is 5; [`Default`] is 0 so existing library callers stay quiet.
+    pub min_overlap_s: f64,
+    /// Rewrite this JSON file after each shape of a single block.
+    pub status_file: Option<PathBuf>,
 }
 
 /// How an interleaved in-boot A/B run flips between the base (OFF) and candidate (ON) arm on one running server.
@@ -113,6 +123,18 @@ pub struct InbootOptions {
     pub telemetry: bool,
     pub metrics_url: Option<String>,
     pub profile_hook: Option<String>,
+    /// Reuse the first pair's prompt prefix for every later pair (the KV prefix stays warm across OFF/ON toggles).
+    pub reuse_prefix: bool,
+    /// Candidate arms beyond the single `--candidate-arm`, each `(label, toggle value)`. Empty: just `candidate_arm`.
+    pub matrix: Vec<(String, String)>,
+    /// Base arm's toggle value when [`Self::matrix`] is set. `None` uses the toggle's off value.
+    pub toggle_base: Option<String>,
+    /// Passed through to each block. `0` disables the short-overlap warning.
+    pub min_overlap_s: f64,
+    /// Rewrite this JSON file after each pair.
+    pub status_file: Option<PathBuf>,
+    /// `phase` written to [`Self::status_file`] (`inboot` or `screen`).
+    pub status_phase: String,
 }
 
 /// Every output frame of one timed request, in seconds from its pass's submission (`--raw-out`, one JSON line each).
@@ -364,7 +386,8 @@ pub async fn run(ctx: &Ctx, opts: &MeasureOptions) -> anyhow::Result<MeasureRun>
     // Library callers reach this after discovery; the CLI refuses a run directory before it contacts the server.
     let pre = precheck_kept(&dataset, &ctx.profile, opts)?;
     let sizing = Sizing::new(ctx, &cfg.shapes).await;
-    run_with(ctx, opts, &dataset, pre, &sizing, None).await
+    let progress = super::status::Progress::new(opts.status_file.clone(), "measure");
+    run_with(ctx, opts, &dataset, pre, &sizing, None, &progress).await
 }
 
 async fn run_with(
@@ -374,11 +397,18 @@ async fn run_with(
     pre: Precheck,
     sizing: &Sizing,
     boot_override: Option<Boot>,
+    progress: &super::status::Progress,
 ) -> anyhow::Result<MeasureRun> {
     let cfg = &ctx.profile.bench;
     let created_utc = now_utc();
     let mut notes = cfg.verdict.never_flat();
     notes.extend(pre.notes);
+    if let Some(prefix) = opts.prefix_block {
+        notes.push(format!(
+            "prompt prefix reused from block {prefix} (this block's index stays {} so pairs still line up)",
+            opts.block
+        ));
+    }
     let want_telemetry = opts.telemetry || opts.metrics_url.is_some();
     let telemetry_url = opts.metrics_url.clone().unwrap_or_else(|| telemetry::metrics_url(ctx));
     let same_url = opts.metrics_url.is_none() || telemetry_url == telemetry::metrics_url(ctx);
@@ -418,6 +448,14 @@ async fn run_with(
             notes.push(format!("{}: profile-hook (before) failed: {e}", shape.id));
         }
         let mut measured = measure_shape(ctx, &job, sizing.units(shape), &mut raw, &mut notes).await;
+        let windows: Vec<f64> = measured.passes.iter().filter_map(|p| p.stats.as_ref().map(|s| s.window_s)).collect();
+        if let Some(why) = short_overlap_note(&shape.id, shape.concurrency, &windows, opts.min_overlap_s) {
+            eprintln!("warning: {why}");
+            notes.push(why);
+            if !measured.flags.iter().any(|f| f == FLAG_SHORT_OVERLAP) {
+                measured.flags.push(FLAG_SHORT_OVERLAP.into());
+            }
+        }
         if let (Some(cmd), Some(dir)) = (&opts.profile_hook, &hook_dir) {
             if let Err(e) = run_profile_hook(cmd, "after", &shape.id, &opts.arm, opts.block, dir.path()).await {
                 notes.push(format!("{}: profile-hook (after) failed: {e}", shape.id));
@@ -433,7 +471,9 @@ async fn run_with(
                 }
             }
         }
+        let metric = measured.summary.as_ref().map(|m| m.step_ms_ex_stalls);
         shapes.push(measured);
+        progress.tick(shapes.len(), cfg.shapes.len(), &shape.id, metric);
     }
     let ended_unix_s = pass::unix_now();
     let block_telem = if let Some(before) = telem_before {
@@ -520,29 +560,138 @@ async fn run_profile_hook(
     Ok(())
 }
 
-/// Apply an in-boot arm toggle before measuring a block.
+/// One step of an in-boot pair: `measure` is false for a base-value toggle inserted between candidate levers so the
+/// previous lever is not left on while the next one is applied. The base arm is measured once per pair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InbootStep {
+    pub arm: String,
+    pub candidate: bool,
+    pub measure: bool,
+}
+
+/// Measurement order for one pair. A single candidate alternates with the base by [`crate::stats::rule::pair_order`].
+/// Each extra candidate is measured on the same side of the one base measurement, with a non-measured base toggle
+/// between candidates so the levers do not stack. Block numbers stay the pair index, which is what `verdict` pairs.
+pub fn inboot_steps(seed: &str, block: u32, base: &str, candidates: &[String]) -> Vec<InbootStep> {
+    let base_first = crate::stats::rule::pair_order(seed, block as usize) == crate::stats::rule::ArmOrder::BaseFirst;
+    let base_step = |measure: bool| InbootStep { arm: base.to_string(), candidate: false, measure };
+    let cand_step = |arm: &str| InbootStep { arm: arm.to_string(), candidate: true, measure: true };
+    let mut steps = Vec::new();
+    if candidates.is_empty() {
+        return steps;
+    }
+    if base_first {
+        steps.push(base_step(true));
+        for (i, cand) in candidates.iter().enumerate() {
+            steps.push(cand_step(cand));
+            if i + 1 < candidates.len() {
+                steps.push(base_step(false));
+            }
+        }
+    } else {
+        for (i, cand) in candidates.iter().enumerate() {
+            steps.push(cand_step(cand));
+            if i + 1 < candidates.len() {
+                steps.push(base_step(false));
+            }
+        }
+        steps.push(base_step(true));
+    }
+    steps
+}
+
+/// `NAME=VAL` specs from `--toggle-matrix` (comma-separated) and repeatable `--toggle-arm`.
+pub fn parse_toggle_arms(specs: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for spec in specs {
+        for part in spec.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            let (name, val) = part.split_once('=').ok_or_else(|| format!("toggle arm {part:?} is not NAME=VAL"))?;
+            let (name, val) = (name.trim(), val.trim());
+            if name.is_empty() || val.is_empty() {
+                return Err(format!("toggle arm {part:?} is not NAME=VAL"));
+            }
+            if !valid_variant(name) {
+                return Err(format!(
+                    "toggle arm {name:?} must be letters, digits, `.`, `_`, `+` or `-` (it names the block file)"
+                ));
+            }
+            if out.iter().any(|(n, _)| n == name) {
+                return Err(format!("toggle arm {name:?} is given twice"));
+            }
+            out.push((name.to_string(), val.to_string()));
+        }
+    }
+    Ok(out)
+}
+
+fn inboot_candidates(opts: &InbootOptions) -> Vec<String> {
+    if opts.matrix.is_empty() {
+        vec![opts.candidate_arm.clone()]
+    } else {
+        opts.matrix.iter().map(|(n, _)| n.clone()).collect()
+    }
+}
+
+fn toggle_value(opts: &InbootOptions, arm: &str, candidate: bool) -> String {
+    if let Some((_, v)) = opts.matrix.iter().find(|(n, _)| n == arm) {
+        return v.clone();
+    }
+    if !candidate && let Some(v) = &opts.toggle_base {
+        return v.clone();
+    }
+    match &opts.toggle {
+        InbootToggle::None => String::new(),
+        InbootToggle::File { off_val, on_val, .. } | InbootToggle::Cmd { off_val, on_val, .. } => {
+            if candidate {
+                on_val.clone()
+            } else {
+                off_val.clone()
+            }
+        }
+    }
+}
+
+/// The shortest steady-window overlap under `min_s`, when a concurrent shape's overlap is too short to use.
+pub(crate) fn short_overlap_note(shape_id: &str, concurrency: u32, windows: &[f64], min_s: f64) -> Option<String> {
+    if concurrency <= 1 || !(min_s.is_finite() && min_s > 0.0) {
+        return None;
+    }
+    let short = windows.iter().copied().filter(|w| w.is_finite() && *w < min_s).reduce(f64::min)?;
+    Some(format!(
+        "{shape_id}: steady decode overlap {short:.3} s is shorter than --min-overlap-s {min_s:.1} s at concurrency \
+         {concurrency}: the overlap window is too short to use as a concurrency measurement; increase answer_tokens"
+    ))
+}
+
+fn prompt_block(opts: &MeasureOptions) -> u32 {
+    opts.prefix_block.unwrap_or(opts.block)
+}
+
+/// Apply an in-boot arm toggle before measuring a block. `value` is what the file receives or `SONDE_VAL` carries.
 pub(crate) async fn apply_inboot_toggle(
     toggle: &InbootToggle,
     arm: &str,
-    is_candidate: bool,
+    value: &str,
     block: u32,
 ) -> anyhow::Result<()> {
     match toggle {
         InbootToggle::None => Ok(()),
-        InbootToggle::File { path, off_val, on_val } => {
-            let val = if is_candidate { on_val } else { off_val };
+        InbootToggle::File { path, .. } => {
             if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir)?;
             }
-            std::fs::write(path, val).map_err(|e| anyhow::anyhow!("toggle file {}: {e}", path.display()))?;
+            std::fs::write(path, value).map_err(|e| anyhow::anyhow!("toggle file {}: {e}", path.display()))?;
             Ok(())
         }
-        InbootToggle::Cmd { cmd, off_val, on_val } => {
-            let val = if is_candidate { on_val } else { off_val };
+        InbootToggle::Cmd { cmd, .. } => {
             let out = tokio::process::Command::new("sh")
                 .args(["-c", cmd])
                 .env("SONDE_ARM", arm)
-                .env("SONDE_VAL", val)
+                .env("SONDE_VAL", value)
                 .env("SONDE_BLOCK", block.to_string())
                 .output()
                 .await
@@ -566,16 +715,22 @@ pub fn precheck_inboot(profile: &TargetProfile, opts: &InbootOptions) -> anyhow:
     if opts.pairs == 0 {
         return Err(config_err("--inboot-pairs must be at least 1"));
     }
-    if opts.base_arm.trim().is_empty() || opts.candidate_arm.trim().is_empty() || opts.base_arm == opts.candidate_arm {
-        return Err(config_err("--base-arm and --candidate-arm must be distinct non-empty labels"));
+    let candidates = inboot_candidates(opts);
+    if opts.base_arm.trim().is_empty() || candidates.iter().any(|c| c.trim().is_empty()) {
+        return Err(config_err("--base-arm and every candidate arm must be non-empty"));
+    }
+    if candidates.iter().any(|c| c == &opts.base_arm) {
+        return Err(config_err("--base-arm and --candidate-arm (or --toggle-arm) must be distinct labels"));
     }
     if opts.seed.trim().is_empty() {
         return Err(config_err("measure needs a non-empty --seed"));
     }
     let kept = super::prompts_for(profile)?;
+    let mut arms = vec![opts.base_arm.clone()];
+    arms.extend(candidates);
     for offset in 0..opts.pairs {
         let block = opts.start_block + offset as u32;
-        for arm in [&opts.base_arm, &opts.candidate_arm] {
+        for arm in &arms {
             let m = MeasureOptions {
                 seed: opts.seed.clone(),
                 block,
@@ -600,6 +755,7 @@ pub async fn run_inboot(ctx: &Ctx, opts: &InbootOptions) -> anyhow::Result<Vec<(
         return Err(config_err("bench.shapes lists no shape: measure needs at least one"));
     }
     precheck_inboot(&ctx.profile, opts)?;
+    let candidates = inboot_candidates(opts);
     let dataset = prompts(ctx)?;
     let sizing = Sizing::new(ctx, &cfg.shapes).await;
     let initial_scrape = telemetry::scrape(ctx).await.ok();
@@ -610,15 +766,20 @@ pub async fn run_inboot(ctx: &Ctx, opts: &InbootOptions) -> anyhow::Result<Vec<(
         (None, None) => Boot { id: format!("inboot-{}", crate::workload::nonce()), source: "inboot".into() },
     };
     std::fs::create_dir_all(&opts.run_dir)?;
-    let mut results = Vec::with_capacity(opts.pairs * 2);
+    let phase = if opts.status_phase.is_empty() { "inboot" } else { opts.status_phase.as_str() };
+    let progress = super::status::Progress::new(opts.status_file.clone(), phase);
+    let shape_name = cfg.shapes.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(",");
+    // Pair-level progress: a per-shape file inside each block would reset `completed` on every arm.
+    let quiet = super::status::Progress::new(None, "measure");
+    let mut results = Vec::with_capacity(opts.pairs * (1 + candidates.len()));
     for offset in 0..opts.pairs {
         let k = opts.start_block + offset as u32;
-        let order = match crate::stats::rule::pair_order(&opts.seed, k as usize) {
-            crate::stats::rule::ArmOrder::BaseFirst => [(&opts.base_arm, false), (&opts.candidate_arm, true)],
-            crate::stats::rule::ArmOrder::CandidateFirst => [(&opts.candidate_arm, true), (&opts.base_arm, false)],
-        };
-        for (arm, is_candidate) in order {
-            apply_inboot_toggle(&opts.toggle, arm, is_candidate, k).await?;
+        for step in inboot_steps(&opts.seed, k, &opts.base_arm, &candidates) {
+            let value = toggle_value(opts, &step.arm, step.candidate);
+            apply_inboot_toggle(&opts.toggle, &step.arm, &value, k).await?;
+            if !step.measure {
+                continue;
+            }
             // Guard against an unexpected mid-run server restart when the server exports process_start_time_seconds.
             if let Some(t0) = initial_proc_start
                 && let Ok(now) = telemetry::scrape(ctx).await
@@ -632,7 +793,7 @@ pub async fn run_inboot(ctx: &Ctx, opts: &InbootOptions) -> anyhow::Result<Vec<(
             let mopts = MeasureOptions {
                 seed: opts.seed.clone(),
                 block: k,
-                arm: arm.clone(),
+                arm: step.arm.clone(),
                 class: opts.class,
                 recipe: opts.recipe.clone(),
                 hardware_notes: opts.hardware_notes.clone(),
@@ -645,16 +806,23 @@ pub async fn run_inboot(ctx: &Ctx, opts: &InbootOptions) -> anyhow::Result<Vec<(
                 telemetry: opts.telemetry,
                 metrics_url: opts.metrics_url.clone(),
                 profile_hook: opts.profile_hook.clone(),
+                prefix_block: opts.reuse_prefix.then_some(opts.start_block),
+                min_overlap_s: opts.min_overlap_s,
+                status_file: None,
             };
             let pre = precheck_kept(&dataset, &ctx.profile, &mopts)?;
-            let run = run_with(ctx, &mopts, &dataset, pre, &sizing, Some(shared_boot.clone())).await?;
+            let run = run_with(ctx, &mopts, &dataset, pre, &sizing, Some(shared_boot.clone()), &quiet).await?;
             run.receipt.validate().map_err(|e| anyhow::anyhow!("measure produced an invalid receipt: {e}"))?;
-            let path = block_path(&opts.run_dir, arm, k);
+            let path = block_path(&opts.run_dir, &step.arm, k);
             let mut text = serde_json::to_string_pretty(&run.receipt)?;
             text.push('\n');
             std::fs::write(&path, text)?;
             results.push((path, run));
         }
+        let metric = results.last().and_then(|(_, run)| {
+            run.block().shapes.iter().rev().find_map(|s| s.summary.as_ref().map(|m| m.step_ms_ex_stalls))
+        });
+        progress.tick(offset + 1, opts.pairs, &shape_name, metric);
     }
     Ok(results)
 }
@@ -812,7 +980,7 @@ async fn measure_shape(
             let prompts = (0..c)
                 .map(|i| {
                     let question = strata.nth(set * c + i).expect("a dataset holds prompts");
-                    prompt(shape.content, units, &tag(&opts.seed, opts.block, &shape.id, set, i), question)
+                    prompt(shape.content, units, &tag(&opts.seed, prompt_block(opts), &shape.id, set, i), question)
                 })
                 .collect();
             (set, prompts)
@@ -989,10 +1157,10 @@ async fn measure_warm_append_contention(
     let bg_prompts: Vec<Value> = (0..c)
         .map(|i| {
             let question = strata.nth(i).expect("a dataset holds prompts");
-            prompt(shape.content, units, &tag(&opts.seed, opts.block, &shape.id, 0, i), question)
+            prompt(shape.content, units, &tag(&opts.seed, prompt_block(opts), &shape.id, 0, i), question)
         })
         .collect();
-    let append_base_tag = tag(&opts.seed, opts.block, &shape.id, 1, 0);
+    let append_base_tag = tag(&opts.seed, prompt_block(opts), &shape.id, 1, 0);
     let append_base_text = match shape.content {
         ContentKind::Prose => filler(units, &append_base_tag),
         ContentKind::Code => code_text(units, &append_base_tag),
@@ -1001,7 +1169,7 @@ async fn measure_warm_append_contention(
         ((append_tokens as f64) * (units as f64) / (shape.context_tokens.max(1) as f64)).ceil().max(1.0) as usize;
     let append_prompts: Vec<Value> = (0..append_reps)
         .map(|r| {
-            let suffix_tag = tag(&opts.seed, opts.block, &shape.id, 2, r);
+            let suffix_tag = tag(&opts.seed, prompt_block(opts), &shape.id, 2, r);
             let suffix = match shape.content {
                 ContentKind::Prose => filler(append_units, &suffix_tag),
                 ContentKind::Code => code_text(append_units, &suffix_tag),
@@ -2000,5 +2168,55 @@ mod tests {
             assert!(add_links(&mut g, bad).is_err(), "{bad}");
             assert_eq!(g, fresh());
         }
+    }
+
+    #[test]
+    fn toggle_arm_specs_parse_and_reject() {
+        assert_eq!(
+            parse_toggle_arms(&["a=1,b=2".into()]).unwrap(),
+            vec![("a".into(), "1".into()), ("b".into(), "2".into())]
+        );
+        assert_eq!(
+            parse_toggle_arms(&["a=1".into(), " b = 2 ".into()]).unwrap(),
+            vec![("a".into(), "1".into()), ("b".into(), "2".into())]
+        );
+        assert!(parse_toggle_arms(&["a=1".into(), "a=2".into()]).unwrap_err().contains("twice"));
+        assert!(parse_toggle_arms(&["novalue".into()]).unwrap_err().contains("NAME=VAL"));
+        assert!(parse_toggle_arms(&["bad name=1".into()]).unwrap_err().contains("letters"));
+    }
+
+    #[test]
+    fn inboot_steps_alternate_one_candidate_and_share_a_side_for_a_matrix() {
+        use crate::stats::rule::{ArmOrder, pair_order};
+        let seed = "s";
+        for block in 0..4u32 {
+            let steps = inboot_steps(seed, block, "base", &["candidate".into()]);
+            assert!(steps.iter().all(|s| s.measure), "{steps:?}");
+            assert_eq!(steps.len(), 2, "{steps:?}");
+            let base_first = pair_order(seed, block as usize) == ArmOrder::BaseFirst;
+            if base_first {
+                assert_eq!((steps[0].arm.as_str(), steps[1].arm.as_str()), ("base", "candidate"));
+            } else {
+                assert_eq!((steps[0].arm.as_str(), steps[1].arm.as_str()), ("candidate", "base"));
+            }
+        }
+        let matrix = inboot_steps(seed, 0, "base", &["a".into(), "b".into()]);
+        assert_eq!(matrix.iter().filter(|s| s.measure && s.arm == "base").count(), 1);
+        assert!(matrix.iter().any(|s| !s.measure && s.arm == "base"));
+        let base_at = matrix.iter().position(|s| s.measure && s.arm == "base").unwrap();
+        let cand_at: Vec<usize> =
+            matrix.iter().enumerate().filter(|(_, s)| s.candidate && s.measure).map(|(i, _)| i).collect();
+        assert_eq!(cand_at.len(), 2);
+        assert!(cand_at.iter().all(|i| *i < base_at) || cand_at.iter().all(|i| *i > base_at), "{matrix:?}");
+    }
+
+    #[test]
+    fn short_overlap_note_fires_only_for_a_short_concurrent_window() {
+        assert!(short_overlap_note("s", 1, &[1.0], 5.0).is_none());
+        assert!(short_overlap_note("s", 2, &[1.0], 0.0).is_none());
+        assert!(short_overlap_note("s", 2, &[6.0], 5.0).is_none());
+        let n = short_overlap_note("decode@c2", 2, &[6.0, 1.0], 5.0).unwrap();
+        assert!(n.contains("increase answer_tokens"), "{n}");
+        assert!(n.contains("1.000"), "{n}");
     }
 }

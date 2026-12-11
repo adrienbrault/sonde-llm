@@ -63,8 +63,10 @@
       "lag1": -0.3594546304070996,
       "step": -0.010651550372879312,
       "tokens_per_step": 0.0,
+      "decode": -0.010657897421029775,
       "step_pct": -1.0595023487880884,
       "tokens_per_step_pct": 0.0,
+      "decode_pct": -1.0601303268978124,
       "step_with_stalls": -0.010651550372879312,
       "acceptance": {
         "pairs": 3,

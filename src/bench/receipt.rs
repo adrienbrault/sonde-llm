@@ -322,9 +322,13 @@ pub const FLAG_COUNTERS: &str = "counter_mismatch";
 /// the median, pooled over the shape's passes: skipped frames or steps twice as slow, which such a stream cannot tell
 /// apart.
 pub const FLAG_SKIPPED: &str = "skipped_frames";
+/// A concurrent shape's steady decode overlap was shorter than `--min-overlap-s`. A measurement warning, not a frames
+/// flag: `verdict` does not switch the statistic on it.
+pub const FLAG_SHORT_OVERLAP: &str = "short_overlap";
 
-/// One shape's passes in a block. A flag means frames may not be steps: such a shape is decided on decode rate, never
-/// on step time.
+/// One shape's passes in a block. A frames flag ([`FLAG_BUNCHED`], [`FLAG_MERGED`], [`FLAG_COUNTERS`],
+/// [`FLAG_SKIPPED`]) means frames may not be steps: such a shape is decided on decode rate, never on step time.
+/// [`FLAG_SHORT_OVERLAP`] is recorded beside them and is not a frames flag.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MeasuredShape {
     pub shape: crate::schema::ShapeConfig,
@@ -343,7 +347,7 @@ pub struct MeasuredShape {
     pub summary: Option<ShapeSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unmeasured: Option<String>,
-    /// [`FLAG_BUNCHED`], [`FLAG_MERGED`], [`FLAG_COUNTERS`], [`FLAG_SKIPPED`].
+    /// [`FLAG_BUNCHED`], [`FLAG_MERGED`], [`FLAG_COUNTERS`], [`FLAG_SKIPPED`], [`FLAG_SHORT_OVERLAP`].
     #[serde(default)]
     pub flags: Vec<String>,
     /// Engine counters against client frames over the timed passes; absent when the server exports none.

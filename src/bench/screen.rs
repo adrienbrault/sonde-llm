@@ -70,6 +70,12 @@ pub struct ScreenOptions {
     pub max_pos_kl: Option<f64>,
     pub recipe: Recipe,
     pub hardware_notes: Vec<String>,
+    /// Warn when a concurrent shape's steady overlap is shorter than this many seconds. `0` disables it.
+    pub min_overlap_s: f64,
+    /// Reuse the first pair's prompt prefix across the screen's pairs.
+    pub reuse_prefix: bool,
+    /// Rewrite this JSON file after each screen pair.
+    pub status_file: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -344,6 +350,12 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
         telemetry: opts.telemetry,
         metrics_url: opts.metrics_url.clone(),
         profile_hook: opts.profile_hook.clone(),
+        reuse_prefix: opts.reuse_prefix,
+        matrix: Vec::new(),
+        toggle_base: None,
+        min_overlap_s: opts.min_overlap_s,
+        status_file: opts.status_file.clone(),
+        status_phase: "screen".into(),
     };
     let runs = measure::run_inboot(&filtered_ctx, &inboot_opts).await?;
     let inputs: Vec<verdict::Input> = runs
@@ -369,7 +381,11 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
 
     let canary = if let (Some(max_pos), Some(ref_rec)) = (opts.kl_canary, &kl_reference) {
         // Ensure candidate arm is active before scoring the KL canary.
-        measure::apply_inboot_toggle(&opts.toggle, &opts.candidate_arm, true, opts.inboot_pairs as u32).await?;
+        let on = match &opts.toggle {
+            InbootToggle::File { on_val, .. } | InbootToggle::Cmd { on_val, .. } => on_val.as_str(),
+            InbootToggle::None => "",
+        };
+        measure::apply_inboot_toggle(&opts.toggle, &opts.candidate_arm, on, opts.inboot_pairs as u32).await?;
         let thresholds = Thresholds { max_kl: Some(opts.max_kl), min_top1: None };
         let comp = kl::canary(&filtered_ctx, ref_rec, max_pos, thresholds)
             .await?

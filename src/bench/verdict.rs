@@ -21,8 +21,8 @@ use serde_json::json;
 
 use super::measure::{EVICTION_NOTE, sha256_json};
 use super::receipt::{
-    Block, ChangeClass, FLAG_SKIPPED, GpuInfo, GpuState, MeasuredShape, PrefixCheck, ShapeSummary, pooled_double_share,
-    valid_variant,
+    Block, ChangeClass, FLAG_SHORT_OVERLAP, FLAG_SKIPPED, GpuInfo, GpuState, MeasuredShape, PrefixCheck, ShapeSummary,
+    pooled_double_share, valid_variant,
 };
 use crate::schema::{GUARD_MARGIN, Status, VerdictConfig};
 use crate::stats::rule::{ArmOrder, Decision, Faster, Look, Rule, pair_order, paired_summary, speed_log_ratio};
@@ -342,11 +342,15 @@ pub struct ShapeVerdict {
     /// more tokens per step): per-stream decode is the second over the first.
     pub step: Option<f64>,
     pub tokens_per_step: Option<f64>,
-    /// The same two ratios as percentages (`100·(exp(x) − 1)`) beside the log forms.
+    /// Mean per-pair log ratio of per-stream decode tok/s (positive: faster decode).
+    pub decode: Option<f64>,
+    /// The same two ratios as percentages (`100·(exp(x) − 1)`) beside the log forms, plus per-stream decode tok/s.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub step_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tokens_per_step_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_pct: Option<f64>,
     /// While the shape is undecided on its deciding statistic: the smallest look size within `max_pairs` at which the
     /// observed mean and spread would decide (an estimate at this variance, never an outcome).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -444,9 +448,14 @@ pub struct Verdict {
     /// True when evaluated with the tighter in-boot sequential model (`--inboot` or all blocks stamped `inboot: true`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inboot: bool,
-    /// Explicit deciding metric override (`verdict --metric ...`), when set.
+    /// Explicit deciding metric override (`verdict --metric ...`), when set. Also set when step time was chosen
+    /// automatically because every block carries `telemetry.step_ms` (see [`Verdict::auto_step`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metric: Option<MetricOverride>,
+    /// Step time was selected because paired blocks carry `telemetry.step_ms`, not because `--metric step-ms` was
+    /// passed. Acceptance and decode tok/s still refuse a PASS when they regress past the guard margin.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_step: bool,
     /// The regression guard the blocks were read under; null for the flatness rule.
     pub guard: Option<Guard>,
     /// `verdict --kl-report`: shown beside the outcome for every class; under class `kernel` a PASS needs it judged
@@ -594,10 +603,24 @@ pub fn lacks_floor(inputs: &[Input], opts: &Options) -> bool {
     })
 }
 
+/// `--metric` when it was passed; otherwise step time when every block carries a finite positive `telemetry.step_ms`.
+/// The bool is that automatic choice (explicit `--metric step-ms` stays false, so acceptance does not guard it).
+fn resolve_metric(inputs: &[Input], explicit: Option<MetricOverride>) -> (Option<MetricOverride>, bool) {
+    if let Some(m) = explicit {
+        return (Some(m), false);
+    }
+    let telemetry = !inputs.is_empty()
+        && inputs
+            .iter()
+            .all(|i| i.block.telemetry.as_ref().and_then(|t| t.step_ms).is_some_and(|ms| ms.is_finite() && ms > 0.0));
+    if telemetry { (Some(MetricOverride::StepMs), true) } else { (None, false) }
+}
+
 /// The comparison, or why these blocks cannot be compared.
 pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
     let Prepared { first, candidate, base, cand, warnings, ids, cfg, guard, pairs, design, boots, inboot } =
         prepare(inputs, opts)?;
+    let (metric, auto_step) = resolve_metric(inputs, opts.metric);
     let arms = Arms { base: blocks(&base), cand: blocks(&cand), pairs };
     let mut shapes = Vec::new();
     let mut shadows = Vec::new();
@@ -605,9 +628,9 @@ pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
         let rule =
             shape_rule(&cfg, id, inboot, design == Design::OneBootPerArm).map_err(|e| floor_missing(id, &boots, e))?;
         let same = shape_rule(&cfg, id, inboot, false)?;
-        shapes.push(shape_verdict(id, &cfg, &rule, &same, first.class, opts.metric, &arms, false)?);
+        shapes.push(shape_verdict(id, &cfg, &rule, &same, first.class, metric, &arms, false, auto_step)?);
         // The same read over every paired block, void cells' kept summaries included: a PASS must survive it too.
-        shadows.push(shape_verdict(id, &cfg, &rule, &same, first.class, opts.metric, &arms, true)?);
+        shadows.push(shape_verdict(id, &cfg, &rule, &same, first.class, metric, &arms, true, auto_step)?);
     }
     let arm_gap_s = (design == Design::OneBootPerArm).then(|| {
         (0..pairs).map(|k| (arms.cand[k].started_unix_s - arms.base[k].started_unix_s).abs()).fold(0.0, f64::max)
@@ -633,7 +656,8 @@ pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
         class: first.class,
         design,
         inboot,
-        metric: opts.metric,
+        metric,
+        auto_step,
         guard,
         fidelity: None,
         speed: None,
@@ -837,7 +861,7 @@ fn no_block_twice(inputs: &[Input]) -> Result<(), String> {
     let mut seen: BTreeMap<String, &str> = BTreeMap::new();
     for i in inputs {
         let b = &i.block;
-        let measured = json!({
+        let mut measured = json!({
             "seed": b.seed,
             "skip_steps": b.skip_steps,
             "shapes": b.shapes.iter().map(|m| json!({
@@ -849,6 +873,11 @@ fn no_block_twice(inputs: &[Input]) -> Result<(), String> {
                     .collect::<Vec<_>>(),
             })).collect::<Vec<_>>(),
         });
+        // In-boot prefix reuse sends the same prompts again under the next block index. The index is what pairs the
+        // arms, so two reused-prefix blocks are not one measurement copied under two names.
+        if b.inboot {
+            measured["block"] = json!(b.block);
+        }
         let print = sha256_json(&measured);
         if let Some(prev) = seen.insert(print, &i.name) {
             return Err(format!("{prev} and {} hold the same measurement: a block counts once, in one arm", i.name));
@@ -1377,7 +1406,7 @@ fn flags(blocks: &[&Block], id: &str) -> Vec<String> {
     blocks
         .iter()
         .filter(|b| void_reason(b, id).is_none())
-        .flat_map(|b| measured(b, id).flags.iter().cloned())
+        .flat_map(|b| measured(b, id).flags.iter().filter(|f| f.as_str() != FLAG_SHORT_OVERLAP).cloned())
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect()
@@ -1397,8 +1426,14 @@ fn ratios(a: &Arms, id: &str, field: impl Fn(&ShapeSummary) -> f64, faster: Fast
 
 /// The first block (by index, then start time) whose frames carry a flag for this shape, other than `chance` ones.
 fn first_flagged(a: &Arms, id: &str, chance: &[String]) -> Option<Switch> {
-    let real =
-        |b: &Block| -> Vec<String> { measured(b, id).flags.iter().filter(|f| !chance.contains(f)).cloned().collect() };
+    let real = |b: &Block| -> Vec<String> {
+        measured(b, id)
+            .flags
+            .iter()
+            .filter(|f| !chance.contains(f) && f.as_str() != FLAG_SHORT_OVERLAP)
+            .cloned()
+            .collect()
+    };
     a.base
         .iter()
         .chain(&a.cand)
@@ -1432,6 +1467,7 @@ fn shape_verdict(
     metric: Option<MetricOverride>,
     a: &Arms,
     include_void: bool,
+    auto_step: bool,
 ) -> Result<ShapeVerdict, String> {
     // Frames flags come from non-void blocks in both reads: a cell voided for a disturbance cannot switch the
     // statistic, and its kept summary is the only evidence the shadow takes from it.
@@ -1462,10 +1498,15 @@ fn shape_verdict(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    // Explicit `--metric` overrides the class default (e.g. `step-ms` decides directly on step time without
-    // speculative acceptance variance masking wins); otherwise class `identical`/`kernel` decide on stall-free step
-    // time (unless frames are flagged) and class `numerics` decides on per-stream decode rate.
-    let (statistic, statistic_reason) = if let Some(m) = metric {
+    // Automatic step time (every block carries telemetry.step_ms) is named before an explicit `--metric`, which
+    // overrides the class default. Otherwise class `identical`/`kernel` decide on stall-free step time (unless frames
+    // are flagged) and class `numerics` decides on per-stream decode rate.
+    let (statistic, statistic_reason) = if auto_step {
+        (
+            Statistic::StepMsExStalls,
+            "auto: paired blocks carry telemetry.step_ms; step time decides (lower is better)".to_string(),
+        )
+    } else if let Some(m) = metric {
         match m {
             MetricOverride::StepMs => (Statistic::StepMsExStalls, "--metric step-ms".to_string()),
             MetricOverride::EngineStepMs => (Statistic::EngineStepMs, "--metric engine-step-ms".to_string()),
@@ -1484,7 +1525,7 @@ fn shape_verdict(
             ChangeClass::Kernel => (Statistic::StepMsExStalls, "class kernel".to_string()),
         }
     };
-    let reads_step = metric.is_none() && matches!(class, ChangeClass::Identical | ChangeClass::Kernel);
+    let reads_step = auto_step || (metric.is_none() && matches!(class, ChangeClass::Identical | ChangeClass::Kernel));
     // Step time is read until a flag appears; one that appears after block 0 changes every look.
     let switched = reads_step.then(|| first_flagged(a, id, &chance_flags)).flatten().filter(|f| f.block > 0);
     let d: Vec<f64> = (0..p.pairs)
@@ -1504,6 +1545,12 @@ fn shape_verdict(
     let tps = cap(&tps_all);
     let step = mean(&ratios(&p, id, |s| s.step_ms_ex_stalls, Faster::Lower)?);
     let tokens_per_step = mean(&tps_all);
+    let decode_logs: Option<Vec<f64>> = (0..p.pairs)
+        .map(|k| {
+            speed_log_ratio(summary(p.base[k], id).decode_tok_s, summary(p.cand[k], id).decode_tok_s, Faster::Higher)
+        })
+        .collect();
+    let decode = decode_logs.as_ref().and_then(|d| mean(d));
     let pct = |x: Option<f64>| x.map(|v| (v.exp() - 1.0) * 100.0);
     // An estimate only while the deciding statistic is still undecided (a frozen decision is not reopened).
     let pairs_to_decide = match decision.map(|l| l.decision) {
@@ -1515,13 +1562,17 @@ fn shape_verdict(
     let floor = cfg.boot_floors.get(id).filter(|_| rule.boot_floor() > 0.0);
     // Under the guard, or for a kernel change, stepped time decides while interpolation cannot see a net decode loss;
     // the decode-rate look refuses a PASS on a credible regression past the margin. When `--metric step-ms` or
-    // `engine-step-ms` is explicit, step time decides directly without decode-rate/acceptance masking wins.
-    let decode_rate = match metric.is_none_or(|m| !m.is_step_time())
+    // `engine-step-ms` is explicit, step time decides directly without decode-rate/acceptance masking wins. Automatic
+    // step time still records the look so a loss past the guard margin can refuse a PASS.
+    let decode_rate = if auto_step {
+        decode_logs.as_ref().and_then(|d| rule.look(&cap(d)).map(LookRecord::from))
+    } else if metric.is_none_or(|m| !m.is_step_time())
         && (cfg.guard || class == ChangeClass::Kernel)
         && statistic == Statistic::StepMsExStalls
     {
-        true => rule.look(&cap(&ratios(&p, id, |s| s.decode_tok_s, Faster::Higher)?)).map(LookRecord::from),
-        false => None,
+        rule.look(&cap(&ratios(&p, id, |s| s.decode_tok_s, Faster::Higher)?)).map(LookRecord::from)
+    } else {
+        None
     };
     Ok(ShapeVerdict {
         id: id.into(),
@@ -1537,8 +1588,10 @@ fn shape_verdict(
         lag1: lag1_autocorrelation(&d),
         step,
         tokens_per_step,
+        decode,
         step_pct: pct(step),
         tokens_per_step_pct: pct(tokens_per_step),
+        decode_pct: pct(decode),
         pairs_to_decide,
         step_with_stalls: mean(&cap(&ratios(&p, id, |s| s.step_ms, Faster::Lower)?)),
         acceptance: reads_step.then(|| same.look(&tps).map(LookRecord::from)).flatten(),
@@ -1597,7 +1650,7 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms, shadows: &[ShapeVerdic
                 split.join(", ")
             ));
         }
-        blockers.extend(pass_blockers(s, s.d.len(), cfg.guard, v.class, v.metric));
+        blockers.extend(pass_blockers(s, s.d.len(), cfg.guard, v.class, v.metric, v.auto_step));
         // A disturbance the candidate causes cannot be dropped without the change being blamed.
         let (bv, cv) = (s.void.base.len(), s.void.candidate.len());
         if cv > bv {
@@ -1824,6 +1877,7 @@ fn pass_blockers(
     guard: bool,
     class: ChangeClass,
     metric: Option<MetricOverride>,
+    auto_step: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
     let c = s.concurrency;
@@ -1899,7 +1953,29 @@ fn pass_blockers(
             None => {}
         }
     }
-    if let Some(l) = s.decode_rate.filter(|l| l.decision == Decision::Regression) {
+    // Automatic step time decides on the step, but a decode or acceptance loss whose whole interval sits past the
+    // guard margin still refuses a PASS. The shape's own margin is tighter than that guard, so the look's decision
+    // is not what flags it.
+    if auto_step {
+        if let Some(l) = s.acceptance.filter(|l| l.mean + l.half_width < -GUARD_MARGIN) {
+            out.push(format!(
+                "{}: tokens per step fell {} ±{:.2} %, past the {:.2} % guard margin",
+                s.id,
+                pct(l.mean),
+                l.half_width * 100.0,
+                GUARD_MARGIN * 100.0
+            ));
+        }
+        if let Some(l) = s.decode_rate.filter(|l| l.mean + l.half_width < -GUARD_MARGIN) {
+            out.push(format!(
+                "{}: decode tok/s fell {} ±{:.2} %, past the {:.2} % guard margin",
+                s.id,
+                pct(l.mean),
+                l.half_width * 100.0,
+                GUARD_MARGIN * 100.0
+            ));
+        }
+    } else if let Some(l) = s.decode_rate.filter(|l| l.decision == Decision::Regression) {
         out.push(format!(
             "{}: decode rate (tokens per step over step time) fell {} ±{:.2} % over all pairs, past the {:.2} % \
              margin",
@@ -1940,7 +2016,7 @@ fn shadow_blockers(v: &Verdict, cfg: &VerdictConfig, shadows: &[ShapeVerdict]) -
             _ => {}
         }
         let prefix = format!("{}: ", s.id);
-        for b in pass_blockers(s, s.d.len(), cfg.guard, v.class, v.metric) {
+        for b in pass_blockers(s, s.d.len(), cfg.guard, v.class, v.metric, v.auto_step) {
             why.push(b.strip_prefix(&prefix).unwrap_or(&b).to_string());
         }
         if let (Some(f), Some(all)) = (s.decision, s.all_pairs)
@@ -1958,6 +2034,7 @@ fn shadow_blockers(v: &Verdict, cfg: &VerdictConfig, shadows: &[ShapeVerdict]) -
         }
         if v.class == ChangeClass::Identical
             && !cfg.guard
+            && !v.auto_step
             && matches!(decision, Some(Decision::Flat | Decision::Gain))
             && s.acceptance.is_none_or(|l| l.decision == Decision::Undecided)
         {
@@ -2371,7 +2448,7 @@ fn pairs_note(v: &Verdict) -> Option<String> {
 pub fn terminal(v: &Verdict) -> String {
     let mut out = header(v) + "\n";
     out.push_str(&format!(
-        "{:<16} {:<10} {:<10} {:>8} {:>7} {:>6}  {:<17} {:>8} {:>9} {:>6} {:>10}  flags\n",
+        "{:<16} {:<10} {:<10} {:>8} {:>7} {:>6}  {:<17} {:>8} {:>9} {:>8} {:>6} {:>10}  flags\n",
         "shape",
         "decision",
         "all pairs",
@@ -2381,14 +2458,15 @@ pub fn terminal(v: &Verdict) -> String {
         "statistic",
         "step %",
         "tok/step %",
+        "decode %",
         "lag1",
         "stalls b/c"
     ));
     for s in &v.shapes {
         let r = Row::of(s, v.max_pairs);
         out.push_str(&format!(
-            "{:<16} {:<10} {:<10} {:>8} {:>7} {:>6}  {:<17} {:>8} {:>9} {:>6} {:>10}  {}\n",
-            r.id, r.decision, r.all, r.d, r.h, r.pairs, r.statistic, r.step, r.tps, r.lag1, r.stalls, r.flags
+            "{:<16} {:<10} {:<10} {:>8} {:>7} {:>6}  {:<17} {:>8} {:>9} {:>8} {:>6} {:>10}  {}\n",
+            r.id, r.decision, r.all, r.d, r.h, r.pairs, r.statistic, r.step, r.tps, r.decode, r.lag1, r.stalls, r.flags
         ));
     }
     for line in dropped_lines(v) {
@@ -2437,8 +2515,8 @@ const LEGEND: &str = "d: ln(candidate / base) of the deciding statistic per pair
                       floor's upper bound across boots; decision: frozen at the first decided look (a gain shape looks past \
                       flat), pending before the first look; all pairs: the look on every pair so far; step and \
                       tok/step: the same mean log ratio of the stall-free step time (positive: faster steps) and of \
-                      tokens per step (per-stream decode is their quotient); lag1: lag-1 autocorrelation of d, which \
-                      the rule assumes is near 0.";
+                      tokens per step (per-stream decode is their quotient); decode: the same mean log ratio of \
+                      per-stream decode tok/s; lag1: lag-1 autocorrelation of d, which the rule assumes is near 0.";
 
 fn header(v: &Verdict) -> String {
     let design = match v.design {
@@ -2469,6 +2547,9 @@ fn header(v: &Verdict) -> String {
     }
     if let Some(m) = v.metric {
         h.push_str(&format!("; metric {}", m.as_str()));
+        if v.auto_step {
+            h.push_str(" (auto, telemetry.step_ms)");
+        }
     }
     if !v.gain_shapes.is_empty() {
         h.push_str(&format!("; gain shapes {}", v.gain_shapes.join(", ")));
@@ -2507,6 +2588,7 @@ struct Row {
     statistic: &'static str,
     step: String,
     tps: String,
+    decode: String,
     lag1: String,
     stalls: String,
     flags: String,
@@ -2528,6 +2610,7 @@ impl Row {
             statistic: s.statistic.label(),
             step: opt(s.step),
             tps: opt(s.tokens_per_step),
+            decode: opt(s.decode),
             lag1: s.lag1.map_or_else(|| "—".to_string(), |r| format!("{r:+.2}")),
             stalls: format!("{}/{}", s.stalls.base, s.stalls.candidate),
             flags: if flags.is_empty() { "-".into() } else { flags.join(",") },
@@ -2540,13 +2623,13 @@ pub fn to_markdown(v: &Verdict) -> String {
     let esc = |s: &str| s.replace('|', "\\|");
     let mut out = format!("# Verdict: {}\n\n{}\n\n", v.outcome.as_str(), esc(&header(v)).replace('\n', "  \n"));
     out.push_str(
-        "| Shape | Decision | All pairs | d (%) | ±h (%) | Pairs | Statistic | Step (%) | Tokens/step (%) | Lag-1 | \
-         Stalls base/candidate | Flags |\n|---|---|---|--:|--:|--:|---|--:|--:|--:|--:|---|\n",
+        "| Shape | Decision | All pairs | d (%) | ±h (%) | Pairs | Statistic | Step (%) | Tokens/step (%) | \
+         Decode (%) | Lag-1 | Stalls base/candidate | Flags |\n|---|---|---|--:|--:|--:|---|--:|--:|--:|--:|--:|--:|---|\n",
     );
     for s in &v.shapes {
         let r = Row::of(s, v.max_pairs);
         out.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             esc(&r.id),
             r.decision,
             r.all,
@@ -2556,6 +2639,7 @@ pub fn to_markdown(v: &Verdict) -> String {
             r.statistic,
             r.step,
             r.tps,
+            r.decode,
             r.lag1,
             r.stalls,
             esc(&r.flags)
@@ -2615,7 +2699,7 @@ pub fn to_markdown(v: &Verdict) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bench::receipt::{Boot, Comparability, PassRecord, PassStats};
+    use crate::bench::receipt::{BlockTelemetry, Boot, Comparability, FLAG_SHORT_OVERLAP, PassRecord, PassStats};
     use crate::schema::{BootFloor, ShapeConfig};
 
     const SEED: &str = "s";
@@ -2911,6 +2995,149 @@ mod tests {
         let j = serde_json::to_value(&v).unwrap();
         assert!(j["shapes"][0]["step_pct"].is_number() && j["shapes"][0]["tokens_per_step_pct"].is_number());
         assert!((j["shapes"][0]["step_pct"].as_f64().unwrap() + 2.9).abs() < 0.2, "{j}");
+        assert_eq!(s.decode_pct, pct(s.decode), "{s:?}");
+    }
+
+    fn stamp_step_telemetry(inputs: &mut [Input]) {
+        for i in inputs {
+            i.block.telemetry = Some(BlockTelemetry { step_ms: Some(12.0), ..Default::default() });
+        }
+    }
+
+    fn scale_candidate(x: &mut [Input], id: &str, tps: Option<f64>, decode: Option<f64>) {
+        for i in x.iter_mut().filter(|i| i.block.arm == "candidate") {
+            let s = summary_mut(&mut i.block, id);
+            if let Some(f) = tps {
+                s.tokens_per_step *= f;
+            }
+            if let Some(f) = decode {
+                s.decode_tok_s *= f;
+            }
+        }
+    }
+
+    #[test]
+    fn auto_step_ms_when_telemetry_is_present_and_guards_secondary_columns() {
+        let cfg = VerdictConfig::default();
+        let plain = run(&arms(&cfg, &steps(3, 1.0), &steps(3, 1.0))).unwrap();
+        assert!(!plain.auto_step && plain.metric.is_none(), "{:?}", (plain.auto_step, plain.metric));
+        assert_eq!(plain.shapes[0].statistic_reason, "class identical");
+        assert!(!terminal(&plain).contains("(auto"));
+
+        let mut numerics = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        for i in &mut numerics {
+            i.block.class = ChangeClass::Numerics;
+        }
+        let n = run(&numerics).unwrap();
+        assert_eq!(
+            (n.shapes[0].statistic, n.shapes[0].statistic_reason.as_str()),
+            (Statistic::DecodeTokS, "class numerics")
+        );
+        assert!(!n.auto_step);
+
+        stamp_step_telemetry(&mut numerics);
+        let auto = run(&numerics).unwrap();
+        assert!(auto.auto_step);
+        assert_eq!(auto.metric, Some(MetricOverride::StepMs));
+        assert_eq!(auto.shapes[0].statistic, Statistic::StepMsExStalls);
+        assert!(auto.shapes[0].statistic_reason.contains("telemetry.step_ms"), "{}", auto.shapes[0].statistic_reason);
+        assert!(terminal(&auto).contains("metric step-ms (auto, telemetry.step_ms)"), "{}", terminal(&auto));
+        // One block without a usable step time keeps the class default.
+        numerics[0].block.telemetry.as_mut().unwrap().step_ms = Some(f64::NAN);
+        let mixed = run(&numerics).unwrap();
+        assert!(!mixed.auto_step && mixed.metric.is_none());
+        assert_eq!(mixed.shapes[0].statistic, Statistic::DecodeTokS);
+
+        let mut with = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        stamp_step_telemetry(&mut with);
+        let explicit =
+            verdict(&with, &Options { metric: Some(MetricOverride::DecodeTokS), ..Default::default() }).unwrap();
+        assert_eq!(explicit.shapes[0].statistic, Statistic::DecodeTokS);
+        assert!(!explicit.auto_step);
+        assert!(terminal(&explicit).contains("; metric decode-tok-s") && !terminal(&explicit).contains("(auto"));
+
+        // Explicit step-ms does not let a 10 % acceptance or decode drop refuse the PASS.
+        let mut dropped = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        candidate_acceptance(&mut dropped, "decode@c1", &[0.9, 0.9, 0.9]);
+        candidate_acceptance(&mut dropped, "decode@c4", &[0.9, 0.9, 0.9]);
+        let step = verdict(&dropped, &Options { metric: Some(MetricOverride::StepMs), ..Default::default() }).unwrap();
+        assert_eq!(step.outcome, Outcome::Pass, "{}", terminal(&step));
+        assert!(!step.auto_step);
+        assert!(terminal(&step).contains("; metric step-ms") && !terminal(&step).contains("(auto"));
+
+        // Auto step time flags a 10 % tokens-per-step drop, and separately a 10 % decode tok/s drop.
+        let mut tps = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        stamp_step_telemetry(&mut tps);
+        scale_candidate(&mut tps, "decode@c1", Some(0.9), None);
+        scale_candidate(&mut tps, "decode@c4", Some(0.9), None);
+        let tps_v = run(&tps).unwrap();
+        assert_eq!(tps_v.outcome, Outcome::Fail, "{}", terminal(&tps_v));
+        assert!(
+            tps_v.reasons.iter().any(|r| r.contains("tokens per step") && r.contains("guard margin")),
+            "{:?}",
+            tps_v.reasons
+        );
+
+        let mut dec = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        stamp_step_telemetry(&mut dec);
+        scale_candidate(&mut dec, "decode@c1", None, Some(0.9));
+        scale_candidate(&mut dec, "decode@c4", None, Some(0.9));
+        let dec_v = run(&dec).unwrap();
+        assert_eq!(dec_v.outcome, Outcome::Fail, "{}", terminal(&dec_v));
+        assert!(
+            dec_v.reasons.iter().any(|r| r.contains("decode tok/s") && r.contains("guard margin")),
+            "{:?}",
+            dec_v.reasons
+        );
+    }
+
+    #[test]
+    fn a_short_overlap_flag_does_not_switch_the_statistic() {
+        let mut x = arms(&VerdictConfig::default(), &steps(3, 1.0), &steps(3, 1.0));
+        for i in &mut x {
+            for s in &mut i.block.shapes {
+                s.flags.push(FLAG_SHORT_OVERLAP.into());
+            }
+        }
+        let v = run(&x).unwrap();
+        assert_eq!(v.outcome, Outcome::Pass, "{}", terminal(&v));
+        for s in &v.shapes {
+            assert_eq!((s.statistic, s.statistic_reason.as_str()), (Statistic::StepMsExStalls, "class identical"));
+            assert!(s.switched.is_none() && s.flags.base.is_empty() && s.flags.candidate.is_empty(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn inboot_reused_prefixes_are_distinct_blocks() {
+        let cfg = VerdictConfig::default();
+        let mut x = arms(&cfg, &steps(2, 1.0), &steps(2, 1.0));
+        for i in &mut x {
+            i.block.inboot = true;
+        }
+        let src = by_name(&mut x, "base-0.json").clone();
+        let cand = by_name(&mut x, "candidate-0.json").clone();
+        for (from, name) in [(src.clone(), "base-1.json"), (cand, "candidate-1.json")] {
+            let dst = by_name(&mut x, name);
+            let (block, started, ended) = (dst.block, dst.started_unix_s, dst.ended_unix_s);
+            *dst = from;
+            dst.block = block;
+            dst.started_unix_s = started;
+            dst.ended_unix_s = ended;
+            dst.inboot = true;
+        }
+        assert!(run(&x).is_ok(), "{:?}", run(&x).err());
+        let mut copy = src;
+        copy.arm = "candidate".into();
+        copy.inboot = true;
+        x.retain(|i| i.name != "candidate-0.json");
+        x.push(Input {
+            name: "copy.json".into(),
+            block: copy,
+            gpus: x[0].gpus.clone(),
+            notes: Vec::new(),
+            tool_build: None,
+        });
+        assert!(run(&x).unwrap_err().contains("hold the same measurement"), "{:?}", run(&x).err());
     }
 
     #[test]

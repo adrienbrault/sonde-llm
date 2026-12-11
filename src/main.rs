@@ -298,6 +298,9 @@ enum Command {
         /// says so.
         #[arg(long)]
         no_telemetry: bool,
+        /// Atomically rewrite this JSON file after each qualify cell or sweep level.
+        #[arg(long, value_name = "PATH")]
+        status_file: Option<PathBuf>,
         /// Hard wall-clock seconds; default 2 h for qualify, 15 min for sweep.
         #[arg(long)]
         budget: Option<f64>,
@@ -342,6 +345,29 @@ enum Command {
         /// Value written or passed in SONDE_VAL for the candidate (ON) arm in --inboot-pairs.
         #[arg(long, default_value = "1")]
         on_val: String,
+        /// Reuse the first pair's prompt prefix across --inboot-pairs (the default), so a deep-context KV cache stays
+        /// warm across OFF/ON toggles. Block numbers on disk still advance.
+        #[arg(long, action = clap::ArgAction::SetTrue, requires = "inboot_pairs", conflicts_with = "no_reuse_prefix")]
+        reuse_prefix: bool,
+        /// Give each --inboot-pairs pair its own prompt prefix (the block index), which drops a deep-context KV cache
+        /// between pairs.
+        #[arg(long, action = clap::ArgAction::SetTrue, requires = "inboot_pairs")]
+        no_reuse_prefix: bool,
+        /// Candidate levers for one boot, comma-separated `NAME=VAL`. Each lever is interleaved with the base arm.
+        #[arg(long, value_name = "NAME=VAL[,NAME=VAL...]", requires = "inboot_pairs")]
+        toggle_matrix: Option<String>,
+        /// One candidate lever `NAME=VAL` for --inboot-pairs. Repeatable. Combined with --toggle-matrix.
+        #[arg(long, value_name = "NAME=VAL", requires = "inboot_pairs")]
+        toggle_arm: Vec<String>,
+        /// Toggle value for the base arm when --toggle-matrix or --toggle-arm is set. Default: --off-val.
+        #[arg(long, requires = "inboot_pairs")]
+        toggle_base: Option<String>,
+        /// Warn when a concurrent shape's steady decode overlap is shorter than this many seconds (`0` disables).
+        #[arg(long, default_value_t = 5.0)]
+        min_overlap_s: f64,
+        /// Atomically rewrite this JSON file after each shape, or after each in-boot pair.
+        #[arg(long, value_name = "PATH")]
+        status_file: Option<PathBuf>,
         /// Scrape Prometheus /metrics before and after each block to record step_ms, accepted_per_step,
         /// kv_cache_usage and preemptions in the block receipt.
         #[arg(long)]
@@ -2241,6 +2267,7 @@ struct BenchArgs {
     hardware_note: Vec<String>,
     receipt_out: PathBuf,
     no_telemetry: bool,
+    status_file: Option<PathBuf>,
     budget: Option<f64>,
 }
 
@@ -2359,6 +2386,7 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         hardware_note,
         receipt_out,
         no_telemetry,
+        status_file,
         budget,
     } = a;
     let started = Instant::now();
@@ -2437,7 +2465,8 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         description,
         ..Default::default()
     };
-    let opts = sonde_llm::bench::BenchOptions { mode, recipe, hardware_notes: hardware_note, no_telemetry };
+    let opts =
+        sonde_llm::bench::BenchOptions { mode, recipe, hardware_notes: hardware_note, no_telemetry, status_file };
     let run = sonde_llm::bench::run_bench(&ctx, &opts).await?;
     let mut receipt = run.receipt;
     receipt.gates = gates;
@@ -2872,6 +2901,13 @@ struct MeasureArgs {
     toggle_cmd: Option<String>,
     off_val: String,
     on_val: String,
+    reuse_prefix: bool,
+    no_reuse_prefix: bool,
+    toggle_matrix: Option<String>,
+    toggle_arm: Vec<String>,
+    toggle_base: Option<String>,
+    min_overlap_s: f64,
+    status_file: Option<PathBuf>,
     telemetry: bool,
     metrics_url: Option<String>,
     profile_hook: Option<String>,
@@ -2912,6 +2948,19 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
             }
             (None, None) => sonde_llm::bench::measure::InbootToggle::None,
         };
+        let mut specs = Vec::new();
+        if let Some(m) = a.toggle_matrix.clone() {
+            specs.push(m);
+        }
+        specs.extend(a.toggle_arm.iter().cloned());
+        let matrix = sonde_llm::bench::measure::parse_toggle_arms(&specs).map_err(sonde_llm::schema::config_err)?;
+        if matrix.iter().any(|(n, _)| n == &a.base_arm) {
+            return Err(sonde_llm::schema::config_err(
+                "--toggle-arm names the base arm; set its value with --toggle-base",
+            ));
+        }
+        // `--reuse-prefix` is the default whenever `--inboot-pairs` is set; `--no-reuse-prefix` opts out.
+        let reuse_prefix = a.reuse_prefix || !a.no_reuse_prefix;
         let pre_opts = sonde_llm::bench::measure::InbootOptions {
             seed: a.seed.clone(),
             start_block: a.block.unwrap_or(0),
@@ -2929,6 +2978,12 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
             telemetry: a.telemetry,
             metrics_url: a.metrics_url.clone(),
             profile_hook: a.profile_hook.clone(),
+            reuse_prefix,
+            matrix,
+            toggle_base: a.toggle_base.clone(),
+            min_overlap_s: a.min_overlap_s,
+            status_file: a.status_file.clone(),
+            status_phase: "inboot".into(),
         };
         sonde_llm::bench::measure::precheck_inboot(&profile, &pre_opts)?;
         let default_budget = (pairs as f64) * 2.0 * 900.0;
@@ -3007,6 +3062,9 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
         telemetry: a.telemetry,
         metrics_url: a.metrics_url,
         profile_hook: a.profile_hook,
+        prefix_block: None,
+        min_overlap_s: a.min_overlap_s,
+        status_file: a.status_file,
     };
     let run = sonde_llm::bench::measure::run(&ctx, &opts).await?;
     run.receipt.validate().map_err(|e| anyhow::anyhow!("measure produced an invalid receipt: {e}"))?;
@@ -3077,6 +3135,18 @@ struct ScreenArgs {
     /// Value written or passed in SONDE_VAL for the candidate (ON) arm.
     #[arg(long, default_value = "1")]
     on_val: String,
+    /// Reuse one prompt prefix across the screen's in-boot pairs (the default).
+    #[arg(long, action = clap::ArgAction::SetTrue, conflicts_with = "no_reuse_prefix")]
+    reuse_prefix: bool,
+    /// Give each screen pair its own prompt prefix.
+    #[arg(long, action = clap::ArgAction::SetTrue)]
+    no_reuse_prefix: bool,
+    /// Warn when a concurrent shape's steady decode overlap is shorter than this many seconds (`0` disables).
+    #[arg(long, default_value_t = 5.0)]
+    min_overlap_s: f64,
+    /// Atomically rewrite this JSON file after each screen pair.
+    #[arg(long, value_name = "PATH")]
+    status_file: Option<PathBuf>,
     /// Scrape Prometheus /metrics before and after each block.
     #[arg(long)]
     telemetry: bool,
@@ -3149,6 +3219,9 @@ async fn run_screen(a: ScreenArgs) -> anyhow::Result<i32> {
         boot_id: a.boot_id,
         run_dir: a.run_dir,
         force: a.force,
+        min_overlap_s: a.min_overlap_s,
+        reuse_prefix: a.reuse_prefix || !a.no_reuse_prefix,
+        status_file: a.status_file,
         kl_canary: a.kl_canary,
         kl_ref: a.kl_ref,
         max_kl: a.max_kl,
@@ -4764,6 +4837,7 @@ fn main() -> ExitCode {
                 hardware_note,
                 receipt_out,
                 no_telemetry,
+                status_file,
                 budget,
             } => {
                 run_bench(BenchArgs {
@@ -4782,6 +4856,7 @@ fn main() -> ExitCode {
                     hardware_note,
                     receipt_out,
                     no_telemetry,
+                    status_file,
                     budget,
                 })
                 .await
@@ -4798,6 +4873,13 @@ fn main() -> ExitCode {
                 toggle_cmd,
                 off_val,
                 on_val,
+                reuse_prefix,
+                no_reuse_prefix,
+                toggle_matrix,
+                toggle_arm,
+                toggle_base,
+                min_overlap_s,
+                status_file,
                 telemetry,
                 metrics_url,
                 profile_hook,
@@ -4825,6 +4907,13 @@ fn main() -> ExitCode {
                     toggle_cmd,
                     off_val,
                     on_val,
+                    reuse_prefix,
+                    no_reuse_prefix,
+                    toggle_matrix,
+                    toggle_arm,
+                    toggle_base,
+                    min_overlap_s,
+                    status_file,
                     telemetry,
                     metrics_url,
                     profile_hook,

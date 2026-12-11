@@ -20,6 +20,7 @@ pub(crate) mod runner;
 pub mod score;
 pub mod screen;
 pub mod specbench;
+pub mod status;
 pub mod sweep;
 pub mod verdict;
 
@@ -82,6 +83,8 @@ pub struct BenchOptions {
     /// Read no Prometheus metrics: qualify cells carry no cache pressure, and a sweep does not use its preemptions
     /// stop rule.
     pub no_telemetry: bool,
+    /// Rewrite this JSON file after each qualify cell or sweep level.
+    pub status_file: Option<std::path::PathBuf>,
 }
 
 /// One bench run: the receipt, the determinism finding (layer `bench`, N12), and notes on anything skipped or
@@ -91,6 +94,17 @@ pub struct BenchRun {
     pub receipt: Receipt,
     pub findings: Vec<Finding>,
     pub notes: Vec<String>,
+}
+
+/// Cells a qualify run will write, so `--status-file` can name a total before the first cell finishes. A skipped
+/// floor-long cell leaves the running total one high; the last write uses the cells actually kept.
+fn qualify_plan(ctx: &Ctx, levels: &[u32]) -> usize {
+    let cfg = &ctx.profile.bench;
+    let top = *levels.last().unwrap_or(&1);
+    let ceiling = usize::from(top > 1) + 1;
+    let rungs = prefill::ramp_targets(cliff::window(ctx), cfg.prefill_tokens, cfg.prefill_ramp.as_deref());
+    let prefill = if rungs.is_empty() { 1 } else { rungs.len() };
+    levels.len() + 1 + ceiling + prefill
 }
 
 /// Run-wide inputs every cell shares.
@@ -136,13 +150,34 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
     let workload = fingerprint::qualify(ctx, &plan.prompts, &levels);
 
     let (determinism, findings) = determinism::run(ctx).await;
+    let progress = status::Progress::new(opts.status_file.clone(), "bench");
+    let planned = qualify_plan(ctx, &levels);
     let mut cells = Vec::new();
+    let wrote = |cells: &[receipt::Cell]| {
+        if let Some(last) = cells.last() {
+            let n = cells.len();
+            progress.tick(n, planned.max(n), &last.id, last.decode_tok_s_p50.or(last.step_ms_p50));
+        }
+    };
     for &c in &levels {
         cells.push(specbench::floor_cell(ctx, &plan, c, &mut notes).await);
+        wrote(&cells);
     }
-    cells.extend(specbench::floor_long_cell(ctx, &plan, &mut notes).await);
-    cells.extend(code_ctx::ceiling_cells(ctx, &plan, &mut notes).await);
-    cells.extend(prefill::prefill_cells(ctx, &plan, &mut notes).await);
+    if let Some(cell) = specbench::floor_long_cell(ctx, &plan, &mut notes).await {
+        cells.push(cell);
+        wrote(&cells);
+    }
+    for cell in code_ctx::ceiling_cells(ctx, &plan, &mut notes).await {
+        cells.push(cell);
+        wrote(&cells);
+    }
+    for cell in prefill::prefill_cells(ctx, &plan, &mut notes).await {
+        cells.push(cell);
+        wrote(&cells);
+    }
+    if let Some(last) = cells.last() {
+        progress.tick(cells.len(), cells.len(), &last.id, last.decode_tok_s_p50.or(last.step_ms_p50));
+    }
 
     let vision = if ctx.vision_expected() && ctx.client.deadline.left().is_ok() {
         let images = crate::check::vision::INGEST_IMAGES.min(ctx.profile.min_images.max(1));

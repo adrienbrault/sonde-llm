@@ -879,6 +879,217 @@ async fn inboot_pairs_interleaves_toggles_stamps_shared_boot_and_scrapes_telemet
     assert!(lines.iter().any(|l| l.starts_with("candidate=on@1")));
 }
 
+fn prompt_hash(dir: &Path, arm: &str, block: u32) -> String {
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(block_path(dir, arm, block)).unwrap()).unwrap();
+    v["measure"]["shapes"][0]["prompts_sha256"].as_str().unwrap().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn inboot_reuses_one_prefix_unless_opted_out_and_writes_status() {
+    let server = load_mock(Load { token_ms: STEP_MS, ..Default::default() }).await;
+    let root = tempfile::tempdir().unwrap();
+    let profile_path = root.path().join("profile.json");
+    let p = measure_profile(json!([shape("decode@c1", 1, "prose", 32, 2)]), json!({}));
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let run = |dir: &Path, status: &Path, extra: &[&str]| {
+        let mut args: Vec<String> = [
+            "measure",
+            "--base-url",
+            server.base.as_str(),
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--seed",
+            "reuse-s",
+            "--class",
+            "identical",
+            "--inboot-pairs",
+            "2",
+            "--run-dir",
+            dir.to_str().unwrap(),
+            "--status-file",
+            status.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        args.extend(extra.iter().map(|s| s.to_string()));
+        args
+    };
+    let reused = root.path().join("reused");
+    let status = root.path().join("status.json");
+    let (code, out, err) = cli(run(&reused, &status, &[])).await;
+    assert_eq!(code, 0, "exit {code}\n{out}\n{err}");
+    for arm in ["base", "candidate"] {
+        assert!(block_path(&reused, arm, 0).exists() && block_path(&reused, arm, 1).exists());
+        assert_eq!(prompt_hash(&reused, arm, 0), prompt_hash(&reused, arm, 1), "{arm}");
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(block_path(&reused, arm, 1)).unwrap()).unwrap();
+        let notes = v["notes"].as_array().unwrap();
+        assert!(notes.iter().any(|n| n.as_str().unwrap().contains("prompt prefix reused")), "{notes:?}");
+    }
+    let snap: Value = serde_json::from_str(&std::fs::read_to_string(&status).unwrap()).unwrap();
+    assert_eq!(snap["phase"], json!("inboot"));
+    assert_eq!(snap["completed"], json!(2));
+    assert_eq!(snap["total"], json!(2));
+    assert!(snap["elapsed_s"].as_f64().unwrap() >= 0.0);
+    assert!(snap["current_shape"].as_str().unwrap().contains("decode@c1"));
+    let names: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.contains(".tmp"))
+        .collect();
+    assert!(names.is_empty(), "status temp files left behind: {names:?}");
+
+    let fresh = root.path().join("fresh");
+    let (code, out, err) = cli(run(&fresh, &root.path().join("status-fresh.json"), &["--no-reuse-prefix"])).await;
+    assert_eq!(code, 0, "exit {code}\n{out}\n{err}");
+    assert_ne!(prompt_hash(&fresh, "base", 0), prompt_hash(&fresh, "base", 1));
+    assert_ne!(prompt_hash(&fresh, "candidate", 0), prompt_hash(&fresh, "candidate", 1));
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(block_path(&fresh, "base", 1)).unwrap()).unwrap();
+    assert!(v["notes"].as_array().unwrap().iter().all(|n| !n.as_str().unwrap().contains("prompt prefix reused")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn toggle_matrix_interleaves_each_lever_with_one_base_measurement() {
+    let server = load_mock(Load { token_ms: STEP_MS, ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile_path = dir.path().join("profile.json");
+    let p = measure_profile(json!([shape("decode@c1", 1, "prose", 32, 2)]), json!({}));
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let toggle_log = dir.path().join("toggle.log");
+    let toggle_cmd =
+        format!("printf '%s=%s@%s\\n' \"$SONDE_ARM\" \"$SONDE_VAL\" \"$SONDE_BLOCK\" >> {}", toggle_log.display());
+    let run_dir = dir.path().join("blocks");
+    let args: Vec<String> = [
+        "measure",
+        "--base-url",
+        server.base.as_str(),
+        "--profile",
+        profile_path.to_str().unwrap(),
+        "--seed",
+        "matrix-s",
+        "--class",
+        "identical",
+        "--inboot-pairs",
+        "1",
+        "--toggle-cmd",
+        toggle_cmd.as_str(),
+        "--toggle-base",
+        "0",
+        "--toggle-matrix",
+        "a=1,b=2",
+        "--run-dir",
+        run_dir.to_str().unwrap(),
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let (code, out, err) = cli(args).await;
+    assert_eq!(code, 0, "exit {code}\n{out}\n{err}");
+    let mut boots = std::collections::BTreeSet::new();
+    let mut hashes = Vec::new();
+    for arm in ["base", "a", "b"] {
+        let path = block_path(&run_dir, arm, 0);
+        assert!(path.exists(), "missing {}", path.display());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["measure"]["inboot"], json!(true));
+        boots.insert(v["measure"]["boot"]["id"].as_str().unwrap().to_string());
+        hashes.push(v["measure"]["shapes"][0]["prompts_sha256"].as_str().unwrap().to_string());
+    }
+    assert_eq!(boots.len(), 1);
+    assert!(hashes.iter().all(|h| h == &hashes[0]), "{hashes:?}");
+    assert!(!block_path(&run_dir, "candidate", 0).exists());
+    let steps = sonde_llm::bench::measure::inboot_steps("matrix-s", 0, "base", &["a".into(), "b".into()]);
+    let expect: Vec<String> = steps
+        .iter()
+        .map(|s| {
+            let val = match s.arm.as_str() {
+                "base" => "0",
+                "a" => "1",
+                "b" => "2",
+                other => other,
+            };
+            format!("{}={val}@0", s.arm)
+        })
+        .collect();
+    let got: Vec<String> = std::fs::read_to_string(&toggle_log).unwrap().lines().map(str::to_string).collect();
+    assert_eq!(got, expect, "{got:?}");
+
+    let bad: Vec<String> = [
+        "measure",
+        "--base-url",
+        server.base.as_str(),
+        "--profile",
+        profile_path.to_str().unwrap(),
+        "--seed",
+        "matrix-s",
+        "--class",
+        "identical",
+        "--inboot-pairs",
+        "1",
+        "--toggle-arm",
+        "a=1",
+        "--toggle-arm",
+        "a=2",
+        "--run-dir",
+        dir.path().join("nope").to_str().unwrap(),
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    let (code, _, err) = cli(bad).await;
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("twice"), "{err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_short_concurrent_overlap_warns_unless_the_floor_is_disabled() {
+    let server = load_mock(Load { token_ms: STEP_MS, ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile_path = dir.path().join("profile.json");
+    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 64, 2)]), json!({}));
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let once = |out: &Path, extra: &[&str]| {
+        let mut args: Vec<String> = [
+            "measure",
+            "--base-url",
+            server.base.as_str(),
+            "--profile",
+            profile_path.to_str().unwrap(),
+            "--seed",
+            "overlap-s",
+            "--block",
+            "0",
+            "--arm",
+            "base",
+            "--class",
+            "identical",
+            "--receipt-out",
+            out.to_str().unwrap(),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        args.extend(extra.iter().map(|s| s.to_string()));
+        args
+    };
+    let warned = dir.path().join("warned.json");
+    let (code, out, err) = cli(once(&warned, &[])).await;
+    assert_eq!(code, 0, "exit {code}\n{out}\n{err}");
+    assert!(err.contains("increase answer_tokens"), "{err}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&warned).unwrap()).unwrap();
+    let flags = &v["measure"]["shapes"][0]["flags"];
+    assert!(flags.as_array().unwrap().iter().any(|f| f == "short_overlap"), "{flags}");
+    assert!(v["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap().contains("increase answer_tokens")));
+
+    let quiet = dir.path().join("quiet.json");
+    let (code, out, err) = cli(once(&quiet, &["--min-overlap-s", "0"])).await;
+    assert_eq!(code, 0, "exit {code}\n{out}\n{err}");
+    assert!(!err.contains("increase answer_tokens"), "{err}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&quiet).unwrap()).unwrap();
+    let flags = &v["measure"]["shapes"][0]["flags"];
+    assert!(flags.as_array().unwrap().iter().all(|f| f != "short_overlap"), "{flags}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn warm_append_contention_measures_all_reps_and_gates_on_logprob_kl() {
     use axum::{
@@ -1097,6 +1308,8 @@ async fn screen_selects_top_cells_runs_inboot_and_scores_with_kl_canary() {
         run_dir.to_str().unwrap(),
         "--json-out",
         json_out.to_str().unwrap(),
+        "--status-file",
+        dir.path().join("screen-status.json").to_str().unwrap(),
     ]
     .iter()
     .map(|s| s.to_string())
@@ -1113,6 +1326,11 @@ async fn screen_selects_top_cells_runs_inboot_and_scores_with_kl_canary() {
     let cell_ids: Vec<&str> = rep["cells"].as_array().unwrap().iter().map(|c| c["id"].as_str().unwrap()).collect();
     assert_eq!(cell_ids, vec!["big@c1", "mid@c1"]);
     assert!(toggle_file.exists());
+    let status: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.path().join("screen-status.json")).unwrap()).unwrap();
+    assert_eq!(status["phase"], json!("screen"));
+    assert_eq!(status["completed"], json!(2));
+    assert_eq!(status["total"], json!(2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
