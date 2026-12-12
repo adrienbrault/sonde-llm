@@ -82,6 +82,10 @@ pub struct MeasureOptions {
     /// Optional white-box profile hook invoked before/after each shape (`SONDE_PHASE=before|after`, `SONDE_SHAPE`,
     /// `SONDE_ARM`, `SONDE_BLOCK`, `SONDE_OUT_DIR`); reads `$SONDE_OUT_DIR/profile-summary.json` if written.
     pub profile_hook: Option<String>,
+    /// Optional command run via `sh -c` before each shape (`SONDE_PHASE=pre`). Non-zero exit fails the run.
+    pub pre_shape_cmd: Option<String>,
+    /// Optional command run via `sh -c` after each shape (`SONDE_PHASE=post`, even on shape request errors).
+    pub post_shape_cmd: Option<String>,
     /// Block index mixed into the prompt prefix. `None` uses [`Self::block`]. In-boot prefix reuse sets this to the
     /// first pair's index so later pairs keep that prefix while their receipts keep distinct block numbers.
     pub prefix_block: Option<u32>,
@@ -123,6 +127,8 @@ pub struct InbootOptions {
     pub telemetry: bool,
     pub metrics_url: Option<String>,
     pub profile_hook: Option<String>,
+    pub pre_shape_cmd: Option<String>,
+    pub post_shape_cmd: Option<String>,
     /// Reuse the first pair's prompt prefix for every later pair (the KV prefix stays warm across OFF/ON toggles).
     pub reuse_prefix: bool,
     /// Candidate arms beyond the single `--candidate-arm`, each `(label, toggle value)`. Empty: just `candidate_arm`.
@@ -441,6 +447,9 @@ async fn run_with(
     let ids = pass::RequestIds::new();
     for shape in &cfg.shapes {
         let job = Job { opts, dataset, shape, counters_on, ids: &ids };
+        if let Some(cmd) = &opts.pre_shape_cmd {
+            run_shape_hook(cmd, "pre", shape, &opts.arm, opts.block).await?;
+        }
         let hook_dir = if opts.profile_hook.is_some() { tempfile::tempdir().ok() } else { None };
         if let (Some(cmd), Some(dir)) = (&opts.profile_hook, &hook_dir)
             && let Err(e) = run_profile_hook(cmd, "before", &shape.id, &opts.arm, opts.block, dir.path()).await
@@ -470,6 +479,9 @@ async fn run_with(
                     Err(e) => notes.push(format!("{}: invalid profile-summary.json: {e}", shape.id)),
                 }
             }
+        }
+        if let Some(cmd) = &opts.post_shape_cmd {
+            run_shape_hook(cmd, "post", shape, &opts.arm, opts.block).await?;
         }
         let metric = measured.summary.as_ref().map(|m| m.step_ms_ex_stalls);
         shapes.push(measured);
@@ -556,6 +568,39 @@ async fn run_profile_hook(
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         return Err(format!("exited {} ({})", out.status, stderr.trim()));
+    }
+    Ok(())
+}
+
+fn stderr_tail(stderr: &str, max_bytes: usize) -> &str {
+    let trimmed = stderr.trim();
+    if trimmed.len() <= max_bytes {
+        return trimmed;
+    }
+    let mut start = trimmed.len() - max_bytes;
+    while !trimmed.is_char_boundary(start) {
+        start += 1;
+    }
+    &trimmed[start..]
+}
+
+/// Run `--pre-shape-cmd` or `--post-shape-cmd` around a measured shape.
+async fn run_shape_hook(cmd: &str, phase: &str, shape: &ShapeConfig, arm: &str, block: u32) -> anyhow::Result<()> {
+    let out = tokio::process::Command::new("sh")
+        .args(["-c", cmd])
+        .env("SONDE_SHAPE_ID", &shape.id)
+        .env("SONDE_CONCURRENCY", shape.concurrency.to_string())
+        .env("SONDE_CONTEXT_TOKENS", shape.context_tokens.to_string())
+        .env("SONDE_ARM", arm)
+        .env("SONDE_BLOCK", block.to_string())
+        .env("SONDE_PHASE", phase)
+        .output()
+        .await
+        .map_err(|e| anyhow::anyhow!("--{phase}-shape-cmd could not start for shape {}: {e}", shape.id))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let tail = stderr_tail(&stderr, 512);
+        return Err(anyhow::anyhow!("--{phase}-shape-cmd failed for shape {} ({}): {tail}", shape.id, out.status));
     }
     Ok(())
 }
@@ -819,6 +864,8 @@ where
                 telemetry: opts.telemetry,
                 metrics_url: opts.metrics_url.clone(),
                 profile_hook: opts.profile_hook.clone(),
+                pre_shape_cmd: opts.pre_shape_cmd.clone(),
+                post_shape_cmd: opts.post_shape_cmd.clone(),
                 prefix_block: opts.reuse_prefix.then_some(opts.start_block),
                 min_overlap_s: opts.min_overlap_s,
                 status_file: None,

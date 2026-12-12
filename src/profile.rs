@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use flate2::read::GzDecoder;
 use regex::{Regex, RegexBuilder};
@@ -508,6 +508,54 @@ pub fn reduce_files(
         bucket_rows,
         top_kernels,
     })
+}
+
+/// Collect `.json` and `.json.gz` trace files under `dir` (recursively), sorted by path.
+pub fn collect_trace_files(dir: &Path, exclude: Option<&Path>) -> Result<Vec<PathBuf>, String> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    if !dir.is_dir() {
+        return Err(format!("{}: not a directory", dir.display()));
+    }
+    let excluded = exclude.and_then(|p| p.canonicalize().ok().or_else(|| Some(p.to_path_buf())));
+    let mut files = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        let entries = std::fs::read_dir(&cur).map_err(|e| format!("{}: {e}", cur.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("{}: {e}", cur.display()))?;
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if !(name.ends_with(".json") || name.ends_with(".json.gz")) {
+                continue;
+            }
+            if let Some(ex) = &excluded {
+                let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+                if &canon == ex || Some(path.as_path()) == exclude {
+                    continue;
+                }
+            }
+            files.push(path);
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Scan `dir` for `.json` / `.json.gz` Chrome-trace files and reduce them with `preset`.
+/// Returns `Ok(None)` when `dir` does not exist or contains no trace files.
+pub fn reduce_dir(dir: &Path, preset: &str, exclude: Option<&Path>) -> Result<Option<ProfileReport>, String> {
+    let rules = preset_rules(preset)?;
+    let files = collect_trace_files(dir, exclude)?;
+    if files.is_empty() {
+        return Ok(None);
+    }
+    reduce_files(&files, &rules, None).map(Some)
 }
 
 #[cfg(test)]

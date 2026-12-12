@@ -400,6 +400,22 @@ enum Command {
         /// to the shape receipt when written.
         #[arg(long, value_name = "CMD")]
         profile_hook: Option<String>,
+        /// Run `sh -c CMD` before each measured shape (`SONDE_SHAPE_ID`, `SONDE_CONCURRENCY`,
+        /// `SONDE_CONTEXT_TOKENS`, `SONDE_ARM`, `SONDE_BLOCK`, `SONDE_PHASE=pre`).
+        #[arg(long, value_name = "CMD")]
+        pre_shape_cmd: Option<String>,
+        /// Run `sh -c CMD` after each measured shape (`SONDE_PHASE=post`, even on shape request errors).
+        #[arg(long, value_name = "CMD")]
+        post_shape_cmd: Option<String>,
+        /// Scan this directory for `.json` / `.json.gz` Chrome-trace files after measurement and reduce them.
+        #[arg(long, value_name = "DIR")]
+        profile_trace_dir: Option<PathBuf>,
+        /// Kernel classification preset for --profile-trace-dir (`default`, `moe-sm80`, `moe-sm120`, `dense-cuda`).
+        #[arg(long, value_name = "NAME", default_value = "default")]
+        profile_reduce_preset: String,
+        /// Write the reduced GPU profile JSON (`sonde-llm/profile-reduce/v1`) here when --profile-trace-dir is set.
+        #[arg(long, value_name = "FILE")]
+        profile_reduce_out: Option<PathBuf>,
         /// What the change may move, named before the data: `identical` (one prompt set per block; decided on step
         /// time), `numerics` (new prompts per pass; decided on decode rate), or `kernel` (a kernel or graph change: one
         /// prompt set per block, step time decides, tokens per step reported apart, and verdict --kl-report gates PASS).
@@ -3441,6 +3457,11 @@ struct MeasureArgs {
     telemetry: bool,
     metrics_url: Option<String>,
     profile_hook: Option<String>,
+    pre_shape_cmd: Option<String>,
+    post_shape_cmd: Option<String>,
+    profile_trace_dir: Option<PathBuf>,
+    profile_reduce_preset: String,
+    profile_reduce_out: Option<PathBuf>,
     class: sonde_llm::bench::receipt::ChangeClass,
     boot_id: Option<String>,
     recipe_name: Option<String>,
@@ -3459,6 +3480,9 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
     let started = Instant::now();
     if let Some(d) = a.image_digest.as_deref().filter(|d| !sonde_llm::release::is_digest(d)) {
         return Err(sonde_llm::schema::config_err(format!("--image-digest {d} is not sha256:<64 hex>")));
+    }
+    if a.profile_trace_dir.is_some() {
+        sonde_llm::profile::preset_rules(&a.profile_reduce_preset).map_err(sonde_llm::schema::config_err)?;
     }
     let profile = load_profile(&target.profile, target.model.as_deref())?
         .ok_or_else(|| sonde_llm::schema::config_err("measure reads its shapes from a profile: pass --profile"))?;
@@ -3508,6 +3532,8 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
             telemetry: a.telemetry,
             metrics_url: a.metrics_url.clone(),
             profile_hook: a.profile_hook.clone(),
+            pre_shape_cmd: a.pre_shape_cmd.clone(),
+            post_shape_cmd: a.post_shape_cmd.clone(),
             reuse_prefix,
             matrix,
             toggle_base: a.toggle_base.clone(),
@@ -3548,6 +3574,11 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
                 ok = false;
             }
         }
+        maybe_reduce_profile_traces(
+            a.profile_trace_dir.as_deref(),
+            &a.profile_reduce_preset,
+            a.profile_reduce_out.as_deref(),
+        )?;
         return Ok(if ok { 0 } else { 1 });
     }
     let block_idx = a.block.ok_or_else(|| sonde_llm::schema::config_err("measure needs --block"))?;
@@ -3592,6 +3623,8 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
         telemetry: a.telemetry,
         metrics_url: a.metrics_url,
         profile_hook: a.profile_hook,
+        pre_shape_cmd: a.pre_shape_cmd,
+        post_shape_cmd: a.post_shape_cmd,
         prefix_block: None,
         min_overlap_s: a.min_overlap_s,
         status_file: a.status_file,
@@ -3623,9 +3656,32 @@ async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
         println!("note: {n}");
     }
     println!("receipt: {}", out.display());
+    maybe_reduce_profile_traces(
+        a.profile_trace_dir.as_deref(),
+        &a.profile_reduce_preset,
+        a.profile_reduce_out.as_deref(),
+    )?;
     // A block with a shape left unmeasured, or void after its retry, cannot be paired shape by shape: incomplete,
     // never a pass.
     Ok(if block.shapes.iter().all(|s| s.summary.is_some() && s.void.is_none()) { 0 } else { 1 })
+}
+
+fn maybe_reduce_profile_traces(trace_dir: Option<&Path>, preset: &str, out_path: Option<&Path>) -> anyhow::Result<()> {
+    let Some(dir) = trace_dir else {
+        return Ok(());
+    };
+    match sonde_llm::profile::reduce_dir(dir, preset, out_path).map_err(sonde_llm::schema::config_err)? {
+        Some(report) => {
+            print!("{}", report.markdown());
+            if let Some(out) = out_path {
+                write_json(out, &report)?;
+            }
+        }
+        None => {
+            eprintln!("note: no .json or .json.gz trace files found in {}", dir.display());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Args)]
@@ -5483,6 +5539,11 @@ fn main() -> ExitCode {
                 telemetry,
                 metrics_url,
                 profile_hook,
+                pre_shape_cmd,
+                post_shape_cmd,
+                profile_trace_dir,
+                profile_reduce_preset,
+                profile_reduce_out,
                 class,
                 boot_id,
                 recipe_name,
@@ -5517,6 +5578,11 @@ fn main() -> ExitCode {
                     telemetry,
                     metrics_url,
                     profile_hook,
+                    pre_shape_cmd,
+                    post_shape_cmd,
+                    profile_trace_dir,
+                    profile_reduce_preset,
+                    profile_reduce_out,
                     class,
                     boot_id,
                     recipe_name,

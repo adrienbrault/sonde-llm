@@ -445,6 +445,8 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
         telemetry: opts.telemetry,
         metrics_url: opts.metrics_url.clone(),
         profile_hook: opts.profile_hook.clone(),
+        pre_shape_cmd: None,
+        post_shape_cmd: None,
         reuse_prefix: opts.reuse_prefix,
         matrix: Vec::new(),
         toggle_base: None,

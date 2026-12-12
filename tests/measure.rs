@@ -1618,3 +1618,173 @@ async fn screen_stops_early_on_decisive_regression() {
     assert!(!run_dir.join("base-b2.json").exists(), "pair 2 must not run after early stop; files={files:?}\n{stdout}");
     assert!(!run_dir.join("candidate-b2.json").exists(), "pair 2 must not run after early stop; files={files:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pre_and_post_shape_hooks_receive_env_vars_and_fail_cleanly_on_pre_error() {
+    let server = load_mock(Load { token_ms: 4.0, ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile_path = dir.path().join("profile.json");
+    let p =
+        measure_profile(json!([shape("alpha@c1", 1, "prose", 32, 2), shape("beta@c2", 2, "code", 32, 2)]), json!({}));
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let run_dir = dir.path().join("blocks");
+    let hook_log = dir.path().join("hooks.log");
+    let hook_cmd = format!(
+        "printf '%s|%s|%s|%s|%s|%s\\n' \"$SONDE_PHASE\" \"$SONDE_SHAPE_ID\" \"$SONDE_CONCURRENCY\" \"$SONDE_CONTEXT_TOKENS\" \"$SONDE_ARM\" \"$SONDE_BLOCK\" >> '{}'",
+        hook_log.display()
+    );
+
+    let (code, stdout, stderr) = cli(vec![
+        "measure".into(),
+        "--base-url".into(),
+        server.base.clone(),
+        "--profile".into(),
+        profile_path.to_str().unwrap().into(),
+        "--seed".into(),
+        "s".into(),
+        "--block".into(),
+        "0".into(),
+        "--arm".into(),
+        "base".into(),
+        "--class".into(),
+        "identical".into(),
+        "--run-dir".into(),
+        run_dir.to_str().unwrap().into(),
+        "--pre-shape-cmd".into(),
+        hook_cmd.clone(),
+        "--post-shape-cmd".into(),
+        hook_cmd,
+    ])
+    .await;
+    assert_eq!(code, 0, "exit {code}\n{stdout}\n{stderr}");
+    let logged = std::fs::read_to_string(&hook_log).unwrap();
+    let lines: Vec<&str> = logged.lines().collect();
+    assert_eq!(
+        lines,
+        vec![
+            "pre|alpha@c1|1|300|base|0",
+            "post|alpha@c1|1|300|base|0",
+            "pre|beta@c2|2|300|base|0",
+            "post|beta@c2|2|300|base|0",
+        ]
+    );
+
+    // Non-zero --pre-shape-cmd fails cleanly and names the shape and stderr tail.
+    let (code, _, err) = cli(vec![
+        "measure".into(),
+        "--base-url".into(),
+        server.base.clone(),
+        "--profile".into(),
+        profile_path.to_str().unwrap().into(),
+        "--seed".into(),
+        "s".into(),
+        "--block".into(),
+        "1".into(),
+        "--arm".into(),
+        "base".into(),
+        "--class".into(),
+        "identical".into(),
+        "--run-dir".into(),
+        run_dir.to_str().unwrap().into(),
+        "--pre-shape-cmd".into(),
+        "echo 'switch rejected' >&2; exit 7".into(),
+    ])
+    .await;
+    assert_ne!(code, 0);
+    assert!(err.contains("alpha@c1") && err.contains("switch rejected"), "err={err}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_shape_cmd_still_runs_when_shape_fails() {
+    let server =
+        start(Mode { load: Some(Load { token_ms: 2.0, ..Default::default() }), ..Mode::with(&["flaky"]) }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile_path = dir.path().join("profile.json");
+    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 160, 4)]), json!({}));
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let run_dir = dir.path().join("blocks");
+    let hook_log = dir.path().join("post.log");
+    let post_cmd = format!("printf '%s|%s\\n' \"$SONDE_PHASE\" \"$SONDE_SHAPE_ID\" >> '{}'", hook_log.display());
+
+    let (code, stdout, stderr) = cli(vec![
+        "measure".into(),
+        "--base-url".into(),
+        server.base.clone(),
+        "--profile".into(),
+        profile_path.to_str().unwrap().into(),
+        "--seed".into(),
+        "s".into(),
+        "--block".into(),
+        "0".into(),
+        "--arm".into(),
+        "base".into(),
+        "--class".into(),
+        "identical".into(),
+        "--run-dir".into(),
+        run_dir.to_str().unwrap().into(),
+        "--post-shape-cmd".into(),
+        post_cmd,
+    ])
+    .await;
+    // Shape failed so measure exits 1, but post-shape-cmd must still have run.
+    assert_eq!(code, 1, "expected incomplete block exit 1\n{stdout}\n{stderr}");
+    let logged = std::fs::read_to_string(&hook_log).unwrap();
+    assert_eq!(logged.trim(), "post|decode@c2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_trace_dir_auto_reduces_synthetic_traces_with_preset() {
+    let server = load_mock(Load { token_ms: 2.0, ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let profile_path = dir.path().join("profile.json");
+    let p = measure_profile(json!([shape("decode@c1", 1, "prose", 32, 2)]), json!({}));
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let run_dir = dir.path().join("blocks");
+    let trace_dir = dir.path().join("traces");
+    std::fs::create_dir_all(&trace_dir).unwrap();
+    let trace = json!({
+        "traceEvents": [
+            {"name": "ProfilerStep#1", "cat": "user_annotation", "ph": "X", "ts": 0, "dur": 10000},
+            {"name": "marlin_gemm_bf16", "cat": "kernel", "ph": "X", "ts": 100, "dur": 4000},
+            {"name": "ncclDevKernel_AllReduce_Sum_bf16", "cat": "kernel", "ph": "X", "ts": 4200, "dur": 2000},
+            {"name": "flash_fwd_splitkv_kernel", "cat": "kernel", "ph": "X", "ts": 6300, "dur": 1500}
+        ]
+    });
+    std::fs::write(trace_dir.join("step1.json"), serde_json::to_vec(&trace).unwrap()).unwrap();
+    let reduce_out = dir.path().join("profile-reduce.json");
+
+    let (code, stdout, stderr) = cli(vec![
+        "measure".into(),
+        "--base-url".into(),
+        server.base.clone(),
+        "--profile".into(),
+        profile_path.to_str().unwrap().into(),
+        "--seed".into(),
+        "s".into(),
+        "--block".into(),
+        "0".into(),
+        "--arm".into(),
+        "base".into(),
+        "--class".into(),
+        "identical".into(),
+        "--run-dir".into(),
+        run_dir.to_str().unwrap().into(),
+        "--profile-hook".into(),
+        "true".into(),
+        "--profile-trace-dir".into(),
+        trace_dir.to_str().unwrap().into(),
+        "--profile-reduce-preset".into(),
+        "moe-sm80".into(),
+        "--profile-reduce-out".into(),
+        reduce_out.to_str().unwrap().into(),
+    ])
+    .await;
+    assert_eq!(code, 0, "exit {code}\n{stdout}\n{stderr}");
+    assert!(stdout.contains("### GPU Profile") && stdout.contains("moe_gemm"), "stdout:\n{stdout}");
+    let rep: Value = serde_json::from_str(&std::fs::read_to_string(&reduce_out).unwrap()).unwrap();
+    assert_eq!(rep["schema"], json!("sonde-llm/profile-reduce/v1"));
+    assert_eq!(rep["traces"], json!(1));
+    assert_eq!(rep["buckets"]["moe_gemm"], json!(4.0));
+    assert_eq!(rep["buckets"]["allreduce_comm"], json!(2.0));
+    assert_eq!(rep["buckets"]["attention"], json!(1.5));
+}
