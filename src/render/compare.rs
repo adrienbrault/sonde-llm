@@ -1,26 +1,30 @@
 //! Multi-arm comparison of qualify receipts as one self-contained dark HTML report.
 //!
-//! The page embeds its CSS and SVG. A published comparison has to open offline, with no stylesheet or script to rot
-//! or to contact another host. Charts and the table are pure functions of the receipts and the optional KL and eval
-//! files: the same inputs always produce the same bytes.
+//! Charts are built as `charming::Chart` ECharts options serialized deterministically into the HTML alongside a
+//! pure-HTML/CSS dark-mode comparison table so the report remains readable offline and without JavaScript. The same
+//! inputs always produce the same bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use charming::Chart;
+use charming::component::{Axis, Grid, Legend, LegendType, Title};
+use charming::element::{
+    AxisLabel, AxisLine, AxisPointer, AxisPointerType, AxisType, Color, ItemStyle, Label, LabelPosition, LineStyle,
+    NameLocation, SplitLine, TextStyle, Tooltip, Trigger,
+};
+use charming::series::{Bar, Line, Scatter};
 use serde::Serialize;
 use serde_json::{Map, Value};
-use svg::Document;
-use svg::node::element::{Circle, Group, Line, Polyline, Rectangle, Title};
 
-use super::{DARK, Set, ellipsize, fmt_compact, fmt_num, fmt_rate, kind_label, px, text, text_width};
+use super::{DARK, fmt_rate, kind_label};
 use crate::bench::receipt::{Cell, CellKind, Receipt, fmt_depth};
 
 pub const SCHEMA: &str = "sonde-llm/compare/v1";
 
 const COLOURS: [&str; 8] = ["#3d9bff", "#ff7a2f", "#00c79a", "#c792ea", "#ffd166", "#ff6b8a", "#7ee0ff", "#e6edf3"];
-const W: f64 = 800.0;
-const PAD: f64 = 28.0;
 const FONTS: &str = "system-ui, -apple-system, 'Segoe UI', 'DejaVu Sans', sans-serif";
+const ECHARTS_CDN: &str = "https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js";
 
 /// One arm of a comparison: its qualify or receipt file, plus KL and external-eval numbers when supplied.
 #[derive(Debug, Clone)]
@@ -158,7 +162,7 @@ pub fn build(input: &Input) -> Result<Report, String> {
     let title = title_of(input)?;
     let arms: Vec<String> = input.arms.iter().map(|a| a.label.clone()).collect();
     let rows = metric_rows(&input.arms);
-    let charts = charts_svg(&input.arms, &rows);
+    let charts = charts_echarts(&input.arms, &rows);
     let html = page(&title, &arms, &rows, &charts);
     let markdown = markdown(&title, &arms[0], &arms, &rows);
     Ok(Report { schema: SCHEMA, title, baseline: arms[0].clone(), arms, rows, html, markdown })
@@ -541,11 +545,13 @@ fn decode_speed(arm: &Arm) -> Option<(String, f64)> {
     None
 }
 
-struct ChartSvg {
-    svg: String,
+struct ChartSpec {
+    id: &'static str,
+    title: &'static str,
+    option_json: String,
 }
 
-fn charts_svg(arms: &[Arm], rows: &[Row]) -> Vec<ChartSvg> {
+fn charts_echarts(arms: &[Arm], rows: &[Row]) -> Vec<ChartSpec> {
     let mut out = Vec::new();
     if let Some(chart) = decode_chart(arms, rows) {
         out.push(chart);
@@ -563,7 +569,65 @@ fn rows_with<'a>(rows: &'a [Row], prefix: &str) -> Vec<&'a Row> {
     rows.iter().filter(|r| r.id.starts_with(prefix)).collect()
 }
 
-fn decode_chart(arms: &[Arm], rows: &[Row]) -> Option<ChartSvg> {
+fn base_chart(title: &str, subtitle: &str, legend_items: Vec<String>) -> Chart {
+    let palette: Vec<Color> = COLOURS.iter().map(|c| Color::Value((*c).into())).collect();
+    Chart::new()
+        .background_color(DARK.surface)
+        .color(palette)
+        .title(
+            Title::new()
+                .text(title)
+                .subtext(subtitle)
+                .left(16)
+                .top(14)
+                .text_style(TextStyle::new().color(DARK.ink).font_size(16))
+                .subtext_style(TextStyle::new().color(DARK.ink2).font_size(12)),
+        )
+        .legend(
+            Legend::new()
+                .type_(LegendType::Scroll)
+                .top(62)
+                .left(16)
+                .text_style(TextStyle::new().color(DARK.ink2).font_size(12))
+                .data(legend_items),
+        )
+        .grid(Grid::new().left("64").right("28").top("108").bottom("44").contain_label(true))
+}
+
+fn axis_tooltip(pointer: AxisPointerType) -> Tooltip {
+    Tooltip::new()
+        .trigger(Trigger::Axis)
+        .background_color(DARK.page)
+        .border_color(DARK.border)
+        .axis_pointer(AxisPointer::new().type_(pointer))
+}
+
+fn category_axis(data: Vec<String>) -> Axis {
+    Axis::new()
+        .type_(AxisType::Category)
+        .data(data)
+        .axis_line(AxisLine::new().line_style((1.0, DARK.axis)))
+        .axis_label(AxisLabel::new().color(DARK.ink2))
+}
+
+fn value_axis(name: &str) -> Axis {
+    Axis::new()
+        .type_(AxisType::Value)
+        .name(name)
+        .name_text_style(TextStyle::new().color(DARK.ink2).font_size(11))
+        .axis_line(AxisLine::new().line_style((1.0, DARK.axis)))
+        .axis_label(AxisLabel::new().color(DARK.ink2))
+        .split_line(SplitLine::new().line_style(LineStyle::new().color(DARK.grid)))
+}
+
+fn serialize_chart(id: &'static str, title: &'static str, chart: &Chart) -> ChartSpec {
+    let raw = serde_json::to_string(chart).expect("echarts option serializes to json");
+    // Escape HTML-significant characters as JSON unicode escapes so raw tags never appear inside <script>.
+    let option_json = raw.replace('&', "\\u0026").replace('<', "\\u003c").replace('>', "\\u003e");
+    ChartSpec { id, title, option_json }
+}
+
+fn decode_chart(arms: &[Arm], rows: &[Row]) -> Option<ChartSpec> {
     let (prefix, subtitle) = [
         ("decode.floor.", "Floor decode aggregate, tok/s"),
         ("decode.ceiling.", "Ceiling decode aggregate, tok/s"),
@@ -571,26 +635,46 @@ fn decode_chart(arms: &[Arm], rows: &[Row]) -> Option<ChartSvg> {
     ]
     .into_iter()
     .find(|(prefix, _)| rows.iter().any(|r| r.id.starts_with(prefix)))?;
-    let series = rows_with(rows, prefix);
-    let values = series.iter().flat_map(|r| r.cells.iter().filter_map(|c| c.value)).collect::<Vec<_>>();
-    let axis = axis_max(values.iter().copied());
-    let (mut doc, geom) = frame("compare-decode", "Decode throughput", subtitle, arms);
-    doc = y_axis(doc, &geom, axis, true);
-    doc = grouped_bars(doc, &geom, axis, &series);
-    Some(ChartSvg { svg: inline_svg(doc) })
+    let series_rows = rows_with(rows, prefix);
+    let categories: Vec<String> =
+        series_rows.iter().map(|r| r.id.rsplit('.').next().unwrap_or(r.label.as_str()).to_string()).collect();
+    let arm_names: Vec<String> = arms.iter().map(|a| a.label.clone()).collect();
+    let mut chart = base_chart("Decode throughput", subtitle, arm_names)
+        .tooltip(axis_tooltip(AxisPointerType::Shadow))
+        .x_axis(category_axis(categories))
+        .y_axis(value_axis("tok/s"));
+    for (ai, arm) in arms.iter().enumerate() {
+        let data: Vec<Option<f64>> =
+            series_rows.iter().map(|r| r.cells.get(ai).and_then(|c| c.value).filter(|v| *v > 0.0)).collect();
+        chart =
+            chart.series(Bar::new().name(arm.label.clone()).item_style(ItemStyle::new().color(colour(ai))).data(data));
+    }
+    Some(serialize_chart("compare-decode", "Decode throughput", &chart))
 }
 
-fn prefill_chart(arms: &[Arm], rows: &[Row]) -> Option<ChartSvg> {
-    let series = rows_with(rows, "prefill.");
-    if series.is_empty() {
+fn prefill_chart(arms: &[Arm], rows: &[Row]) -> Option<ChartSpec> {
+    let series_rows = rows_with(rows, "prefill.");
+    if series_rows.is_empty() {
         return None;
     }
-    let values = series.iter().flat_map(|r| r.cells.iter().filter_map(|c| c.value)).collect::<Vec<_>>();
-    let axis = axis_max(values.iter().copied());
-    let (mut doc, geom) = frame("compare-prefill", "Prefill ramp", "Prefill tok/s by context depth", arms);
-    doc = y_axis(doc, &geom, axis, true);
-    doc = lines(doc, &geom, axis, &series, true);
-    Some(ChartSvg { svg: inline_svg(doc) })
+    let categories: Vec<String> = series_rows.iter().map(|r| prefill_tick(&r.id)).collect();
+    let arm_names: Vec<String> = arms.iter().map(|a| a.label.clone()).collect();
+    let mut chart = base_chart("Prefill ramp", "Prefill tok/s by context depth", arm_names)
+        .tooltip(axis_tooltip(AxisPointerType::Line))
+        .x_axis(category_axis(categories))
+        .y_axis(value_axis("tok/s"));
+    for (ai, arm) in arms.iter().enumerate() {
+        let data: Vec<Option<f64>> = series_rows.iter().map(|r| r.cells.get(ai).and_then(|c| c.value)).collect();
+        chart = chart.series(
+            Line::new()
+                .name(arm.label.clone())
+                .symbol_size(7)
+                .line_style(LineStyle::new().width(2))
+                .item_style(ItemStyle::new().color(colour(ai)))
+                .data(data),
+        );
+    }
+    Some(serialize_chart("compare-prefill", "Prefill ramp", &chart))
 }
 
 struct ParetoPoint {
@@ -600,7 +684,7 @@ struct ParetoPoint {
     y: f64,
 }
 
-fn pareto_chart(arms: &[Arm]) -> Option<ChartSvg> {
+fn pareto_chart(arms: &[Arm]) -> Option<ChartSpec> {
     let quality = quality_axis(arms)?;
     let points: Vec<ParetoPoint> = arms
         .iter()
@@ -614,28 +698,28 @@ fn pareto_chart(arms: &[Arm]) -> Option<ChartSvg> {
     if points.is_empty() {
         return None;
     }
-    let x_max = axis_max(points.iter().map(|p| p.x));
-    let y_max = axis_max(points.iter().map(|p| p.y));
-    // Ticks and points share the rounded axis, so a mark sits on the same scale as its gridline.
-    let (x_top, _) = nice_axis(x_max);
-    let (y_top, _) = nice_axis(y_max);
     let subtitle = format!("Decode tok/s versus {}", quality_title(&quality));
-    let (mut doc, geom) = frame("compare-pareto", "Decode speed and quality", &subtitle, arms);
-    doc = y_axis(doc, &geom, y_max, false);
-    doc = x_axis(doc, &geom, x_max);
-    for point in &points {
-        let x = geom.x_value(point.x, x_top);
-        let y = geom.y(point.y, y_top);
-        let tip =
-            format!("{}: {} tok/s, {}", point.arm, fmt_rate(point.x), fmt_metric(point.y, quality_unit(&quality)));
-        doc = doc.add(
-            Group::new()
-                .add(Title::new(tip))
-                .add(Circle::new().set("cx", px(x)).set("cy", px(y)).set("r", 6).set("fill", point.colour)),
+    let legend_names: Vec<String> = points.iter().map(|p| p.arm.clone()).collect();
+    let mut chart = base_chart("Decode speed and quality", &subtitle, legend_names)
+        .tooltip(Tooltip::new().trigger(Trigger::Item).background_color(DARK.page).border_color(DARK.border))
+        .x_axis(
+            value_axis("Decode tok/s")
+                .name_location(NameLocation::Middle)
+                .name_gap(28)
+                .split_line(SplitLine::new().line_style(LineStyle::new().color(DARK.grid))),
+        )
+        .y_axis(value_axis(quality_unit(&quality)));
+    for point in points {
+        chart = chart.series(
+            Scatter::new()
+                .name(point.arm.clone())
+                .symbol_size(12)
+                .item_style(ItemStyle::new().color(point.colour))
+                .label(Label::new().show(true).position(LabelPosition::Top).color(DARK.ink).formatter("{a}"))
+                .data(vec![vec![point.x, point.y]]),
         );
-        doc = doc.add(point_label(&geom, x, y, &point.arm));
     }
-    Some(ChartSvg { svg: inline_svg(doc) })
+    Some(serialize_chart("compare-pareto", "Decode speed and quality", &chart))
 }
 
 fn quality_unit(quality: &Quality) -> &'static str {
@@ -645,251 +729,7 @@ fn quality_unit(quality: &Quality) -> &'static str {
     }
 }
 
-struct Geom {
-    left: f64,
-    right: f64,
-    top: f64,
-    bottom: f64,
-}
-
-impl Geom {
-    fn y(&self, value: f64, axis_max: f64) -> f64 {
-        let t = if axis_max <= 0.0 { 0.0 } else { (value / axis_max).clamp(0.0, 1.0) };
-        self.bottom - t * (self.bottom - self.top)
-    }
-
-    fn x_slot(&self, index: usize, count: usize) -> f64 {
-        let count = count.max(1) as f64;
-        let width = (self.right - self.left) / count;
-        self.left + (index as f64 + 0.5) * width
-    }
-
-    fn x_value(&self, value: f64, axis_max: f64) -> f64 {
-        let t = if axis_max <= 0.0 { 0.0 } else { (value / axis_max).clamp(0.0, 1.0) };
-        self.left + t * (self.right - self.left)
-    }
-}
-
-fn frame(id: &str, title: &str, subtitle: &str, arms: &[Arm]) -> (Document, Geom) {
-    let legend = legend_rows(arms);
-    let top = 86.0 + legend.len() as f64 * 22.0;
-    let bottom = top + 230.0;
-    let height = bottom + 36.0;
-    let mut doc = Document::new()
-        .set("id", id)
-        .set("width", W)
-        .set("height", height.round())
-        .set("viewBox", (0, 0, W, height))
-        .set("font-family", FONTS)
-        .set("role", "img")
-        .add(Title::new(title))
-        .add(Rectangle::new().set("x", 0).set("y", 0).set("width", W).set("height", height).set("fill", DARK.page))
-        .add(text(PAD, 32.0, 18.0, DARK.ink, title).set("font-weight", 600))
-        .add(text(PAD, 54.0, 13.0, DARK.ink2, ellipsize(subtitle, 13.0, W - 2.0 * PAD)));
-    doc = draw_legend(doc, &legend);
-    (doc, Geom { left: 64.0, right: W - PAD, top, bottom })
-}
-
-fn legend_rows(arms: &[Arm]) -> Vec<Vec<(String, String)>> {
-    let max_w = W - 2.0 * PAD;
-    let mut rows = Vec::new();
-    let mut row = Vec::new();
-    let mut used = 0.0;
-    for (i, arm) in arms.iter().enumerate() {
-        let width = 28.0 + text_width(&arm.label, 12.0) + 18.0;
-        if !row.is_empty() && used + width > max_w {
-            rows.push(row);
-            row = Vec::new();
-            used = 0.0;
-        }
-        row.push((arm.label.clone(), colour(i).to_string()));
-        used += width;
-    }
-    if !row.is_empty() {
-        rows.push(row);
-    }
-    rows
-}
-
-fn draw_legend(mut doc: Document, rows: &[Vec<(String, String)>]) -> Document {
-    for (r, row) in rows.iter().enumerate() {
-        let y = 78.0 + r as f64 * 22.0;
-        let mut x = PAD;
-        for (label, colour) in row {
-            doc = doc.add(
-                Rectangle::new()
-                    .set("x", px(x))
-                    .set("y", px(y - 9.0))
-                    .set("width", 14)
-                    .set("height", 10)
-                    .set("rx", 2)
-                    .set("fill", colour.as_str()),
-            );
-            doc = doc.add(text(x + 20.0, y, 12.0, DARK.ink2, label.as_str()));
-            x += 28.0 + text_width(label, 12.0) + 18.0;
-        }
-    }
-    doc
-}
-
-fn y_axis(mut doc: Document, geom: &Geom, axis_max: f64, rate: bool) -> Document {
-    let (top, step) = nice_axis(axis_max);
-    let mut value = 0.0;
-    let mut guard = 0;
-    while value <= top + step * 0.01 && guard < 12 {
-        let y = geom.y(value, top);
-        doc = doc.add(grid_line(geom.left, y, geom.right, y));
-        doc = doc.add(
-            text(geom.left - 8.0, y + 4.0, 11.0, DARK.ink2, tick_text(value, top, rate)).set("text-anchor", "end"),
-        );
-        value += step;
-        guard += 1;
-    }
-    doc.add(grid_line(geom.left, geom.top, geom.left, geom.bottom).set("stroke", DARK.axis))
-}
-
-fn x_axis(mut doc: Document, geom: &Geom, axis_max: f64) -> Document {
-    let (top, step) = nice_axis(axis_max);
-    let mut value = 0.0;
-    let mut guard = 0;
-    while value <= top + step * 0.01 && guard < 12 {
-        let x = geom.x_value(value, top);
-        doc = doc.add(
-            text(x, geom.bottom + 18.0, 11.0, DARK.ink2, tick_text(value, top, true)).set("text-anchor", "middle"),
-        );
-        value += step;
-        guard += 1;
-    }
-    doc.add(grid_line(geom.left, geom.bottom, geom.right, geom.bottom).set("stroke", DARK.axis))
-}
-
-fn grouped_bars(mut doc: Document, geom: &Geom, axis_max: f64, rows: &[&Row]) -> Document {
-    let (top, _) = nice_axis(axis_max);
-    let groups = rows.len().max(1);
-    let arms = rows.first().map(|r| r.cells.len()).unwrap_or(1).max(1);
-    let group_w = (geom.right - geom.left) / groups as f64;
-    let bar_w = (group_w * 0.72 / arms as f64).max(1.0);
-    for (gi, row) in rows.iter().enumerate() {
-        let center = geom.left + (gi as f64 + 0.5) * group_w;
-        let origin = center - bar_w * arms as f64 / 2.0;
-        for (ai, cell) in row.cells.iter().enumerate() {
-            let Some(value) = cell.value.filter(|v| *v > 0.0) else { continue };
-            let x = origin + ai as f64 * bar_w;
-            let y = geom.y(value, top);
-            let tip = format!("{} · {}: {} tok/s", cell.arm, row.label, fmt_rate(value));
-            doc = doc.add(
-                Group::new().add(Title::new(tip)).add(
-                    Rectangle::new()
-                        .set("x", px(x + 1.0))
-                        .set("y", px(y))
-                        .set("width", px((bar_w - 2.0).max(1.0)))
-                        .set("height", px((geom.bottom - y).max(0.0)))
-                        .set("rx", 2)
-                        .set("fill", colour(ai)),
-                ),
-            );
-        }
-        let tick = row.id.rsplit('.').next().unwrap_or(row.label.as_str());
-        doc = doc.add(text(center, geom.bottom + 18.0, 12.0, DARK.ink2, tick).set("text-anchor", "middle"));
-    }
-    doc
-}
-
-fn lines(mut doc: Document, geom: &Geom, axis_max: f64, rows: &[&Row], depth_ticks: bool) -> Document {
-    let (top, _) = nice_axis(axis_max);
-    let arms = rows.first().map(|r| r.cells.len()).unwrap_or(0);
-    for ai in 0..arms {
-        let pts: Vec<(f64, f64, String)> = rows
-            .iter()
-            .enumerate()
-            .filter_map(|(gi, row)| {
-                let value = row.cells.get(ai)?.value?;
-                let x = geom.x_slot(gi, rows.len());
-                let y = geom.y(value, top);
-                let tip = format!("{} · {}: {}", row.cells[ai].arm, row.label, fmt_metric(value, &row.unit));
-                Some((x, y, tip))
-            })
-            .collect();
-        if pts.len() >= 2 {
-            let points = pts.iter().map(|(x, y, _)| format!("{},{}", px(*x), px(*y))).collect::<Vec<_>>().join(" ");
-            doc = doc.add(
-                Polyline::new()
-                    .set("points", points)
-                    .set("fill", "none")
-                    .set("stroke", colour(ai))
-                    .set("stroke-width", 2)
-                    .set("stroke-linejoin", "round")
-                    .set("stroke-linecap", "round"),
-            );
-        }
-        for (x, y, tip) in &pts {
-            doc = doc.add(
-                Group::new()
-                    .add(Title::new(tip.as_str()))
-                    .add(Circle::new().set("cx", px(*x)).set("cy", px(*y)).set("r", 4.5).set("fill", colour(ai))),
-            );
-        }
-    }
-    for (gi, row) in rows.iter().enumerate() {
-        let tick = if depth_ticks { prefill_tick(&row.id) } else { row.label.clone() };
-        doc = doc.add(
-            text(geom.x_slot(gi, rows.len()), geom.bottom + 18.0, 12.0, DARK.ink2, tick).set("text-anchor", "middle"),
-        );
-    }
-    doc
-}
-
-fn point_label(geom: &Geom, x: f64, y: f64, label: &str) -> svg::node::element::Element {
-    let width = text_width(label, 11.0);
-    let (tx, anchor) = if x + 10.0 + width > geom.right { (x - 10.0, "end") } else { (x + 10.0, "start") };
-    text(tx, y - 8.0, 11.0, DARK.ink, label).set("text-anchor", anchor)
-}
-
-fn grid_line(x1: f64, y1: f64, x2: f64, y2: f64) -> Line {
-    Line::new()
-        .set("x1", px(x1))
-        .set("y1", px(y1))
-        .set("x2", px(x2))
-        .set("y2", px(y2))
-        .set("stroke", DARK.grid)
-        .set("stroke-width", 1)
-}
-
-fn nice_axis(max: f64) -> (f64, f64) {
-    if max <= 0.0 {
-        return (1.0, 0.25);
-    }
-    let raw = max / 4.0;
-    let mag = 10f64.powf(raw.log10().floor());
-    let step = [1.0, 2.0, 2.5, 5.0, 10.0].into_iter().map(|m| m * mag).find(|s| *s >= raw).unwrap_or(10.0 * mag);
-    ((max / step).ceil() * step, step)
-}
-
-fn axis_max(values: impl Iterator<Item = f64>) -> f64 {
-    let max = values.filter(|v| v.is_finite()).fold(0.0_f64, f64::max);
-    max * 1.08
-}
-
-fn tick_text(value: f64, top: f64, rate: bool) -> String {
-    if rate && top >= 10_000.0 {
-        fmt_compact(value)
-    } else if (value - value.round()).abs() < 1e-6 {
-        fmt_num(value, 0)
-    } else {
-        fmt_num(value, 1)
-    }
-}
-
-fn inline_svg(doc: Document) -> String {
-    let raw = doc.to_string();
-    let body = raw.trim_start();
-    body.strip_prefix("<?xml")
-        .and_then(|rest| rest.find("?>").map(|i| rest[i + 2..].trim_start()))
-        .unwrap_or(body)
-        .to_string()
-}
-
-fn page(title: &str, arms: &[String], rows: &[Row], charts: &[ChartSvg]) -> String {
+fn page(title: &str, arms: &[String], rows: &[Row], charts: &[ChartSpec]) -> String {
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"color-scheme\" content=\"dark\">\n<title>");
@@ -906,8 +746,15 @@ fn page(title: &str, arms: &[String], rows: &[Row], charts: &[ChartSvg]) -> Stri
         out.push_str("<p class=\"meta\">No chartable measurements.</p>\n");
     }
     for chart in charts {
-        out.push_str(&chart.svg);
-        out.push('\n');
+        out.push_str("<div class=\"chart-card\">\n<div id=\"");
+        out.push_str(chart.id);
+        out.push_str("\" class=\"chart-canvas\" role=\"img\" aria-label=\"");
+        out.push_str(chart.title);
+        out.push_str("\"></div>\n<script type=\"application/json\" id=\"");
+        out.push_str(chart.id);
+        out.push_str("-spec\">");
+        out.push_str(&chart.option_json);
+        out.push_str("</script>\n</div>\n");
     }
     out.push_str("</section>\n<table>\n<thead>\n<tr><th>Metric</th>");
     for arm in arms {
@@ -927,7 +774,36 @@ fn page(title: &str, arms: &[String], rows: &[Row], charts: &[ChartSvg]) -> Stri
         }
         out.push_str("</tr>\n");
     }
-    out.push_str("</tbody>\n</table>\n</main>\n</body>\n</html>\n");
+    out.push_str("</tbody>\n</table>\n</main>\n");
+    if !charts.is_empty() {
+        out.push_str("<script src=\"");
+        out.push_str(ECHARTS_CDN);
+        out.push_str("\"></script>\n<script>\n");
+        out.push_str(
+            "(function () {\n\
+             if (typeof echarts === \"undefined\") {\n\
+               document.querySelectorAll(\".chart-canvas\").forEach(function (el) {\n\
+                 el.classList.add(\"chart-offline\");\n\
+                 el.textContent = \"Interactive chart requires ECharts (offline table below).\";\n\
+               });\n\
+               return;\n\
+             }\n\
+             var charts = [];\n\
+             document.querySelectorAll(\".chart-canvas\").forEach(function (el) {\n\
+               var spec = document.getElementById(el.id + \"-spec\");\n\
+               if (!spec) return;\n\
+               var chart = echarts.init(el);\n\
+               chart.setOption(JSON.parse(spec.textContent));\n\
+               charts.push(chart);\n\
+             });\n\
+             window.addEventListener(\"resize\", function () {\n\
+               charts.forEach(function (c) { c.resize(); });\n\
+             });\n\
+             })();\n",
+        );
+        out.push_str("</script>\n");
+    }
+    out.push_str("</body>\n</html>\n");
     out
 }
 
@@ -938,7 +814,9 @@ fn css() -> String {
          h1{{font-size:28px;font-weight:600;margin:0 0 8px}}\
          .meta{{color:{ink2};margin:0 0 24px}}\
          .charts{{display:flex;flex-direction:column;gap:16px;margin:0 0 28px}}\
-         .charts svg{{width:100%;height:auto;display:block}}\
+         .chart-card{{background:{surface};border:1px solid {grid};border-radius:8px;overflow:hidden}}\
+         .chart-canvas{{width:100%;height:360px}}\
+         .chart-offline{{height:auto;padding:14px 16px;color:{ink2};font-size:13px}}\
          table{{width:100%;border-collapse:collapse}}\
          th,td{{text-align:right;padding:8px 12px;border-bottom:1px solid {grid};font-variant-numeric:tabular-nums}}\
          th:first-child,td:first-child{{text-align:left}}\
@@ -947,6 +825,7 @@ fn css() -> String {
          .delta{{color:{ink2};font-size:12px;margin-left:6px}}\
          .best .delta{{color:{best}}}",
         page = DARK.page,
+        surface = DARK.surface,
         ink = DARK.ink,
         ink2 = DARK.ink2,
         grid = DARK.grid,
@@ -1131,7 +1010,7 @@ mod tests {
     }
 
     #[test]
-    fn table_deltas_best_values_and_dark_svg_report() {
+    fn table_deltas_best_values_and_dark_echarts_report() {
         let mut faster = arm("cand", 150.0);
         // Dyadic rates so the percent is exact in f64, not a rounded decimal.
         faster.kl =
@@ -1168,19 +1047,38 @@ mod tests {
 
         let html = &report.html;
         assert!(html.contains(DARK.page) && DARK.page == "#0d1117", "{html}");
-        assert!(html.contains("id=\"compare-decode\"") && html.contains("<rect") && html.contains(">c1<"));
-        assert!(html.contains(">c4<") && html.contains(">c8<"));
-        assert!(html.contains("id=\"compare-prefill\"") && html.contains("<polyline") && html.contains(">4K<"));
-        assert!(html.contains(">64K<") && html.contains("id=\"compare-pareto\"") && html.contains("<circle"));
+        assert!(html.contains(DARK.surface) && DARK.surface == "#141b26", "{html}");
+        assert!(html.contains("id=\"compare-decode\"") && html.contains("id=\"compare-prefill\""));
+        assert!(html.contains("id=\"compare-pareto\"") && html.contains("echarts.min.js"));
+
+        let decode_spec = chart_spec(html, "compare-decode");
+        assert_eq!(decode_spec["backgroundColor"], json!(DARK.surface));
+        assert_eq!(decode_spec["xAxis"]["data"], json!(["c1", "c4", "c8"]));
+        assert_eq!(decode_spec["legend"]["data"], json!([{"name": "base"}, {"name": "cand"}]));
+        assert_eq!(decode_spec["series"][0]["type"], json!("bar"));
+        assert_eq!(decode_spec["series"][0]["name"], json!("base"));
+        assert_eq!(decode_spec["series"][0]["data"][0], json!(100.0));
+        assert_eq!(decode_spec["series"][1]["name"], json!("cand"));
+        assert_eq!(decode_spec["series"][1]["data"][0], json!(150.0));
+
+        let prefill_spec = chart_spec(html, "compare-prefill");
+        assert_eq!(prefill_spec["xAxis"]["data"], json!(["4K", "64K"]));
+        assert_eq!(prefill_spec["series"][0]["type"], json!("line"));
+        assert_eq!(prefill_spec["series"][0]["data"][0], json!(12_000.0));
+        assert_eq!(prefill_spec["series"][1]["data"][0], json!(20_000.0));
+
+        let pareto_spec = chart_spec(html, "compare-pareto");
+        assert_eq!(pareto_spec["series"][0]["type"], json!("scatter"));
+        assert_eq!(pareto_spec["series"][0]["name"], json!("base"));
+        assert_eq!(pareto_spec["series"][1]["name"], json!("cand"));
+        assert_eq!(pareto_spec["series"][1]["data"][0][1], json!(0.0625));
+
         assert!(html.contains("base") && html.contains("cand"));
         assert!(html.contains("+50.0%") && html.contains("-50.0%"));
         assert!(html.contains("class=\"best\""));
         assert!(html.contains("data-metric=\"decode.floor.c1\""));
         assert!(html.contains("data-arm=\"cand\" data-best=\"1\" data-value=\"150.0\" data-delta-pct=\"50.0\""));
         assert!(html.contains("data-metric=\"kl.mean\""));
-        assert!(!html.contains("<script") && !html.contains("<link") && !html.to_ascii_lowercase().contains("cdn"));
-        let urls = html.replace("http://www.w3.org/2000/svg", "");
-        assert!(!urls.contains("http://") && !urls.contains("https://"));
         assert!(report.markdown.contains("**150.0 (+50.0%)**"));
         assert!(report.markdown.contains("0.0625 (-50.0%)"));
         assert_eq!(report.to_json()["schema"], json!(SCHEMA));
@@ -1190,23 +1088,13 @@ mod tests {
         assert_eq!(floor["cells"][1]["delta_pct"], json!(50.0));
         assert_eq!(floor["cells"][1]["best"], json!(true));
         assert_eq!(floor["higher_better"], json!(true));
-
-        for svg in svgs(html) {
-            resvg::usvg::Tree::from_str(svg, &resvg::usvg::Options::default()).unwrap();
-        }
     }
 
-    fn svgs(html: &str) -> Vec<&str> {
-        let mut rest = html;
-        let mut out = Vec::new();
-        while let Some(start) = rest.find("<svg") {
-            let tail = &rest[start..];
-            let end = tail.find("</svg>").expect("svg closes");
-            out.push(&tail[..end + "</svg>".len()]);
-            rest = &tail[end + "</svg>".len()..];
-        }
-        assert!(!out.is_empty());
-        out
+    fn chart_spec(html: &str, id: &str) -> Value {
+        let open = format!("<script type=\"application/json\" id=\"{id}-spec\">");
+        let start = html.find(&open).unwrap_or_else(|| panic!("missing spec {id}")) + open.len();
+        let end = start + html[start..].find("</script>").expect("spec script closes");
+        serde_json::from_str(&html[start..end]).unwrap()
     }
 
     #[test]

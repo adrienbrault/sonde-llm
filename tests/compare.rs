@@ -73,17 +73,19 @@ fn two_arms_write_a_dark_report_with_an_exact_delta() {
     assert!(out.contains("compared 2 arms (baseline base)"), "{out}");
 
     let page = std::fs::read_to_string(&html).unwrap();
-    assert!(page.contains("#0d1117"), "{page}");
-    assert!(page.contains("id=\"compare-decode\"") && page.contains("<rect") && page.contains(">c1<"));
+    assert!(page.contains("#0d1117") && page.contains("#141b26"), "{page}");
+    assert!(page.contains("id=\"compare-decode\"") && page.contains("id=\"compare-decode-spec\""));
+    assert!(page.contains("id=\"compare-prefill\"") && page.contains("id=\"compare-prefill-spec\""));
+    assert!(page.contains("id=\"compare-pareto\"") && page.contains("id=\"compare-pareto-spec\""));
+    assert!(page.contains("echarts.min.js") && page.contains("echarts.init("));
     assert!(
-        page.contains("id=\"compare-prefill\"") && page.contains("id=\"compare-pareto\"") && page.contains("<circle")
+        page.contains("\"type\":\"bar\"")
+            && page.contains("\"type\":\"line\"")
+            && page.contains("\"type\":\"scatter\"")
     );
     assert!(page.contains("base") && page.contains("cand") && page.contains("+50.0%"));
     assert!(page.contains("class=\"best\""));
     assert!(page.contains("data-arm=\"cand\" data-best=\"1\" data-value=\"150.0\" data-delta-pct=\"50.0\""));
-    assert!(!page.contains("<script") && !page.contains("<link"));
-    let urls = page.replace("http://www.w3.org/2000/svg", "");
-    assert!(!urls.contains("http://") && !urls.contains("https://"));
 
     let markdown = std::fs::read_to_string(&md).unwrap();
     assert!(markdown.contains("# Loaded") && markdown.contains("**150.0 (+50.0%)**"), "{markdown}");
