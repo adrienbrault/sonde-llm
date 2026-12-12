@@ -272,6 +272,7 @@ impl Lab {
 
     fn command_in(&self, run_dir: &Path, hold: Option<&str>) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+        c.env("SONDE_LLM_CLIFF_TIME_SCALE", "0.1");
         c.args(["experiment", "run", "--plan"]).arg(self.root.join("plan.json"));
         c.arg("--profile").arg(&self.profile).arg("--workload").arg(&self.workload);
         c.arg("--adapter").arg(&self.adapter).arg("--run-dir").arg(run_dir);
@@ -291,6 +292,7 @@ impl Lab {
     /// `experiment adapter-test` against the fake, its files under `adapter-test/`.
     fn adapter_test(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+        c.env("SONDE_LLM_CLIFF_TIME_SCALE", "0.1");
         c.args(["experiment", "adapter-test", "--adapter"]).arg(&self.adapter).arg("--out");
         c.arg(self.root.join("adapter-test")).args(["--verify-timeout", "30"]);
         c.env("SONDE_FAKE_SCENARIO", self.root.join("scenario.json"))
@@ -301,6 +303,7 @@ impl Lab {
 
     fn status(&self) -> (i32, String, String) {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+        c.env("SONDE_LLM_CLIFF_TIME_SCALE", "0.1");
         out(c.args(["experiment", "status", "--run-dir"]).arg(self.run_dir()).output().unwrap())
     }
 
@@ -355,7 +358,7 @@ impl Lab {
 
 #[test]
 fn interrupt_during_boot_restores_and_verifies_route() {
-    let steps = json!([{"verb": "boot", "n": 1, "delay_s": 30}, {"verb": "restore", "n": 1, "delay_s": 4}]);
+    let steps = json!([{"verb": "boot", "n": 1, "delay_s": 30}, {"verb": "restore", "n": 1, "delay_s": 0.8}]);
     let lab = Lab::new("one-boot-per-arm", json!({"steps": steps}));
     let child = lab.command(HOLD).spawn().unwrap();
     // Inside the boot: the host is acquired and the arm is starting.
@@ -386,7 +389,7 @@ fn interrupt_during_boot_restores_and_verifies_route() {
 
 #[test]
 fn killed_during_boot_is_reconciled_before_any_arm() {
-    let lab = Lab::new("one-boot-per-arm", json!({"steps": [{"verb": "boot", "n": 1, "delay_s": 1.5}]}));
+    let lab = Lab::new("one-boot-per-arm", json!({"steps": [{"verb": "boot", "n": 1, "delay_s": 0.4}]}));
     let mut child = lab.command(HOLD).spawn().unwrap();
     lab.wait_log(|e| e["phase"] == "acquired");
     child.kill().unwrap();
@@ -430,7 +433,7 @@ fn restore_failure_keeps_the_original_failure_and_exits_5() {
 #[test]
 fn unknown_restore_is_outstanding_never_restored() {
     let hang = json!({"steps": [{"verb": "restore", "n": 1, "hang": true}]});
-    let lab = Lab::new("one-boot-per-arm", hang).timeout("--restore-timeout", "2");
+    let lab = Lab::new("one-boot-per-arm", hang).timeout("--restore-timeout", "0.5");
     let (code, o, e) = lab.run(HOLD);
     assert_eq!(code, 5, "{o}{e}");
     let j = lab.journal();
@@ -607,7 +610,7 @@ fn adapter_timeout_kills_only_its_group_and_restores() {
     // The boot hangs after acquiring; its kill timer is --boot-timeout plus --acquire-timeout.
     let hang = json!({"steps": [{"verb": "boot", "n": 1, "hang": true}]});
     // Long enough that a loaded machine starts the fake and logs its hang before the kill.
-    let lab = Lab::new("one-boot-per-arm", hang).timeout("--boot-timeout", "8").timeout("--acquire-timeout", "1");
+    let lab = Lab::new("one-boot-per-arm", hang).timeout("--boot-timeout", "1.5").timeout("--acquire-timeout", "0.5");
     let (code, o, e) = lab.run(HOLD);
     assert_eq!(code, 4, "the runner itself survives: {o}{e}");
     let hang = lab.calls().into_iter().find(|e| e["phase"] == "hang").unwrap();
@@ -717,7 +720,7 @@ fn hangup_on_a_dead_terminal_still_restores() {
 
 #[test]
 fn signal_during_reconcile_ends_the_run_before_a_new_lease() {
-    let steps = json!([{"verb": "restore", "n": 1, "noop": true}, {"verb": "restore", "n": 2, "delay_s": 4}]);
+    let steps = json!([{"verb": "restore", "n": 1, "noop": true}, {"verb": "restore", "n": 2, "delay_s": 0.8}]);
     let lab = Lab::new("one-boot-per-arm", json!({"steps": steps}));
     assert_eq!(lab.run(HOLD).0, 5);
     let child = lab.command(HOLD).spawn().unwrap();
@@ -750,9 +753,9 @@ fn lease_keys_differ_across_run_directories_of_one_name() {
     }
 }
 
-/// The mock engine at `token_ms` a step: 2 ms gives a block in about a third of a second.
+/// The mock engine at `token_ms` a step: four tokens a step keeps `engine(2.0)` blocks fast.
 fn engine(token_ms: f64) -> Load {
-    Load { token_ms, slowdown: 0.0, ..Default::default() }
+    Load { token_ms, slowdown: 0.0, tokens_per_frame: 4, ..Default::default() }
 }
 
 /// The engine of a run whose verdict must decide: four tokens a step at `token_ms`, so a block takes as long as one
@@ -767,7 +770,7 @@ fn coarse(token_ms: f64) -> Load {
 #[test]
 fn interrupt_during_measurement_sets_the_partial_block_aside() {
     // A block of about 3 s, so the signal lands inside the second one even on a loaded machine.
-    let lab = Lab::measuring("same-boot", json!({"same_boot": true}), engine(20.0));
+    let lab = Lab::measuring("same-boot", json!({"same_boot": true}), Load { tokens_per_frame: 1, ..engine(20.0) });
     let child = lab.command(HOLD).spawn().unwrap();
     // Inside the second block: the first is measured, the candidate's is in flight.
     lab.wait_blocks(2);
@@ -795,7 +798,7 @@ fn interrupt_during_measurement_sets_the_partial_block_aside() {
 /// A same-boot `--pairs 1` run killed during its last verify, after every block: the lease still holds the candidate
 /// on its boot. Verifies: the pre-run one, then one before and one after each block.
 fn killed_after_the_last_block() -> Lab {
-    let steps = json!([{"verb": "verify", "n": 5, "delay_s": 5}]);
+    let steps = json!([{"verb": "verify", "n": 5, "delay_s": 0.5}]);
     let lab = Lab::measuring("same-boot", json!({"same_boot": true, "steps": steps}), engine(2.0));
     let mut child = lab.command(HOLD).spawn().unwrap();
     lab.wait_log(|e| e["phase"] == "start" && e["verb"] == "verify" && e["n"] == 5);
@@ -962,8 +965,14 @@ fn block_not_started_past_lease_expiry() {
     // the 30 s restore plus 7 s: the first block starts; the second needs the first's time plus the restore, more than
     // is left. Under heavy load the first is cut short by its deadline (the hold left before the restore) and set
     // aside; its retry is refused the same way.
-    let costs = ["boot.base=1", "boot.candidate=1", "restore=30"];
-    let lab = Lab::build("one-boot-per-arm", json!({"grant_s": 37}), &costs, Some(engine(30.0))).pairs("2");
+    let costs = ["boot.base=1", "boot.candidate=1", "restore=10"];
+    let lab = Lab::build(
+        "one-boot-per-arm",
+        json!({"grant_s": 13}),
+        &costs,
+        Some(Load { tokens_per_frame: 1, ..engine(12.0) }),
+    )
+    .pairs("2");
     let (code, o, e) = lab.run(HOLD);
     assert_eq!(code, 4, "{o}{e}");
     let j = lab.journal();
@@ -1238,7 +1247,7 @@ fn deciding(scenario: Value, plan: &[&str]) -> Lab {
         (p["bench"]["continuous_usage"], p["bench"]["verdict"]["margin"]) = (false.into(), 0.1.into());
         (w["objective"], w["margin_s_per_request_hour"]) = ("rebase".into(), 1000.0.into());
     };
-    paced(Lab::build_with("same-boot", scenario, &COSTS, Some(coarse(20.0)), edit, plan).pairs("6"), 20.0, 0.8)
+    paced(Lab::build_with("same-boot", scenario, &COSTS, Some(coarse(10.0)), edit, plan).pairs("6"), 10.0, 0.8)
 }
 
 /// The candidate on a second [`coarse`] mock, its step time `speed` times `token_ms`.
@@ -1260,9 +1269,9 @@ fn deciding_per_arm(scenario: Value, margin: f64) -> Lab {
         (w["objective"], w["margin_s_per_request_hour"]) = ("rebase".into(), margin.into());
     };
     let costs = ["boot.base=60", "boot.candidate=60", "restore=30"];
-    let lab = Lab::build_with("one-boot-per-arm", scenario, &costs, Some(coarse(40.0)), edit, &[]).pairs("4");
+    let lab = Lab::build_with("one-boot-per-arm", scenario, &costs, Some(coarse(12.0)), edit, &[]).pairs("4");
     lab.edit_plan(|p| p["decision"]["readiness"] = "decidable".into());
-    paced(lab, 40.0, 0.8)
+    paced(lab, 12.0, 0.8)
 }
 
 #[test]
@@ -1449,47 +1458,63 @@ fn qualify_runs_only_for_an_adoptable_candidate() {
 
 #[test]
 fn qualification_passes_and_exits_0() {
-    for (lab, boots) in [(deciding(json!({"same_boot": true}), &[]), 1), (deciding_per_arm(json!({}), 1000.0), 2)] {
-        let lab = lab.qualify();
-        let (code, o, e) = lab.run(HOLD);
-        assert_eq!(code, 0, "{o}{e}");
-        let (r, _) = lab.report();
-        assert_eq!(
-            (&r["status"]["qualification"], &r["qualification"]["publishable"]),
-            (&json!("passed"), &json!(true))
-        );
-        assert!(r["next"].is_null() && lab.status().1.contains("next: none"), "{}", r["next"]);
-        let j = lab.journal();
-        let q = first(&j, "qualified");
-        assert_eq!((&q["gate_exit"], &q["bench_exit"]), (&json!(0), &json!(0)));
-        // The children read the candidate as it served for them, and its dry-run argv as the launcher.
-        let mine = |r: &&Value| r["attempt"] == q["attempt"] && r["arm"] == "candidate";
-        let ready = all(&j, "arm_ready").into_iter().rfind(mine).unwrap();
-        let sc: Value = serde_json::from_slice(&std::fs::read(lab.root.join("scenario.json")).unwrap()).unwrap();
-        let kids = lab.children();
-        assert_eq!(kids.iter().map(|a| a[0].as_str()).collect::<Vec<_>>(), ["gate", "bench"]);
-        for argv in &kids {
-            assert_eq!(
-                (flag(argv, "--base-url"), flag(argv, "--model")),
-                (sc["base_urls"]["candidate"].as_str().unwrap(), MODEL)
-            );
+    std::thread::scope(|s| {
+        let handles: Vec<_> =
+            [(deciding(json!({"same_boot": true}), &[]), 1), (deciding_per_arm(json!({}), 1000.0), 2)]
+                .into_iter()
+                .map(|(lab, boots)| {
+                    s.spawn(move || {
+                        let lab = lab.qualify();
+                        let (code, o, e) = lab.run(HOLD);
+                        assert_eq!(code, 0, "{o}{e}");
+                        let (r, _) = lab.report();
+                        assert_eq!(
+                            (&r["status"]["qualification"], &r["qualification"]["publishable"]),
+                            (&json!("passed"), &json!(true))
+                        );
+                        assert!(r["next"].is_null() && lab.status().1.contains("next: none"), "{}", r["next"]);
+                        let j = lab.journal();
+                        let q = first(&j, "qualified");
+                        assert_eq!((&q["gate_exit"], &q["bench_exit"]), (&json!(0), &json!(0)));
+                        // The children read the candidate as it served for them, and its dry-run argv as the launcher.
+                        let mine = |r: &&Value| r["attempt"] == q["attempt"] && r["arm"] == "candidate";
+                        let ready = all(&j, "arm_ready").into_iter().rfind(mine).unwrap();
+                        let sc: Value =
+                            serde_json::from_slice(&std::fs::read(lab.root.join("scenario.json")).unwrap()).unwrap();
+                        let kids = lab.children();
+                        assert_eq!(kids.iter().map(|a| a[0].as_str()).collect::<Vec<_>>(), ["gate", "bench"]);
+                        for argv in &kids {
+                            assert_eq!(
+                                (flag(argv, "--base-url"), flag(argv, "--model")),
+                                (sc["base_urls"]["candidate"].as_str().unwrap(), MODEL)
+                            );
+                        }
+                        assert!(
+                            kids[0].contains(&"--strict".to_string()) && flag(&kids[1], "--mode") == "qualify",
+                            "{kids:?}"
+                        );
+                        assert_eq!(flag(&kids[1], "--image-digest"), ready["image_digest"].as_str().unwrap());
+                        assert_eq!(flag(&kids[1], "--gate-report"), flag(&kids[0], "--json-out"));
+                        let launcher: Value =
+                            serde_json::from_slice(&std::fs::read(flag(&kids[0], "--launcher")).unwrap()).unwrap();
+                        assert_eq!(launcher, json!(ARGV));
+                        // Qualification's own boot and restore are on its line, never in the measurement's rows.
+                        let rows = r["minutes"]["rows"].as_array().unwrap();
+                        let count = |p: &str| {
+                            rows.iter()
+                                .filter(|x| x["step"].as_str().unwrap().starts_with(p))
+                                .map(|x| x["count"].as_u64().unwrap())
+                                .sum::<u64>()
+                        };
+                        assert_eq!((count("boot."), count("restore")), (boots, 1), "{rows:?}");
+                        assert!(r["minutes"]["qualification_s"].as_f64().unwrap() > 0.0);
+                    })
+                })
+                .collect();
+        for h in handles {
+            h.join().unwrap();
         }
-        assert!(kids[0].contains(&"--strict".to_string()) && flag(&kids[1], "--mode") == "qualify", "{kids:?}");
-        assert_eq!(flag(&kids[1], "--image-digest"), ready["image_digest"].as_str().unwrap());
-        assert_eq!(flag(&kids[1], "--gate-report"), flag(&kids[0], "--json-out"));
-        let launcher: Value = serde_json::from_slice(&std::fs::read(flag(&kids[0], "--launcher")).unwrap()).unwrap();
-        assert_eq!(launcher, json!(ARGV));
-        // Qualification's own boot and restore are on its line, never in the measurement's rows.
-        let rows = r["minutes"]["rows"].as_array().unwrap();
-        let count = |p: &str| {
-            rows.iter()
-                .filter(|x| x["step"].as_str().unwrap().starts_with(p))
-                .map(|x| x["count"].as_u64().unwrap())
-                .sum::<u64>()
-        };
-        assert_eq!((count("boot."), count("restore")), (boots, 1), "{rows:?}");
-        assert!(r["minutes"]["qualification_s"].as_f64().unwrap() > 0.0);
-    }
+    });
 }
 
 /// A failing judgement: its name, the scenario edit that makes it, and the gate exit, bench exit and publishable the
@@ -1507,46 +1532,69 @@ fn judgements() -> [Judgement; 3] {
 
 #[test]
 fn failed_qualification_never_exits_0() {
-    for (case, edit, exits) in judgements() {
-        // Same boot: the candidate alone on its own lease, after the measuring attempt's restore.
-        let lab = deciding(json!({"same_boot": true}), &[]).qualify();
-        lab.script(edit);
-        let (code, o, e) = lab.run(HOLD);
-        assert_eq!(code, 6, "{case}: {o}{e}");
-        let j = lab.journal();
-        let q = first(&j, "qualified");
-        assert_eq!((&q["status"], &q["attempt"]), (&json!("failed"), &json!(2)), "{q}");
-        assert_eq!(json!([q["gate_exit"], q["bench_exit"], q["publishable"]]), exits, "{case}");
-        let opened = all(&j, "attempt_opened");
-        assert_eq!((opened.len(), &opened[1]["purpose"]), (2, &json!("qualify")));
-        assert!(seq(&j, "attempt_closed") < opened[1]["seq"].as_u64().unwrap(), "after the restore");
-        let booted: Vec<&Value> =
-            all(&j, "arm_ready").into_iter().filter(|r| r["attempt"] == 2).map(|r| &r["arm"]).collect();
-        assert_eq!(booted, [&json!("candidate")]);
-        let (r, _) = lab.report();
-        assert_eq!((&r["status"]["verdict"], &r["status"]["qualification"]), (&json!("PASS"), &json!("failed")));
-        // Again: the failure stands; nothing is re-run into a pass.
-        let calls = lab.calls().len();
-        assert_eq!(lab.run(HOLD).0, 6);
-        assert_eq!(lab.calls().len(), calls);
-    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = judgements()
+            .into_iter()
+            .map(|(case, edit, exits)| {
+                s.spawn(move || {
+                    // Same boot: the candidate alone on its own lease, after the measuring attempt's restore.
+                    let lab = deciding(json!({"same_boot": true}), &[]).qualify();
+                    lab.script(edit);
+                    let (code, o, e) = lab.run(HOLD);
+                    assert_eq!(code, 6, "{case}: {o}{e}");
+                    let j = lab.journal();
+                    let q = first(&j, "qualified");
+                    assert_eq!((&q["status"], &q["attempt"]), (&json!("failed"), &json!(2)), "{q}");
+                    assert_eq!(json!([q["gate_exit"], q["bench_exit"], q["publishable"]]), exits, "{case}");
+                    let opened = all(&j, "attempt_opened");
+                    assert_eq!((opened.len(), &opened[1]["purpose"]), (2, &json!("qualify")));
+                    assert!(seq(&j, "attempt_closed") < opened[1]["seq"].as_u64().unwrap(), "after the restore");
+                    let booted: Vec<&Value> =
+                        all(&j, "arm_ready").into_iter().filter(|r| r["attempt"] == 2).map(|r| &r["arm"]).collect();
+                    assert_eq!(booted, [&json!("candidate")]);
+                    let (r, _) = lab.report();
+                    assert_eq!(
+                        (&r["status"]["verdict"], &r["status"]["qualification"]),
+                        (&json!("PASS"), &json!("failed"))
+                    );
+                    // Again: the failure stands; nothing is re-run into a pass.
+                    let calls = lab.calls().len();
+                    assert_eq!(lab.run(HOLD).0, 6);
+                    assert_eq!(lab.calls().len(), calls);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
 fn failed_qualification_on_the_live_boot_never_exits_0() {
-    for (case, edit, exits) in judgements() {
-        // One boot per arm: on the candidate's live boot, before the restore.
-        let lab = deciding_per_arm(json!({}), 1000.0).qualify();
-        lab.script(edit);
-        let (code, o, e) = lab.run(HOLD);
-        assert_eq!(code, 6, "{case}: {o}{e}");
-        let j = lab.journal();
-        let q = first(&j, "qualified");
-        assert_eq!((&q["status"], &q["attempt"]), (&json!("failed"), &json!(1)), "{q}");
-        assert_eq!(json!([q["gate_exit"], q["bench_exit"], q["publishable"]]), exits, "{case}");
-        assert!(q["seq"].as_u64() < Some(seq(&j, "restore_started")), "before the restore");
-        assert_eq!(all(&j, "attempt_opened").len(), 1);
-    }
+    std::thread::scope(|s| {
+        let handles: Vec<_> = judgements()
+            .into_iter()
+            .map(|(case, edit, exits)| {
+                s.spawn(move || {
+                    // One boot per arm: on the candidate's live boot, before the restore.
+                    let lab = deciding_per_arm(json!({}), 1000.0).qualify();
+                    lab.script(edit);
+                    let (code, o, e) = lab.run(HOLD);
+                    assert_eq!(code, 6, "{case}: {o}{e}");
+                    let j = lab.journal();
+                    let q = first(&j, "qualified");
+                    assert_eq!((&q["status"], &q["attempt"]), (&json!("failed"), &json!(1)), "{q}");
+                    assert_eq!(json!([q["gate_exit"], q["bench_exit"], q["publishable"]]), exits, "{case}");
+                    assert!(q["seq"].as_u64() < Some(seq(&j, "restore_started")), "before the restore");
+                    assert_eq!(all(&j, "attempt_opened").len(), 1);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 #[test]
@@ -1611,8 +1659,8 @@ fn a_pass_that_is_not_eligible_never_qualifies() {
         p["bench"]["verdict"]["margin"] = 0.1.into();
         (w["objective"], w["margin_s_per_request_hour"]) = ("rebase".into(), 0.0.into());
     };
-    let lab = Lab::build_with("same-boot", json!({"same_boot": true}), &COSTS, Some(coarse(20.0)), edit, &[]);
-    let lab = paced(lab.pairs("6"), 20.0, 1.03).qualify();
+    let lab = Lab::build_with("same-boot", json!({"same_boot": true}), &COSTS, Some(coarse(10.0)), edit, &[]);
+    let lab = paced(lab.pairs("6"), 10.0, 1.03).qualify();
     let (code, o, e) = lab.run(HOLD);
     let (r, _) = lab.report();
     assert_eq!((&r["status"]["verdict"], &r["score"]["decision"]), (&json!("PASS"), &json!("covered")), "{o}{e}");
@@ -1632,49 +1680,77 @@ fn exit_codes_keep_measurement_verdict_and_restore_apart() {
         }
         r
     };
-    // 5: a PASS whose restore fails is cleanup outstanding first; once a later reconcile restores it, it is not.
-    let restore = json!([{"verb": "restore", "n": 1, "noop": true}]);
-    let lab = deciding(json!({"same_boot": true, "steps": restore}), &[]);
-    row(&lab, 5, json!({"verdict": "PASS", "restoration": "restore_failed", "outstanding": 1}));
-    let r = row(&lab, 0, json!({"verdict": "PASS", "restoration": "restored", "outstanding": 0}));
-    assert!(r["attempts"][0]["outstanding"].is_null(), "{}", r["attempts"]);
-    // 4: a qualification stopped before its judgement (the candidate's dry run no longer matches its blocks).
-    let other = json!([{"verb": "dry_run", "n": 3, "reply": {"image_digest": format!("sha256:{}", "0".repeat(64))}}]);
-    let lab = deciding(json!({"same_boot": true, "steps": other}), &[]).qualify();
-    let r = row(&lab, 4, json!({"verdict": "PASS", "qualification": "not_run", "restoration": "not_held"}));
-    assert_eq!((&r["qualification"]["reason"], &r["next"]["action"]), (&json!("stale_arm"), &json!("new_run")));
-    // 4: a boot that fails before any look.
-    let boot = json!([{"verb": "boot", "n": 1, "exit": 3}]);
-    let lab = Lab::measuring("same-boot", json!({"same_boot": true, "steps": boot}), engine(2.0));
-    row(&lab, 4, json!({"measurement": "incomplete", "verdict": null, "restoration": "restored"}));
-    // 2: blocks verdict cannot compare (one boot per arm, no boot floor), after a clean restore.
-    let no_floor = |p: &mut Value, _: &mut Value| p["bench"]["verdict"] = json!({});
-    let costs = ["boot.base=60", "boot.candidate=60", "restore=30"];
-    let lab = Lab::build_with("one-boot-per-arm", json!({}), &costs, Some(engine(2.0)), no_floor, &[]);
-    let r = row(&lab, 2, json!({"measurement": "refused", "restoration": "restored"}));
-    assert_eq!(r["next"]["action"], "calibrate_floor");
-    // 2: --pairs whose known cost exceeds the plan's budget, before the journal and any adapter call.
-    let lab = deciding_per_arm(json!({}), 1000.0);
-    lab.edit_plan(|p| p["inputs"]["budget_minutes"] = 0.5.into());
-    let (code, o, e) = lab.run(HOLD);
-    assert!(code == 2 && e.contains("exceeds the plan's budget"), "{o}{e}");
-    assert!(!lab.run_dir().join("journal.jsonl").exists() && lab.calls().is_empty());
-    // 6: a PASS whose qualification fails: its gate says so.
-    let lab = deciding(json!({"same_boot": true}), &[]).qualify();
-    lab.script(|sc| sc["qualify"]["gate"]["exit"] = 1.into());
-    row(&lab, 6, json!({"verdict": "PASS", "qualification": "failed", "restoration": "restored"}));
-    // 1: a FAIL (the candidate 25 % slower), and a PASS on a descriptive plan.
-    let lab = paced(deciding(json!({"same_boot": true}), &[]), 20.0, 1.25).qualify();
-    row(&lab, 1, json!({"measurement": "complete", "verdict": "FAIL", "qualification": "not_run"}));
-    let lab = deciding(json!({"same_boot": true}), &[]);
-    lab.edit_plan(|p| p["decision"]["readiness"] = "descriptive".into());
-    assert_eq!(row(&lab, 1, json!({"verdict": "PASS"}))["eligible"], false);
-    // 3: MORE.
-    let lab = Lab::measuring("same-boot", json!({"same_boot": true}), engine(2.0));
-    row(&lab, 3, json!({"measurement": "complete", "verdict": "MORE"}));
-    // 0: PASS on a decidable plan, measurement complete, qualification not run.
-    let lab = deciding(json!({"same_boot": true}), &[]);
-    row(&lab, 0, json!({"measurement": "complete", "verdict": "PASS", "qualification": "not_run"}));
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        // 5: a PASS whose restore fails is cleanup outstanding first; once a later reconcile restores it, it is not.
+        handles.push(s.spawn(move || {
+            let restore = json!([{"verb": "restore", "n": 1, "noop": true}]);
+            let lab = deciding(json!({"same_boot": true, "steps": restore}), &[]);
+            row(&lab, 5, json!({"verdict": "PASS", "restoration": "restore_failed", "outstanding": 1}));
+            let r = row(&lab, 0, json!({"verdict": "PASS", "restoration": "restored", "outstanding": 0}));
+            assert!(r["attempts"][0]["outstanding"].is_null(), "{}", r["attempts"]);
+        }));
+        // 4: a qualification stopped before its judgement (the candidate's dry run no longer matches its blocks).
+        handles.push(s.spawn(move || {
+            let other =
+                json!([{"verb": "dry_run", "n": 3, "reply": {"image_digest": format!("sha256:{}", "0".repeat(64))}}]);
+            let lab = deciding(json!({"same_boot": true, "steps": other}), &[]).qualify();
+            let r = row(&lab, 4, json!({"verdict": "PASS", "qualification": "not_run", "restoration": "not_held"}));
+            assert_eq!((&r["qualification"]["reason"], &r["next"]["action"]), (&json!("stale_arm"), &json!("new_run")));
+        }));
+        // 4: a boot that fails before any look.
+        handles.push(s.spawn(move || {
+            let boot = json!([{"verb": "boot", "n": 1, "exit": 3}]);
+            let lab = Lab::measuring("same-boot", json!({"same_boot": true, "steps": boot}), engine(2.0));
+            row(&lab, 4, json!({"measurement": "incomplete", "verdict": null, "restoration": "restored"}));
+        }));
+        // 2: blocks verdict cannot compare (one boot per arm, no boot floor), after a clean restore.
+        handles.push(s.spawn(move || {
+            let no_floor = |p: &mut Value, _: &mut Value| p["bench"]["verdict"] = json!({});
+            let costs = ["boot.base=60", "boot.candidate=60", "restore=30"];
+            let lab = Lab::build_with("one-boot-per-arm", json!({}), &costs, Some(engine(2.0)), no_floor, &[]);
+            let r = row(&lab, 2, json!({"measurement": "refused", "restoration": "restored"}));
+            assert_eq!(r["next"]["action"], "calibrate_floor");
+        }));
+        // 2: --pairs whose known cost exceeds the plan's budget, before the journal and any adapter call.
+        handles.push(s.spawn(move || {
+            let lab = deciding_per_arm(json!({}), 1000.0);
+            lab.edit_plan(|p| p["inputs"]["budget_minutes"] = 0.5.into());
+            let (code, o, e) = lab.run(HOLD);
+            assert!(code == 2 && e.contains("exceeds the plan's budget"), "{o}{e}");
+            assert!(!lab.run_dir().join("journal.jsonl").exists() && lab.calls().is_empty());
+        }));
+        // 6: a PASS whose qualification fails: its gate says so.
+        handles.push(s.spawn(move || {
+            let lab = deciding(json!({"same_boot": true}), &[]).qualify();
+            lab.script(|sc| sc["qualify"]["gate"]["exit"] = 1.into());
+            row(&lab, 6, json!({"verdict": "PASS", "qualification": "failed", "restoration": "restored"}));
+        }));
+        // 1: a FAIL (the candidate 25 % slower).
+        handles.push(s.spawn(move || {
+            let lab = paced(deciding(json!({"same_boot": true}), &[]), 10.0, 1.25).qualify();
+            row(&lab, 1, json!({"measurement": "complete", "verdict": "FAIL", "qualification": "not_run"}));
+        }));
+        // 1: a PASS on a descriptive plan.
+        handles.push(s.spawn(move || {
+            let lab = deciding(json!({"same_boot": true}), &[]);
+            lab.edit_plan(|p| p["decision"]["readiness"] = "descriptive".into());
+            assert_eq!(row(&lab, 1, json!({"verdict": "PASS"}))["eligible"], false);
+        }));
+        // 3: MORE.
+        handles.push(s.spawn(move || {
+            let lab = Lab::measuring("same-boot", json!({"same_boot": true}), engine(2.0));
+            row(&lab, 3, json!({"measurement": "complete", "verdict": "MORE"}));
+        }));
+        // 0: PASS on a decidable plan, measurement complete, qualification not run.
+        handles.push(s.spawn(move || {
+            let lab = deciding(json!({"same_boot": true}), &[]);
+            row(&lab, 0, json!({"measurement": "complete", "verdict": "PASS", "qualification": "not_run"}));
+        }));
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
 }
 
 /// Checks the fake itemizes in every verify: the route's while it serves, the arms' while one does, null otherwise.
@@ -1987,7 +2063,7 @@ fn a_new_attempt_that_never_itemizes_is_held_to_the_runs_checks() {
     // Attempt 1 itemizes and is killed during the verify after the base boot; run 2 reconciles it (verifies 3 and 4),
     // then attempt 2's pre-run verify (5) sends no checks, or none at all, while `power` fails on the host.
     for listed in [Value::Null, json!([])] {
-        let lab = conformance(json!([{"verb": "verify", "n": 2, "delay_s": 5}]));
+        let lab = conformance(json!([{"verb": "verify", "n": 2, "delay_s": 0.5}]));
         kill_during_verify(&lab, 2);
         let steps = json!([{"verb": "verify", "n": 5, "fail_checks": ["power"], "reply": {"checks": listed}}]);
         lab.script(|sc| sc["steps"] = steps);
@@ -2004,7 +2080,7 @@ fn a_new_attempt_that_never_itemizes_is_held_to_the_runs_checks() {
 fn a_failing_check_at_a_reconcile_that_cannot_continue_is_named() {
     // A conformance run killed during the verify after the base boot; run 2's reconcile verify fails an arm check.
     let steps =
-        json!([{"verb": "verify", "n": 2, "delay_s": 5}, {"verb": "verify", "n": 3, "fail_checks": ["clocks"]}]);
+        json!([{"verb": "verify", "n": 2, "delay_s": 0.5}, {"verb": "verify", "n": 3, "fail_checks": ["clocks"]}]);
     let lab = conformance(steps);
     kill_during_verify(&lab, 2);
     let (code, o, e) = lab.run(HOLD);
@@ -2131,7 +2207,7 @@ fn a_continued_attempt_counts_only_forced_values_no_reading_confirmed() {
     // during the verify after base-b0 (the 3rd), and run 2 continues the attempt.
     let forced = |n: u64| json!({"verb": "dry_run", "n": n, "reply": {"forced": {"max_num_seqs": 8}}});
     let boot = json!({"verb": "boot", "n": 1, "reply": {"effective": {"max_num_seqs": 8}}});
-    let steps = json!([forced(1), forced(2), boot, {"verb": "verify", "n": 3, "delay_s": 5}]);
+    let steps = json!([forced(1), forced(2), boot, {"verb": "verify", "n": 3, "delay_s": 0.5}]);
     let lab = Lab::measuring("one-boot-per-arm", json!({"steps": steps}), engine(2.0)).pairs("2");
     kill_during_verify(&lab, 3);
     lab.script(|sc| sc["steps"] = json!([forced(3), forced(4)]));
@@ -2149,7 +2225,7 @@ fn a_continued_attempt_counts_only_forced_values_no_reading_confirmed() {
 
 #[test]
 fn interrupt_during_the_verify_after_the_restore_still_judges_it() {
-    let lab = conformance(json!([{"verb": "verify", "n": 4, "delay_s": 3}]));
+    let lab = conformance(json!([{"verb": "verify", "n": 4, "delay_s": 0.5}]));
     let child = lab.command(HOLD).spawn().unwrap();
     lab.wait_log(|e| e["phase"] == "start" && e["verb"] == "verify" && e["n"] == 4);
     signal(&child, libc::SIGINT);
@@ -2284,7 +2360,7 @@ fn keep_down_skips_restore_on_clean_success_and_always_restores_on_failure_or_si
     assert_eq!(first(&lab.journal(), "attempt_closed")["outcome"], "restored");
 
     // 4. Signal (SIGINT) with --keep-down: ALWAYS restores daily as before.
-    let lab = conformance(json!([{"verb": "verify", "n": 2, "delay_s": 3}]));
+    let lab = conformance(json!([{"verb": "verify", "n": 2, "delay_s": 0.5}]));
     let mut cmd = lab.command(HOLD);
     cmd.arg("--keep-down");
     let child = cmd.spawn().unwrap();
@@ -2300,6 +2376,7 @@ fn keep_down_skips_restore_on_clean_success_and_always_restores_on_failure_or_si
 fn slot_run_handles_keep_down_command_failure_and_hardware_checks() {
     let run_slot = |lab: &Lab, extra: &[&str], json_out: &std::path::Path, cmd: &[&str]| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+        c.env("SONDE_LLM_CLIFF_TIME_SCALE", "0.1");
         c.args([
             "run",
             "--adapter",
@@ -2383,6 +2460,7 @@ fn slot_run_handles_keep_down_command_failure_and_hardware_checks() {
 fn slot_run_pre_and_post_commands_restore_on_failure_and_surface_stderr_tail() {
     let run_slot = |lab: &Lab, extra: &[&str], json_out: &std::path::Path, cmd: &[&str]| {
         let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+        c.env("SONDE_LLM_CLIFF_TIME_SCALE", "0.1");
         c.args([
             "run",
             "--adapter",

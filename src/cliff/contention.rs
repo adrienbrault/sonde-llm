@@ -67,9 +67,10 @@ async fn measure(c: &Ctx) -> Result<Probe, ApiError> {
         let req = decode_request(&c, cfg.decode_tokens * DECODE_HEADROOM);
         tokio::spawn(async move { c.client.chat_opts(p, req, opts).await })
     };
+    let scale = super::time_scale();
     let started = tokio::time::timeout(Duration::from_secs_f64(cfg.long_timeout_s), rx.recv()).await.is_ok();
     if started {
-        tokio::time::sleep(Duration::from_secs_f64(BASELINE_S)).await;
+        tokio::time::sleep(Duration::from_secs_f64(BASELINE_S * scale)).await;
     }
     let injected = if started {
         let slow = SendOpts { idle: Some(Duration::from_secs_f64(cfg.long_timeout_s)), ..Default::default() };
@@ -92,7 +93,7 @@ async fn measure(c: &Ctx) -> Result<Probe, ApiError> {
     let pre = injected?;
     let (w0, w1) = (pre.t_submit, pre.t_submit + pre.wall_s);
     let first = d.step_times.first().copied().unwrap_or(w0);
-    let (base_steps, base_tokens) = pace(&d.step_times, &d.step_tokens, first + WARMUP_S, w0);
+    let (base_steps, base_tokens) = pace(&d.step_times, &d.step_tokens, first + WARMUP_S * scale, w0);
     let (mixed_steps, mixed_tokens) = pace(&d.step_times, &d.step_tokens, w0, w1);
     // Tokens when every step carried a count, else steps: the same unit on both sides.
     let (unit, base, mixed) = match (base_tokens, mixed_tokens) {

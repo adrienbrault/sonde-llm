@@ -769,9 +769,13 @@ mod tests {
 
     /// The Phase 1 bounds for one noise model: errors on no effect and at the margin, and a clear regression.
     fn assert_bounds(label: &str, base: Scenario) {
-        let zero = simulate(Scenario { effect: 0.0, ..base }, RUNS, &format!("{label}/zero"));
-        let margin = simulate(Scenario { effect: -0.01, ..base }, RUNS, &format!("{label}/margin"));
-        let clear = simulate(Scenario { effect: -0.02, sigma: 0.009, ..base }, RUNS, &format!("{label}/clear"));
+        let (zero, margin, clear) = std::thread::scope(|sc| {
+            let h0 = sc.spawn(|| simulate(Scenario { effect: 0.0, ..base }, RUNS, &format!("{label}/zero")));
+            let h1 = sc.spawn(|| simulate(Scenario { effect: -0.01, ..base }, RUNS, &format!("{label}/margin")));
+            let h2 = sc
+                .spawn(|| simulate(Scenario { effect: -0.02, sigma: 0.009, ..base }, RUNS, &format!("{label}/clear")));
+            (h0.join().unwrap(), h1.join().unwrap(), h2.join().unwrap())
+        });
         println!("{label}: zero {zero:?}\n{label}: margin {margin:?}\n{label}: -2 % {clear:?}");
         assert!(zero.gain <= 0.055, "{label}: false gain {}", zero.gain);
         assert!(zero.regression <= 0.055, "{label}: false regression {}", zero.regression);
@@ -838,17 +842,33 @@ mod tests {
     /// most α of the time, the calibration's own luck included.
     #[test]
     fn a_calibrated_floor_keeps_false_flat_under_alpha() {
-        for boots in [3, 10, 60] {
-            for (sigma, floor) in [(0.002, 0.001), (0.002, 0.003), (0.009, 0.001), (0.009, 0.003)] {
-                let label = format!("calibrated {boots} boots σ {sigma} floor {floor}");
-                let s = Scenario { floor, calibration: Some(boots), ..Scenario::new(sigma, -0.01) };
-                let margin = simulate(s, 10_000, &format!("{label}/margin"));
-                let zero = simulate(Scenario { effect: 0.0, ..s }, 10_000, &format!("{label}/zero"));
-                println!("{label}: margin {margin:?}\n{label}: zero {zero:?}");
-                assert!(margin.flat <= 0.05, "{label}: flat at the margin {}", margin.flat);
-                assert!(zero.gain <= 0.05 && zero.regression <= 0.05, "{label}: {zero:?}");
+        let cases: Vec<_> = [3, 10, 60]
+            .into_iter()
+            .flat_map(|boots| {
+                [(0.002, 0.001), (0.002, 0.003), (0.009, 0.001), (0.009, 0.003)]
+                    .into_iter()
+                    .map(move |(sigma, floor)| (boots, sigma, floor))
+            })
+            .collect();
+        std::thread::scope(|sc| {
+            let handles: Vec<_> = cases
+                .into_iter()
+                .map(|(boots, sigma, floor)| {
+                    sc.spawn(move || {
+                        let label = format!("calibrated {boots} boots σ {sigma} floor {floor}");
+                        let s = Scenario { floor, calibration: Some(boots), ..Scenario::new(sigma, -0.01) };
+                        let margin = simulate(s, 10_000, &format!("{label}/margin"));
+                        let zero = simulate(Scenario { effect: 0.0, ..s }, 10_000, &format!("{label}/zero"));
+                        println!("{label}: margin {margin:?}\n{label}: zero {zero:?}");
+                        assert!(margin.flat <= 0.05, "{label}: flat at the margin {}", margin.flat);
+                        assert!(zero.gain <= 0.05 && zero.regression <= 0.05, "{label}: {zero:?}");
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
             }
-        }
+        });
     }
 
     /// The plan's error-rate table (section 4), printed with --nocapture, checked loosely.
@@ -867,21 +887,37 @@ mod tests {
             (0.009, -0.01),
         ];
         println!("sigma   effect  gain   regr   flat   undec  pairs");
-        let mut out = Vec::new();
-        for (sigma, effect) in rows {
-            let r = simulate(Scenario::new(sigma, effect), RUNS, &format!("table/{sigma}/{effect}"));
-            println!(
-                "{:5.1}%  {:+5.1}%  {:5.1}% {:5.1}% {:5.1}% {:5.1}%  {:4.1}",
-                sigma * 100.0,
-                effect * 100.0,
-                r.gain * 100.0,
-                r.regression * 100.0,
-                r.flat * 100.0,
-                r.undecided * 100.0,
-                r.mean_pairs
-            );
-            out.push(r);
-        }
+        let out: Vec<_> = std::thread::scope(|sc| {
+            let handles: Vec<_> = rows
+                .into_iter()
+                .map(|(sigma, effect)| {
+                    sc.spawn(move || {
+                        (
+                            sigma,
+                            effect,
+                            simulate(Scenario::new(sigma, effect), RUNS, &format!("table/{sigma}/{effect}")),
+                        )
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| {
+                    let (sigma, effect, r) = h.join().unwrap();
+                    println!(
+                        "{:5.1}%  {:+5.1}%  {:5.1}% {:5.1}% {:5.1}% {:5.1}%  {:4.1}",
+                        sigma * 100.0,
+                        effect * 100.0,
+                        r.gain * 100.0,
+                        r.regression * 100.0,
+                        r.flat * 100.0,
+                        r.undecided * 100.0,
+                        r.mean_pairs
+                    );
+                    r
+                })
+                .collect()
+        });
         assert!(out[0].flat > 0.95 && out[1].regression > 0.99 && out[2].undecided < 0.01);
         assert!(out[3].flat > 0.8 && out[4].regression > 0.85 && out[5].undecided < 0.01);
         assert!(out[6].flat > 0.45 && out[7].regression > 0.95 && out[8].flat > 0.25);

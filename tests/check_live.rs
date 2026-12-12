@@ -9,7 +9,7 @@ use sonde_llm::check::{Ctx, Probe, cache_usage, reasoning_history, run_live, run
 use sonde_llm::schema::{Findings, Status};
 
 fn mode(faults: &[&'static str]) -> Mode {
-    Mode { faults: faults.to_vec(), prefill_us_per_token: 10, ..Default::default() }
+    Mode { faults: faults.to_vec(), prefill_us_per_token: 2, ..Default::default() }
 }
 
 async fn live(m: Mode, auto: bool, p: serde_json::Value) -> Vec<sonde_llm::schema::Finding> {
@@ -67,9 +67,14 @@ async fn each_fault_fails_its_check() {
         (&["no_reasoning"], &["effort-and-reasoning", "long-visible-answer"]),
         (&["strip_reasoning"], &["reasoning-history"]),
     ];
-    for (faults, ids) in cases {
-        let fs = live(mode(faults), false, healthy_profile()).await;
-        for id in *ids {
+    let results = futures_util::future::join_all(
+        cases
+            .iter()
+            .map(|&(faults, ids)| async move { (faults, ids, live(mode(faults), false, healthy_profile()).await) }),
+    )
+    .await;
+    for (faults, ids, fs) in results {
+        for id in ids {
             let f = status_of(&fs, id).unwrap_or_else(|| panic!("{faults:?}: no {id} row\n{}", show(&fs)));
             assert_eq!(f.status, Status::Fail, "{faults:?}: {id}\n{}", show(&fs));
         }
@@ -79,84 +84,101 @@ async fn each_fault_fails_its_check() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_messages_route_is_checked_only_when_declared_and_each_fault_fails_its_row() {
     let ids = ["messages-thinking", "messages-tool-use", "messages-cache-read"];
-    let fs = live(mode(&[]), false, healthy_profile()).await;
-    assert!(ids.iter().all(|id| status_of(&fs, id).is_none()), "{}", show(&fs));
     let mut p = healthy_profile();
     p["anthropic"] = json!({"cache_tokens": 512});
-    let fs = live(mode(&[]), false, p.clone()).await;
+    let mut p_no_think = p.clone();
+    p_no_think["anthropic"]["thinking"] = json!(false);
+    let (fs_none, fs_ok, fs_no_think, fs_tool, fs_cache, fs_opt) = tokio::join!(
+        live(mode(&[]), false, healthy_profile()),
+        live(mode(&[]), false, p.clone()),
+        live(mode(&["messages_no_thinking"]), false, p.clone()),
+        live(mode(&["messages_tool_text"]), false, p.clone()),
+        live(mode(&["messages_no_cache_read"]), false, p),
+        live(mode(&["messages_no_thinking"]), false, p_no_think),
+    );
+    assert!(ids.iter().all(|id| status_of(&fs_none, id).is_none()), "{}", show(&fs_none));
     for id in ids {
-        assert_eq!(status_of(&fs, id).map(|f| f.status), Some(Status::Pass), "{id}\n{}", show(&fs));
+        assert_eq!(status_of(&fs_ok, id).map(|f| f.status), Some(Status::Pass), "{id}\n{}", show(&fs_ok));
     }
-    assert!(status_of(&fs, "messages-cache-read").unwrap().detail.contains("cache_read_input_tokens"));
-    for (fault, id) in [
-        ("messages_no_thinking", "messages-thinking"),
-        ("messages_tool_text", "messages-tool-use"),
-        ("messages_no_cache_read", "messages-cache-read"),
+    assert!(status_of(&fs_ok, "messages-cache-read").unwrap().detail.contains("cache_read_input_tokens"));
+    for (fault, id, fs) in [
+        ("messages_no_thinking", "messages-thinking", fs_no_think),
+        ("messages_tool_text", "messages-tool-use", fs_tool),
+        ("messages_no_cache_read", "messages-cache-read", fs_cache),
     ] {
-        let fs = live(mode(&[fault]), false, p.clone()).await;
         assert_eq!(status_of(&fs, id).unwrap().status, Status::Fail, "{fault}\n{}", show(&fs));
     }
     // A model without reasoning declares it; no thinking block is then required.
-    p["anthropic"]["thinking"] = json!(false);
-    let fs = live(mode(&["messages_no_thinking"]), false, p).await;
-    assert_eq!(status_of(&fs, "messages-thinking").unwrap().status, Status::Pass, "{}", show(&fs));
+    assert_eq!(status_of(&fs_opt, "messages-thinking").unwrap().status, Status::Pass, "{}", show(&fs_opt));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn auto_mode_reports_capabilities_without_false_fails() {
-    let fs = live(mode(&[]), true, json!({})).await;
-    assert!(fs.iter().all(|f| f.status != Status::Fail), "{}", show(&fs));
-    assert_eq!(status_of(&fs, "effort-and-reasoning").unwrap().status, Status::Skip);
-    assert_eq!(status_of(&fs, "reasoning-history").unwrap().status, Status::Pass, "{}", show(&fs));
-    let rh = status_of(&fs, "reasoning-history").unwrap();
+    let (fs_default, fs_all, fs_none, fs_chat) = tokio::join!(
+        live(mode(&[]), true, json!({})),
+        live(Mode { rule: "all", ..mode(&[]) }, true, json!({})),
+        live(Mode { rule: "none", ..mode(&[]) }, true, json!({})),
+        live(mode(&["no_tools", "no_completions"]), true, json!({})),
+    );
+    assert!(fs_default.iter().all(|f| f.status != Status::Fail), "{}", show(&fs_default));
+    assert_eq!(status_of(&fs_default, "effort-and-reasoning").unwrap().status, Status::Skip);
+    assert_eq!(status_of(&fs_default, "reasoning-history").unwrap().status, Status::Pass, "{}", show(&fs_default));
+    let rh = status_of(&fs_default, "reasoning-history").unwrap();
     assert!(rh.detail.contains("observed history rule: after_last_user"), "{}", rh.detail);
     // No profile, no declared rule: a template that keeps every turn's reasoning is observed, not flagged.
-    let fs = live(Mode { rule: "all", ..mode(&[]) }, true, json!({})).await;
-    let rh = status_of(&fs, "reasoning-history").unwrap();
+    let rh = status_of(&fs_all, "reasoning-history").unwrap();
     assert_eq!(rh.status, Status::Pass, "{}", rh.detail);
     assert!(rh.detail.contains("observed history rule: all"), "{}", rh.detail);
     // The current tool loop still has to render.
-    let fs = live(Mode { rule: "none", ..mode(&[]) }, true, json!({})).await;
-    assert_eq!(status_of(&fs, "reasoning-history").unwrap().status, Status::Fail, "{}", show(&fs));
+    assert_eq!(status_of(&fs_none, "reasoning-history").unwrap().status, Status::Fail, "{}", show(&fs_none));
     // A chat-only server without tools: SKIP, not FAIL.
-    let fs = live(mode(&["no_tools", "no_completions"]), true, json!({})).await;
-    assert_eq!(status_of(&fs, "tools-json").unwrap().status, Status::Skip, "{}", show(&fs));
-    assert_eq!(status_of(&fs, "raw-paris").unwrap().status, Status::Skip, "{}", show(&fs));
-    assert_eq!(status_of(&fs, "stop-sequence").unwrap().status, Status::Skip, "{}", show(&fs));
+    assert_eq!(status_of(&fs_chat, "tools-json").unwrap().status, Status::Skip, "{}", show(&fs_chat));
+    assert_eq!(status_of(&fs_chat, "raw-paris").unwrap().status, Status::Skip, "{}", show(&fs_chat));
+    assert_eq!(status_of(&fs_chat, "stop-sequence").unwrap().status, Status::Skip, "{}", show(&fs_chat));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_sequence_ends_the_answer_where_it_starts() {
-    let fs = live(mode(&[]), false, healthy_profile()).await;
-    let f = status_of(&fs, "stop-sequence").unwrap();
+    let leak_tasks: Vec<_> = ["stop_leak", "stop_partial", "stop_ignored"]
+        .into_iter()
+        .flat_map(|fault| {
+            [false, true].into_iter().map(move |auto| async move {
+                let p = if auto { json!({}) } else { healthy_profile() };
+                (fault, live(mode(&[fault]), auto, p).await)
+            })
+        })
+        .collect();
+    let (fs_ok, leak_results, fs_skip_prof, fs_skip_auto, fs_nocomp) = tokio::join!(
+        live(mode(&[]), false, healthy_profile()),
+        futures_util::future::join_all(leak_tasks),
+        live(mode(&["stop_skipped"]), false, healthy_profile()),
+        live(mode(&["stop_skipped"]), true, json!({})),
+        live(mode(&["no_completions"]), false, healthy_profile()),
+    );
+    let f = status_of(&fs_ok, "stop-sequence").unwrap();
     assert_eq!(f.status, Status::Pass, "{}", f.detail);
     assert!(f.detail.contains("brown fox"), "{}", f.detail);
     // A drafter's accepted tokens past the match, the start of the stop sequence itself, or a server ignoring `stop`:
     // anything at or after the stop sequence fails, in either mode.
-    for fault in ["stop_leak", "stop_partial", "stop_ignored"] {
-        for auto in [false, true] {
-            let p = if auto { json!({}) } else { healthy_profile() };
-            let fs = live(mode(&[fault]), auto, p).await;
-            let f = status_of(&fs, "stop-sequence").unwrap();
-            assert_eq!(f.status, Status::Fail, "{fault}: {}", f.detail);
-            assert!(f.detail.contains("at or after the stop sequence"), "{fault}: {}", f.detail);
-        }
+    for (fault, fs) in leak_results {
+        let f = status_of(&fs, "stop-sequence").unwrap();
+        assert_eq!(f.status, Status::Fail, "{fault}: {}", f.detail);
+        assert!(f.detail.contains("at or after the stop sequence"), "{fault}: {}", f.detail);
     }
     // A model that never writes the stop sequence ran on through no fault of the server: soft, never a leak.
-    for auto in [false, true] {
-        let p = if auto { json!({}) } else { healthy_profile() };
-        let f = status_of(&live(mode(&["stop_skipped"]), auto, p).await, "stop-sequence").unwrap().clone();
+    for (auto, fs) in [(false, fs_skip_prof), (true, fs_skip_auto)] {
+        let f = status_of(&fs, "stop-sequence").unwrap();
         assert_eq!(f.status, if auto { Status::Warn } else { Status::Fail }, "{}", f.detail);
         assert!(f.detail.contains("without writing it"), "{}", f.detail);
     }
     // A profile that declares the raw route: missing, it fails.
-    let fs = live(mode(&["no_completions"]), false, healthy_profile()).await;
+    let fs = fs_nocomp;
     assert_eq!(status_of(&fs, "stop-sequence").unwrap().status, Status::Fail, "{}", show(&fs));
 }
 
-async fn n13(m: Mode, p: serde_json::Value) -> sonde_llm::schema::Finding {
+async fn n13_with_budget(m: Mode, p: serde_json::Value, budget_s: f64) -> sonde_llm::schema::Finding {
     let server = start(m).await;
-    let ctx = Ctx::new(common::client(&server, 60.0), profile(p), false, None);
+    let ctx = Ctx::new(common::client(&server, budget_s), profile(p), false, None);
     let mut f = Findings::new("live");
     reasoning_history::run(&ctx, &mut f).await;
     assert_eq!(f.items.len(), 1, "exactly one N13 row");
@@ -164,6 +186,10 @@ async fn n13(m: Mode, p: serde_json::Value) -> sonde_llm::schema::Finding {
         eprintln!("--- {:?}: {}\n{}\n", server.state.mode.faults, f.items[0].status, f.items[0].detail);
     }
     f.items.remove(0)
+}
+
+async fn n13(m: Mode, p: serde_json::Value) -> sonde_llm::schema::Finding {
+    n13_with_budget(m, p, 60.0).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -205,7 +231,7 @@ async fn n13_review_p2_cases_do_not_false_fail() {
     assert_eq!(f.status, Status::Warn, "{}", f.detail);
     // P2-3: a slow /tokenize is capped and does not starve N13 or what follows.
     let t = std::time::Instant::now();
-    let f = n13(mode(&["slow_tokenize"]), p.clone()).await;
+    let f = n13_with_budget(mode(&["slow_tokenize"]), p.clone(), 2.0).await;
     assert!(t.elapsed().as_secs_f64() < 15.0, "took {:?}", t.elapsed());
     assert_eq!(f.status, Status::Pass, "{}", f.detail);
 }
@@ -513,7 +539,7 @@ async fn n19_passes_only_a_proven_hit_with_identical_token_ids_over_the_whole_ou
 #[tokio::test(flavor = "multi_thread")]
 async fn an_opted_in_n19_fails_when_the_pair_never_completes() {
     // A server that never answers within the budget: N04's coverage WARN, and N19's own FAIL.
-    let fs = pair(&["hold_headers"], gate(true, json!({})), false, 2.0).await;
+    let fs = pair(&["hold_headers"], gate(true, json!({})), false, 0.3).await;
     assert_eq!((fs[0].status, fs.len()), (Status::Warn, 2), "{}", show(&fs));
     let n19 = status_of(&fs, N19).unwrap();
     assert_eq!(n19.status, Status::Fail, "{}", n19.detail);
@@ -522,7 +548,7 @@ async fn an_opted_in_n19_fails_when_the_pair_never_completes() {
     let fs = pair(&["reject_token_ids_field"], gate(true, ids()), false, 60.0).await;
     assert_eq!((fs[0].status, status_of(&fs, N19).unwrap().status), (Status::Fail, Status::Fail), "{}", show(&fs));
     // Without the opt-in the same failures leave N04's row alone.
-    let fs = pair(&["hold_headers"], healthy_profile(), false, 2.0).await;
+    let fs = pair(&["hold_headers"], healthy_profile(), false, 0.3).await;
     assert_eq!((fs[0].status, fs.len()), (Status::Warn, 1), "{}", show(&fs));
 }
 
@@ -744,21 +770,26 @@ async fn each_behaviour_fault_warns_in_auto_mode_and_fails_its_row_against_a_pro
         // Decode logprobs one position off: the scorer gives each position its own, so the shift shows as drift.
         ("decode_lp_shift", "decode-prefill", &["(100.0 %, 0/4 requests with a disagreement); logprob drift"]),
     ];
-    for (fault, id, wants) in cases {
-        // (thresholds, the faulty row's status): auto reports, declared thresholds enforce, none declared report.
-        for (thresholds, status) in
+    let tasks: Vec<_> = cases
+        .iter()
+        .flat_map(|&(fault, id, wants)| {
             [(None, Status::Warn), (Some(strict_behaviour()), Status::Fail), (Some(json!({})), Status::Warn)]
-        {
-            let fs = behaviour(&[fault], thresholds.clone()).await;
-            let row = status_of(&fs, id).unwrap_or_else(|| panic!("{fault}: no {id} row\n{}", show(&fs)));
-            assert_eq!(row.status, status, "{fault} {thresholds:?}\n{}", show(&fs));
-            for want in wants {
-                assert!(row.detail.contains(want), "{fault}: {want}\n{}", row.detail);
-            }
-            // greedy-repeat reuses one prompt in sequence, so a cache-hit fault also shows there; it has its own tests.
-            let others = fs.iter().filter(|f| f.id != id && f.id != "greedy-repeat");
-            assert!(others.clone().all(|f| f.status == Status::Pass), "{fault} {thresholds:?}\n{}", show(&fs));
+                .into_iter()
+                .map(move |(thresholds, status)| async move {
+                    let fs = behaviour(&[fault], thresholds.clone()).await;
+                    (fault, id, wants, thresholds, status, fs)
+                })
+        })
+        .collect();
+    for (fault, id, wants, thresholds, status, fs) in futures_util::future::join_all(tasks).await {
+        let row = status_of(&fs, id).unwrap_or_else(|| panic!("{fault}: no {id} row\n{}", show(&fs)));
+        assert_eq!(row.status, status, "{fault} {thresholds:?}\n{}", show(&fs));
+        for want in wants {
+            assert!(row.detail.contains(want), "{fault}: {want}\n{}", row.detail);
         }
+        // greedy-repeat reuses one prompt in sequence, so a cache-hit fault also shows there; it has its own tests.
+        let others = fs.iter().filter(|f| f.id != id && f.id != "greedy-repeat");
+        assert!(others.clone().all(|f| f.status == Status::Pass), "{fault} {thresholds:?}\n{}", show(&fs));
     }
     // A cache hit that moves the logprobs but not the tokens: reported as a drift, enforced only by max_drift.
     let fs = behaviour(&["cache_drift"], None).await;

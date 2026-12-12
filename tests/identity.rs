@@ -264,7 +264,7 @@ async fn repeat_runs_one_level_per_shape_with_what_measure_sends_and_refuses_bad
 #[tokio::test(flavor = "multi_thread")]
 async fn a_budget_that_runs_out_mid_level_never_leaves_identical_and_keeps_a_fork_already_seen() {
     // One negotiation, four warm-ups, then rounds of four: the server stops answering in round 3.
-    let args = ["--concurrency", "4", "--repeats", "3", "--budget", "6"];
+    let args = ["--concurrency", "4", "--repeats", "3", "--budget", "1"];
     let (r, v, _) = repeat(&["gen_token_ids", "stall_late"], None, &args).await;
     assert_eq!(r.code, 1, "{}", r.out);
     let l = level(&v, 4);

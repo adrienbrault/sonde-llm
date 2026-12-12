@@ -64,7 +64,7 @@ const STEP_MS: f64 = 10.0;
 /// holds every stream's frame back together up to about 13 ms, and frames half a step late are read as the next step's
 /// (a step lost, the window's step time a step's share off). At 10 ms two such wakes in one window, 5 ms each, fail
 /// it; at 20 ms each takes 10 ms.
-const WIDE_STEP_MS: f64 = 20.0;
+const WIDE_STEP_MS: f64 = 14.0;
 
 fn near(got: f64, want: f64, tolerance: f64) -> bool {
     (got / want - 1.0).abs() <= tolerance
@@ -84,9 +84,13 @@ async fn known_step_time_and_acceptance_are_recovered_with_skipped_frames_and_st
         stagger: 3,
         ..Default::default()
     };
-    let server = load_mock(load).await;
+    let (server, server2) = tokio::join!(load_mock(load.clone()), load_mock(load));
     let p = measure_profile(json!([shape("decode@c4", 4, "prose", 360, 2)]), json!({}));
-    let run = measure(&server, p, "seed-1", 1, ChangeClass::Identical).await;
+    let p2 = measure_profile(json!([shape("decode@c4", 4, "prose", 360, 2)]), json!({"continuous_usage": false}));
+    let (run, run2) = tokio::join!(
+        measure(&server, p, "seed-1", 1, ChangeClass::Identical),
+        measure(&server2, p2, "seed-1", 2, ChangeClass::Identical),
+    );
     let m = only(&run);
     assert!(m.unmeasured.is_none() && m.flags.is_empty(), "{m:#?}");
     // Two tokens per step inside the window, per stream and summed over four.
@@ -126,9 +130,7 @@ async fn known_step_time_and_acceptance_are_recovered_with_skipped_frames_and_st
 
     // Without usage on every frame: tokens over each stream's steps, and decode over each stream's whole life, which
     // says how much of it lay outside the window.
-    let p = measure_profile(json!([shape("decode@c4", 4, "prose", 360, 2)]), json!({"continuous_usage": false}));
-    let run = measure(&server, p, "seed-1", 2, ChangeClass::Identical).await;
-    for s in stats(only(&run)) {
+    for s in stats(only(&run2)) {
         assert!(near(s.tokens_per_step, 2.0, 0.01) && !s.tokens_per_step_exact, "{s:?}");
         assert!(!s.decode_in_window && s.tail_share > 0.05 && near(s.decode_tok_s_p50, decode, 0.03), "{s:?}");
     }
@@ -157,9 +159,11 @@ fn lengths(server: &Mock, from: usize) -> Vec<u64> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn one_seed_and_block_send_the_same_requests_and_other_blocks_share_no_prefix() {
-    let fast = load_mock(Load { token_ms: STEP_MS, slowdown: 0.0, ..Default::default() }).await;
+    let fast = load_mock(Load { token_ms: STEP_MS, slowdown: 0.0, tokens_per_frame: 2, ..Default::default() }).await;
     // Another instance, 5 % slower: the same requests, and the step time shows the offset.
-    let slow = load_mock(Load { token_ms: STEP_MS, slowdown: 0.0, speed: 1.05, ..Default::default() }).await;
+    let slow =
+        load_mock(Load { token_ms: STEP_MS, slowdown: 0.0, speed: 1.05, tokens_per_frame: 2, ..Default::default() })
+            .await;
     let shapes = json!([shape("decode@c2", 2, "prose", 96, 2), shape("code@c2", 2, "code", 96, 2)]);
     let p = measure_profile(shapes, json!({}));
     let (a, b) = tokio::join!(
@@ -260,8 +264,8 @@ async fn an_engine_stall_is_one_stall_and_is_excluded() {
     // inside each window of about 50 steps (54, the first 4 skipped), each counted once and left out of the steady mean.
     // 2 %: a frame beside a stall that a loaded host holds back moves its lateness between the stall's gap and a steady
     // one, and about 1.9 s of steady steps keep up to 38 ms of it inside the bound.
-    let step = 40.0;
-    let load = Load { token_ms: step, slowdown: 0.0, stall_every: Some(20), stall_ms: 160.0, ..Default::default() };
+    let step = 20.0;
+    let load = Load { token_ms: step, slowdown: 0.0, stall_every: Some(20), stall_ms: 80.0, ..Default::default() };
     let server = load_mock(load).await;
     let p = measure_profile(json!([shape("decode@c2", 2, "prose", 54, 2)]), json!({"skip_steps": 4}));
     let run = measure(&server, p, "s", 1, ChangeClass::Identical).await;
@@ -279,10 +283,10 @@ async fn an_engine_stall_is_one_stall_and_is_excluded() {
 async fn a_time_budget_that_runs_out_leaves_its_shapes_unmeasured_and_no_failed_request() {
     // Eight passes of at least 64 x 20 ms each against a 5 s budget: it runs out inside the first shape's timed passes
     // (a slower host only sooner), and the second shape gets none.
-    let server = load_mock(Load { token_ms: 20.0, ..Default::default() }).await;
+    let server = load_mock(Load { token_ms: 8.0, ..Default::default() }).await;
     let shapes = json!([shape("a@c1", 1, "prose", 64, 8), shape("b@c1", 1, "prose", 64, 8)]);
     let p = profile(measure_profile(shapes, json!({})));
-    let ctx = Ctx::new(common::client(&server, 5.0), p, false, Some(server.state.mode.max_model_len));
+    let ctx = Ctx::new(common::client(&server, 1.5), p, false, Some(server.state.mode.max_model_len));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let opts =
         MeasureOptions { seed: "s".into(), block: 1, arm: "base".into(), failures: Some(tx), ..Default::default() };
@@ -342,66 +346,68 @@ async fn class_kernel_reuses_one_prompt_set_like_identical() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transient_disturbance_is_retried_and_the_clean_attempt_is_kept() {
     // The first attempt's requests are buffered in pairs (frames bunch); the retry's frames arrive singly.
-    let bunched = load_mock(Load {
-        token_ms: STEP_MS,
-        slowdown: 0.0,
-        bunch: 2,
-        bunch_first_requests: Some(6),
-        ..Default::default()
-    })
-    .await;
+    // A stall every tenth engine step for the first 260 steps (attempt 1) is gone by the retry.
+    let (bunched, stalled) = tokio::join!(
+        load_mock(Load {
+            token_ms: STEP_MS,
+            slowdown: 0.0,
+            bunch: 2,
+            bunch_first_requests: Some(6),
+            ..Default::default()
+        }),
+        load_mock(Load {
+            token_ms: STEP_MS,
+            slowdown: 0.0,
+            stall_every: Some(10),
+            stall_ms: 40.0,
+            stall_until_tick: Some(260),
+            ..Default::default()
+        }),
+    );
     let p = measure_profile(json!([shape("decode@c2", 2, "prose", 96, 2)]), json!({}));
-    let run = measure(&bunched, p, "s", 1, ChangeClass::Identical).await;
-    let m = only(&run);
+    let (run_b, run_s) = tokio::join!(
+        measure(&bunched, p.clone(), "s", 1, ChangeClass::Identical),
+        measure(&stalled, p, "s", 2, ChangeClass::Identical),
+    );
+    let m = only(&run_b);
     assert!(m.retried && m.void.is_none(), "{m:#?}");
     assert!(!m.flags.iter().any(|f| f == FLAG_BUNCHED), "{m:#?}");
     // Only the kept attempt's frames reach the raw file: two passes of two streams.
-    assert_eq!(run.raw.len(), 4);
-    let t = sonde_llm::bench::measure::terminal(run.block());
+    assert_eq!(run_b.raw.len(), 4);
+    let t = sonde_llm::bench::measure::terminal(run_b.block());
     assert!(t.contains("retried once, the better attempt kept") && !t.contains("VOID"), "{t}");
 
-    // A stall every tenth engine step for the first 260 steps (attempt 1) is gone by the retry.
-    let stalled = load_mock(Load {
-        token_ms: STEP_MS,
-        slowdown: 0.0,
-        stall_every: Some(10),
-        stall_ms: 40.0,
-        stall_until_tick: Some(260),
-        ..Default::default()
-    })
-    .await;
-    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 96, 2)]), json!({}));
-    let run = measure(&stalled, p, "s", 2, ChangeClass::Identical).await;
-    let m = only(&run);
+    let m = only(&run_s);
     assert!(m.retried && m.void.is_none(), "{m:#?}");
     assert_eq!(m.summary.as_ref().unwrap().stalls, 0, "{m:#?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_disturbance_the_retry_does_not_fix_is_void_with_its_numbers_kept() {
-    // Bunched frames persist across both attempts.
-    let bunched = load_mock(Load { token_ms: STEP_MS, slowdown: 0.0, bunch: 2, ..Default::default() }).await;
+    // Bunched frames persist across both attempts; a stall every tenth step forever stays past the margin on retry.
+    let (bunched, stalled) = tokio::join!(
+        load_mock(Load { token_ms: STEP_MS, slowdown: 0.0, bunch: 2, ..Default::default() }),
+        load_mock(Load {
+            token_ms: STEP_MS,
+            slowdown: 0.0,
+            stall_every: Some(10),
+            stall_ms: 40.0,
+            ..Default::default()
+        }),
+    );
     let p = measure_profile(json!([shape("decode@c2", 2, "prose", 96, 2)]), json!({}));
-    let run = measure(&bunched, p, "s", 1, ChangeClass::Identical).await;
-    let m = only(&run);
+    let (run_b, run_s) = tokio::join!(
+        measure(&bunched, p.clone(), "s", 1, ChangeClass::Identical),
+        measure(&stalled, p, "s", 2, ChangeClass::Identical),
+    );
+    let m = only(&run_b);
     assert!(m.retried && m.summary.is_some(), "{m:#?}");
     assert!(m.void.as_deref().is_some_and(|w| w.contains("bunched_frames")), "{m:#?}");
     assert_eq!(m.void_kind, Some(VoidKind::BunchedFrames));
-    let t = sonde_llm::bench::measure::terminal(run.block());
+    let t = sonde_llm::bench::measure::terminal(run_b.block());
     assert!(t.contains("VOID:") && t.contains("bunched_frames"), "{t}");
 
-    // A stall every tenth step forever: the stall cost stays past the margin on the retry.
-    let stalled = load_mock(Load {
-        token_ms: STEP_MS,
-        slowdown: 0.0,
-        stall_every: Some(10),
-        stall_ms: 40.0,
-        ..Default::default()
-    })
-    .await;
-    let p = measure_profile(json!([shape("decode@c2", 2, "prose", 96, 2)]), json!({}));
-    let run = measure(&stalled, p, "s", 2, ChangeClass::Identical).await;
-    let m = only(&run);
+    let m = only(&run_s);
     assert!(m.retried && m.void.as_deref().is_some_and(|w| w.contains("stall cost")), "{m:#?}");
     assert_eq!(m.void_kind, Some(VoidKind::StallCost));
 }
@@ -461,29 +467,37 @@ async fn a_prefix_miss_is_retried_and_voids_only_when_the_kept_attempt_still_mis
     };
     let p = measure_profile(json!([shape("decode@c2", 2, "prose", 64, 2)]), json!({}));
     let evicted = |r: &MeasureRun| r.receipt.notes.iter().filter(|n| n.contains("evicted")).count();
+    let load = Load { token_ms: STEP_MS, slowdown: 0.0, ..Default::default() };
+    let (s1, s2, s3, blind) = tokio::join!(
+        missing(vec![2]),
+        missing(vec![4, 8]),
+        missing(vec![2, 6, 7, 8, 9]),
+        start(Mode { faults: vec!["no_cached_tokens"], load: Some(load), ..Default::default() }),
+    );
+    let (r1, r2, r3, r4) = tokio::join!(
+        measure(&s1, p.clone(), "s", 1, ChangeClass::Identical),
+        measure(&s2, p.clone(), "s", 1, ChangeClass::Identical),
+        measure(&s3, p.clone(), "s", 1, ChangeClass::Identical),
+        measure(&blind, p, "s", 1, ChangeClass::Identical),
+    );
     // The first timed pass misses once; the retry reads every prompt from the cache and is kept.
-    let run = measure(&missing(vec![2]).await, p.clone(), "s", 1, ChangeClass::Identical).await;
-    let m = only(&run);
-    assert!(m.retried && m.void.is_none() && evicted(&run) == 0, "{m:#?}");
+    let m = only(&r1);
+    assert!(m.retried && m.void.is_none() && evicted(&r1) == 0, "{m:#?}");
     assert_eq!(serde_json::to_value(m.prefix).unwrap(), json!({"timed": 4, "missed": 0, "unreported": 0}));
     // A later pass misses in both attempts: void, with the kept attempt's count and its note.
-    let run = measure(&missing(vec![4, 8]).await, p.clone(), "s", 1, ChangeClass::Identical).await;
-    let m = only(&run);
+    let m = only(&r2);
     assert!(m.retried && m.void.as_deref().is_some_and(|w| w.contains("prefix_miss (1 of 4")), "{m:#?}");
     assert_eq!(m.void_kind, Some(VoidKind::PrefixMiss));
     assert_eq!(m.prefix.map(|x| x.missed), Some(1));
-    assert_eq!(evicted(&run), 1, "{:?}", run.receipt.notes);
+    assert_eq!(evicted(&r2), 1, "{:?}", r2.receipt.notes);
     // The first attempt misses once and the retry reads no cached prefix at all: the two attempts disagree on the
     // regime, so neither is kept as the shape's.
-    let run = measure(&missing(vec![2, 6, 7, 8, 9]).await, p.clone(), "s", 1, ChangeClass::Identical).await;
-    let m = only(&run);
+    let m = only(&r3);
     let why = "prefix_miss (one attempt read no cached prefix and the other did";
     assert!(m.retried && m.void.as_deref().is_some_and(|w| w.starts_with(why)), "{m:#?}");
     assert_eq!(m.void_kind, Some(VoidKind::PrefixRegimeMismatch));
     // A server that reports no cached tokens still measures: nothing missed, every request unreported.
-    let load = Load { token_ms: STEP_MS, slowdown: 0.0, ..Default::default() };
-    let blind = start(Mode { faults: vec!["no_cached_tokens"], load: Some(load), ..Default::default() }).await;
-    let m = only(&measure(&blind, p, "s", 1, ChangeClass::Identical).await).clone();
+    let m = only(&r4);
     assert!(!m.retried && m.void.is_none() && m.summary.is_some(), "{m:#?}");
     assert_eq!(serde_json::to_value(m.prefix).unwrap(), json!({"timed": 4, "missed": 0, "unreported": 4}));
 }

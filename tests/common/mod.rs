@@ -59,7 +59,7 @@ impl Default for Mode {
         Mode {
             faults: vec![],
             rule: "after_last_user",
-            token_delay_ms: 1,
+            token_delay_ms: 0,
             prefill_us_per_token: 1,
             max_model_len: 300_000,
             load: None,
@@ -1317,13 +1317,13 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
     let compile =
         hit && (mode.has("cache_hit_slow") || (first_hit && (mode.has("cache_jit") || mode.has("cache_again_fails"))));
     let prefill = Duration::from_micros(uncached * mode.prefill_us_per_token)
-        .max(if stalls && !mode.has("late_stall") { Duration::from_millis(1500) } else { Duration::ZERO })
+        .max(if stalls && !mode.has("late_stall") { Duration::from_millis(1200) } else { Duration::ZERO })
         + if compile { Duration::from_millis(400) } else { Duration::ZERO };
     // append_slow: the appended turn reports its cache read but still pays a slow prefill, as a server that restored
     // the pages and then recomputed them.
     let prefill = if appended && mode.has("append_slow") { Duration::from_millis(400) } else { prefill };
-    // late_stall: the prefill itself returns at once but decode stays frozen for 3 s after it.
-    let freeze = if mode.has("late_stall") { Duration::from_secs(3) } else { prefill };
+    // late_stall: the prefill itself returns at once but decode stays frozen after it.
+    let freeze = if mode.has("late_stall") { Duration::from_millis(1500) } else { prefill };
     // one_frozen: a cold prefill (not the long-context one) freezes exactly one decode stream, forever.
     let cold_prefill = uncached > 2000 && !long;
     if mode.has("one_frozen") && cold_prefill {
@@ -1334,7 +1334,9 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
         if stalls {
             st.live.lock().unwrap().prefill_until = Some(Instant::now() + freeze);
         }
-        tokio::time::sleep(prefill).await;
+        if !prefill.is_zero() {
+            tokio::time::sleep(prefill).await;
+        }
         let mut message = json!({"role": "assistant", "content": null});
         let reasoning: String = plan.iter().filter(|(k, _)| *k == "reasoning").map(|(_, w)| w.as_str()).collect();
         let content: String = plan.iter().filter(|(k, _)| *k == "content").map(|(_, w)| w.as_str()).collect();
@@ -1475,13 +1477,15 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
             }
         }
         let send = |v: Value| format!("data: {v}\n\n");
-        // serial_prefill: short prompts are prefilled one at a time, 150 ms each, so a burst's streams start in turn
+        // serial_prefill: short prompts are prefilled one at a time, 80 ms each, so a burst's streams start in turn
         // and a fast decoder can finish a short answer before the last stream has started.
         if mode.has("serial_prefill") && chat && !long {
             let _turn = st2.prefill_queue.lock().await;
-            tokio::time::sleep(Duration::from_millis(150)).await;
+            tokio::time::sleep(Duration::from_millis(80)).await;
         }
-        tokio::time::sleep(prefill).await;
+        if !prefill.is_zero() {
+            tokio::time::sleep(prefill).await;
+        }
         // The long-context cliff starts when the long sequence decodes, not while it is queued or prefilled.
         if long {
             st2.live.lock().unwrap().long += 1;
@@ -1544,11 +1548,13 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
                     (tick, next_step) = (Some(k), clock.ticks[k]);
                     None
                 }
-                _ if mode.has("drip") => Some(200.0),
+                _ if mode.has("drip") => Some(50.0),
+                _ if mode.has("serial_prefill") => Some(if i % 8 == 0 { 1.0 } else { 0.0 }),
                 _ => Some(mode.token_delay_ms as f64 * if slow { 4.5 } else { 1.0 }),
             };
             match delay {
-                Some(ms) => tokio::time::sleep(Duration::from_micros((ms * 1000.0) as u64)).await,
+                Some(ms) if ms > 0.0 => tokio::time::sleep(Duration::from_micros((ms * 1000.0) as u64)).await,
+                Some(_) => {}
                 None => tokio::time::sleep_until(next_step).await,
             }
             // The engine counts every step it ran and every token, whatever reaches the client.

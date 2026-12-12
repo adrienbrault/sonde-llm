@@ -98,22 +98,30 @@ async fn a_frozen_pair_reports_ratio_and_coverage() {
     let profile = json!({"model": MODEL, "bench": {"length_field": "min_tokens"}});
     std::fs::write(dir.path().join("profile.json"), profile.to_string()).unwrap();
     let (base, cand) =
-        (common::start(Mode::default()).await, common::start(Mode { token_delay_ms: 3, ..Mode::default() }).await);
-    for (arm, mock) in [("base", &base), ("cand", &cand)] {
-        let args: Vec<String> = ["replay", "run", "corpus.jsonl", "--mode", "frozen", "--profile", "profile.json"]
-            .into_iter()
-            .chain(["--base-url", &mock.base, "--arm", arm, "--seed", "s", "--block", "0", "--cache", "cold"])
-            .chain(["--private-dir", s(&private)])
-            .map(String::from)
-            .collect();
+        (common::start(Mode::default()).await, common::start(Mode { token_delay_ms: 2, ..Mode::default() }).await);
+    let run_arm = |arm: &'static str, base_url: String| {
         let cwd = dir.path().to_path_buf();
-        let o = tokio::task::spawn_blocking(move || {
-            std::process::Command::new(env!("CARGO_BIN_EXE_sonde-llm")).current_dir(cwd).args(&args).output().unwrap()
-        })
-        .await
-        .unwrap();
-        assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stdout));
-    }
+        let priv_dir = s(&private).to_string();
+        async move {
+            let args: Vec<String> = ["replay", "run", "corpus.jsonl", "--mode", "frozen", "--profile", "profile.json"]
+                .into_iter()
+                .chain(["--base-url", &base_url, "--arm", arm, "--seed", "s", "--block", "0", "--cache", "cold"])
+                .chain(["--private-dir", &priv_dir])
+                .map(String::from)
+                .collect();
+            let o = tokio::task::spawn_blocking(move || {
+                std::process::Command::new(env!("CARGO_BIN_EXE_sonde-llm"))
+                    .current_dir(cwd)
+                    .args(&args)
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            assert_eq!(o.status.code(), Some(0), "{}", String::from_utf8_lossy(&o.stdout));
+        }
+    };
+    tokio::join!(run_arm("base", base.base.clone()), run_arm("cand", cand.base.clone()));
     let read =
         |arm: &str| serde_json::from_slice(&std::fs::read(private.join(format!("replay-{arm}-b0.json"))).unwrap());
     let (code, all, r) = pair(&read("base").unwrap(), &read("cand").unwrap(), &[]);

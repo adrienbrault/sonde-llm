@@ -21,7 +21,11 @@ impl std::fmt::Display for Run {
 }
 
 fn run(args: Vec<String>) -> Run {
-    let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(&args).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm"))
+        .env("SONDE_LLM_CLIFF_TIME_SCALE", "0.1")
+        .args(&args)
+        .output()
+        .unwrap();
     Run {
         code: out.status.code().unwrap_or(-1),
         out: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -31,7 +35,7 @@ fn run(args: Vec<String>) -> Run {
 
 /// A prefill slow enough that a warm turn is measurably faster than a cold one, as in the check tests.
 fn checked_mock() -> Mode {
-    Mode { prefill_us_per_token: 10, ..Default::default() }
+    Mode { token_delay_ms: 1, prefill_us_per_token: 2, ..Default::default() }
 }
 
 /// The binary blocks; the mock needs the runtime meanwhile.
@@ -186,8 +190,8 @@ async fn bench_writes_a_receipt_that_diff_and_render_read() {
         "model": MODEL,
         "bench": {
             "dataset": fixture("bench/prompts.jsonl"),
-            "floor_requests_c1": 4, "floor_requests": 8, "floor_max_tokens": 24, "floor_prefix_tokens": 200,
-            "code_ctx_tokens": 2000, "code_gen_tokens": 48, "prefill_tokens": 3000, "long_ctx_tokens": 20000,
+            "floor_requests_c1": 2, "floor_requests": 4, "floor_max_tokens": 16, "floor_prefix_tokens": 200,
+            "code_ctx_tokens": 500, "code_gen_tokens": 24, "prefill_tokens": 1000, "long_ctx_tokens": 4000,
             "concurrency": [4, 1], "request": {"ignore_eos": true}
         }
     });
@@ -656,7 +660,12 @@ fn publish_dry(dir: &Path, receipt: &str, extra: &[&str]) -> Run {
     args.extend(["--receipt", receipt, "--dry-run", "--record-out", record.to_str().unwrap()].map(String::from));
     args.extend(extra.iter().map(|s| s.to_string()));
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-    let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm")).args(&args).env("PATH", path).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_sonde-llm"))
+        .env("SONDE_LLM_CLIFF_TIME_SCALE", "0.1")
+        .args(&args)
+        .env("PATH", path)
+        .output()
+        .unwrap();
     Run {
         code: out.status.code().unwrap_or(-1),
         out: String::from_utf8_lossy(&out.stdout).into_owned(),

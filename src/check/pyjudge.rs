@@ -212,7 +212,7 @@ mod tests {
 
     fn run(body: &str) -> Result<Vec<Outcome>, String> {
         let (src, _) = function_source(PROMPT, body);
-        judge_in_process(&src, "fibonacci", &[0, 1, 2, 7], 5.0)
+        judge_in_process(&src, "fibonacci", &[0, 1, 2, 7], 0.2)
     }
 
     fn ints(v: &[i64]) -> Vec<Outcome> {

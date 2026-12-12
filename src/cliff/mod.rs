@@ -7,6 +7,8 @@ pub mod long_concurrency;
 pub mod mixed_prefill;
 pub mod telemetry;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use futures_util::future::join_all;
 use serde_json::{Map, Value, json};
 
@@ -14,6 +16,31 @@ use crate::check::Ctx;
 use crate::http::{ApiError, Completion, SendOpts};
 use crate::schema::{Finding, Findings};
 use crate::workload::filler;
+
+/// Override for [`time_scale`] (bits of an `f64`, or `0` when unset).
+static TIME_SCALE: AtomicU64 = AtomicU64::new(0);
+
+/// Scales fixed settle, baseline and sampling sleeps in cliff probes when set in `(0, 1]` (via this helper or
+/// `SONDE_LLM_CLIFF_TIME_SCALE`), so tests on fast mocks need not wait full wall-clock seconds. Production defaults to
+/// `1.0`.
+#[doc(hidden)]
+pub fn set_time_scale_for_tests(scale: f64) {
+    if scale.is_finite() && scale > 0.0 && scale <= 1.0 {
+        TIME_SCALE.store(scale.to_bits(), Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn time_scale() -> f64 {
+    let bits = TIME_SCALE.load(Ordering::Relaxed);
+    if bits != 0 {
+        return f64::from_bits(bits);
+    }
+    std::env::var("SONDE_LLM_CLIFF_TIME_SCALE")
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|&v| v.is_finite() && v > 0.0 && v <= 1.0)
+        .unwrap_or(1.0)
+}
 
 /// Asks for a long, steady answer so decode keeps running even where the engine honours end-of-sequence.
 pub(crate) const COUNT: &str = "Ignore the text above. Count upward from 1, one number per line, and do not stop.";

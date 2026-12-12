@@ -62,14 +62,14 @@ async fn redirects_are_refused() {
 async fn stuck_and_dripping_streams_end_within_their_bounds() {
     // Stuck: the per-read idle timeout ends it.
     let s = start(mode(&["stuck"])).await;
-    let c = Client::new(&s.base, MODEL, None, 1.0, Deadline::after(30.0)).unwrap();
+    let c = Client::new(&s.base, MODEL, None, 0.25, Deadline::after(30.0)).unwrap();
     let t = Instant::now();
     let e = c.chat(user(), stream(true)).await.expect_err("stuck stream");
     assert!(e.is_timeout(), "{e}");
     assert!(t.elapsed() < Duration::from_secs(5), "{:?}", t.elapsed());
     // Dripping: every frame beats the read timeout; the overall deadline still ends it.
     let s = start(mode(&["drip"])).await;
-    let c = Client::new(&s.base, MODEL, None, 30.0, Deadline::after(2.0)).unwrap();
+    let c = Client::new(&s.base, MODEL, None, 30.0, Deadline::after(0.4)).unwrap();
     let t = Instant::now();
     let e = c.chat(user(), sonde_llm::http::opts(&[("stream", json!(true)), ("max_tokens", json!(1000))])).await;
     assert!(e.expect_err("dripping stream").is_timeout());
@@ -87,14 +87,14 @@ async fn a_stop_ends_the_wait_for_response_headers() {
     let t = Instant::now();
     let send = c.chat_opts(user(), stream(true), opts);
     let cancel = async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
         stop.cancel();
     };
     let (r, ()) = tokio::join!(send, cancel);
     let r = r.expect("a stopped request is a cancelled completion");
-    assert!(r.cancelled && r.step_times.is_empty() && r.wall_s >= 0.15, "{r:?}");
+    assert!(r.cancelled && r.step_times.is_empty() && r.wall_s >= 0.05, "{r:?}");
     assert!(t.elapsed() < Duration::from_secs(2), "{:?}", t.elapsed());
     // Without a stop the same server is bounded by the read timeout as before.
-    let c = Client::new(&s.base, MODEL, None, 0.5, Deadline::after(30.0)).unwrap();
+    let c = Client::new(&s.base, MODEL, None, 0.2, Deadline::after(30.0)).unwrap();
     assert!(c.chat(user(), stream(true)).await.expect_err("held headers").is_timeout());
 }

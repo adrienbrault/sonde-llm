@@ -28,7 +28,7 @@ async fn bench(faults: &[&'static str], mode: Mode, window: bool) -> BenchRun {
 }
 
 async fn bench_with(faults: &[&'static str], mode: Mode, window: bool, p: Value, budget_s: f64) -> BenchRun {
-    let server = start(Mock::with(faults)).await;
+    let server = start(Mock { faults: faults.to_vec(), token_delay_ms: 1, ..Default::default() }).await;
     let max_len = window.then_some(server.state.mode.max_model_len);
     let ctx = Ctx::new(common::client(&server, budget_s), profile(p), false, max_len);
     let run = run_bench(&ctx, &BenchOptions { mode, ..Default::default() }).await.unwrap();
@@ -492,10 +492,11 @@ async fn one_profile_runs_one_workload_and_a_floor_change_is_named_by_history_an
 
 #[tokio::test(flavor = "multi_thread")]
 async fn each_cell_carries_its_kv_peak_and_the_preemptions_it_took() {
-    // Answers long enough for the half-second scrapes to land while streams decode; the mock counts a preemption
+    sonde_llm::cliff::set_time_scale_for_tests(0.1);
+    // Answers long enough for the scrapes to land while streams decode; the mock counts a preemption
     // whenever a stream starts beside two others, and its KV gauge rises with the streams in flight.
     let mut p = bench_profile();
-    p["bench"]["floor_max_tokens"] = json!(300);
+    p["bench"]["floor_max_tokens"] = json!(80);
     let run = bench_with(&["preempt"], Mode::Qualify, true, p, 120.0).await;
     let r = &run.receipt;
     r.validate().unwrap();
@@ -576,7 +577,7 @@ async fn a_counter_missing_before_a_cell_is_no_zero() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn no_telemetry_reads_no_metrics_and_the_receipt_says_so() {
-    let server = start(Mock::with(&["preempt"])).await;
+    let server = start(Mock { faults: vec!["preempt"], token_delay_ms: 1, ..Default::default() }).await;
     let max_len = Some(server.state.mode.max_model_len);
     let ctx = Ctx::new(common::client(&server, 120.0), profile(bench_profile()), false, max_len);
     let opts = BenchOptions { mode: Mode::Qualify, no_telemetry: true, ..Default::default() };

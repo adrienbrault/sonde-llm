@@ -3830,19 +3830,34 @@ mod tests {
     fn controls_falsely_void_an_unchanged_comparison_about_alpha_look_of_the_time() {
         let cfg = VerdictConfig::default();
         let alpha_look = cfg.rule("decode@c1", false).unwrap().alpha_look();
-        let mut g = crate::stats::rule::sim::Gauss::new("controls/null");
         let runs = 4_000;
-        let (mut controlled, mut void) = (0, 0);
-        for _ in 0..runs {
-            // Six blocks per arm, 0.1 % noise per block and shape: every shape is flat at three pairs.
-            let mut arm = || -> Vec<Option<[f64; 2]>> {
-                (0..6).map(|_| Some([10.0 * (0.001 * g.next()).exp(), 10.0 * (0.001 * g.next()).exp()])).collect()
-            };
-            let (base, cand) = (arm(), arm());
-            let v = run(&arms(&cfg, &base, &cand)).unwrap();
-            controlled += usize::from(v.controls.len() == 4);
-            void += usize::from(v.outcome == Outcome::Void);
-        }
+        let workers = 8;
+        let per = runs / workers;
+        let (controlled, void) = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..workers)
+                .map(|w| {
+                    let cfg = &cfg;
+                    s.spawn(move || {
+                        let mut g = crate::stats::rule::sim::Gauss::new(&format!("controls/null/{w}"));
+                        let (mut c, mut v_cnt) = (0, 0);
+                        for _ in 0..per {
+                            // Six blocks per arm, 0.1 % noise per block and shape: every shape is flat at three pairs.
+                            let mut arm = || -> Vec<Option<[f64; 2]>> {
+                                (0..6)
+                                    .map(|_| Some([10.0 * (0.001 * g.next()).exp(), 10.0 * (0.001 * g.next()).exp()]))
+                                    .collect()
+                            };
+                            let (base, cand) = (arm(), arm());
+                            let v = run(&arms(cfg, &base, &cand)).unwrap();
+                            c += usize::from(v.controls.len() == 4);
+                            v_cnt += usize::from(v.outcome == Outcome::Void);
+                        }
+                        (c, v_cnt)
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).fold((0, 0), |(c, v), (dc, dv)| (c + dc, v + dv))
+        });
         let rate = void as f64 / runs as f64;
         println!(
             "controls on null data: {void} VOID of {runs} ({:.2} %), α′ {:.2} %",

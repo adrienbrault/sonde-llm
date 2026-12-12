@@ -134,7 +134,7 @@ impl Watch {
         let task = {
             let (ctx, stop, during) = (ctx.clone(), stop.clone(), during.clone());
             tokio::spawn(async move {
-                let mut tick = tokio::time::interval(EVERY);
+                let mut tick = tokio::time::interval(EVERY.mul_f64(crate::cliff::time_scale()));
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 tick.tick().await;
                 loop {

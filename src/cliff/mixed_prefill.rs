@@ -65,9 +65,10 @@ async fn measure(c: &Ctx) -> Result<Probe, ApiError> {
             rx.recv().await;
         }
     };
+    let scale = super::time_scale();
     let ready = tokio::time::timeout(Duration::from_secs_f64(cfg.long_timeout_s), started).await.is_ok();
     // A short settle so each stream has a steady pace to compare against.
-    tokio::time::sleep(Duration::from_millis(if ready { 1000 } else { 0 })).await;
+    tokio::time::sleep(Duration::from_secs_f64(if ready { 1.0 * scale } else { 0.0 })).await;
 
     let injected = if ready {
         let slow = SendOpts { idle: Some(Duration::from_secs_f64(cfg.long_timeout_s)), ..Default::default() };
@@ -76,7 +77,7 @@ async fn measure(c: &Ctx) -> Result<Probe, ApiError> {
         None
     };
     // Give the streams time to show recovery: one still frozen after twice the allowed p99 gap fails on that gap.
-    tokio::time::sleep(Duration::from_secs_f64((2.0 * cfg.itl_p99_max_ms / 1000.0).max(0.5))).await;
+    tokio::time::sleep(Duration::from_secs_f64((2.0 * cfg.itl_p99_max_ms / 1000.0).max(0.5) * scale)).await;
     let closed_at = crate::http::now_s();
     stop.cancel();
     let mut decoded: Vec<Completion> = Vec::new();

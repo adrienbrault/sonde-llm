@@ -280,10 +280,11 @@ impl Sampler {
                 if let Ok(mut s) = sampled.lock() {
                     s.record(read);
                 }
+                let every = SAMPLE_EVERY.mul_f64(super::time_scale());
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => break,
-                    _ = tokio::time::sleep(SAMPLE_EVERY.saturating_sub(started.elapsed())) => {}
+                    _ = tokio::time::sleep(every.saturating_sub(started.elapsed())) => {}
                 }
             }
         }));

@@ -23,6 +23,17 @@ fn cliff_profile() -> serde_json::Value {
     p
 }
 
+/// Smaller token budgets for cliff tests that do not assert the 150K prompt or 256-token answer sizes.
+fn fast_cliff_profile() -> serde_json::Value {
+    let mut p = healthy_profile();
+    p["cliff"] = json!({
+        "long_tokens": 16_000, "short_tokens": 200, "decode_tokens": 64, "prefill_tokens": 4000,
+        "contention_prefill_tokens": 8000, "stall_s": 1.0, "itl_p99_max_ms": 500.0, "request": {"ignore_eos": true}
+    });
+    p["telemetry"] = json!({"cache_hit_floor": 0.0});
+    p
+}
+
 async fn cliff(faults: &[&'static str], p: serde_json::Value, auto: bool) -> Vec<Finding> {
     cliff_on(faults, profile(p), auto, !auto).await
 }
@@ -35,7 +46,9 @@ async fn cliff_on(
     auto: bool,
     window: bool,
 ) -> Vec<Finding> {
-    let server = start(Mode { faults: faults.to_vec(), prefill_us_per_token: 10, ..Default::default() }).await;
+    sonde_llm::cliff::set_time_scale_for_tests(0.1);
+    let server =
+        start(Mode { faults: faults.to_vec(), token_delay_ms: 1, prefill_us_per_token: 2, ..Default::default() }).await;
     let max_len = window.then_some(server.state.mode.max_model_len);
     let ctx = Ctx::new(common::client(&server, 300.0), p, auto, max_len);
     let fs = sonde_llm::cliff::run_cliff(&ctx, false).await;
@@ -85,18 +98,20 @@ async fn healthy_server_passes_the_cliff_gates() {
 #[tokio::test(flavor = "multi_thread")]
 async fn deep_prefix_reuse_is_judged_by_mode() {
     // No reuse: the resend prefills again. Profile mode enforces, auto mode reports.
-    let fs = cliff(&["no_prefix_cache"], cliff_profile(), false).await;
-    let f = status_of(&fs, "deep-prefix-reuse").unwrap();
+    let mut p_ceil = fast_cliff_profile();
+    p_ceil["cliff"]["deep_warm_ttft_max_s"] = json!(0.001);
+    let (fs_fail, fs_warn, fs_ceil) = tokio::join!(
+        cliff(&["no_prefix_cache"], fast_cliff_profile(), false),
+        cliff_on(&["no_prefix_cache"], profile(fast_cliff_profile()), true, true),
+        cliff(&[], p_ceil, false),
+    );
+    let f = status_of(&fs_fail, "deep-prefix-reuse").unwrap();
     assert_eq!(f.status, Status::Fail, "{}", f.detail);
     assert!(f.detail.contains("no reuse at depth") && f.detail.contains("0 of "), "{}", f.detail);
-    let fs = cliff_on(&["no_prefix_cache"], profile(cliff_profile()), true, true).await;
-    let f = status_of(&fs, "deep-prefix-reuse").unwrap();
+    let f = status_of(&fs_warn, "deep-prefix-reuse").unwrap();
     assert_eq!(f.status, Status::Warn, "{}", f.detail);
     // A reused prefix that still misses the absolute ceiling.
-    let mut p = cliff_profile();
-    p["cliff"]["deep_warm_ttft_max_s"] = json!(0.001);
-    let fs = cliff(&[], p, false).await;
-    let f = status_of(&fs, "deep-prefix-reuse").unwrap();
+    let f = status_of(&fs_ceil, "deep-prefix-reuse").unwrap();
     assert_eq!(f.status, Status::Fail, "{}", f.detail);
     assert!(f.detail.contains("exceeded deep_warm_ttft_max_s"), "{}", f.detail);
 }
@@ -110,7 +125,7 @@ fn sampled_profile(dir: &Path) -> serde_json::Value {
     std::fs::write(dir.join("default.csv"), gpus(20_000)).unwrap();
     // Call 1 is the reading before the cliff, call 2 the sampler's first, taken as N14's cold prefill is sent.
     std::fs::write(dir.join("2.csv"), gpus(500)).unwrap();
-    let mut p = cliff_profile();
+    let mut p = fast_cliff_profile();
     p["telemetry"]["nvidia_smi"] = json!(true);
     p["telemetry"]["command_prefix"] = json!(["sh", script, dir]);
     p
@@ -160,7 +175,8 @@ async fn no_vram_sample_is_a_warn_and_a_hung_read_delays_nothing() {
 async fn a_panicking_cliff_probe_is_a_row_never_a_pass() {
     // An infinite long_timeout_s (validation refuses it; set on the loaded profile) makes N14 and N15 panic at
     // their first use of it, inside the probe task. Every row is still there, and the run is not a PASS.
-    let server = start(Mode { prefill_us_per_token: 10, ..Default::default() }).await;
+    sonde_llm::cliff::set_time_scale_for_tests(0.1);
+    let server = start(Mode { token_delay_ms: 1, prefill_us_per_token: 2, ..Default::default() }).await;
     let mut p = profile(cliff_profile());
     p.cliff.long_timeout_s = f64::INFINITY;
     let ctx = Ctx::new(common::client(&server, 300.0), p, false, Some(server.state.mode.max_model_len));
@@ -192,7 +208,9 @@ async fn a_long_context_decode_cliff_fails_n14() {
 #[tokio::test(flavor = "multi_thread")]
 async fn short_answers_that_end_before_the_last_stream_starts_are_measured_again_longer() {
     // Prompts prefilled one at a time: the first 256-token answer ends before the fourth stream starts.
-    let fs = cliff(&["serial_prefill"], cliff_profile(), false).await;
+    let mut p = fast_cliff_profile();
+    p["cliff"]["decode_tokens"] = json!(256);
+    let fs = cliff(&["serial_prefill"], p, false).await;
     let f = status_of(&fs, "long-concurrency").unwrap();
     assert_eq!(f.status, Status::Pass, "{}", show(&fs));
     let m = f.metrics.as_ref().unwrap();
@@ -213,27 +231,28 @@ async fn a_prefill_that_freezes_decode_fails_n15() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_decode_slowed_by_a_cold_prefill_warns_without_a_floor_and_fails_below_a_declared_one() {
-    let fs = cliff(&["prefill_stall"], cliff_profile(), false).await;
-    let f = status_of(&fs, "prefill-contention").unwrap();
-    assert_eq!(f.status, Status::Warn, "{}", show(&fs));
+    let mut p_floor = fast_cliff_profile();
+    p_floor["cliff"]["prefill_contention_min"] = json!(0.8);
+    let (fs_warn, fs_fail, fs_pass) = tokio::join!(
+        cliff(&["prefill_stall"], fast_cliff_profile(), false),
+        cliff(&["prefill_stall"], p_floor.clone(), false),
+        cliff(&[], p_floor, false),
+    );
+    let f = status_of(&fs_warn, "prefill-contention").unwrap();
+    assert_eq!(f.status, Status::Warn, "{}", show(&fs_warn));
     assert!(f.metrics.as_ref().unwrap()["ratio"].as_f64().unwrap() < 0.5, "{}", f.detail);
     assert!(f.detail.contains("no floor declared, advisory 0.5"), "{}", f.detail);
-    let mut p = cliff_profile();
-    p["cliff"]["prefill_contention_min"] = json!(0.8);
-    let fs = cliff(&["prefill_stall"], p, false).await;
-    let f = status_of(&fs, "prefill-contention").unwrap();
+    let f = status_of(&fs_fail, "prefill-contention").unwrap();
     assert_eq!(f.status, Status::Fail, "{}", f.detail);
     assert!(f.detail.contains("floor 0.8"), "{}", f.detail);
     // A healthy server passes a declared floor.
-    let mut p = cliff_profile();
-    p["cliff"]["prefill_contention_min"] = json!(0.8);
-    let fs = cliff(&[], p, false).await;
-    assert_eq!(status_of(&fs, "prefill-contention").unwrap().status, Status::Pass, "{}", show(&fs));
+    assert_eq!(status_of(&fs_pass, "prefill-contention").unwrap().status, Status::Pass, "{}", show(&fs_pass));
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_smoke_leaves_out_the_prefill_contention_row() {
-    let server = start(Mode { prefill_us_per_token: 10, ..Default::default() }).await;
+    sonde_llm::cliff::set_time_scale_for_tests(0.1);
+    let server = start(Mode { token_delay_ms: 1, prefill_us_per_token: 2, ..Default::default() }).await;
     let ctx = Ctx::new(
         common::client(&server, 300.0),
         profile(cliff_profile()),
@@ -265,7 +284,7 @@ async fn host_memory_is_reported_and_fails_below_its_floor() {
          else s=3670016; fi; printf 'MemTotal: 65536000 kB\\nMemAvailable: 8388608 kB\\nSwapTotal: 4194304 kB\\nSwapFree: %s kB\\n' $s",
         d = dir.path().display()
     );
-    let mut p = cliff_profile();
+    let mut p = fast_cliff_profile();
     p["telemetry"]["host_memory"] = json!(true);
     p["telemetry"]["command_prefix"] = json!(["sh", "-c", script.clone()]);
     let fs = cliff(&[], p.clone(), false).await;
@@ -274,11 +293,10 @@ async fn host_memory_is_reported_and_fails_below_its_floor() {
     assert!(f.detail.contains("available 8192 MiB before") && f.detail.contains("swapped 512 MiB"), "{}", f.detail);
     std::fs::remove_file(dir.path().join("n")).unwrap();
     p["telemetry"]["min_host_available_mib"] = json!(16384);
-    let fs = cliff(&[], p, false).await;
-    assert_eq!(status_of(&fs, "host-memory").unwrap().status, Status::Fail, "{}", show(&fs));
+    let (fs_fail, fs_skip) = tokio::join!(cliff(&[], p, false), cliff(&[], fast_cliff_profile(), false));
+    assert_eq!(status_of(&fs_fail, "host-memory").unwrap().status, Status::Fail, "{}", show(&fs_fail));
     // Not requested: a SKIP row.
-    let fs = cliff(&[], cliff_profile(), false).await;
-    assert_eq!(status_of(&fs, "host-memory").unwrap().status, Status::Skip, "{}", show(&fs));
+    assert_eq!(status_of(&fs_skip, "host-memory").unwrap().status, Status::Skip, "{}", show(&fs_skip));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -336,13 +354,12 @@ async fn no_gpus_seen_is_not_a_healthy_gpu() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_hit_rate_floor_reads_a_warm_turn() {
-    let mut p = cliff_profile();
+    let mut p = fast_cliff_profile();
     p["telemetry"]["cache_hit_floor"] = json!(0.8);
-    let fs = cliff(&[], p.clone(), false).await;
-    let f = status_of(&fs, "telemetry").unwrap();
+    let (fs_pass, fs_fail) = tokio::join!(cliff(&[], p.clone(), false), cliff(&["no_prefix_cache"], p, false));
+    let f = status_of(&fs_pass, "telemetry").unwrap();
     assert_eq!(f.status, Status::Pass, "{}", f.detail);
-    let fs = cliff(&["no_prefix_cache"], p, false).await;
-    let f = status_of(&fs, "telemetry").unwrap();
+    let f = status_of(&fs_fail, "telemetry").unwrap();
     assert_eq!(f.status, Status::Fail, "{}", f.detail);
 }
 

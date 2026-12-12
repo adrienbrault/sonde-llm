@@ -117,7 +117,7 @@ async fn promote_with(
 
 /// A cold prefill slow enough for the prefix-cache check to see the warm request win.
 async fn mock(faults: &[&'static str]) -> Mock {
-    start(Mode { faults: faults.to_vec(), prefill_us_per_token: 10, ..Default::default() }).await
+    start(Mode { faults: faults.to_vec(), prefill_us_per_token: 2, ..Default::default() }).await
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -178,11 +178,11 @@ async fn a_hung_restart_is_killed_and_rolled_back() {
         let script = r#"grep -qF "$1" "$2" && exec sleep 30; exit 0"#;
         let pin = o.pin_file.to_string_lossy().into_owned();
         o.restart = ["sh", "-c", script, "sh", &digest('a'), &pin].map(String::from).to_vec();
-        o.restart_timeout = Duration::from_millis(500);
+        o.restart_timeout = Duration::from_millis(200);
     })
     .await;
     assert_eq!(r.rec.outcome, "rolled-back", "{}", r.rec.detail);
-    assert!(r.rec.detail.contains("did not finish within 500ms"), "{}", r.rec.detail);
+    assert!(r.rec.detail.contains("did not finish within 200ms"), "{}", r.rec.detail);
     assert_eq!(r.pin, Some(digest('0')));
     assert_eq!(r.verified, 0);
     assert!(started.elapsed() < Duration::from_secs(20), "took {:?}", started.elapsed());
@@ -197,7 +197,8 @@ async fn a_listener_that_never_becomes_healthy_is_reported() {
     let host = Host::default();
     let started = Instant::now();
     let r =
-        promote_with(&server, &host, &client, Some(&digest('0')), |o| o.health_timeout = Duration::from_secs(1)).await;
+        promote_with(&server, &host, &client, Some(&digest('0')), |o| o.health_timeout = Duration::from_millis(200))
+            .await;
     // The rollback restarts onto the same dead port, so it cannot report success; the pins were restored.
     assert_eq!(r.rec.outcome, "rollback-failed", "{}", r.rec.detail);
     let after = format!("restored {}, but the restart that followed failed: listener not healthy within", digest('0'));
@@ -359,9 +360,18 @@ async fn the_record_lists_the_waivers_the_qualification_used() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failing_check_restores_both_pins_byte_for_byte() {
-    // Not a manifest at all: restored as it was, and listed as text.
+    // Not a manifest at all: restored as it was, and listed as text; image pin too, whatever its whitespace.
     let before = "hand-written { pin\n";
-    let (r, pin, _) = promote_manifest(&["wrong_image"], Some(before)).await;
+    let raw_tasks = ["old", "old\r\n", "  old\n\n"].into_iter().map(|raw| async move {
+        let server = mock(&["wrong_image"]).await;
+        let r = promote_with(&server, &Host::default(), &common::client(&server, 60.0), Some("x"), |o| {
+            std::fs::write(&o.pin_file, raw).unwrap();
+        })
+        .await;
+        (raw, r)
+    });
+    let ((r, pin, _), raw_results) =
+        tokio::join!(promote_manifest(&["wrong_image"], Some(before)), futures_util::future::join_all(raw_tasks));
     assert_eq!(r.rec.outcome, "rolled-back", "{}", r.rec.detail);
     assert!(r.rec.detail.contains("and restored the previous manifest pin"), "{}", r.rec.detail);
     assert_eq!(r.pin, Some(digest('0')));
@@ -369,13 +379,7 @@ async fn a_failing_check_restores_both_pins_byte_for_byte() {
     assert_eq!(r.rec.previous_manifest, Some(serde_json::Value::String(before.into())));
     assert!(r.rec.manifest_pin.is_some(), "the record says the manifest was pinned");
 
-    // The image pin too, whatever its whitespace.
-    for raw in ["old", "old\r\n", "  old\n\n"] {
-        let server = mock(&["wrong_image"]).await;
-        let r = promote_with(&server, &Host::default(), &common::client(&server, 60.0), Some("x"), |o| {
-            std::fs::write(&o.pin_file, raw).unwrap();
-        })
-        .await;
+    for (raw, r) in raw_results {
         assert_eq!(r.rec.outcome, "rolled-back", "{}", r.rec.detail);
         assert_eq!(r.pin_bytes.as_deref(), Some(raw.as_bytes()), "{raw:?}");
         assert_eq!(r.rec.previous.as_deref(), Some("old"));
