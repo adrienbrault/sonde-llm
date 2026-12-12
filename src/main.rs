@@ -323,87 +323,7 @@ enum Command {
     /// Combined qualification run: optional boot-audit + `gate --replay --strict` + `bench --mode qualify` in one
     /// invocation, deferring cliff's redundant cold deep prefill so N16 VRAM and host-memory watermarks are measured
     /// directly during bench's deeper max-context prefill ramp.
-    Qualify {
-        #[command(flatten)]
-        target: Target,
-        /// Directory for boot-audit.json (when --boot-log is passed), gate.json, and qualify.json.
-        #[arg(long, value_name = "DIR")]
-        out_dir: Option<PathBuf>,
-        /// Override path for boot-audit.json (default <out-dir>/boot-audit.json when --boot-log is passed).
-        #[arg(long, value_name = "PATH")]
-        boot_audit_out: Option<PathBuf>,
-        /// Override path for gate.json (default <out-dir>/gate.json).
-        #[arg(long, value_name = "PATH")]
-        gate_out: Option<PathBuf>,
-        /// Override path for the qualify receipt (default <out-dir>/qualify.json). `--out` is the same flag.
-        #[arg(long, alias = "out", value_name = "PATH")]
-        receipt_out: Option<PathBuf>,
-        /// Raw boot log to audit into boot-audit.json and read KV pool / engine flags from.
-        #[arg(long, conflicts_with = "boot_audit")]
-        boot_log: Option<PathBuf>,
-        /// Pre-existing `boot-audit --json-out` file or boot log (same as `bench --boot-audit`).
-        #[arg(long, conflicts_with_all = ["boot_log", "kv_pool"])]
-        boot_audit: Option<PathBuf>,
-        /// Served GPU KV pool size in tokens (recorded in the receipt and shown in `history`).
-        #[arg(long, conflicts_with_all = ["boot_log", "boot_audit"])]
-        kv_pool: Option<u64>,
-        /// Checkpoint config.json (or its directory) for the preflight vision expectation.
-        #[arg(long)]
-        checkpoint: Option<PathBuf>,
-        /// Skip the growing multi-agent replay in the gate phase (replay is on by default in qualify).
-        #[arg(long)]
-        no_replay: bool,
-        /// Private local JSONL replayed after the synthetic replay.
-        #[arg(long, conflicts_with = "no_replay")]
-        recorded: Option<PathBuf>,
-        /// Also run the opt-in concurrent behaviour probes (N20–N23) in the gate phase.
-        #[arg(long)]
-        behaviour: bool,
-        /// Do not treat gate WARN rows as failures (strict is on by default in qualify).
-        #[arg(long)]
-        no_strict: bool,
-        /// Run cliff's own cold deep prefill (N14) instead of deferring VRAM/host-memory sampling to bench's ramp.
-        #[arg(long)]
-        no_defer_deep_prefill: bool,
-        /// Skip N16 Prometheus / GPU telemetry and per-cell pressure scrapes.
-        #[arg(long)]
-        no_telemetry: bool,
-        /// Recipe name shown on charts and cards.
-        #[arg(long)]
-        recipe_name: Option<String>,
-        /// Release label (e.g. r3) shown in README progression tables.
-        #[arg(long)]
-        release: Option<String>,
-        /// One-line Markdown description of what the release changed.
-        #[arg(long)]
-        description: Option<String>,
-        /// Image reference as served (e.g. registry/repo:tag).
-        #[arg(long)]
-        image: Option<String>,
-        /// Exact image digest (`sha256:...`); required for a publishable receipt.
-        #[arg(long)]
-        image_digest: Option<String>,
-        /// A `kl compare` or `kl score` report (--json-out) attached to the receipt; repeatable.
-        #[arg(long, value_name = "[NAME=]PATH")]
-        kl_report: Vec<String>,
-        #[command(flatten)]
-        manifest: ManifestArgs,
-        /// Hardware fact for the receipt (CPU, interconnect, power policy); repeatable.
-        #[arg(long)]
-        hardware_note: Vec<String>,
-        /// Always send two dedicated greedy determinism requests instead of reusing compatible ceiling@c1 completions.
-        #[arg(long)]
-        no_reuse_determinism: bool,
-        /// Override bench.prefill_ramp with explicit token depths (comma-separated, e.g. 32k,64k,128k,256k,500k).
-        #[arg(long, value_name = "DEPTHS")]
-        prefill_ramp: Option<String>,
-        /// Atomically rewrite this JSON file after each qualify cell.
-        #[arg(long, value_name = "PATH")]
-        status_file: Option<PathBuf>,
-        /// Hard wall-clock seconds for the combined run.
-        #[arg(long)]
-        budget: Option<f64>,
-    },
+    Qualify(Box<QualifyArgs>),
     /// Collect one synchronized steady-state block for an A/B speed comparison.
     ///
     /// Measures every shape of the profile's `bench.shapes` in steady passes on prompts fixed by `--seed` and
@@ -526,7 +446,7 @@ enum Command {
     /// optional `--toggle-file`/`--toggle-cmd` and `--telemetry`), plus an optional fast teacher-forced KL canary
     /// (`--kl-canary <positions>` against `--kl-ref`), scores the result directly against the workload weights, and
     /// prints one decision line (`KEEP` / `KILL` / `ESCALATE`). Exits 0 KEEP, 1 KILL, 2 invalid input, 3 ESCALATE.
-    Screen(ScreenArgs),
+    Screen(Box<ScreenArgs>),
     /// Decide a paired sequential A/B speed comparison offline from `measure` blocks.
     ///
     /// Pairs blocks of two arms by block index, shape by shape. Reads receipts only. A pair whose cell either arm's
@@ -770,7 +690,7 @@ enum Command {
     Kl(KlCmd),
     /// Multi-stream decode-path KL numerics gate: capture greedy top-k logprob trajectories (`--save-ref`) and/or
     /// compare against one or more baseline references (`--ref`) for a `WITHIN_FLOOR` / `SHIFT` verdict.
-    Numerics(NumericsArgs),
+    Numerics(Box<NumericsArgs>),
     /// Audit a vLLM or TabbyAPI boot log offline for phase timings, KV pool layout, and warning flags.
     ///
     /// Reads raw logs or `docker logs --timestamps`: phase timings (weights, compile, warmup, autotune, CUDA graphs,
@@ -2691,33 +2611,86 @@ async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     Ok(if report.exit_code() != 0 || errors { 1 } else { 0 })
 }
 
+#[derive(clap::Args)]
 struct QualifyArgs {
+    #[command(flatten)]
     target: Target,
+    /// Directory for boot-audit.json (when --boot-log is passed), gate.json, and qualify.json.
+    #[arg(long, value_name = "DIR")]
     out_dir: Option<PathBuf>,
+    /// Override path for boot-audit.json (default <out-dir>/boot-audit.json when --boot-log is passed).
+    #[arg(long, value_name = "PATH")]
     boot_audit_out: Option<PathBuf>,
+    /// Override path for gate.json (default <out-dir>/gate.json).
+    #[arg(long, value_name = "PATH")]
     gate_out: Option<PathBuf>,
+    /// Override path for the qualify receipt (default <out-dir>/qualify.json). `--out` is the same flag.
+    #[arg(long, alias = "out", value_name = "PATH")]
     receipt_out: Option<PathBuf>,
+    /// Raw boot log to audit into boot-audit.json and read KV pool / engine flags from.
+    #[arg(long, conflicts_with = "boot_audit")]
     boot_log: Option<PathBuf>,
+    /// Pre-existing `boot-audit --json-out` file or boot log (same as `bench --boot-audit`).
+    #[arg(long, conflicts_with_all = ["boot_log", "kv_pool"])]
     boot_audit: Option<PathBuf>,
+    /// Served GPU KV pool size in tokens (recorded in the receipt and shown in `history`).
+    #[arg(long, conflicts_with_all = ["boot_log", "boot_audit"])]
     kv_pool: Option<u64>,
+    /// Checkpoint config.json (or its directory) for the preflight vision expectation.
+    #[arg(long)]
     checkpoint: Option<PathBuf>,
+    /// Skip the growing multi-agent replay in the gate phase (replay is on by default in qualify).
+    #[arg(long)]
     no_replay: bool,
+    /// Private local JSONL replayed after the synthetic replay.
+    #[arg(long, conflicts_with = "no_replay")]
     recorded: Option<PathBuf>,
+    /// Also run the opt-in concurrent behaviour probes (N20–N23) in the gate phase.
+    #[arg(long)]
     behaviour: bool,
+    /// Do not treat gate WARN rows as failures (strict is on by default in qualify).
+    #[arg(long)]
     no_strict: bool,
+    /// Run cliff's own cold deep prefill (N14) instead of deferring VRAM/host-memory sampling to bench's ramp.
+    #[arg(long)]
     no_defer_deep_prefill: bool,
+    /// Skip N16 Prometheus / GPU telemetry and per-cell pressure scrapes.
+    #[arg(long)]
     no_telemetry: bool,
+    /// Recipe name shown on charts and cards.
+    #[arg(long)]
     recipe_name: Option<String>,
+    /// Release label (e.g. r3) shown in README progression tables.
+    #[arg(long)]
     release: Option<String>,
+    /// One-line Markdown description of what the release changed.
+    #[arg(long)]
     description: Option<String>,
+    /// Image reference as served (e.g. registry/repo:tag).
+    #[arg(long)]
     image: Option<String>,
+    /// Exact image digest (`sha256:...`); required for a publishable receipt.
+    #[arg(long)]
     image_digest: Option<String>,
+    /// A `kl compare` or `kl score` report (--json-out) attached to the receipt; repeatable.
+    #[arg(long, value_name = "[NAME=]PATH")]
     kl_report: Vec<String>,
+    #[command(flatten)]
     manifest: ManifestArgs,
+    /// Hardware fact for the receipt (CPU, interconnect, power policy); repeatable.
+    #[arg(long)]
     hardware_note: Vec<String>,
+    /// Always send two dedicated greedy determinism requests instead of reusing compatible ceiling@c1 completions.
+    #[arg(long)]
     no_reuse_determinism: bool,
+    /// Override bench.prefill_ramp with explicit token depths (comma-separated, e.g. 32k,64k,128k,256k,500k).
+    #[arg(long, value_name = "DEPTHS")]
     prefill_ramp: Option<String>,
+    /// Atomically rewrite this JSON file after each qualify cell.
+    #[arg(long, value_name = "PATH")]
     status_file: Option<PathBuf>,
+    /// Hard wall-clock seconds for the combined run.
+    #[arg(long)]
     budget: Option<f64>,
 }
 
@@ -5357,66 +5330,7 @@ fn main() -> ExitCode {
                 })
                 .await
             }
-            Command::Qualify {
-                target,
-                out_dir,
-                boot_audit_out,
-                gate_out,
-                receipt_out,
-                boot_log,
-                boot_audit,
-                kv_pool,
-                checkpoint,
-                no_replay,
-                recorded,
-                behaviour,
-                no_strict,
-                no_defer_deep_prefill,
-                no_telemetry,
-                recipe_name,
-                release,
-                description,
-                image,
-                image_digest,
-                kl_report,
-                manifest,
-                hardware_note,
-                no_reuse_determinism,
-                prefill_ramp,
-                status_file,
-                budget,
-            } => {
-                run_qualify(QualifyArgs {
-                    target,
-                    out_dir,
-                    boot_audit_out,
-                    gate_out,
-                    receipt_out,
-                    boot_log,
-                    boot_audit,
-                    kv_pool,
-                    checkpoint,
-                    no_replay,
-                    recorded,
-                    behaviour,
-                    no_strict,
-                    no_defer_deep_prefill,
-                    no_telemetry,
-                    recipe_name,
-                    release,
-                    description,
-                    image,
-                    image_digest,
-                    kl_report,
-                    manifest,
-                    hardware_note,
-                    no_reuse_determinism,
-                    prefill_ramp,
-                    status_file,
-                    budget,
-                })
-                .await
-            }
+            Command::Qualify(args) => run_qualify(*args).await,
             Command::Measure {
                 target,
                 seed,
@@ -5488,7 +5402,7 @@ fn main() -> ExitCode {
                 };
                 run_measure(target, args).await
             }
-            Command::Screen(args) => run_screen(args).await,
+            Command::Screen(args) => run_screen(*args).await,
             Command::Verdict {
                 blocks,
                 seed,
@@ -5644,7 +5558,7 @@ fn main() -> ExitCode {
             Command::Release(cmd) => run_release(cmd).await,
             Command::Identity(cmd) => run_identity(cmd).await,
             Command::Kl(cmd) => run_kl(cmd).await,
-            Command::Numerics(args) => run_numerics(args).await,
+            Command::Numerics(args) => run_numerics(*args).await,
             Command::BootAudit { log, baseline, growth_pct, min_growth_s, json_out, json, strict, profile } => {
                 run_boot_audit(BootAuditArgs {
                     log,
