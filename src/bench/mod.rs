@@ -24,9 +24,12 @@ pub mod status;
 pub mod sweep;
 pub mod verdict;
 
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 use std::str::FromStr;
 use std::time::Duration;
 
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::check::Ctx;
@@ -176,13 +179,220 @@ pub(crate) struct Plan {
     pub pressure: pressure::Watch,
 }
 
-/// Every cell in presentation order: floor cells by level, floor-long, ceiling, prefill. Determinism runs first, on
-/// an idle server. Requests stop when the client's deadline passes; what was not sent counts as errors. Sweep mode
-/// runs [`sweep::run`] instead.
-pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRun> {
-    if opts.mode == Mode::Sweep {
-        return sweep::run(ctx, opts).await;
+pub const SCREEN_ABORT_SCHEMA: &str = "sonde-llm/screen-abort/v1";
+
+/// Inputs for the same-boot `--screen-first` gate inside `sonde-llm qualify`.
+pub struct ScreenFirstOptions<'a> {
+    pub baseline: &'a Receipt,
+    pub baseline_path: &'a Path,
+    pub screen_levels: &'a [u32],
+    pub min_delta_pct: f64,
+    pub hardware_notes: &'a [String],
+    pub no_telemetry: bool,
+    pub status_file: Option<std::path::PathBuf>,
+}
+
+/// Per-cell comparison against `--baseline` produced by `--screen-first`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ScreenCellResult {
+    pub id: String,
+    pub concurrency: u32,
+    pub requests: u32,
+    pub errors: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_decode_agg_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_decode_agg_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_agg_delta_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub baseline_decode_p50_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub candidate_decode_p50_tok_s: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decode_p50_delta_pct: Option<f64>,
+    pub passed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Summary report written to `screen-abort.json` on abort and printed as `SCREEN_PASS` / `SCREEN_ABORT`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ScreenFirstReport {
+    pub schema: String,
+    pub status: String,
+    pub baseline: String,
+    pub min_delta_pct: f64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reasons: Vec<String>,
+    pub cells: Vec<ScreenCellResult>,
+}
+
+impl ScreenFirstReport {
+    /// Formats a terminal table for `SCREEN_PASS` or `SCREEN_ABORT`.
+    pub fn terminal(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        let _ = writeln!(out, "{} (min delta {:+.1}%):", self.status, self.min_delta_pct);
+        let _ = writeln!(
+            out,
+            "{:<14} {:>9} {:>9} {:>8} {:>9} {:>9} {:>8} {:>4}  status",
+            "cell", "base_agg", "cand_agg", "delta%", "base_p50", "cand_p50", "delta%", "err"
+        );
+        let num = |v: Option<f64>| v.map_or_else(|| "—".into(), |x| format!("{x:.1}"));
+        let pct = |v: Option<f64>| v.map_or_else(|| "—".into(), |x| format!("{x:+.1}%"));
+        for c in &self.cells {
+            let st = if c.passed {
+                "PASS".to_string()
+            } else {
+                format!("FAIL ({})", c.reason.as_deref().unwrap_or("regressed"))
+            };
+            let _ = writeln!(
+                out,
+                "{:<14} {:>9} {:>9} {:>8} {:>9} {:>9} {:>8} {:>4}  {}",
+                c.id,
+                num(c.baseline_decode_agg_tok_s),
+                num(c.candidate_decode_agg_tok_s),
+                pct(c.decode_agg_delta_pct),
+                num(c.baseline_decode_p50_tok_s),
+                num(c.candidate_decode_p50_tok_s),
+                pct(c.decode_p50_delta_pct),
+                c.errors,
+                st
+            );
+        }
+        out
     }
+}
+
+/// Prepared bench state and already-measured screened floor cells carried into `run_bench_with_session` so
+/// `qualify --screen-first` never re-measures screened cells in the same boot.
+pub struct ScreenSession {
+    created_utc: String,
+    levels: Vec<u32>,
+    hardware: Hardware,
+    plan: Plan,
+    notes: Vec<String>,
+    pre_measured: BTreeMap<u32, receipt::Cell>,
+}
+
+/// Result of running the `--screen-first` gate before `cliff` and the rest of `bench`.
+pub enum ScreenFirstOutcome {
+    Pass { report: ScreenFirstReport, session: Box<ScreenSession> },
+    Abort(ScreenFirstReport),
+}
+
+/// Resolves which `floor@c*` concurrency levels `--screen-first` will measure.
+/// Defaults to all configured `bench.concurrency` levels with `c > 1`.
+pub fn resolve_screen_levels(profile: &TargetProfile, screen_cells: Option<&str>) -> anyhow::Result<Vec<u32>> {
+    let mut levels = profile.bench.concurrency.clone();
+    levels.sort_unstable();
+    levels.dedup();
+    if levels.is_empty() {
+        return Err(config_err("bench.concurrency lists no level"));
+    }
+    let Some(raw) = screen_cells else {
+        let concurrent: Vec<u32> = levels.into_iter().filter(|&c| c > 1).collect();
+        if concurrent.is_empty() {
+            return Err(config_err("no concurrent floor@c* cells (concurrency > 1) to screen; pass --screen-cells"));
+        }
+        return Ok(concurrent);
+    };
+    let mut selected = Vec::new();
+    let mut seen = BTreeSet::new();
+    for part in raw.split(',') {
+        let id = part.trim();
+        if id.is_empty() {
+            continue;
+        }
+        let c =
+            id.strip_prefix("floor@c").and_then(|n| n.parse::<u32>().ok()).filter(|n| levels.contains(n)).ok_or_else(
+                || config_err(format!("--screen-cells {id:?} is not a configured floor@c* cell in bench.concurrency")),
+            )?;
+        if seen.insert(c) {
+            selected.push(c);
+        }
+    }
+    if selected.is_empty() {
+        return Err(config_err("--screen-cells must name at least one floor@c* cell"));
+    }
+    Ok(selected)
+}
+
+/// Validates that `--baseline` contains every selected screen cell before sending any requests.
+pub fn validate_screen_baseline(baseline: &Receipt, screen_levels: &[u32], path: &Path) -> anyhow::Result<()> {
+    for &c in screen_levels {
+        let id = format!("floor@c{c}");
+        if baseline.cell(&id).is_none() {
+            return Err(config_err(format!("--baseline {} has no cell {id}", path.display())));
+        }
+    }
+    Ok(())
+}
+
+fn pct_delta(candidate: Option<f64>, baseline: Option<f64>) -> Option<f64> {
+    match (candidate, baseline) {
+        (Some(c), Some(b)) if b > 0.0 => Some(round6(((c - b) / b) * 100.0)),
+        _ => None,
+    }
+}
+
+fn evaluate_screen_cell(cand: &receipt::Cell, base: &receipt::Cell, min_delta_pct: f64) -> ScreenCellResult {
+    let agg_delta = pct_delta(cand.decode_aggregate_tok_s, base.decode_aggregate_tok_s);
+    let p50_delta = pct_delta(cand.decode_tok_s_p50, base.decode_tok_s_p50);
+
+    let mut reasons = Vec::new();
+    if cand.errors > 0 {
+        reasons.push(format!("errors={} > 0", cand.errors));
+    }
+    if let Some(b) = base.decode_aggregate_tok_s {
+        if b <= 0.0 {
+            reasons.push("baseline decode_aggregate_tok_s <= 0".into());
+        } else if let Some(d) = agg_delta {
+            if d < min_delta_pct {
+                reasons.push(format!("decode_aggregate_tok_s {d:+.2}% < {min_delta_pct:+.2}%"));
+            }
+        } else {
+            reasons.push("missing candidate decode_aggregate_tok_s".into());
+        }
+    }
+    if let Some(b) = base.decode_tok_s_p50 {
+        if b <= 0.0 {
+            reasons.push("baseline decode_tok_s_p50 <= 0".into());
+        } else if let Some(d) = p50_delta {
+            if d < min_delta_pct {
+                reasons.push(format!("decode_tok_s_p50 {d:+.2}% < {min_delta_pct:+.2}%"));
+            }
+        } else {
+            reasons.push("missing candidate decode_tok_s_p50".into());
+        }
+    }
+    if base.decode_aggregate_tok_s.is_none() && base.decode_tok_s_p50.is_none() {
+        reasons.push("baseline cell has no decode throughput metric".into());
+    }
+
+    let passed = reasons.is_empty();
+    let reason = if passed { None } else { Some(reasons.join("; ")) };
+
+    ScreenCellResult {
+        id: cand.id.clone(),
+        concurrency: cand.concurrency,
+        requests: cand.requests,
+        errors: cand.errors,
+        baseline_decode_agg_tok_s: base.decode_aggregate_tok_s,
+        candidate_decode_agg_tok_s: cand.decode_aggregate_tok_s,
+        decode_agg_delta_pct: agg_delta,
+        baseline_decode_p50_tok_s: base.decode_tok_s_p50,
+        candidate_decode_p50_tok_s: cand.decode_tok_s_p50,
+        decode_p50_delta_pct: p50_delta,
+        passed,
+        reason,
+    }
+}
+
+/// Runs ONLY the selected screen cells before `cliff` and the rest of `bench`, comparing each cell against
+/// `--baseline`. Aborts immediately on the first failing cell without running further cells.
+pub async fn run_screen_first(ctx: &Ctx, opts: &ScreenFirstOptions<'_>) -> anyhow::Result<ScreenFirstOutcome> {
     let cfg = &ctx.profile.bench;
     let created_utc = now_utc();
     let prompts = prompts(ctx)?;
@@ -191,7 +401,7 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
     levels.dedup();
     let top = *levels.last().ok_or_else(|| config_err("bench.concurrency lists no level"))?;
     let mut notes = Vec::new();
-    let hardware = hardware(ctx, &opts.hardware_notes, &mut notes).await;
+    let hardware = hardware(ctx, opts.hardware_notes, &mut notes).await;
     let seed = nonce();
     let (tokens_per_word, _) = cliff::tokens_per_word(ctx, &seed).await?;
     let pressure = if opts.no_telemetry {
@@ -203,6 +413,95 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
         pressure::Watch::default()
     };
     let plan = Plan { prompts, tokens_per_word, seed, top, pressure };
+
+    let progress = status::Progress::new(opts.status_file.clone(), "screen");
+    let planned = qualify_plan(ctx, &levels);
+    let mut pre_measured = BTreeMap::new();
+    let mut results = Vec::with_capacity(opts.screen_levels.len());
+    let mut abort_reasons = Vec::new();
+
+    for (idx, &c) in opts.screen_levels.iter().enumerate() {
+        let cell = specbench::floor_cell(ctx, &plan, c, &mut notes).await;
+        progress.tick(idx + 1, planned.max(idx + 1), &cell.id, cell.decode_tok_s_p50.or(cell.step_ms_p50));
+        let base_cell = opts.baseline.cell(&cell.id).ok_or_else(|| {
+            config_err(format!("--baseline {} has no cell {}", opts.baseline_path.display(), cell.id))
+        })?;
+        let res = evaluate_screen_cell(&cell, base_cell, opts.min_delta_pct);
+        let failed = !res.passed;
+        if let Some(ref r) = res.reason {
+            abort_reasons.push(format!("{}: {r}", res.id));
+        }
+        results.push(res);
+        pre_measured.insert(c, cell);
+        if failed {
+            return Ok(ScreenFirstOutcome::Abort(ScreenFirstReport {
+                schema: SCREEN_ABORT_SCHEMA.into(),
+                status: "SCREEN_ABORT".into(),
+                baseline: opts.baseline_path.display().to_string(),
+                min_delta_pct: opts.min_delta_pct,
+                reasons: abort_reasons,
+                cells: results,
+            }));
+        }
+    }
+
+    Ok(ScreenFirstOutcome::Pass {
+        report: ScreenFirstReport {
+            schema: SCREEN_ABORT_SCHEMA.into(),
+            status: "SCREEN_PASS".into(),
+            baseline: opts.baseline_path.display().to_string(),
+            min_delta_pct: opts.min_delta_pct,
+            reasons: Vec::new(),
+            cells: results,
+        },
+        session: Box::new(ScreenSession { created_utc, levels, hardware, plan, notes, pre_measured }),
+    })
+}
+
+/// Every cell in presentation order: floor cells by level, floor-long, ceiling, prefill. Determinism runs first, on
+/// an idle server. Requests stop when the client's deadline passes; what was not sent counts as errors. Sweep mode
+/// runs [`sweep::run`] instead.
+pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRun> {
+    run_bench_with_session(ctx, opts, None).await
+}
+
+/// Like [`run_bench`], optionally reusing already-measured floor cells from [`run_screen_first`] so `--screen-first`
+/// continues in the same boot without re-measuring screened cells.
+pub async fn run_bench_with_session(
+    ctx: &Ctx,
+    opts: &BenchOptions,
+    session: Option<ScreenSession>,
+) -> anyhow::Result<BenchRun> {
+    if opts.mode == Mode::Sweep {
+        return sweep::run(ctx, opts).await;
+    }
+    let (created_utc, levels, hardware, plan, mut notes, mut pre_measured) = match session {
+        Some(s) => (s.created_utc, s.levels, s.hardware, s.plan, s.notes, s.pre_measured),
+        None => {
+            let cfg = &ctx.profile.bench;
+            let created_utc = now_utc();
+            let prompts = prompts(ctx)?;
+            let mut levels = cfg.concurrency.clone();
+            levels.sort_unstable();
+            levels.dedup();
+            let top = *levels.last().ok_or_else(|| config_err("bench.concurrency lists no level"))?;
+            let mut notes = Vec::new();
+            let hardware = hardware(ctx, &opts.hardware_notes, &mut notes).await;
+            let seed = nonce();
+            let (tokens_per_word, _) = cliff::tokens_per_word(ctx, &seed).await?;
+            let pressure = if opts.no_telemetry {
+                notes.push(
+                    "cell pressure: not sampled (--no-telemetry): cells carry no KV-cache peak or preemption count"
+                        .into(),
+                );
+                pressure::Watch::off()
+            } else {
+                pressure::Watch::default()
+            };
+            let plan = Plan { prompts, tokens_per_word, seed, top, pressure };
+            (created_utc, levels, hardware, plan, notes, BTreeMap::new())
+        }
+    };
     let workload = fingerprint::qualify(ctx, &plan.prompts, &levels);
 
     let progress = status::Progress::new(opts.status_file.clone(), "bench");
@@ -215,7 +514,10 @@ pub async fn run_bench(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchRu
 
     let mut floor_cells = Vec::with_capacity(levels.len());
     for &c in &levels {
-        let cell = specbench::floor_cell(ctx, &plan, c, &mut notes).await;
+        let cell = match pre_measured.remove(&c) {
+            Some(already) => already,
+            None => specbench::floor_cell(ctx, &plan, c, &mut notes).await,
+        };
         tick(&cell);
         floor_cells.push(cell);
     }
@@ -467,5 +769,64 @@ mod tests {
         assert_eq!(parse_prefill_ramp("legacy").unwrap(), Vec::<u64>::new());
         assert!(parse_prefill_ramp("0").is_err());
         assert!(parse_prefill_ramp("abc").is_err());
+    }
+
+    #[test]
+    fn resolve_screen_levels_defaults_and_overrides() {
+        let mut profile = TargetProfile::default();
+        profile.bench.concurrency = vec![1, 4, 8, 16];
+        assert_eq!(resolve_screen_levels(&profile, None).unwrap(), vec![4, 8, 16]);
+        assert_eq!(resolve_screen_levels(&profile, Some("floor@c8, floor@c4")).unwrap(), vec![8, 4]);
+        assert!(resolve_screen_levels(&profile, Some("floor@c99")).is_err());
+
+        profile.bench.concurrency = vec![1];
+        assert!(resolve_screen_levels(&profile, None).is_err());
+        assert_eq!(resolve_screen_levels(&profile, Some("floor@c1")).unwrap(), vec![1]);
+    }
+
+    #[test]
+    fn evaluate_screen_cell_checks_deltas_and_errors() {
+        let base = receipt::Cell {
+            id: "floor@c4".into(),
+            kind: receipt::CellKind::Floor,
+            concurrency: 4,
+            requests: 12,
+            errors: 0,
+            wall_s: 2.0,
+            max_tokens: Some(64),
+            gen_tokens_p50: Some(64.0),
+            early_stops: 0,
+            prompt_tokens_p50: Some(200.0),
+            target_tokens: None,
+            long_prompt_tokens: None,
+            cached_tokens_p50: None,
+            decode_tok_s_p50: Some(30.0),
+            decode_tok_s_p10: Some(28.0),
+            decode_aggregate_tok_s: Some(120.0),
+            burst_tok_s: Some(100.0),
+            ttft_s_p50: Some(0.1),
+            ttft_s_p99: Some(0.2),
+            step_ms_p50: Some(33.0),
+            tokens_per_step: Some(1.0),
+            prefill_tok_s: None,
+            pressure: None,
+        };
+
+        let mut cand = base.clone();
+        cand.decode_aggregate_tok_s = Some(118.0); // -1.67% >= -2.0%
+        cand.decode_tok_s_p50 = Some(29.5); // -1.67% >= -2.0%
+        assert!(evaluate_screen_cell(&cand, &base, -2.0).passed);
+
+        let mut regressed = base.clone();
+        regressed.decode_aggregate_tok_s = Some(115.8); // -3.5% < -2.0%
+        let r = evaluate_screen_cell(&regressed, &base, -2.0);
+        assert!(!r.passed);
+        assert!(r.reason.as_deref().unwrap().contains("decode_aggregate_tok_s"));
+
+        let mut errored = base.clone();
+        errored.errors = 1;
+        let r = evaluate_screen_cell(&errored, &base, -2.0);
+        assert!(!r.passed);
+        assert!(r.reason.as_deref().unwrap().contains("errors=1 > 0"));
     }
 }

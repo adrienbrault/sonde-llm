@@ -444,3 +444,184 @@ async fn qualify_aborts_after_live_check_failure_without_running_cliff_or_bench(
     let reqs = server.state.requests.lock().unwrap().clone();
     assert_eq!(sent_determinism_prompts(&reqs), 0, "bench determinism must not run");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qualify_screen_first_aborts_early_on_regression_without_running_cliff_or_full_bench() {
+    let fast_server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 30,
+        token_delay_ms: 2,
+        ..Default::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_fake_telemetry(dir.path(), None);
+    let launcher = write_launcher(dir.path());
+    let prof_path = dir.path().join("profile.json");
+    std::fs::write(&prof_path, qualify_profile(dir.path(), &script).to_string()).unwrap();
+    let base_out = dir.path().join("baseline");
+    let digest = format!("sha256:{}", "e".repeat(64));
+
+    let base_res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &fast_server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        base_out.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--no-replay",
+    ])
+    .await;
+    assert_eq!(base_res.code, 0, "baseline qualify failed:\n{}", base_res.out);
+    let baseline_json = base_out.join("qualify.json");
+
+    // Candidate is ~6x slower per decode token, so floor@c2 regresses well below -2.0%.
+    let slow_server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 30,
+        token_delay_ms: 15,
+        ..Default::default()
+    })
+    .await;
+    let abort_out = dir.path().join("abort");
+    let abort_res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &slow_server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        abort_out.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--no-replay",
+        "--screen-first",
+        "--baseline",
+        baseline_json.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(abort_res.code, 3, "screen-first regression must exit 3:\n{}", abort_res.out);
+    assert!(abort_res.out.contains("SCREEN_ABORT"), "{}", abort_res.out);
+
+    let abort_report: Value =
+        serde_json::from_str(&std::fs::read_to_string(abort_out.join("screen-abort.json")).unwrap()).unwrap();
+    assert_eq!(abort_report["status"], "SCREEN_ABORT");
+    let screened = abort_report["cells"].as_array().unwrap();
+    assert_eq!(screened.len(), 1);
+    assert_eq!(screened[0]["id"], "floor@c2");
+    assert_eq!(screened[0]["passed"], false);
+    assert!(screened[0]["decode_agg_delta_pct"].as_f64().unwrap() < -2.0, "{abort_report}");
+
+    assert!(!abort_out.join("qualify.json").exists(), "qualify.json must not be written on SCREEN_ABORT");
+    let gate: GateReport =
+        serde_json::from_str(&std::fs::read_to_string(abort_out.join("gate.json")).unwrap()).unwrap();
+    assert!(!gate.findings.iter().any(|f| f.layer == "cliff"), "cliff must be skipped on SCREEN_ABORT");
+
+    let reqs = slow_server.state.requests.lock().unwrap().clone();
+    assert_eq!(sent_determinism_prompts(&reqs), 0, "determinism must not run on SCREEN_ABORT");
+    // Only the screened floor@c2 cell (4 requests with max_tokens=16) ran; floor@c1 and floor-long@c2 were skipped.
+    assert_eq!(
+        reqs.iter().filter(|r| r["max_tokens"].as_u64() == Some(16)).count(),
+        4,
+        "only the screened floor@c2 cell should run before SCREEN_ABORT"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qualify_screen_first_passes_reuses_cells_and_writes_publishable_receipt() {
+    let base_server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 30,
+        token_delay_ms: 2,
+        ..Default::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_fake_telemetry(dir.path(), None);
+    let launcher = write_launcher(dir.path());
+    let prof_path = dir.path().join("profile.json");
+    std::fs::write(&prof_path, qualify_profile(dir.path(), &script).to_string()).unwrap();
+    let base_out = dir.path().join("baseline");
+    let digest = format!("sha256:{}", "f".repeat(64));
+
+    let base_res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &base_server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        base_out.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--prefill-ramp",
+        "4k,8k",
+        "--no-replay",
+    ])
+    .await;
+    assert_eq!(base_res.code, 0, "baseline qualify failed:\n{}", base_res.out);
+    let baseline_json = base_out.join("qualify.json");
+
+    // Candidate is faster (1ms vs 2ms per token) so it passes the default -2.0% screen guard reliably.
+    let cand_server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 30,
+        token_delay_ms: 1,
+        ..Default::default()
+    })
+    .await;
+    let pass_out = dir.path().join("pass");
+    let pass_res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &cand_server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        pass_out.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--prefill-ramp",
+        "4k,8k",
+        "--no-replay",
+        "--screen-first",
+        "--baseline",
+        baseline_json.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(pass_res.code, 0, "screen-first qualify failed:\n{}", pass_res.out);
+    assert!(pass_res.out.contains("SCREEN_PASS"), "{}", pass_res.out);
+    assert!(!pass_out.join("screen-abort.json").exists());
+
+    let receipt: Receipt =
+        serde_json::from_str(&std::fs::read_to_string(pass_out.join("qualify.json")).unwrap()).unwrap();
+    receipt.validate().unwrap();
+    assert!(receipt.unpublishable().is_empty(), "not publishable: {:?}", receipt.unpublishable());
+
+    let cell_ids: Vec<&str> = receipt.cells.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(
+        cell_ids,
+        vec!["floor@c1", "floor@c2", "floor-long@c2", "ceiling@c1", "ceiling@c2", "prefill@4k", "prefill@8k"]
+    );
+
+    // Screened floor@c2 must not be re-measured: floor-sized requests (max_tokens=16) must match baseline count.
+    let count_floor = |reqs: &[Value]| reqs.iter().filter(|r| r["max_tokens"].as_u64() == Some(16)).count();
+    let cand_reqs = cand_server.state.requests.lock().unwrap().clone();
+    let base_reqs = base_server.state.requests.lock().unwrap().clone();
+    assert_eq!(
+        count_floor(&cand_reqs),
+        count_floor(&base_reqs),
+        "screened floor@c2 must be reused without duplicate requests"
+    );
+}

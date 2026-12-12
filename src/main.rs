@@ -2719,6 +2719,20 @@ struct QualifyArgs {
     /// Hard wall-clock seconds for the combined run.
     #[arg(long)]
     budget: Option<f64>,
+    /// Screen selected concurrent floor cells against `--baseline` after live checks and before `cliff`/full `bench`.
+    /// Aborts with exit code 3 and `<out-dir>/screen-abort.json` on regression or errors; otherwise continues in the
+    /// same boot and reuses the screened cells.
+    #[arg(long, requires = "baseline")]
+    screen_first: bool,
+    /// Baseline `qualify.json` receipt compared against when `--screen-first` is set.
+    #[arg(long, value_name = "QUALIFY_JSON", requires = "screen_first")]
+    baseline: Option<PathBuf>,
+    /// Comma-separated floor cell IDs to screen (default: all `floor@c*` cells with concurrency > 1).
+    #[arg(long, value_name = "IDS", requires = "screen_first")]
+    screen_cells: Option<String>,
+    /// Minimum allowed decode throughput delta (%) vs `--baseline` before `--screen-first` aborts.
+    #[arg(long, value_name = "PCT", default_value_t = -2.0, allow_hyphen_values = true, requires = "screen_first")]
+    screen_min_delta_pct: f64,
 }
 
 async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
@@ -2750,6 +2764,10 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         prefill_ramp,
         status_file,
         budget,
+        screen_first,
+        baseline,
+        screen_cells,
+        screen_min_delta_pct,
     } = a;
     let started = Instant::now();
     let strict = !no_strict;
@@ -2777,6 +2795,23 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     if let Some(rungs) = ramp_override {
         profile.bench.prefill_ramp = Some(rungs);
     }
+    let screen_guard = if screen_first {
+        if !screen_min_delta_pct.is_finite() {
+            return Err(sonde_llm::schema::config_err("--screen-min-delta-pct must be finite"));
+        }
+        let baseline_path = baseline
+            .as_ref()
+            .ok_or_else(|| sonde_llm::schema::config_err("--screen-first requires --baseline <QUALIFY_JSON>"))?;
+        let baseline_receipt = read_receipt(baseline_path)?;
+        baseline_receipt
+            .validate()
+            .map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", baseline_path.display())))?;
+        let screen_levels = sonde_llm::bench::resolve_screen_levels(&profile, screen_cells.as_deref())?;
+        sonde_llm::bench::validate_screen_baseline(&baseline_receipt, &screen_levels, baseline_path)?;
+        Some((baseline_path.clone(), baseline_receipt, screen_levels))
+    } else {
+        None
+    };
 
     // Optional boot-audit phase: write boot-audit.json and feed KV pool / engine args into the receipt.
     let effective_boot_audit = if let Some(ref log_path) = boot_log {
@@ -2888,6 +2923,37 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
             return Ok(report.exit_code());
         }
     }
+
+    let screen_session = if let Some((ref baseline_path, ref baseline_receipt, ref screen_levels)) = screen_guard {
+        let screen_opts = sonde_llm::bench::ScreenFirstOptions {
+            baseline: baseline_receipt,
+            baseline_path,
+            screen_levels,
+            min_delta_pct: screen_min_delta_pct,
+            hardware_notes: &hardware_note,
+            no_telemetry,
+            status_file: status_file.clone(),
+        };
+        match sonde_llm::bench::run_screen_first(&ctx, &screen_opts).await? {
+            sonde_llm::bench::ScreenFirstOutcome::Abort(abort_report) => {
+                let gate_report =
+                    GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+                write_json(&gate_out, &gate_report)?;
+                let abort_out = base_dir.join("screen-abort.json");
+                write_json(&abort_out, &abort_report)?;
+                print!("{}", abort_report.terminal());
+                println!("qualify stopped at screen-first ({})", abort_out.display());
+                return Ok(3);
+            }
+            sonde_llm::bench::ScreenFirstOutcome::Pass { report, session } => {
+                print!("{}", report.terminal());
+                Some(*session)
+            }
+        }
+    } else {
+        None
+    };
+
     let deferred_before = if defer_deep_prefill {
         let d = sonde_llm::cliff::run_cliff_deferred(&ctx, false, no_telemetry).await;
         findings.extend(d.findings);
@@ -2928,7 +2994,7 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         reuse_determinism: !no_reuse_determinism,
         vram_sampler: vram_sampler.clone(),
     };
-    let run = sonde_llm::bench::run_bench(&ctx, &bench_opts).await?;
+    let run = sonde_llm::bench::run_bench_with_session(&ctx, &bench_opts, screen_session).await?;
 
     // Finalize deferred N16 gpu-health and host-memory rows using bench's deeper prefill VRAM watermark.
     let mut gate_report =
