@@ -118,6 +118,7 @@ struct TierArgs {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Capability and contract checklist (N01–N13) against a running server.
     ///
