@@ -142,22 +142,31 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
 
     let charts = decode_prefill(&receipt, &bytes, theme);
     let current = std::fs::read_to_string(&readme_path).map_err(|e| format!("{}: {e}", readme_path.display()))?;
-    require_receipt_attr(&current)?;
-    let only = vec!["numbers".to_string()];
-    let mut plan = readme::plan(
-        &readme_path,
-        &current,
-        &readme::Options {
-            receipt: &receipt,
-            receipt_bytes: &bytes,
-            history: None,
-            card: None,
-            force: false,
-            allow_unpublishable: false,
-            waivers: &waivers,
-            only: &only,
-        },
-    )?;
+    let has_numbers = check_numbers_block(&current)?;
+    let mut plan = if has_numbers {
+        let only = vec!["numbers".to_string()];
+        readme::plan(
+            &readme_path,
+            &current,
+            &readme::Options {
+                receipt: &receipt,
+                receipt_bytes: &bytes,
+                history: None,
+                card: None,
+                force: false,
+                allow_unpublishable: false,
+                waivers: &waivers,
+                only: &only,
+            },
+        )?
+    } else {
+        readme::Plan {
+            readme: current.clone(),
+            write: Vec::new(),
+            remove: Vec::new(),
+            report: vec!["no numbers block; skipped".into()],
+        }
+    };
     // Drawn aside so a spec the history chart refuses does not leave charts or a README half-updated.
     let history_files = stage_history(spec.as_deref(), &results)?;
 
@@ -487,15 +496,17 @@ fn resolve_spec(repo: &Path, spec_override: Option<&Path>) -> Result<Option<Path
     if default.is_file() { Ok(Some(default)) } else { Ok(None) }
 }
 
-fn require_receipt_attr(readme: &str) -> Result<(), String> {
+fn check_numbers_block(readme: &str) -> Result<bool, String> {
     let found = blocks::parse(readme).map_err(|errs| {
         errs.iter().map(|e| format!("line {}: {}", e.line, e.message)).collect::<Vec<_>>().join("; ")
     })?;
-    let numbers = found.iter().find(|b| b.name == "numbers").ok_or("the README has no numbers block")?;
+    let Some(numbers) = found.iter().find(|b| b.name == "numbers") else {
+        return Ok(false);
+    };
     if numbers.attr(blocks::RECEIPT_ATTR).is_none() {
         return Err("the numbers block has no receipt= path, so its hash cannot be verified".into());
     }
-    Ok(())
+    Ok(true)
 }
 
 fn decode_prefill(receipt: &Receipt, bytes: &[u8], theme: ShipTheme) -> Vec<ChartFile> {

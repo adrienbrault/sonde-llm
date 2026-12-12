@@ -272,12 +272,21 @@ fn map_kl_categories(cats: &[CategoryStats]) -> Vec<CategoryMetric> {
         .collect()
 }
 
+pub const BLOCK_START: &str = "<!-- sonde-llm:quant-table:start -->";
+pub const BLOCK_END: &str = "<!-- sonde-llm:quant-table:end -->";
+
 /// Generate `pareto.svg`, optional `categories.svg`, optional PNGs (`--png`), and optional HF `README.md`.
+///
+/// When `readme_out` already exists:
+/// - If it contains `<!-- sonde-llm:quant-table:start -->` and `<!-- sonde-llm:quant-table:end -->`, only that
+///   managed block is updated in place (preserving all surrounding editorial documentation).
+/// - Otherwise, refuses to overwrite an existing unmanaged README unless `force` is true.
 pub fn generate(
     card_data: &ResolvedQuantCard,
     out_dir: &Path,
     readme_out: Option<&Path>,
     emit_png: bool,
+    force: bool,
 ) -> anyhow::Result<GeneratedFiles> {
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     let mut written = Vec::new();
@@ -318,7 +327,24 @@ pub fn generate(
             std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
         let asset_prefix = relative_asset_prefix(readme_path, out_dir);
-        let md = render_readme(card_data, &asset_prefix, has_categories);
+        let md = if readme_path.exists() {
+            let existing =
+                std::fs::read_to_string(readme_path).with_context(|| format!("reading {}", readme_path.display()))?;
+            if let Some(patched) = patch_managed_block(&existing, card_data, &asset_prefix, has_categories) {
+                patched
+            } else if force {
+                render_readme(card_data, &asset_prefix, has_categories)
+            } else {
+                bail!(
+                    "{} already exists without `{BLOCK_START}` / `{BLOCK_END}` markers; \
+                     refusing to overwrite existing documentation (add markers to patch in place, \
+                     omit --readme-out for charts only, or pass --force to replace)",
+                    readme_path.display()
+                );
+            }
+        } else {
+            render_readme(card_data, &asset_prefix, has_categories)
+        };
         std::fs::write(readme_path, md.as_bytes()).with_context(|| format!("writing {}", readme_path.display()))?;
         written.push(readme_path.to_path_buf());
     }
@@ -903,6 +929,19 @@ pub fn render_readme(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
     }
     out.push('\n');
 
+    // Managed charts & tables block.
+    out.push_str(BLOCK_START);
+    out.push('\n');
+    out.push_str(&render_tables(card_data, asset_prefix, has_categories));
+    out.push_str(BLOCK_END);
+    out.push('\n');
+
+    out
+}
+
+/// Render only the charts + checkpoint/category/eval Markdown tables (the managed block body).
+pub fn render_tables(card_data: &ResolvedQuantCard, asset_prefix: &str, has_categories: bool) -> String {
+    let mut out = String::new();
     // Charts.
     out.push_str("## Quality vs. Footprint\n\n");
     out.push_str(&format!("![Pareto frontier: GPU footprint vs. mean forward KL]({}pareto.svg)\n\n", asset_prefix));
@@ -992,6 +1031,27 @@ pub fn render_readme(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
     }
 
     out
+}
+
+/// Replace the region between `BLOCK_START` and `BLOCK_END` in `existing`, preserving all surrounding prose.
+fn patch_managed_block(
+    existing: &str,
+    card_data: &ResolvedQuantCard,
+    asset_prefix: &str,
+    has_categories: bool,
+) -> Option<String> {
+    let start = existing.find(BLOCK_START)?;
+    let after_start = start + BLOCK_START.len();
+    let rel_end = existing[after_start..].find(BLOCK_END)?;
+    let end = after_start + rel_end + BLOCK_END.len();
+    let mut out = String::with_capacity(existing.len());
+    out.push_str(&existing[..start]);
+    out.push_str(BLOCK_START);
+    out.push('\n');
+    out.push_str(&render_tables(card_data, asset_prefix, has_categories));
+    out.push_str(BLOCK_END);
+    out.push_str(&existing[end..]);
+    Some(out)
 }
 
 fn yaml_scalar(s: &str) -> String {

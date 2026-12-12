@@ -744,6 +744,9 @@ enum Command {
         /// Also rasterize SVGs to PNG (`pareto.png`, and `categories.png` when categories exist) via resvg.
         #[arg(long)]
         png: bool,
+        /// Overwrite an existing `--readme-out` file even if it has no `sonde-llm:quant-table` markers.
+        #[arg(long)]
+        force: bool,
     },
     /// Render SVG charts, a 1600x900 recipe card PNG, Markdown tables, `card-data.json`, and README managed blocks.
     #[cfg(feature = "render")]
@@ -4362,11 +4365,17 @@ fn run_compare(
 }
 
 #[cfg(feature = "render")]
-fn run_quant_card(spec: PathBuf, out_dir: PathBuf, readme_out: Option<PathBuf>, png: bool) -> anyhow::Result<i32> {
+fn run_quant_card(
+    spec: PathBuf,
+    out_dir: PathBuf,
+    readme_out: Option<PathBuf>,
+    png: bool,
+    force: bool,
+) -> anyhow::Result<i32> {
     use sonde_llm::render::quant_card;
     use sonde_llm::schema::config_err;
     let resolved = quant_card::load_spec(&spec).map_err(|e| config_err(format!("{e:#}")))?;
-    let generated = quant_card::generate(&resolved, &out_dir, readme_out.as_deref(), png)?;
+    let generated = quant_card::generate(&resolved, &out_dir, readme_out.as_deref(), png, force)?;
     for path in &generated.written {
         println!("{}", path.display());
     }
@@ -5582,7 +5591,9 @@ fn main() -> ExitCode {
                 run_compare(arm, kl, eval, html, markdown_out, json_out, title)
             }
             #[cfg(feature = "render")]
-            Command::QuantCard { spec, out_dir, readme_out, png } => run_quant_card(spec, out_dir, readme_out, png),
+            Command::QuantCard { spec, out_dir, readme_out, png, force } => {
+                run_quant_card(spec, out_dir, readme_out, png, force)
+            }
             #[cfg(feature = "render")]
             Command::Render {
                 receipt,
