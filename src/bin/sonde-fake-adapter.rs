@@ -33,13 +33,42 @@ fn log(path: &str, entry: Value) {
     f.write_all(format!("{entry}\n").as_bytes()).unwrap();
 }
 
-/// A qualification child: its argv logged; the scenario's `qualify.gate.report` written to `--json-out`, or its
-/// `qualify.bench.receipt` (with `--image-digest` as its recipe's) to `--receipt-out`; a hang (a grandchild in its
+/// A qualification child: its argv logged; for `qualify`, writes both `--gate-out` and (when gate passes)
+/// `--receipt-out`; for legacy `gate`/`bench`, writes `--json-out` or `--receipt-out`. A hang (a grandchild in its
 /// group) or the scripted exit.
 fn qualify_child(sc: &Value, path: &str, args: &[String]) -> ! {
-    let step = &sc["qualify"][&args[0]];
     let flag = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1));
     log(path, json!({"phase": "child", "argv": args, "pid": std::process::id()}));
+    if args[0] == "qualify" {
+        let gate = &sc["qualify"]["gate"];
+        let bench = &sc["qualify"]["bench"];
+        if gate["hang"] == true || bench["hang"] == true || sc["qualify"]["qualify"]["hang"] == true {
+            let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+            log(path, json!({"phase": "hang", "child": child.id()}));
+            let _ = child.wait();
+            std::process::exit(9);
+        }
+        let gate_exit = gate["exit"].as_i64().unwrap_or(0) as i32;
+        let gate_doc = gate
+            .get("report")
+            .cloned()
+            .unwrap_or_else(|| json!({"command": "gate", "status": if gate_exit == 0 { "PASS" } else { "FAIL" }}));
+        if let Some(out) = flag("--gate-out") {
+            std::fs::write(out, gate_doc.to_string()).unwrap();
+        }
+        if gate_exit != 0 {
+            std::process::exit(gate_exit);
+        }
+        let mut receipt_doc = bench["receipt"].clone();
+        if let (Some(d), Some(r)) = (flag("--image-digest"), receipt_doc.get_mut("recipe")) {
+            r["image_digest"] = d.as_str().into();
+        }
+        if let Some(out) = flag("--receipt-out").filter(|_| !receipt_doc.is_null()) {
+            std::fs::write(out, receipt_doc.to_string()).unwrap();
+        }
+        std::process::exit(bench["exit"].as_i64().unwrap_or(0) as i32)
+    }
+    let step = &sc["qualify"][&args[0]];
     if step["hang"] == true {
         // A minute: past any test's signal, and short-lived should a kill miss it.
         let mut child = std::process::Command::new("sleep").arg("60").spawn().unwrap();
@@ -65,7 +94,7 @@ fn main() {
         serde_json::from_slice(&std::fs::read(std::env::var("SONDE_FAKE_SCENARIO").unwrap()).unwrap()).unwrap();
     let path = std::env::var("SONDE_FAKE_STATE").unwrap();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if matches!(args.first().map(String::as_str), Some("gate" | "bench")) {
+    if matches!(args.first().map(String::as_str), Some("gate" | "bench" | "qualify")) {
         qualify_child(&sc, &path, &args);
     }
     let mut text = String::new();

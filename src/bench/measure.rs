@@ -750,6 +750,19 @@ pub fn precheck_inboot(profile: &TargetProfile, opts: &InbootOptions) -> anyhow:
 /// Run `opts.pairs` interleaved OFF/ON pairs against one already-running server in the seed's balanced arm order,
 /// stamping every block with one shared `boot_id` and `inboot: true`, without restarting or re-priming.
 pub async fn run_inboot(ctx: &Ctx, opts: &InbootOptions) -> anyhow::Result<Vec<(PathBuf, MeasureRun)>> {
+    run_inboot_until(ctx, opts, |_, _| false).await
+}
+
+/// Like [`run_inboot`], but calls `should_stop(completed_pairs, results)` after each completed pair and stops early
+/// when it returns `true`.
+pub async fn run_inboot_until<F>(
+    ctx: &Ctx,
+    opts: &InbootOptions,
+    mut should_stop: F,
+) -> anyhow::Result<Vec<(PathBuf, MeasureRun)>>
+where
+    F: FnMut(usize, &[(PathBuf, MeasureRun)]) -> bool,
+{
     let cfg = &ctx.profile.bench;
     if cfg.shapes.is_empty() {
         return Err(config_err("bench.shapes lists no shape: measure needs at least one"));
@@ -823,6 +836,9 @@ pub async fn run_inboot(ctx: &Ctx, opts: &InbootOptions) -> anyhow::Result<Vec<(
             run.block().shapes.iter().rev().find_map(|s| s.summary.as_ref().map(|m| m.step_ms_ex_stalls))
         });
         progress.tick(offset + 1, opts.pairs, &shape_name, metric);
+        if should_stop(offset + 1, &results) {
+            break;
+        }
     }
     Ok(results)
 }

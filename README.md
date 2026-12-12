@@ -101,14 +101,15 @@ sonde-llm gate --base-url http://127.0.0.1:8000/v1 \
 
 With a profile, every declared requirement is enforced (`FAIL` on any miss).
 
-### 3. Benchmark and render
+### 3. Qualify and ship
 
 ```sh
-sonde-llm bench --base-url http://127.0.0.1:8000/v1 \
-  --profile profile.yaml --mode qualify --gate-report gate.json --receipt-out receipt.json \
+sonde-llm qualify --base-url http://127.0.0.1:8000/v1 \
+  --profile profile.yaml --launcher serve.sh --out-dir out \
+  --image-digest sha256:... --boot-log boot.log \
   --release r2 --description "Faster decode kernel"
 
-sonde-llm render --receipt receipt.json --out docs/img --readme README.md --history-dir results/
+sonde-llm release ship --repo . --receipt out/qualify.json
 ```
 
 ### 4. Scaffold a new recipe repository
@@ -148,7 +149,7 @@ Recipe authors can select the exact release runs and name benchmark changes. [Ch
 | A/B comparing builds, flags or kernels | `measure ...` → `verdict out/*.json --guard [--kl-report kl.json]` | ~2 min / block |
 | Checking quant or kernel KL | `kl record` (once) → `kl score --ref ref.json` | ~1–2 min |
 | Joining KL across runs | `kl table results/ --markdown-out kl-table.md` | seconds |
-| Full promotion and charts | `gate --replay --strict` → `bench --mode qualify` → `render` | ~8 min |
+| Full promotion and charts | `qualify --out-dir out` → `release ship --receipt out/qualify.json` | ~6–8 min |
 
 ## Commands
 

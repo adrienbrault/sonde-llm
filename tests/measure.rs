@@ -1424,3 +1424,197 @@ async fn profile_reduce_cli_and_measure_profile_hook_compose_end_to_end() {
     assert_eq!(prof["buckets"]["MoE"], json!(6.0));
     assert_eq!(prof["top_kernels"][0]["name"], json!("fused_moe_kernel_fp8"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screen_kl_canary_fails_fast_before_running_speed_pairs() {
+    let ref_srv = start(Mode::default()).await;
+    let cand_srv = start(Mode { faults: vec!["kl_shift"], ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let kl_ref = dir.path().join("ref.json");
+    let (code, stdout, stderr) = cli(vec![
+        "kl".into(),
+        "record".into(),
+        "--base-url".into(),
+        ref_srv.base.clone(),
+        "--top-logprobs".into(),
+        "8".into(),
+        "--out".into(),
+        kl_ref.to_str().unwrap().into(),
+    ])
+    .await;
+    assert_eq!(code, 0, "{stdout}\n{stderr}");
+
+    let profile_path = dir.path().join("profile.json");
+    let p = json!({
+        "model": MODEL,
+        "bench": {
+            "dataset": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bench/prompts.jsonl"),
+            "continuous_usage": true,
+            "skip_steps": 1,
+            "request": {"ignore_eos": true},
+            "shapes": [
+                {"id": "big@c1", "concurrency": 1, "context_tokens": 32, "content": "prose", "answer_tokens": 8, "passes": 2}
+            ]
+        }
+    });
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let workload_path = dir.path().join("workload.json");
+    let wl = json!({
+        "schema": "sonde-llm/workload/v1",
+        "name": "kl-failfast",
+        "objective": "improvement",
+        "min_coverage": 0.5,
+        "weights": {"big@c1": 800.0}
+    });
+    std::fs::write(&workload_path, serde_json::to_string(&wl).unwrap()).unwrap();
+    let toggle_file = dir.path().join("flag");
+    let run_dir = dir.path().join("blocks");
+    let json_out = dir.path().join("screen.json");
+
+    let (code, stdout, stderr) = cli(vec![
+        "screen".into(),
+        "--base-url".into(),
+        cand_srv.base.clone(),
+        "--profile".into(),
+        profile_path.to_str().unwrap().into(),
+        "--workload-profile".into(),
+        workload_path.to_str().unwrap().into(),
+        "--top-cells".into(),
+        "1".into(),
+        "--inboot-pairs".into(),
+        "4".into(),
+        "--toggle-file".into(),
+        toggle_file.to_str().unwrap().into(),
+        "--kl-canary".into(),
+        "8".into(),
+        "--kl-ref".into(),
+        kl_ref.to_str().unwrap().into(),
+        "--max-kl".into(),
+        "0.001".into(),
+        "--run-dir".into(),
+        run_dir.to_str().unwrap().into(),
+        "--json-out".into(),
+        json_out.to_str().unwrap().into(),
+    ])
+    .await;
+    assert_eq!(code, 1, "expected KILL (1), got {code}\n{stdout}\n{stderr}");
+    assert!(stdout.contains("KL_FAIL:"), "{stdout}");
+    assert!(stdout.contains("0 of 4 pair(s) (4 unrun, stopped early)"), "{stdout}");
+    let rep: Value = serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+    assert_eq!(rep["decision"], json!("KILL"));
+    assert_eq!(rep["pairs"], json!(0));
+    assert_eq!(rep["planned_pairs"], json!(4));
+    assert_eq!(rep["canary"]["passed"], json!(false));
+    assert!(!run_dir.exists(), "speed pairs must not run when KL canary fails");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screen_stops_early_on_decisive_regression() {
+    use axum::{Router, body::Body, extract::Request, routing::any};
+    let fast = start(Mode { faults: vec!["no_metrics"], token_delay_ms: 1, ..Default::default() }).await;
+    let slow = start(Mode { faults: vec!["no_metrics"], token_delay_ms: 40, ..Default::default() }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let toggle_file = dir.path().join("flag");
+    std::fs::write(&toggle_file, "0").unwrap();
+
+    let (fast_url, slow_url, toggle_for_srv) = (fast.base.clone(), slow.base.clone(), toggle_file.clone());
+    let client = sonde_llm::http::http_client().unwrap();
+    let app = Router::new().route(
+        "/{*path}",
+        any(move |req: Request| {
+            let (fast_url, slow_url, toggle, client) =
+                (fast_url.clone(), slow_url.clone(), toggle_for_srv.clone(), client.clone());
+            async move {
+                let on = std::fs::read_to_string(&toggle).is_ok_and(|s| s.trim() == "1");
+                let upstream_base = if on { &slow_url } else { &fast_url };
+                let pq = req.uri().path_and_query().map(|x| x.as_str()).unwrap_or("/");
+                let url = format!("{}{}", upstream_base.trim_end_matches("/v1"), pq);
+                let method = req.method().clone();
+                let headers = req.headers().clone();
+                let bytes = axum::body::to_bytes(req.into_body(), 4 * 1024 * 1024).await.unwrap();
+                let mut builder = client.request(method, &url);
+                for (k, v) in &headers {
+                    if k != axum::http::header::HOST && k != axum::http::header::CONTENT_LENGTH {
+                        builder = builder.header(k, v);
+                    }
+                }
+                let resp = builder.body(bytes).send().await.unwrap();
+                let status = resp.status();
+                let resp_headers = resp.headers().clone();
+                let stream = resp.bytes_stream();
+                let mut out = axum::http::Response::builder().status(status);
+                for (k, v) in &resp_headers {
+                    if k != axum::http::header::TRANSFER_ENCODING && k != axum::http::header::CONTENT_LENGTH {
+                        out = out.header(k, v);
+                    }
+                }
+                out.body(Body::from_stream(stream)).unwrap()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    let proxy_base = format!("http://{addr}/v1");
+
+    let profile_path = dir.path().join("profile.json");
+    let p = json!({
+        "model": MODEL,
+        "bench": {
+            "dataset": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bench/prompts.jsonl"),
+            "continuous_usage": true,
+            "skip_steps": 1,
+            "request": {"ignore_eos": true},
+            "shapes": [
+                {"id": "big@c1", "concurrency": 1, "context_tokens": 32, "content": "prose", "answer_tokens": 12, "passes": 2}
+            ]
+        }
+    });
+    std::fs::write(&profile_path, serde_json::to_string(&p).unwrap()).unwrap();
+    let workload_path = dir.path().join("workload.json");
+    let wl = json!({
+        "schema": "sonde-llm/workload/v1",
+        "name": "early-stop",
+        "objective": "improvement",
+        "min_coverage": 0.5,
+        "weights": {"big@c1": 800.0}
+    });
+    std::fs::write(&workload_path, serde_json::to_string(&wl).unwrap()).unwrap();
+    let run_dir = dir.path().join("blocks");
+    let json_out = dir.path().join("screen.json");
+
+    let (code, stdout, stderr) = cli(vec![
+        "screen".into(),
+        "--base-url".into(),
+        proxy_base,
+        "--profile".into(),
+        profile_path.to_str().unwrap().into(),
+        "--workload-profile".into(),
+        workload_path.to_str().unwrap().into(),
+        "--top-cells".into(),
+        "1".into(),
+        "--inboot-pairs".into(),
+        "4".into(),
+        "--toggle-file".into(),
+        toggle_file.to_str().unwrap().into(),
+        "--metric".into(),
+        "step-ms".into(),
+        "--run-dir".into(),
+        run_dir.to_str().unwrap().into(),
+        "--json-out".into(),
+        json_out.to_str().unwrap().into(),
+    ])
+    .await;
+    assert_eq!(code, 1, "expected KILL (1) on decisive regression, got {code}\n{stdout}\n{stderr}");
+    assert!(stdout.contains("2 of 4 pair(s) (2 unrun, stopped early)"), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    let rep: Value = serde_json::from_str(&std::fs::read_to_string(&json_out).unwrap()).unwrap();
+    assert_eq!(rep["decision"], json!("KILL"));
+    assert_eq!(rep["pairs"], json!(2));
+    assert_eq!(rep["planned_pairs"], json!(4));
+    let files: Vec<String> =
+        std::fs::read_dir(&run_dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+    assert!(!run_dir.join("base-b2.json").exists(), "pair 2 must not run after early stop; files={files:?}\n{stdout}");
+    assert!(!run_dir.join("candidate-b2.json").exists(), "pair 2 must not run after early stop; files={files:?}");
+}

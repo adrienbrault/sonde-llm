@@ -1482,21 +1482,18 @@ fn qualification_passes_and_exits_0() {
                         let sc: Value =
                             serde_json::from_slice(&std::fs::read(lab.root.join("scenario.json")).unwrap()).unwrap();
                         let kids = lab.children();
-                        assert_eq!(kids.iter().map(|a| a[0].as_str()).collect::<Vec<_>>(), ["gate", "bench"]);
-                        for argv in &kids {
-                            assert_eq!(
-                                (flag(argv, "--base-url"), flag(argv, "--model")),
-                                (sc["base_urls"]["candidate"].as_str().unwrap(), MODEL)
-                            );
-                        }
-                        assert!(
-                            kids[0].contains(&"--strict".to_string()) && flag(&kids[1], "--mode") == "qualify",
-                            "{kids:?}"
+                        assert_eq!(kids.iter().map(|a| a[0].as_str()).collect::<Vec<_>>(), ["qualify"]);
+                        let argv = &kids[0];
+                        assert_eq!(
+                            (flag(argv, "--base-url"), flag(argv, "--model")),
+                            (sc["base_urls"]["candidate"].as_str().unwrap(), MODEL)
                         );
-                        assert_eq!(flag(&kids[1], "--image-digest"), ready["image_digest"].as_str().unwrap());
-                        assert_eq!(flag(&kids[1], "--gate-report"), flag(&kids[0], "--json-out"));
+                        assert_eq!(flag(argv, "--image-digest"), ready["image_digest"].as_str().unwrap());
+                        assert!(flag(argv, "--gate-out").ends_with("-gate.json"), "{argv:?}");
+                        assert!(flag(argv, "--receipt-out").ends_with("-qualify.json"), "{argv:?}");
+                        assert!(flag(argv, "--budget").parse::<f64>().is_ok_and(|b| b > 0.0), "{argv:?}");
                         let launcher: Value =
-                            serde_json::from_slice(&std::fs::read(flag(&kids[0], "--launcher")).unwrap()).unwrap();
+                            serde_json::from_slice(&std::fs::read(flag(argv, "--launcher")).unwrap()).unwrap();
                         assert_eq!(launcher, json!(ARGV));
                         // Qualification's own boot and restore are on its line, never in the measurement's rows.
                         let rows = r["minutes"]["rows"].as_array().unwrap();

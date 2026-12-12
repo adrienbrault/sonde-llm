@@ -403,3 +403,44 @@ async fn two_command_defer_deep_prefill_and_sample_vram_completes_gate_report() 
     receipt.validate().unwrap();
     assert!(receipt.unpublishable().is_empty(), "not publishable: {:?}", receipt.unpublishable());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qualify_aborts_after_live_check_failure_without_running_cliff_or_bench() {
+    let server = start(Mock::with(&["gen_token_ids", "tools_as_text"])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_fake_telemetry(dir.path(), None);
+    let launcher = write_launcher(dir.path());
+    let prof_path = dir.path().join("profile.json");
+    std::fs::write(&prof_path, qualify_profile(dir.path(), &script).to_string()).unwrap();
+    let out_dir = dir.path().join("out");
+    let digest = format!("sha256:{}", "d".repeat(64));
+
+    let res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--no-replay",
+    ])
+    .await;
+    assert_eq!(res.code, 1, "qualify must fail fast when live checks fail:\n{}", res.out);
+    assert!(res.out.contains("qualify stopped after live checks"), "{}", res.out);
+
+    let gate: GateReport = serde_json::from_str(&std::fs::read_to_string(out_dir.join("gate.json")).unwrap()).unwrap();
+    assert_eq!(gate.status, Status::Fail);
+    assert!(
+        !gate.findings.iter().any(|f| f.layer == "cliff"),
+        "cliff must be skipped after live check failure: {:?}",
+        gate.findings
+    );
+    assert!(!out_dir.join("qualify.json").exists(), "bench receipt must not be written when live checks fail");
+    let reqs = server.state.requests.lock().unwrap().clone();
+    assert_eq!(sent_determinism_prompts(&reqs), 0, "bench determinism must not run");
+}

@@ -117,6 +117,8 @@ pub struct ScreenReport {
     pub covered_weight_share: f64,
     pub pairs: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub planned_pairs: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub metric: Option<MetricOverride>,
     pub cells: Vec<SelectedCell>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -146,9 +148,14 @@ impl ScreenReport {
 
     pub fn terminal(&self) -> String {
         let mut out = format!("{}\n", self.headline());
+        let pairs_desc = match self.planned_pairs {
+            Some(planned) if self.pairs < planned => {
+                format!("{} of {planned} pair(s) ({} unrun, stopped early)", self.pairs, planned - self.pairs)
+            }
+            _ => format!("{} pair(s)", self.pairs),
+        };
         out.push_str(&format!(
-            "screen: {} pair(s), covered {:.1}% of workload weight across {} cell(s){}\n",
-            self.pairs,
+            "screen: {pairs_desc}, covered {:.1}% of workload weight across {} cell(s){}\n",
             self.covered_weight_share * 100.0,
             self.cells.len(),
             self.metric.map_or(String::new(), |m| format!(" (metric {})", m.as_str()))
@@ -300,10 +307,61 @@ pub fn score_screen(
         half_width_pct,
         covered_weight_share: covered_weight / total_workload_weight,
         pairs: min_len,
+        planned_pairs: None,
         metric,
         cells,
         canary,
     })
+}
+
+fn kl_fail_report(
+    canary: CanarySummary,
+    selected: &[(String, f64)],
+    total_workload_weight: f64,
+    planned_pairs: usize,
+    metric: Option<MetricOverride>,
+) -> ScreenReport {
+    let breach_note =
+        if canary.breaches.is_empty() { String::new() } else { format!(" ({})", canary.breaches.join("; ")) };
+    let reason = format!(
+        "KL_FAIL: mean {:.4} nats, max {:.4} nats, limit {:.4} nats{breach_note}; skipped {planned_pairs} speed pair(s)",
+        canary.mean_kl, canary.max_kl, canary.max_kl_limit
+    );
+    let cells = selected
+        .iter()
+        .map(|(id, w)| SelectedCell {
+            id: id.clone(),
+            weight: *w,
+            weight_share: if total_workload_weight > 0.0 { *w / total_workload_weight } else { 0.0 },
+            mean_pct: None,
+            decision: None,
+        })
+        .collect();
+    ScreenReport {
+        schema: SCREEN_SCHEMA.into(),
+        decision: ScreenDecision::Kill,
+        reasons: vec![reason],
+        workload_time_pct: 0.0,
+        half_width_pct: 0.0,
+        covered_weight_share: 0.0,
+        pairs: 0,
+        planned_pairs: Some(planned_pairs),
+        metric,
+        cells,
+        canary: Some(canary),
+    }
+}
+
+fn verdict_inputs(runs: &[(PathBuf, measure::MeasureRun)]) -> Vec<verdict::Input> {
+    runs.iter()
+        .map(|(path, run)| {
+            let tool_build = run.receipt.tool_build.clone();
+            let gpus = run.receipt.hardware.gpus.clone();
+            let notes = run.receipt.notes.clone();
+            let block = run.receipt.measure.clone().expect("measure run carries a block");
+            verdict::Input { name: path.display().to_string(), block, gpus, notes, tool_build }
+        })
+        .collect()
 }
 
 /// Run the fast screen workflow end-to-end against a running server.
@@ -323,6 +381,43 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
     let kl_reference = match &opts.kl_ref {
         Some(p) => Some(kl::io::read_record(p).map_err(config_err)?),
         None => None,
+    };
+
+    // Run the cheap KL canary first so a broken quant/kernel aborts before burning GPU minutes on speed pairs.
+    let canary = if let (Some(max_pos), Some(ref_rec)) = (opts.kl_canary, &kl_reference) {
+        let on = match &opts.toggle {
+            InbootToggle::File { on_val, .. } | InbootToggle::Cmd { on_val, .. } => on_val.as_str(),
+            InbootToggle::None => "",
+        };
+        measure::apply_inboot_toggle(&opts.toggle, &opts.candidate_arm, on, 0).await?;
+        let thresholds = Thresholds { max_kl: Some(opts.max_kl), min_top1: None };
+        let comp = kl::canary(&filtered_ctx, ref_rec, max_pos, thresholds)
+            .await?
+            .map_err(|e| anyhow::anyhow!("KL canary failed: {e}"))?;
+        let mut breaches = comp.breaches.clone();
+        if let Some(lim) = opts.max_pos_kl
+            && comp.max_kl > lim
+        {
+            breaches.push(format!("max position KL {:.4} nats > {:.4} nats", comp.max_kl, lim));
+        }
+        let passed = breaches.is_empty() && comp.mean_kl <= opts.max_kl && comp.positions > 0;
+        let summary = CanarySummary {
+            positions: comp.positions,
+            mean_kl: comp.mean_kl,
+            max_kl: comp.max_kl,
+            p95_kl: comp.p95_kl,
+            top1_agreement: comp.top1_agreement,
+            max_kl_limit: opts.max_kl,
+            max_pos_kl_limit: opts.max_pos_kl,
+            passed,
+            breaches,
+        };
+        if !summary.passed {
+            return Ok(kl_fail_report(summary, &selected, workload.total_weight(), opts.inboot_pairs, opts.metric));
+        }
+        Some(summary)
+    } else {
+        None
     };
 
     let _tmp;
@@ -357,18 +452,6 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
         status_file: opts.status_file.clone(),
         status_phase: "screen".into(),
     };
-    let runs = measure::run_inboot(&filtered_ctx, &inboot_opts).await?;
-    let inputs: Vec<verdict::Input> = runs
-        .into_iter()
-        .map(|(path, run)| {
-            let tool_build = run.receipt.tool_build.clone();
-            let gpus = run.receipt.hardware.gpus.clone();
-            let notes = run.receipt.notes.clone();
-            let block = run.receipt.measure.expect("measure run carries a block");
-            verdict::Input { name: path.display().to_string(), block, gpus, notes, tool_build }
-        })
-        .collect();
-
     let vopts = VerdictOptions {
         base: opts.base_arm.clone(),
         candidate: Some(opts.candidate_arm.clone()),
@@ -377,42 +460,34 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
         metric: opts.metric,
         ..Default::default()
     };
-    let v = verdict::verdict(&inputs, &vopts).map_err(config_err)?;
-
-    let canary = if let (Some(max_pos), Some(ref_rec)) = (opts.kl_canary, &kl_reference) {
-        // Ensure candidate arm is active before scoring the KL canary.
-        let on = match &opts.toggle {
-            InbootToggle::File { on_val, .. } | InbootToggle::Cmd { on_val, .. } => on_val.as_str(),
-            InbootToggle::None => "",
-        };
-        measure::apply_inboot_toggle(&opts.toggle, &opts.candidate_arm, on, opts.inboot_pairs as u32).await?;
-        let thresholds = Thresholds { max_kl: Some(opts.max_kl), min_top1: None };
-        let comp = kl::canary(&filtered_ctx, ref_rec, max_pos, thresholds)
-            .await?
-            .map_err(|e| anyhow::anyhow!("KL canary failed: {e}"))?;
-        let mut breaches = comp.breaches.clone();
-        if let Some(lim) = opts.max_pos_kl
-            && comp.max_kl > lim
-        {
-            breaches.push(format!("max position KL {:.4} nats > {:.4} nats", comp.max_kl, lim));
+    let total_weight = workload.total_weight();
+    let runs = measure::run_inboot_until(&filtered_ctx, &inboot_opts, |completed, so_far| {
+        if completed < 2 || completed >= opts.inboot_pairs {
+            return false;
         }
-        let passed = breaches.is_empty() && comp.mean_kl <= opts.max_kl && comp.positions > 0;
-        Some(CanarySummary {
-            positions: comp.positions,
-            mean_kl: comp.mean_kl,
-            max_kl: comp.max_kl,
-            p95_kl: comp.p95_kl,
-            top1_agreement: comp.top1_agreement,
-            max_kl_limit: opts.max_kl,
-            max_pos_kl_limit: opts.max_pos_kl,
-            passed,
-            breaches,
-        })
-    } else {
-        None
-    };
-
-    score_screen(&v, &selected, workload.total_weight(), opts.metric, canary).map_err(config_err)
+        let inputs = verdict_inputs(so_far);
+        let Ok(v) = verdict::verdict(&inputs, &vopts) else {
+            return false;
+        };
+        if v.outcome == verdict::Outcome::Fail {
+            return true;
+        }
+        score_screen(&v, &selected, total_weight, opts.metric, canary.clone())
+            .is_ok_and(|rep| rep.decision == ScreenDecision::Kill)
+    })
+    .await?;
+    let inputs = verdict_inputs(&runs);
+    let v = verdict::verdict(&inputs, &vopts).map_err(config_err)?;
+    let mut report = score_screen(&v, &selected, total_weight, opts.metric, canary).map_err(config_err)?;
+    if report.pairs < opts.inboot_pairs {
+        let unrun = opts.inboot_pairs - report.pairs;
+        report.planned_pairs = Some(opts.inboot_pairs);
+        report.reasons.push(format!(
+            "stopped early after {} of {} pairs on decisive regression ({unrun} unrun)",
+            report.pairs, opts.inboot_pairs
+        ));
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -610,5 +685,29 @@ mod tests {
         };
         let rep_kill = score_screen(&v, &selected, 1500.0, Some(MetricOverride::StepMs), Some(bad_canary)).unwrap();
         assert_eq!(rep_kill.decision, ScreenDecision::Kill, "{}", rep_kill.terminal());
+    }
+
+    #[test]
+    fn kl_fail_report_records_kl_fail_and_unrun_pairs() {
+        let canary = CanarySummary {
+            positions: 16,
+            mean_kl: 0.25,
+            max_kl: 1.2,
+            p95_kl: 0.9,
+            top1_agreement: 0.5,
+            max_kl_limit: 0.05,
+            max_pos_kl_limit: None,
+            passed: false,
+            breaches: vec!["mean KL 0.2500 > 0.0500".into()],
+        };
+        let selected = vec![("big".into(), 1000.0)];
+        let rep = kl_fail_report(canary, &selected, 1500.0, 4, Some(MetricOverride::StepMs));
+        assert_eq!(rep.decision, ScreenDecision::Kill);
+        assert_eq!(rep.pairs, 0);
+        assert_eq!(rep.planned_pairs, Some(4));
+        assert!(rep.reasons[0].starts_with("KL_FAIL:"), "{:?}", rep.reasons);
+        let term = rep.terminal();
+        assert!(term.contains("0 of 4 pair(s) (4 unrun, stopped early)"), "{term}");
+        assert!(term.contains("KL_FAIL:"), "{term}");
     }
 }

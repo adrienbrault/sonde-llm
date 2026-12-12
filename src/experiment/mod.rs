@@ -924,7 +924,12 @@ impl Runner {
             return Err(fail("boot", "layout_mismatch", detail));
         }
         self.effective(arm, &r, "boot")?;
-        let ready_s = r.boot_log.as_deref().and_then(|log| boot_ready_s(&self.adapter.dir, log));
+        let boot_log_text = r.boot_log.as_deref().and_then(|log| read_boot_log(&self.adapter.dir, log));
+        let ready_s = boot_log_text.as_deref().and_then(|text| crate::bootaudit::audit(text).phases.ready_s);
+        if let Some(text) = &boot_log_text {
+            let log_path = self.dir.join("qualify").join(format!("{}-{arm}-boot.log", a.n));
+            let _ = std::fs::write(log_path, text);
+        }
         let ready = json!({"attempt": a.n, "arm": arm, "boot_id": boot_id, "image_digest": got.image_digest,
             "argv_sha256": argv_sha256(&got.argv), "model": got.model, "base_url": r.base_url,
             "api_key_env": r.api_key_env, "priced": priced, "wall_s": round3(took), "waited_s": r.waited_s,
@@ -1161,15 +1166,14 @@ impl Runner {
     }
 }
 
-/// `ready_s` from the boot log a boot returned: its text, or a file the adapter wrote under `RUN/adapter/`.
-fn boot_ready_s(dir: &Path, log: &str) -> Option<f64> {
+/// Boot log text returned by a boot: its inline text, or a file the adapter wrote under `RUN/adapter/`.
+fn read_boot_log(dir: &Path, log: &str) -> Option<String> {
     let rel = Path::new(log);
     let local = !log.contains('\n') && rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
-    let text = match dir.join(rel) {
-        file if local && file.is_file() => std::fs::read_to_string(file).ok()?,
-        _ => log.to_string(),
-    };
-    crate::bootaudit::audit(&text).phases.ready_s
+    match dir.join(rel) {
+        file if local && file.is_file() => std::fs::read_to_string(file).ok(),
+        _ => Some(log.to_string()),
+    }
 }
 
 /// The reply shows this lease holding the host with the `arm_ready` record's arm, boot and image serving.

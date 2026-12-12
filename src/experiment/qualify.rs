@@ -1,10 +1,11 @@
-//! Qualification under `--qualify`, for a candidate the run found adoptable: `gate --strict`, then `bench --mode
-//! qualify` with that gate report and the boot's image digest, each as a child of this very build
-//! (`std::env::current_exe()`), its output under `RUN/qualify/` (private), its exit and file hashes journaled. One boot
-//! per arm: on the candidate's live boot, before the restore. Same boot (a runtime switch is not the candidate as
-//! served), or a run whose candidate boot is gone: the candidate alone on a new lease, after the restore and the
-//! cleanup check. Only a judgement (the children's exits, the receipt's publishability) is journaled `qualified`, and it
-//! is final; a stop before one (a signal, the host not acquired, the hold, a stale candidate) leaves it `not_run`.
+//! Qualification under `--qualify`, for a candidate the run found adoptable: unified `sonde-llm qualify`
+//! (boot-audit when a boot log was captured, strict gate with deferred deep prefill, and `bench --mode qualify`
+//! sharing one deep prefill ramp) as a single child of this very build (`std::env::current_exe()`), its output under
+//! `RUN/qualify/` (private), its exit and file hashes journaled. One boot per arm: on the candidate's live boot, before
+//! the restore. Same boot (a runtime switch is not the candidate as served), or a run whose candidate boot is gone: the
+//! candidate alone on a new lease, after the restore and the cleanup check. Only a judgement (the child's exit, the
+//! receipt's publishability) is journaled `qualified`, and it is final; a stop before one (a signal, the host not
+//! acquired, the hold, a stale candidate) leaves it `not_run`.
 
 use std::ffi::OsString;
 use std::path::Path;
@@ -19,6 +20,7 @@ use super::{Attempt, Fail, Runner, Setup, fail};
 use crate::bench::receipt::Receipt;
 use crate::bench::score::sha256_bytes;
 use crate::http::round3;
+use crate::schema::GateReport;
 
 impl Runner {
     /// One child, `sonde-llm ARGS`, in its own process group (a terminal's Ctrl-C reaches only the runner), the group
@@ -77,40 +79,69 @@ impl Runner {
         let ready = self.serving.clone().unwrap_or_default();
         let argv = self.promised.iter().find(|(x, _)| x == cand).map(|(_, w)| w.argv.clone()).unwrap_or_default();
         let path = |x: &str| self.dir.join("qualify").join(format!("{}-{x}", a.n));
-        let (launcher, report, receipt) = (path("argv.json"), path("gate.json"), path("receipt.json"));
+        let (launcher, report, receipt) = (path("argv.json"), path("gate.json"), path("qualify.json"));
         let argv = serde_json::to_vec(&argv).unwrap_or_default();
         write_synced(&launcher, &argv).map_err(|e| fail("qualify", "child_unknown", e.to_string()))?;
         let field = |f: &str| OsString::from(ready[f].as_str().unwrap_or_default());
-        let mut target = vec!["--base-url".into(), field("base_url"), "--model".into(), field("model")];
-        target.extend(["--profile".into(), s.profile_path.clone().into_os_string()]);
-        if let Some(env) = ready["api_key_env"].as_str() {
-            target.extend(["--api-key-env".into(), env.into()]);
-        }
-        let left = self.remaining(s.hold_s) - s.plan.cost("restore").unwrap_or(0.0);
-        let end = Instant::now() + Duration::from_secs_f64(left.max(0.0));
-        let args = |head: &[&str], files: [(&str, &Path); 2]| {
-            let files = files.into_iter().flat_map(|(flag, p)| [OsString::from(flag), p.as_os_str().to_owned()]);
-            head.iter().map(OsString::from).chain(files).chain(target.iter().cloned()).collect::<Vec<_>>()
-        };
-        let gate = args(&["gate", "--strict"], [("--json-out", &report), ("--launcher", &launcher)]);
-        let gate = self.child(a, "gate", gate, end).await?;
+        let left = (self.remaining(s.hold_s) - s.plan.cost("restore").unwrap_or(0.0)).max(0.0);
+        let end = Instant::now() + Duration::from_secs_f64(left);
         let digest = ready["image_digest"].as_str().unwrap_or_default();
-        let bench = args(
-            &["bench", "--mode", "qualify", "--image-digest", digest],
-            [("--gate-report", &report), ("--receipt-out", &receipt)],
-        );
-        let bench = if gate == 0 { Some(self.child(a, "bench", bench, end).await?) } else { None };
+        let mut cmd: Vec<OsString> = vec![
+            "qualify".into(),
+            "--base-url".into(),
+            field("base_url"),
+            "--model".into(),
+            field("model"),
+            "--profile".into(),
+            s.profile_path.clone().into_os_string(),
+            "--launcher".into(),
+            launcher.as_os_str().to_owned(),
+            "--image-digest".into(),
+            digest.into(),
+            "--gate-out".into(),
+            report.as_os_str().to_owned(),
+            "--receipt-out".into(),
+            receipt.as_os_str().to_owned(),
+            "--budget".into(),
+            format!("{left:.3}").into(),
+        ];
+        if let Some(env) = ready["api_key_env"].as_str() {
+            cmd.extend(["--api-key-env".into(), env.into()]);
+        }
+        let boot_log = path(&format!("{cand}-boot.log"));
+        if boot_log.is_file() {
+            cmd.extend([
+                "--boot-log".into(),
+                boot_log.as_os_str().to_owned(),
+                "--boot-audit-out".into(),
+                path("boot-audit.json").as_os_str().to_owned(),
+            ]);
+        }
+        let code = self.child(a, "qualify", cmd, end).await?;
         let bytes = |p: &Path| std::fs::read(p).ok();
-        let publishable = bench == Some(0)
-            && bytes(&receipt)
-                .and_then(|b| serde_json::from_slice::<Receipt>(&b).ok())
+        let gate_bytes = bytes(&report);
+        let receipt_bytes = bytes(&receipt);
+        let gate_passed = gate_bytes
+            .as_deref()
+            .and_then(|b| serde_json::from_slice::<GateReport>(b).ok())
+            .is_some_and(|g| g.exit_code() == 0);
+        let (gate_exit, bench_exit) =
+            if receipt_bytes.is_some() || (code == 0 && gate_passed) { (0, Some(code)) } else { (code, None) };
+        let publishable = code == 0
+            && receipt_bytes
+                .as_deref()
+                .and_then(|b| serde_json::from_slice::<Receipt>(b).ok())
                 .is_some_and(|r| r.unpublishable().is_empty());
         let status = if publishable { "passed" } else { "failed" };
-        say!("qualification: {status} (gate exit {gate}, bench exit {})", bench.map_or("—".into(), |b| b.to_string()));
+        say!(
+            "qualification: {status} (qualify exit {code}, gate exit {gate_exit}, bench exit {})",
+            bench_exit.map_or("—".into(), |b| b.to_string())
+        );
         self.note(
             "qualified",
-            json!({"attempt": a.n, "status": status, "gate_exit": gate, "gate_report_sha256": bytes(&report).map(|b| sha256_bytes(&b)),
-                "bench_exit": bench, "receipt_sha256": bytes(&receipt).map(|b| sha256_bytes(&b)), "publishable": publishable}),
+            json!({"attempt": a.n, "status": status, "qualify_exit": code, "gate_exit": gate_exit,
+                "gate_report_sha256": gate_bytes.as_deref().map(sha256_bytes), "bench_exit": bench_exit,
+                "receipt_sha256": receipt_bytes.as_deref().map(sha256_bytes), "publishable": publishable}),
         );
         Ok(publishable)
     }

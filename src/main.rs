@@ -2860,9 +2860,30 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     };
     let served_model = ctx.client.model.clone();
 
+    let has_gate_failure = |rows: &[sonde_llm::schema::Finding]| {
+        rows.iter().any(|f| {
+            !sonde_llm::cliff::telemetry::is_deferred(f)
+                && (f.status == Status::Fail || (strict && f.status == Status::Warn))
+        })
+    };
+
     findings.extend(check::run_check(&ctx, replay, recorded.as_deref(), deadline).await);
+    if has_gate_failure(&findings) {
+        let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+        write_json(&gate_out, &report)?;
+        print!("{}", report.terminal());
+        println!("qualify stopped after live checks: fix the failing rows before running cliff or bench");
+        return Ok(report.exit_code());
+    }
     if behaviour {
         findings.extend(check::run_behaviour(&ctx, deadline).await);
+        if has_gate_failure(&findings) {
+            let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+            write_json(&gate_out, &report)?;
+            print!("{}", report.terminal());
+            println!("qualify stopped after behaviour checks: fix the failing rows before running cliff or bench");
+            return Ok(report.exit_code());
+        }
     }
     let deferred_before = if defer_deep_prefill {
         let d = sonde_llm::cliff::run_cliff_deferred(&ctx, false, no_telemetry).await;
@@ -2874,11 +2895,7 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     };
 
     // Stop early if any non-deferred gate row already failed (or warned under --strict).
-    let gate_failed = findings.iter().any(|f| {
-        !sonde_llm::cliff::telemetry::is_deferred(f)
-            && (f.status == Status::Fail || (strict && f.status == Status::Warn))
-    });
-    if gate_failed {
+    if has_gate_failure(&findings) {
         let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
         write_json(&gate_out, &report)?;
         print!("{}", report.terminal());
