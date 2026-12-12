@@ -182,7 +182,7 @@ async fn determinism_reuses_ceiling_c1_and_preserves_token_ids_evidence() {
     });
 
     // Default (reuse_determinism = true) with gen_token_ids: zero standalone determinism requests, token_ids PASS!
-    let server = start(Mock::with(&["gen_token_ids"])).await;
+    let server = start(Mock { faults: vec!["gen_token_ids"], token_delay_ms: 1, ..Default::default() }).await;
     let ctx =
         Ctx::new(common::client(&server, 120.0), profile(p.clone()), false, Some(server.state.mode.max_model_len));
     let run = run_bench(&ctx, &BenchOptions { mode: Mode::Qualify, ..Default::default() }).await.unwrap();
@@ -225,7 +225,13 @@ async fn determinism_reuses_ceiling_c1_and_preserves_token_ids_evidence() {
 #[tokio::test(flavor = "multi_thread")]
 async fn qualify_command_produces_publishable_receipt_with_deferred_vram_sampling() {
     // prefill_us_per_token=30 makes the 8192-token prefill ramp take ~250ms so Sampler reliably captures >= 1 sample.
-    let server = start(Mock { faults: vec!["gen_token_ids"], prefill_us_per_token: 30, ..Default::default() }).await;
+    let server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 30,
+        token_delay_ms: 2,
+        ..Default::default()
+    })
+    .await;
     let dir = tempfile::tempdir().unwrap();
     let script = write_fake_telemetry(dir.path(), None);
     let launcher = write_launcher(dir.path());
@@ -284,7 +290,13 @@ async fn qualify_command_produces_publishable_receipt_with_deferred_vram_samplin
 
 #[tokio::test(flavor = "multi_thread")]
 async fn qualify_catches_vram_dip_during_bench_deep_prefill() {
-    let server = start(Mock { faults: vec!["gen_token_ids"], prefill_us_per_token: 30, ..Default::default() }).await;
+    let server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 30,
+        token_delay_ms: 2,
+        ..Default::default()
+    })
+    .await;
     let dir = tempfile::tempdir().unwrap();
     // Health call 1 = pre-cliff snapshot, call 2 = post-cliff snapshot, call 3 = first sample during bench's prefill!
     let script = write_fake_telemetry(dir.path(), Some(3));
@@ -324,7 +336,13 @@ async fn qualify_catches_vram_dip_during_bench_deep_prefill() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn two_command_defer_deep_prefill_and_sample_vram_completes_gate_report() {
-    let server = start(Mock { faults: vec!["gen_token_ids"], prefill_us_per_token: 30, ..Default::default() }).await;
+    let server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 30,
+        token_delay_ms: 2,
+        ..Default::default()
+    })
+    .await;
     let dir = tempfile::tempdir().unwrap();
     let script = write_fake_telemetry(dir.path(), None);
     let launcher = write_launcher(dir.path());
