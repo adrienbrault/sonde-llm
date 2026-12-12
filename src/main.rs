@@ -725,6 +725,22 @@ enum Command {
         #[arg(long, value_name = "PATH")]
         profile: Option<PathBuf>,
     },
+    /// Generate dark-mode opaque Pareto/category charts and a Hugging Face README.md from a quant-card spec.
+    #[cfg(feature = "render")]
+    QuantCard {
+        /// Path to the quant-card JSON spec (`sonde-llm/quant-card/v1`).
+        #[arg(long)]
+        spec: PathBuf,
+        /// Directory to write `pareto.svg`, optional `categories.svg`, and optional PNGs.
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Also write a Hugging Face `README.md` with YAML frontmatter, embedded charts, and Markdown tables.
+        #[arg(long)]
+        readme_out: Option<PathBuf>,
+        /// Also rasterize SVGs to PNG (`pareto.png`, and `categories.png` when categories exist) via resvg.
+        #[arg(long)]
+        png: bool,
+    },
     /// Render SVG charts, a 1600x900 recipe card PNG, Markdown tables, `card-data.json`, and README managed blocks.
     #[cfg(feature = "render")]
     Render {
@@ -4322,6 +4338,18 @@ fn run_compare(
 }
 
 #[cfg(feature = "render")]
+fn run_quant_card(spec: PathBuf, out_dir: PathBuf, readme_out: Option<PathBuf>, png: bool) -> anyhow::Result<i32> {
+    use sonde_llm::render::quant_card;
+    use sonde_llm::schema::config_err;
+    let resolved = quant_card::load_spec(&spec).map_err(|e| config_err(format!("{e:#}")))?;
+    let generated = quant_card::generate(&resolved, &out_dir, readme_out.as_deref(), png)?;
+    for path in &generated.written {
+        println!("{}", path.display());
+    }
+    Ok(0)
+}
+
+#[cfg(feature = "render")]
 fn write_rendered(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
@@ -5525,6 +5553,8 @@ fn main() -> ExitCode {
             Command::Compare { arm, kl, eval, html, markdown_out, json_out, title } => {
                 run_compare(arm, kl, eval, html, markdown_out, json_out, title)
             }
+            #[cfg(feature = "render")]
+            Command::QuantCard { spec, out_dir, readme_out, png } => run_quant_card(spec, out_dir, readme_out, png),
             #[cfg(feature = "render")]
             Command::Render {
                 receipt,
