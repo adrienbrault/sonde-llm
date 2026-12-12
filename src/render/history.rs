@@ -94,6 +94,8 @@ pub struct LegacySummary {
     pub prefill_tok_s: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_pool_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_kl: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -128,6 +130,11 @@ impl LegacySummary {
             return Err(format!("source {s:?} must be one non-blank line without `|`"));
         }
         check_release_note(self.release.as_deref(), self.description.as_deref())?;
+        if let Some(kl) = self.mean_kl
+            && (!kl.is_finite() || kl < 0.0)
+        {
+            return Err(format!("mean_kl {kl:?} must be finite and non-negative"));
+        }
         DateTime::parse_from_rfc3339(&self.measured_utc)
             .map(|t| t.with_timezone(&Utc))
             .map_err(|e| format!("measured_utc {:?} is not RFC 3339: {e}", self.measured_utc))
@@ -173,6 +180,8 @@ pub struct LegacyEntry {
     pub prefill_tok_s: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kv_pool_tokens: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_kl: Option<f64>,
     #[serde(skip)]
     measured: DateTime<Utc>,
 }
@@ -309,6 +318,7 @@ pub fn scan(dir: &Path) -> Result<History, String> {
                     floor,
                     prefill_tok_s: s.prefill_tok_s,
                     kv_pool_tokens: s.kv_pool_tokens,
+                    mean_kl: s.mean_kl,
                     measured,
                 });
             }

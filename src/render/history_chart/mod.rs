@@ -32,6 +32,7 @@ struct Selection {
     floor_method: Option<String>,
     prefill_method: Option<String>,
     kl: Option<PinnedFile>,
+    kl_nats: Option<f64>,
     boot_log: Option<PinnedFile>,
     score: Option<ScoreLink>,
     projection: Option<PinnedFile>,
@@ -197,6 +198,7 @@ fn legacy_row(e: &history::LegacyEntry) -> Row {
         mean_decode: e.floor.iter().any(|c| c.decode_tok_s_mean.is_some()),
         pool: e.kv_pool_tokens.map(|n| n as f64 / 1e6),
         prefill: e.prefill_tok_s,
+        kl: e.mean_kl,
         floor: e
             .floor
             .iter()
@@ -393,7 +395,11 @@ pub fn write(dir: &Path, history: &history::History, spec_path: Option<&Path>, o
                 );
                 provenance.push(format!("row{}-kl={}", i + 1, kl.sha256));
                 row.kl = Some(k.mean_kl);
+            } else if let Some(kl_nats) = pick.kl_nats {
+                ensure!(kl_nats.is_finite() && kl_nats >= 0.0, "invalid kl_nats");
+                row.kl = Some(kl_nats);
             }
+            ensure!(pick.kl.is_none() || pick.kl_nats.is_none(), "specify either kl sidecar or kl_nats, not both");
             (row, &e.model, e.variant.as_str(), &e.created_utc, &e.release)
         };
         ensure!(
