@@ -630,6 +630,10 @@ enum Command {
         /// `post_exit`, `duration_s`, and `restored`.
         #[arg(long, value_name = "FILE")]
         json_out: Option<PathBuf>,
+        /// Optional path to a structured script result JSON (`sonde-llm/script-result/v1`). When present after the
+        /// main command finishes, it is validated and embedded into `--json-out`.
+        #[arg(long, value_name = "PATH")]
+        result_file: Option<PathBuf>,
         /// Command and arguments to execute inside the acquired GPU slot (after `--`).
         #[arg(last = true, required = true)]
         cmd: Vec<String>,
@@ -1949,6 +1953,9 @@ enum Release {
         /// Print the steps without writing files.
         #[arg(long)]
         dry_run: bool,
+        /// Verify that all generated artifacts on disk match what `ship` would write, without modifying any files.
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -4712,6 +4719,7 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             card_out_src,
             theme,
             dry_run,
+            check,
         } => {
             let summary = sonde_llm::release::ship::ship(&sonde_llm::release::ship::Options {
                 repo,
@@ -4726,6 +4734,7 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 card_out_src,
                 theme: theme.map(Into::into),
                 dry_run,
+                check,
             })
             .map_err(sonde_llm::schema::config_err)?;
             for line in &summary.lines {
@@ -5528,6 +5537,7 @@ fn main() -> ExitCode {
                 pre_cmd,
                 post_cmd,
                 json_out,
+                result_file,
                 cmd,
             } => Ok(sonde_llm::experiment::slot::run(sonde_llm::experiment::slot::SlotArgs {
                 adapter,
@@ -5543,6 +5553,7 @@ fn main() -> ExitCode {
                 pre_cmd,
                 post_cmd,
                 json_out,
+                result_file,
                 cmd,
             })
             .await),

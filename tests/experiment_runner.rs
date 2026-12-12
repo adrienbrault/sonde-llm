@@ -2557,3 +2557,62 @@ fn slot_run_pre_and_post_commands_restore_on_failure_and_surface_stderr_tail() {
         (&json!(0), &json!(5), &json!(true), &json!(false))
     );
 }
+
+#[test]
+fn slot_run_embeds_result_file_and_flags_correctness_failure() {
+    let run_with_result = |lab: &Lab, result_file: &std::path::Path, json_out: &std::path::Path, script: &str| {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+        c.env("SONDE_LLM_CLIFF_TIME_SCALE", "0.1");
+        c.args([
+            "run",
+            "--adapter",
+            lab.adapter.to_str().unwrap(),
+            "--hold",
+            "600",
+            "--json-out",
+            json_out.to_str().unwrap(),
+            "--result-file",
+            result_file.to_str().unwrap(),
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .env("SONDE_FAKE_SCENARIO", lab.root.join("scenario.json"))
+        .env("SONDE_FAKE_STATE", lab.root.join("host.json"));
+        out(c.output().unwrap())
+    };
+
+    // 1. Valid result file with correctness=false embeds script_result and sets correctness_failed=true.
+    let lab = Lab::new("one-boot-per-arm", json!({"checks": checks()}));
+    let rf1 = lab.root.join("result1.json");
+    let j1 = lab.root.join("slot-res1.json");
+    let payload = serde_json::json!({
+        "schema": "sonde-llm/script-result/v1",
+        "candidate": "cand-a",
+        "baseline": "base-a",
+        "input_digest": "sha256:1234",
+        "metrics": [
+            {"name": "decode_tok_s", "value": 85.2, "unit": "tok/s", "direction": "higher", "n": 16, "correctness": false}
+        ]
+    });
+    let cmd1 = format!("cat <<'EOF' > '{}'\n{}\nEOF", rf1.display(), serde_json::to_string(&payload).unwrap());
+    let (code, o, e) = run_with_result(&lab, &rf1, &j1, &cmd1);
+    assert_eq!(code, 0, "{o}{e}");
+    assert!(e.contains("correctness=false") && e.contains("decode_tok_s"), "{e}");
+    let r1: Value = serde_json::from_str(&std::fs::read_to_string(&j1).unwrap()).unwrap();
+    assert_eq!(r1["correctness_failed"], json!(true));
+    assert_eq!(r1["script_result"]["candidate"], json!("cand-a"));
+    assert_eq!(r1["script_result"]["metrics"][0]["value"], json!(85.2));
+
+    // 2. Invalid result file is refused (exit 2) and records an error.
+    let lab = Lab::new("one-boot-per-arm", json!({"checks": checks()}));
+    let rf2 = lab.root.join("result2.json");
+    let j2 = lab.root.join("slot-res2.json");
+    let cmd2 = format!("echo '{{bad' > '{}'", rf2.display());
+    let (code, o, e) = run_with_result(&lab, &rf2, &j2, &cmd2);
+    assert_eq!(code, 2, "{o}{e}");
+    assert!(e.contains("invalid --result-file"), "{e}");
+    let r2: Value = serde_json::from_str(&std::fs::read_to_string(&j2).unwrap()).unwrap();
+    assert!(r2["error"].as_str().is_some_and(|s| s.contains("invalid --result-file")), "{r2}");
+}

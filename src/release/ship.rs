@@ -9,9 +9,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use regex::Regex;
+use sha2::{Digest, Sha256};
 
 use crate::bench::receipt::Receipt;
 use crate::recipe::{blocks, lint};
+use crate::release::waiver::{self, Waiver};
 use crate::render::history::{self};
 use crate::render::{self, ThemeChoice, card, card_data, charts, readme};
 use crate::schema::TOOL_BUILD;
@@ -76,6 +78,8 @@ pub struct Options {
     /// Decode/prefill chart theme (`dark`, `light`, or `both`).
     pub theme: Option<ShipTheme>,
     pub dry_run: bool,
+    /// Verify that all generated artifacts on disk match what `ship` would write, without modifying any files.
+    pub check: bool,
 }
 
 /// The step log. `code` is 0 when lint is clean (or skipped by `--dry-run`) and 1 when lint reports a finding.
@@ -128,6 +132,8 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
     let bytes = std::fs::read(&opts.receipt).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
     let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
     receipt.validate().map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
+    let receipt_sha = hex::encode(Sha256::digest(&bytes));
+    let waivers = load_waivers(&opts.receipt, &receipt, &receipt_sha)?;
 
     let card_recipe_plan = match &card_recipe_path {
         Some(path) => Some(plan_card_recipe(path, &receipt, &bytes)?),
@@ -148,12 +154,27 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
             card: None,
             force: false,
             allow_unpublishable: false,
-            waivers: &[],
+            waivers: &waivers,
             only: &only,
         },
     )?;
     // Drawn aside so a spec the history chart refuses does not leave charts or a README half-updated.
     let history_files = stage_history(spec.as_deref(), &results)?;
+
+    if opts.check {
+        return check_up_to_date(
+            opts,
+            &chart_out,
+            &readme_path,
+            &current,
+            &mut plan,
+            card_recipe_plan.as_ref(),
+            card_cmd.as_deref(),
+            card_out_src.as_deref(),
+            &charts,
+            history_files.as_deref(),
+        );
+    }
 
     let verb = if opts.dry_run { "would write" } else { "wrote" };
     let mut lines = Vec::new();
@@ -254,6 +275,114 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
     Ok(Summary { lines, code })
 }
 
+fn load_waivers(receipt_path: &Path, receipt: &Receipt, receipt_sha256: &str) -> Result<Vec<Waiver>, String> {
+    let mut out = waiver::applying(receipt_path, receipt, receipt_sha256)?;
+    let qualify_probe = receipt_path.with_file_name("qualify.json");
+    if waiver::sidecar_path(receipt_path) != waiver::sidecar_path(&qualify_probe) {
+        for w in waiver::applying(&qualify_probe, receipt, receipt_sha256)? {
+            if !out.iter().any(|existing| existing.check == w.check) {
+                out.push(w);
+            }
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_up_to_date(
+    opts: &Options,
+    chart_out: &Path,
+    readme_path: &Path,
+    current_readme: &str,
+    plan: &mut readme::Plan,
+    card_recipe_plan: Option<&(PathBuf, Vec<u8>, bool)>,
+    card_cmd: Option<&str>,
+    card_out_src: Option<&Path>,
+    charts: &[ChartFile],
+    history_files: Option<&[ChartFile]>,
+) -> Result<Summary, String> {
+    let mut lines = Vec::new();
+    let mut stale: Vec<PathBuf> = Vec::new();
+
+    if let Some((path, _, changed)) = card_recipe_plan
+        && *changed
+    {
+        stale.push(path.clone());
+    }
+
+    if let Some(cmd) = card_cmd {
+        let png_bytes = run_card_cmd(&opts.repo, cmd, card_out_src)?;
+        let card_name = card::file_name(&png_bytes);
+        let card_dest = chart_out.join(&card_name);
+        if !bytes_match(&card_dest, &png_bytes)? {
+            stale.push(card_dest);
+        }
+        if chart_out.is_dir() {
+            for old in stale_card_paths(chart_out, &card_name)? {
+                stale.push(old);
+            }
+        }
+        let updated = CARD_PNG_REF.replace_all(&plan.readme, card_name.as_str());
+        if updated != plan.readme {
+            plan.readme = updated.into_owned();
+        }
+    }
+
+    for (name, expected) in charts {
+        let path = chart_out.join(name);
+        if !bytes_match(&path, expected)? {
+            stale.push(path);
+        }
+    }
+
+    if current_readme.as_bytes() != plan.readme.as_bytes() {
+        stale.push(readme_path.to_path_buf());
+    }
+
+    if let Some(files) = history_files {
+        for (name, expected) in files {
+            let path = chart_out.join(name);
+            if !bytes_match(&path, expected)? {
+                stale.push(path);
+            }
+        }
+    }
+
+    for path in &stale {
+        lines.push(format!("[check] stale {}", path.display()));
+    }
+
+    let (findings, files, checked) = lint::lint(&opts.repo, &[], &[])?;
+    let evidence = match checked {
+        Some(s) => format!("evidence: {s}"),
+        None => "evidence checks did not run".into(),
+    };
+    if findings.is_empty() {
+        lines.push(format!("[lint] RECIPE_LINT_OK ({files} prose file(s); {evidence})"));
+    } else {
+        for finding in &findings {
+            lines.push(format!("[lint] {finding}"));
+        }
+        lines.push(format!("[lint] recipe lint: {} finding(s); {evidence}", findings.len()));
+    }
+
+    if stale.is_empty() && findings.is_empty() {
+        lines.push("[ship] check ok".into());
+        Ok(Summary { lines, code: 0 })
+    } else {
+        lines.push("[ship] check failed".into());
+        Ok(Summary { lines, code: 1 })
+    }
+}
+
+fn bytes_match(path: &Path, expected: &[u8]) -> Result<bool, String> {
+    match std::fs::read(path) {
+        Ok(actual) => Ok(actual == expected),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
 fn resolve_repo_path(repo: &Path, path: PathBuf) -> PathBuf {
     if path.is_absolute() { path } else { repo.join(path) }
 }
@@ -321,8 +450,8 @@ fn run_card_cmd(repo: &Path, cmd: &str, out_src: Option<&Path>) -> Result<Vec<u8
     Ok(png)
 }
 
-fn remove_stale_cards(chart_out: &Path, keep: &str) -> Result<Vec<PathBuf>, String> {
-    let mut removed = Vec::new();
+fn stale_card_paths(chart_out: &Path, keep: &str) -> Result<Vec<PathBuf>, String> {
+    let mut stale = Vec::new();
     let entries = std::fs::read_dir(chart_out).map_err(|e| format!("{}: {e}", chart_out.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("{}: {e}", chart_out.display()))?;
@@ -331,12 +460,19 @@ fn remove_stale_cards(chart_out: &Path, keep: &str) -> Result<Vec<PathBuf>, Stri
         if name.starts_with("recipe-card-") && name.ends_with(".png") && name != keep {
             let path = entry.path();
             if path.is_file() {
-                std::fs::remove_file(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-                removed.push(path);
+                stale.push(path);
             }
         }
     }
-    removed.sort();
+    stale.sort();
+    Ok(stale)
+}
+
+fn remove_stale_cards(chart_out: &Path, keep: &str) -> Result<Vec<PathBuf>, String> {
+    let removed = stale_card_paths(chart_out, keep)?;
+    for path in &removed {
+        std::fs::remove_file(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     Ok(removed)
 }
 
@@ -433,6 +569,7 @@ mod tests {
             card_out_src: None,
             theme: None,
             dry_run: false,
+            check: false,
         };
         (tmp, opts)
     }
@@ -638,5 +775,93 @@ mod tests {
         assert_eq!(summary.code, 0, "{}", joined(&summary));
         let decode_svg = std::fs::read_to_string(img.join("decode.svg")).unwrap();
         assert!(decode_svg.contains(render::LIGHT.surface), "CLI --theme light must override ship.json");
+    }
+
+    #[test]
+    fn check_passes_when_up_to_date_and_fails_on_stale_artifacts() {
+        let (_tmp, mut opts) = fixture(true);
+        let recipe_path = opts.repo.join("card-recipe.json");
+        std::fs::write(&recipe_path, CARD_RECIPE).unwrap();
+        opts.card_recipe = Some(recipe_path.clone());
+
+        // Before ship: --check fails and writes nothing.
+        opts.check = true;
+        let summary = ship(&opts).unwrap();
+        assert_eq!(summary.code, 1, "{}", joined(&summary));
+        assert!(joined(&summary).contains("[check] stale"), "{}", joined(&summary));
+        assert!(!opts.repo.join("docs/img").exists());
+        assert_eq!(std::fs::read_to_string(&recipe_path).unwrap(), CARD_RECIPE);
+
+        // Ship everything.
+        opts.check = false;
+        let summary = ship(&opts).unwrap();
+        assert_eq!(summary.code, 0, "{}", joined(&summary));
+
+        // Now --check passes.
+        opts.check = true;
+        let summary = ship(&opts).unwrap();
+        assert_eq!(summary.code, 0, "{}", joined(&summary));
+        assert!(joined(&summary).contains("[ship] check ok"), "{}", joined(&summary));
+
+        // Modify README.md numbers block -> --check fails and does not overwrite README.md.
+        let readme_path = opts.repo.join("README.md");
+        let saved_readme = std::fs::read_to_string(&readme_path).unwrap();
+        let dirty_readme = saved_readme.replace("receipt sha256", "receipt stale-sha256");
+        assert_ne!(dirty_readme, saved_readme);
+        std::fs::write(&readme_path, &dirty_readme).unwrap();
+        let summary = ship(&opts).unwrap();
+        assert_eq!(summary.code, 1, "{}", joined(&summary));
+        assert!(joined(&summary).contains("[check] stale") && joined(&summary).contains("README.md"));
+        assert_eq!(std::fs::read_to_string(&readme_path).unwrap(), dirty_readme);
+        std::fs::write(&readme_path, &saved_readme).unwrap();
+
+        // Stale card-recipe.json -> --check fails and does not overwrite card-recipe.json.
+        std::fs::write(&recipe_path, CARD_RECIPE).unwrap();
+        let summary = ship(&opts).unwrap();
+        assert_eq!(summary.code, 1, "{}", joined(&summary));
+        assert!(joined(&summary).contains("card-recipe.json"), "{}", joined(&summary));
+        assert_eq!(std::fs::read_to_string(&recipe_path).unwrap(), CARD_RECIPE);
+    }
+
+    #[test]
+    fn ship_loads_sidecar_waivers_from_qualify_waivers_json() {
+        let (_tmp, opts) = fixture(false);
+        let mut r: Receipt = serde_json::from_str(RECEIPT).unwrap();
+        r.gates[0].status = crate::schema::Status::Fail;
+        r.gates[0].counts.fail = 1;
+        r.gates[0].rows.push(crate::bench::receipt::RowSummary {
+            layer: "live".into(),
+            id: "chat-canberra".into(),
+            need: "N01".into(),
+            status: crate::schema::Status::Fail,
+        });
+        let receipt_bytes = serde_json::to_vec_pretty(&r).unwrap();
+        std::fs::write(&opts.receipt, &receipt_bytes).unwrap();
+        let sha = hex::encode(Sha256::digest(&receipt_bytes));
+
+        // No sidecar -> empty waivers.
+        assert!(load_waivers(&opts.receipt, &r, &sha).unwrap().is_empty());
+
+        // Record a sidecar waiver in qualify.waivers.json next to bench/receipt.json.
+        let waivers = crate::release::waiver::WaiverFile {
+            schema: crate::release::waiver::WAIVERS_SCHEMA.into(),
+            waivers: vec![Waiver {
+                receipt_sha256: sha.clone(),
+                check: "live/chat-canberra".into(),
+                reason: "known fixture check".into(),
+                waived_utc: "2026-12-12T00:00:00Z".into(),
+                command: "qualify".into(),
+            }],
+        };
+        let sidecar = opts.repo.join("bench/qualify.waivers.json");
+        std::fs::write(&sidecar, serde_json::to_string_pretty(&waivers).unwrap()).unwrap();
+        let loaded = load_waivers(&opts.receipt, &r, &sha).unwrap();
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].check, "live/chat-canberra");
+
+        // Malformed sidecar is surfaced as an error by ship().
+        std::fs::write(&sidecar, b"{not json").unwrap();
+        let err = ship(&opts).unwrap_err();
+        assert!(err.contains("qualify.waivers.json"), "{err}");
     }
 }

@@ -1871,6 +1871,92 @@ pub fn client_entry(path: &Path, provider: &str, model: &str) -> anyhow::Result<
     Ok(entry)
 }
 
+pub const SCRIPT_RESULT_SCHEMA: &str = "sonde-llm/script-result/v1";
+
+/// Whether larger or smaller values of a [`ScriptMetric`] are better.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MetricDirection {
+    Higher,
+    Lower,
+}
+
+/// One measured metric emitted by a custom script in [`ScriptResult`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptMetric {
+    pub name: String,
+    pub value: f64,
+    pub unit: String,
+    pub direction: MetricDirection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub n: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correctness: Option<bool>,
+}
+
+/// Structured result emitted by a custom script run inside `sonde-llm run --result-file`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ScriptResult {
+    pub schema: String,
+    pub candidate: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_digest: Option<String>,
+    pub metrics: Vec<ScriptMetric>,
+}
+
+impl ScriptResult {
+    /// Parse JSON bytes and validate all [`ScriptResult`] invariants.
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let res: Self = serde_json::from_slice(bytes).map_err(|e| format!("invalid script result JSON: {e}"))?;
+        res.validate()?;
+        Ok(res)
+    }
+
+    /// Validate schema tag, required fields, finite metric values, and unique metric names.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.schema != SCRIPT_RESULT_SCHEMA {
+            return Err(format!("script result schema {:?}, expected {SCRIPT_RESULT_SCHEMA:?}", self.schema));
+        }
+        if self.candidate.trim().is_empty() {
+            return Err("script result candidate must be non-empty".into());
+        }
+        if self.baseline.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("script result baseline must be non-empty when present".into());
+        }
+        if self.input_digest.as_deref().is_some_and(|s| s.trim().is_empty()) {
+            return Err("script result input_digest must be non-empty when present".into());
+        }
+        if self.metrics.is_empty() {
+            return Err("script result metrics must not be empty".into());
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for (i, m) in self.metrics.iter().enumerate() {
+            if m.name.trim().is_empty() {
+                return Err(format!("script result metrics[{i}].name must be non-empty"));
+            }
+            if !seen.insert(m.name.as_str()) {
+                return Err(format!("script result duplicate metric name {:?}", m.name));
+            }
+            if !m.value.is_finite() {
+                return Err(format!("script result metric {:?} value must be finite", m.name));
+            }
+            if m.unit.trim().is_empty() {
+                return Err(format!("script result metric {:?} unit must be non-empty", m.name));
+            }
+        }
+        Ok(())
+    }
+
+    /// True when any metric explicitly reports `correctness == Some(false)`.
+    pub fn has_correctness_failure(&self) -> bool {
+        self.metrics.iter().any(|m| m.correctness == Some(false))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2170,5 +2256,77 @@ mod tests {
     fn unknown_profile_field_is_refused() {
         let v = parse_data("{\"concurency\": 4}").unwrap();
         assert!(serde_json::from_value::<TargetProfile>(v).is_err());
+    }
+
+    #[test]
+    fn script_result_round_trips_and_validates() {
+        let raw = serde_json::json!({
+            "schema": SCRIPT_RESULT_SCHEMA,
+            "candidate": "cand-a",
+            "baseline": "base-a",
+            "input_digest": "sha256:abcd",
+            "metrics": [
+                {"name": "decode_tok_s", "value": 92.4, "unit": "tok/s", "direction": "higher", "n": 100, "correctness": true},
+                {"name": "ttft_ms", "value": 41.2, "unit": "ms", "direction": "lower"}
+            ]
+        });
+        let parsed = ScriptResult::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+        assert_eq!(parsed.candidate, "cand-a");
+        assert_eq!(parsed.baseline.as_deref(), Some("base-a"));
+        assert_eq!(parsed.metrics.len(), 2);
+        assert_eq!(parsed.metrics[0].direction, MetricDirection::Higher);
+        assert_eq!(parsed.metrics[1].direction, MetricDirection::Lower);
+        assert!(!parsed.has_correctness_failure());
+
+        let mut failing = parsed.clone();
+        failing.metrics[1].correctness = Some(false);
+        assert!(failing.has_correctness_failure());
+
+        for (bad, needle) in [
+            (
+                serde_json::json!({"schema": "other/v1", "candidate": "a", "metrics": [{"name": "x", "value": 1.0, "unit": "u", "direction": "higher"}]}),
+                "expected \"sonde-llm/script-result/v1\"",
+            ),
+            (
+                serde_json::json!({"schema": SCRIPT_RESULT_SCHEMA, "candidate": " ", "metrics": [{"name": "x", "value": 1.0, "unit": "u", "direction": "higher"}]}),
+                "candidate must be non-empty",
+            ),
+            (
+                serde_json::json!({"schema": SCRIPT_RESULT_SCHEMA, "candidate": "a", "baseline": "", "metrics": [{"name": "x", "value": 1.0, "unit": "u", "direction": "higher"}]}),
+                "baseline must be non-empty",
+            ),
+            (
+                serde_json::json!({"schema": SCRIPT_RESULT_SCHEMA, "candidate": "a", "input_digest": " ", "metrics": [{"name": "x", "value": 1.0, "unit": "u", "direction": "higher"}]}),
+                "input_digest must be non-empty",
+            ),
+            (serde_json::json!({"schema": SCRIPT_RESULT_SCHEMA, "candidate": "a", "metrics": []}), "must not be empty"),
+            (
+                serde_json::json!({"schema": SCRIPT_RESULT_SCHEMA, "candidate": "a", "metrics": [{"name": "", "value": 1.0, "unit": "u", "direction": "higher"}]}),
+                "name must be non-empty",
+            ),
+            (
+                serde_json::json!({"schema": SCRIPT_RESULT_SCHEMA, "candidate": "a", "metrics": [{"name": "x", "value": 1.0, "unit": " ", "direction": "higher"}]}),
+                "unit must be non-empty",
+            ),
+            (
+                serde_json::json!({"schema": SCRIPT_RESULT_SCHEMA, "candidate": "a", "metrics": [{"name": "x", "value": 1.0, "unit": "u", "direction": "higher"}, {"name": "x", "value": 2.0, "unit": "u", "direction": "lower"}]}),
+                "duplicate metric name",
+            ),
+            (
+                serde_json::json!({"schema": SCRIPT_RESULT_SCHEMA, "candidate": "a", "metrics": [{"name": "x", "value": 1.0, "unit": "u", "direction": "sideways"}]}),
+                "unknown variant",
+            ),
+            (
+                serde_json::json!({"schema": SCRIPT_RESULT_SCHEMA, "candidate": "a", "extra": 1, "metrics": [{"name": "x", "value": 1.0, "unit": "u", "direction": "higher"}]}),
+                "unknown field",
+            ),
+        ] {
+            let err = ScriptResult::parse(&serde_json::to_vec(&bad).unwrap()).unwrap_err();
+            assert!(err.contains(needle), "{bad}: {err}");
+        }
+
+        let mut nan_res = parsed.clone();
+        nan_res.metrics[0].value = f64::NAN;
+        assert!(nan_res.validate().unwrap_err().contains("finite"));
     }
 }

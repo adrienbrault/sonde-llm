@@ -234,3 +234,77 @@ fn ship_json_auto_discovery_and_cli_override_via_cli() {
         std::fs::read_to_string(repo.join("docs/img/decode.svg")).unwrap().contains(sonde_llm::render::LIGHT.surface)
     );
 }
+
+#[test]
+fn check_flag_passes_when_fresh_and_exits_one_when_stale() {
+    let (_tmp, repo) = fixture(true);
+    let recipe_path = repo.join("card-recipe.json");
+    std::fs::write(&recipe_path, CARD_RECIPE).unwrap();
+
+    // Ship first.
+    let (code, out, err) = sonde_llm(&[
+        "release",
+        "ship",
+        "--repo",
+        s(&repo),
+        "--receipt",
+        s(&repo.join("bench/receipt.json")),
+        "--card-recipe",
+        s(&recipe_path),
+    ]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+
+    // --check passes on freshly shipped repo.
+    let (code, out, err) = sonde_llm(&[
+        "release",
+        "ship",
+        "--repo",
+        s(&repo),
+        "--receipt",
+        s(&repo.join("bench/receipt.json")),
+        "--card-recipe",
+        s(&recipe_path),
+        "--check",
+    ]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    assert!(out.contains("[ship] check ok"), "{out}");
+
+    // Modify README.md numbers block -> --check exits 1 and leaves README.md untouched.
+    let readme_path = repo.join("README.md");
+    let saved_readme = std::fs::read_to_string(&readme_path).unwrap();
+    let stale_readme = saved_readme.replace("receipt sha256", "receipt stale-sha256");
+    assert_ne!(stale_readme, saved_readme);
+    std::fs::write(&readme_path, &stale_readme).unwrap();
+    let (code, out, err) = sonde_llm(&[
+        "release",
+        "ship",
+        "--repo",
+        s(&repo),
+        "--receipt",
+        s(&repo.join("bench/receipt.json")),
+        "--card-recipe",
+        s(&recipe_path),
+        "--check",
+    ]);
+    assert_eq!(code, Some(1), "{err}\n{out}");
+    assert!(out.contains("[check] stale") && out.contains("README.md") && out.contains("[ship] check failed"), "{out}");
+    assert_eq!(std::fs::read_to_string(&readme_path).unwrap(), stale_readme);
+    std::fs::write(&readme_path, &saved_readme).unwrap();
+
+    // Modify card-recipe.json -> --check exits 1 and leaves card-recipe.json untouched.
+    std::fs::write(&recipe_path, CARD_RECIPE).unwrap();
+    let (code, out, err) = sonde_llm(&[
+        "release",
+        "ship",
+        "--repo",
+        s(&repo),
+        "--receipt",
+        s(&repo.join("bench/receipt.json")),
+        "--card-recipe",
+        s(&recipe_path),
+        "--check",
+    ]);
+    assert_eq!(code, Some(1), "{err}\n{out}");
+    assert!(out.contains("card-recipe.json") && out.contains("[ship] check failed"), "{out}");
+    assert_eq!(std::fs::read_to_string(&recipe_path).unwrap(), CARD_RECIPE);
+}

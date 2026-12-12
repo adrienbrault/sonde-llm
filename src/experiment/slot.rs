@@ -6,7 +6,7 @@
 //! or restores the daily on any error, non-zero exit, failed check, timeout, or signal. A failing pre-cmd aborts
 //! before the main command. The post-cmd still runs after a non-zero main command so a runtime toggle can be reset.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -16,6 +16,7 @@ use tokio::io::AsyncReadExt;
 use super::adapter::{ADAPTER_SCHEMA, Adapter, BootRequest, Interrupts, LeaseState, Reply, Request, Verb, kill_group};
 use super::{EXIT_INCOMPLETE, EXIT_OK, EXIT_OUTSTANDING, EXIT_REFUSED, Timeouts, checked, judge};
 use crate::http::round3;
+use crate::schema::ScriptResult;
 
 pub const RUN_SCHEMA: &str = "sonde-llm/run/v1";
 const MAX_TIMEOUT_S: f64 = 2_592_000.0;
@@ -33,7 +34,13 @@ pub struct SlotArgs {
     /// `sh -c` inside the slot, after the main command and before release. Skipped on timeout or signal.
     pub post_cmd: Option<String>,
     pub json_out: Option<PathBuf>,
+    /// Optional structured script result JSON (`sonde-llm/script-result/v1`) to embed into `--json-out`.
+    pub result_file: Option<PathBuf>,
     pub cmd: Vec<String>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -65,6 +72,10 @@ pub struct SlotReport {
     pub stderr_tail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub script_result: Option<ScriptResult>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub correctness_failed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -346,6 +357,16 @@ fn blank_hook(cmd: &Option<String>) -> bool {
     cmd.as_ref().is_some_and(|s| s.trim().is_empty())
 }
 
+/// Read and validate `--result-file` if it exists; `Ok(None)` when absent.
+fn load_script_result(path: &Path) -> Result<Option<ScriptResult>, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    ScriptResult::parse(&bytes).map(Some)
+}
+
 /// Run `<CMD...>` inside an exclusive GPU slot managed by `a.adapter`.
 pub async fn run(a: SlotArgs) -> i32 {
     if !a.adapter.is_file() {
@@ -405,6 +426,8 @@ pub async fn run(a: SlotArgs) -> i32 {
         restoration: "not_held".into(),
         stderr_tail: None,
         error: None,
+        script_result: None,
+        correctness_failed: false,
     };
 
     // 1. Pre-check hardware before acquiring the lease.
@@ -524,6 +547,34 @@ pub async fn run(a: SlotArgs) -> i32 {
         rep.stderr_tail = Some(phases.stderr_tail);
     }
 
+    let mut result_file_invalid = false;
+    if let Some(result_path) = &a.result_file {
+        match load_script_result(result_path) {
+            Ok(Some(res)) => {
+                if res.has_correctness_failure() {
+                    rep.correctness_failed = true;
+                    let bad: Vec<&str> =
+                        res.metrics.iter().filter(|m| m.correctness == Some(false)).map(|m| m.name.as_str()).collect();
+                    tell!(
+                        "WARN: --result-file {} reported correctness=false for: {}",
+                        result_path.display(),
+                        bad.join(", ")
+                    );
+                }
+                rep.script_result = Some(res);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let msg = format!("invalid --result-file {}: {e}", result_path.display());
+                if rep.error.is_none() {
+                    rep.error = Some(msg.clone());
+                }
+                tell!("FAIL: {msg}");
+                result_file_invalid = true;
+            }
+        }
+    }
+
     // 5. Post-check hardware (when not interrupted or timed out).
     if !rep.interrupted && !rep.timed_out {
         match call_verb(&adapter, &mut seq, &lease, Verb::Verify, None, t.verify_s, t.verify_s, &mut sig, false).await {
@@ -583,6 +634,8 @@ pub async fn run(a: SlotArgs) -> i32 {
         && let Some(code) = rep.post_exit.filter(|c| *c != 0)
     {
         code
+    } else if result_file_invalid && rep.exit_code == Some(0) {
+        EXIT_REFUSED
     } else {
         rep.exit_code.unwrap_or(if rep.error.is_none() { EXIT_OK } else { EXIT_INCOMPLETE })
     }
@@ -701,5 +754,30 @@ mod tests {
         assert_eq!(rep.duration_s, 3.5);
         assert!(rep.error.unwrap().contains("post-cmd exited 5"));
         assert!(rep.stderr_tail.contains("post-cmd stderr tail:\npost-boom"));
+    }
+
+    #[test]
+    fn load_script_result_handles_missing_valid_and_invalid_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.json");
+        assert_eq!(load_script_result(&missing).unwrap(), None);
+
+        let valid = dir.path().join("ok.json");
+        std::fs::write(
+            &valid,
+            serde_json::to_vec(&serde_json::json!({
+                "schema": crate::schema::SCRIPT_RESULT_SCHEMA,
+                "candidate": "c1",
+                "metrics": [{"name": "tok_s", "value": 42.0, "unit": "tok/s", "direction": "higher", "correctness": false}]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let loaded = load_script_result(&valid).unwrap().unwrap();
+        assert!(loaded.has_correctness_failure());
+
+        let bad = dir.path().join("bad.json");
+        std::fs::write(&bad, b"{not json").unwrap();
+        assert!(load_script_result(&bad).is_err());
     }
 }
