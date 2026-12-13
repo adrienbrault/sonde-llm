@@ -2876,6 +2876,7 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
             gate,
             boot_audit: parsed_boot_audit.as_ref(),
             screen,
+            score: None,
             stopped_at,
             elapsed_s: Some(started.elapsed().as_secs_f64()),
             tool_build: sonde_llm::schema::TOOL_BUILD,
@@ -4645,6 +4646,7 @@ fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
         let sibling_dir = receipt.parent().unwrap_or(Path::new("."));
         let gate = read_json::<GateReport>(&sibling_dir.join("gate.json")).ok();
         let boot_audit = read_boot_audit(&sibling_dir.join("boot-audit.json")).ok();
+        let score = read_json::<serde_json::Value>(&sibling_dir.join("score.json")).ok();
         let baseline = history.last().and_then(|p| read_receipt(p).ok());
         let doc = render::qualify_report::render(&render::qualify_report::Input {
             receipt: Some(&r),
@@ -4652,6 +4654,7 @@ fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
             gate: gate.as_ref(),
             boot_audit: boot_audit.as_ref(),
             screen: None,
+            score: score.as_ref(),
             stopped_at: None,
             elapsed_s: gate.as_ref().map(|g| g.elapsed_s),
             tool_build: sonde_llm::schema::TOOL_BUILD,

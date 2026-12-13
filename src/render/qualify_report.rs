@@ -24,6 +24,8 @@ pub struct Input<'a> {
     pub gate: Option<&'a GateReport>,
     pub boot_audit: Option<&'a Audit>,
     pub screen: Option<&'a ScreenFirstReport>,
+    /// Optional private `sonde-llm/workload-score/v1` JSON (`score.json`) to surface in local HTML reports.
+    pub score: Option<&'a serde_json::Value>,
     /// Short phase label when `qualify` stopped early (e.g. `"preflight"`, `"live checks"`, `"screen-first"`).
     pub stopped_at: Option<&'a str>,
     pub elapsed_s: Option<f64>,
@@ -368,18 +370,20 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
                 let (val_str, sub_str, d) = if c.concurrency <= 1 {
                     let rate = c.decode_tok_s_p50.or(c.decode_aggregate_tok_s);
                     let base_rate = base_c.and_then(|b| b.decode_tok_s_p50.or(b.decode_aggregate_tok_s));
+                    let rt = c.request_time_s_p50().map(|v| format!(" · req {v:.2}s")).unwrap_or_default();
                     (
                         rate.map(fmt_rate).unwrap_or_else(|| "—".into()),
-                        format!("TTFT p50 {}", fmt_opt_s(c.ttft_s_p50)),
+                        format!("TTFT {}{rt}", fmt_opt_s(c.ttft_s_p50)),
                         delta_span(rate, base_rate, true),
                     )
                 } else {
                     let agg = c.decode_aggregate_tok_s;
                     let base_agg = base_c.and_then(|b| b.decode_aggregate_tok_s);
                     let stream = c.decode_tok_s_p50.map(fmt_rate).unwrap_or_else(|| "—".into());
+                    let rt = c.request_time_s_p50().map(|v| format!(" · req {v:.2}s")).unwrap_or_default();
                     (
                         agg.map(fmt_rate).unwrap_or_else(|| "—".into()),
-                        format!("{stream} tok/s per stream"),
+                        format!("{stream} /stream{rt}"),
                         delta_span(agg, base_agg, true),
                     )
                 };
@@ -418,6 +422,28 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
             gate.counts.fail,
             gate.counts.warn,
             gate.counts.skip
+        );
+    }
+    if let Some(sc) = input.score.filter(|v| v.get("schema").and_then(|s| s.as_str()) == Some("sonde-llm/workload-score/v1")) {
+        let decision = sc.get("decision").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let saved = sc.pointer("/score/covered_saved_s_per_request_hour").and_then(|v| v.as_f64());
+        let lo = sc.pointer("/score/lower_bound").and_then(|v| v.as_f64());
+        let hi = sc.pointer("/score/upper_bound").and_then(|v| v.as_f64());
+        let prof = sc.pointer("/profile/name").and_then(|v| v.as_str()).unwrap_or("workload");
+        let dcls = match decision {
+            "decided" => "pass",
+            "blocked" | "not_met" => "fail",
+            _ => "warn",
+        };
+        let val_str = saved.map_or_else(|| "—".into(), |s| format!("{s:+.1} s/req-h"));
+        let ci_str = match (lo, hi) {
+            (Some(a), Some(b)) => format!("[{a:+.1}, {b:+.1}] · {}", esc(prof)),
+            _ => esc(prof),
+        };
+        let _ = writeln!(
+            html,
+            "<div class=\"kpi\"><div class=\"label\">Workload Score <span class=\"badge {dcls}\">{}</span></div><div class=\"val\">{val_str}</div><div class=\"sub\">{ci_str}</div></div>",
+            esc(decision)
         );
     }
     html.push_str("</section>\n");
@@ -465,20 +491,47 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
             for (_, svg) in svgs {
                 let _ = writeln!(html, "<div class=\"chart-card\">{svg}</div>");
             }
-            html.push_str("</section>\n");
+            if let Some(sc) = input.score.filter(|v| v.get("schema").and_then(|s| s.as_str()) == Some("sonde-llm/workload-score/v1")) {
+        let decision = sc.get("decision").and_then(|v| v.as_str()).unwrap_or("unknown");
+        let saved = sc.pointer("/score/covered_saved_s_per_request_hour").and_then(|v| v.as_f64());
+        let lo = sc.pointer("/score/lower_bound").and_then(|v| v.as_f64());
+        let hi = sc.pointer("/score/upper_bound").and_then(|v| v.as_f64());
+        let prof = sc.pointer("/profile/name").and_then(|v| v.as_str()).unwrap_or("workload");
+        let dcls = match decision {
+            "decided" => "pass",
+            "blocked" | "not_met" => "fail",
+            _ => "warn",
+        };
+        let val_str = saved.map_or_else(|| "—".into(), |s| format!("{s:+.1} s/req-h"));
+        let ci_str = match (lo, hi) {
+            (Some(a), Some(b)) => format!("[{a:+.1}, {b:+.1}] · {}", esc(prof)),
+            _ => esc(prof),
+        };
+        let _ = writeln!(
+            html,
+            "<div class=\"kpi\"><div class=\"label\">Workload Score <span class=\"badge {dcls}\">{}</span></div><div class=\"val\">{val_str}</div><div class=\"sub\">{ci_str}</div></div>",
+            esc(decision)
+        );
+    }
+    html.push_str("</section>\n");
         }
 
         // Benchmark cells table
         if !r.cells.is_empty() {
-            html.push_str("<h2>Benchmark Cells</h2>\n<table><thead><tr><th>Cell</th><th class=\"num\">Req</th><th class=\"num\">Err</th><th class=\"num\">Early</th><th class=\"num\">Decode p50</th><th class=\"num\">Decode agg</th><th class=\"num\">Burst</th><th class=\"num\">Prefill</th><th class=\"num\">TTFT p50</th><th class=\"num\">TTFT p99</th></tr></thead><tbody>\n");
+            html.push_str("<h2>Benchmark Cells</h2>\n<table><thead><tr><th>Cell</th><th class=\"num\">Req</th><th class=\"num\">Err</th><th class=\"num\">Early</th><th class=\"num\">Decode p50</th><th class=\"num\">Decode agg</th><th class=\"num\">Burst</th><th class=\"num\">Prefill</th><th class=\"num\">TTFT p50</th><th class=\"num\">TTFT p99</th><th class=\"num\">Req time p50</th><th class=\"num\">Step p50 (ms)</th><th class=\"num\">Tok/step</th></tr></thead><tbody>\n");
             for c in &r.cells {
                 let base_c = find_cell(input.baseline, &c.id);
                 let d_p50 = delta_span(c.decode_tok_s_p50, base_c.and_then(|b| b.decode_tok_s_p50), true);
                 let d_agg = delta_span(c.decode_aggregate_tok_s, base_c.and_then(|b| b.decode_aggregate_tok_s), true);
                 let d_pref = delta_span(c.prefill_tok_s, base_c.and_then(|b| b.prefill_tok_s), true);
+                let rt = c.request_time_s_p50();
+                let d_rt = delta_span(rt, base_c.and_then(Cell::request_time_s_p50), false);
+                let d_step = delta_span(c.step_ms_p50, base_c.and_then(|b| b.step_ms_p50), false);
+                let d_tps = delta_span(c.tokens_per_step, base_c.and_then(|b| b.tokens_per_step), true);
+                let tps_str = c.tokens_per_step.map_or_else(|| "—".into(), |v| format!("{v:.2}"));
                 let _ = writeln!(
                     html,
-                    "<tr><td class=\"mono\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}{d_p50}</td><td class=\"num\">{}{d_agg}</td><td class=\"num\">{}</td><td class=\"num\">{}{d_pref}</td><td class=\"num\">{}</td><td class=\"num\">{}</td></tr>",
+                    "<tr><td class=\"mono\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}{d_p50}</td><td class=\"num\">{}{d_agg}</td><td class=\"num\">{}</td><td class=\"num\">{}{d_pref}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}{d_rt}</td><td class=\"num\">{}{d_step}</td><td class=\"num\">{tps_str}{d_tps}</td></tr>",
                     esc(&c.id),
                     c.requests,
                     c.errors,
@@ -489,6 +542,8 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
                     fmt_opt_f1(c.prefill_tok_s),
                     fmt_opt_s(c.ttft_s_p50),
                     fmt_opt_s(c.ttft_s_p99),
+                    fmt_opt_s(rt),
+                    fmt_opt_f1(c.step_ms_p50),
                 );
             }
             html.push_str("</tbody></table>\n");

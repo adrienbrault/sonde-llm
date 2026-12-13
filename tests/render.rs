@@ -388,6 +388,10 @@ fn numbers_from_receipts<'a>(md: &str, receipts: impl Iterator<Item = &'a Receip
             if let Some(label) = c.depth_label() {
                 allowed.extend(number.find_iter(&label).map(|m| m.unwrap().as_str().to_string()));
             }
+            if let Some(rt) = c.request_time_s_p50() {
+                let s = sonde_llm::render::fmt_secs(rt);
+                allowed.extend(number.find_iter(&s).map(|m| m.unwrap().as_str().to_string()));
+            }
         }
     }
     let shown: Vec<String> = number.find_iter(md).map(|m| m.unwrap().as_str().to_string()).collect();

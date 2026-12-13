@@ -748,6 +748,7 @@ fn number_candidates(receipt: &crate::bench::receipt::Receipt) -> Vec<Candidate>
         push_candidate(&mut out, c.decode_tok_s_p50, Unit::Rate);
         push_candidate(&mut out, c.prefill_tok_s, Unit::Rate);
         push_candidate(&mut out, c.ttft_s_p50, Unit::Seconds);
+        push_candidate(&mut out, c.request_time_s_p50(), Unit::Seconds);
         if c.kind == crate::bench::receipt::CellKind::Prefill
             && let Some(tokens) = depth_target(&c.id)
         {

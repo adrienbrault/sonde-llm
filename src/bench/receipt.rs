@@ -983,6 +983,17 @@ impl Cell {
     pub fn capacity_bound(&self) -> bool {
         self.pressure.as_ref().and_then(|p| p.preemptions).is_some_and(|n| n > 0.0)
     }
+
+    /// Median end-to-end request time in seconds: `ttft_s_p50 + gen_tokens_p50 / decode_tok_s_p50`.
+    pub fn request_time_s_p50(&self) -> Option<f64> {
+        let ttft = self.ttft_s_p50?;
+        let tokens = self.gen_tokens_p50?;
+        let rate = self.decode_tok_s_p50?;
+        if !ttft.is_finite() || !tokens.is_finite() || !rate.is_finite() || rate <= 0.0 || tokens <= 0.0 {
+            return None;
+        }
+        Some(ttft + tokens / rate)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

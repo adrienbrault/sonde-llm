@@ -15,12 +15,11 @@ use crate::schema::Status;
 pub(crate) const ABSENT: &str = "—";
 
 /// What each rate means, under the numbers table (no digits, so every number on the page stays a receipt value).
-const DEFINITIONS: &str = "Decode p50 and p10 are per-stream rates: the tokens after the first over the time from a \
-                           request's first to its last output frame. Decode aggregate sums the rates of the streams \
-                           decoding together, averaged over the time as many streams as the cell runs decoded at \
-                           once. Burst is every generated token over the cell's wall time, prefill and queueing \
-                           included: an end-to-end figure, not a decode rate. TTFT is the time to the first output \
-                           frame. Early stops are answers that ended before max tokens.";
+const DEFINITIONS: &str = "Decode p50 and p10 are per-stream rates (tokens after the first over first-to-last frame \
+                           time). Decode aggregate sums concurrent stream rates while all streams decode together. \
+                           Burst is total generated tokens over cell wall time, including prefill and queueing. \
+                           TTFT is time to the first output frame; request time is TTFT p50 plus median generated \
+                           tokens over decode p50. Early stops are answers that ended before max tokens.";
 
 /// What the cache-pressure columns mean, when a cell has them (no digits, as above).
 const PRESSURE_DEFINITIONS: &str = "Peak KV is the highest KV-cache usage the server's metrics reported while the cell \
@@ -31,7 +30,8 @@ const PRESSURE_DEFINITIONS: &str = "Peak KV is the highest KV-cache usage the se
 /// What the Headline rows are (no digits, as above).
 const HEADLINE_DEFINITIONS: &str = "One-agent rates are per-stream decode p50 at one stream; the summed rate is the \
                                     decode aggregate of the floor cell with the most streams, and each is its \
-                                    per-stream p50. First token is TTFT p50. These are the numbers of card-data.json, \
+                                    per-stream p50. First token is TTFT p50; request time is TTFT p50 plus median \
+                                    generated tokens over decode p50. These are the numbers of card-data.json, \
                                     rounded the same way.";
 
 /// What a sweep's columns mean (no digits, as above).
@@ -77,6 +77,7 @@ const COLUMNS: &[Column] = &[
     Column { header: "Burst, end to end (tok/s)", value: |c| c.burst_tok_s.map(fmt_rate) },
     Column { header: "TTFT p50 (s)", value: |c| c.ttft_s_p50.map(fmt_secs) },
     Column { header: "TTFT p99 (s)", value: |c| c.ttft_s_p99.map(fmt_secs) },
+    Column { header: "Request time p50 (s)", value: |c| c.request_time_s_p50().map(fmt_secs) },
     Column { header: "Step p50 (ms)", value: |c| c.step_ms_p50.map(|v| fmt_num(v, 1)) },
     Column { header: "Tokens per step", value: |c| c.tokens_per_step.map(|v| fmt_num(v, 2)) },
     Column { header: "Prefill (tok/s)", value: |c| c.prefill_tok_s.map(fmt_rate) },
@@ -196,9 +197,25 @@ fn headline(n: &Numbers, r: &Receipt) -> Vec<String> {
     let mut rows: Vec<[String; 2]> =
         n.one.iter().map(|b| [format!("1 agent · {}{}", b.label, bound(b.bound)), tok_s(b.rate)]).collect();
     rows.push(["1 agent · first token".into(), n.one_ttft.clone()]);
+    if let Some(rt) = r
+        .cells
+        .iter()
+        .find(|c| c.kind == CellKind::Floor && c.concurrency == 1)
+        .and_then(Cell::request_time_s_p50)
+    {
+        rows.push(["1 agent · request time".into(), format!("{} s", fmt_secs(rt))]);
+    }
     rows.push([format!("{} · {FLOOR_LABEL}, summed{}", agents(many.agents), bound(many.bound)), tok_s(many.sum)]);
     rows.push([format!("{} · {FLOOR_LABEL}, each{}", agents(many.agents), bound(many.bound)), tok_s(many.each)]);
     rows.push([format!("{} · first token", agents(many.agents)), n.many_ttft.clone()]);
+    if let Some(rt) = r
+        .cells
+        .iter()
+        .find(|c| c.kind == CellKind::Floor && c.concurrency == many.agents)
+        .and_then(Cell::request_time_s_p50)
+    {
+        rows.push([format!("{} · request time", agents(many.agents)), format!("{} s", fmt_secs(rt))]);
+    }
     let prefill_cell = |t: u64| {
         r.cells.iter().find(|c| c.kind == CellKind::Prefill && c.prompt_tokens_p50.map(f64::round) == Some(t as f64))
     };

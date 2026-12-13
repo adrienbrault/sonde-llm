@@ -329,7 +329,7 @@ pub(crate) fn fmt_num(x: f64, decimals: usize) -> String {
 }
 
 /// Seconds with three significant figures from 1 s up, so a 38 s outlier reads as plainly as a 0.41 s median.
-pub(crate) fn fmt_secs(x: f64) -> String {
+pub fn fmt_secs(x: f64) -> String {
     fmt_num(
         x,
         if x < 10.0 {
