@@ -481,7 +481,7 @@ enum Command {
         #[arg(long, value_name = "DIR", conflicts_with_all = ["blocks", "seed"], required_unless_present_any = ["blocks", "seed"])]
         run_dir: Option<PathBuf>,
         /// The base arm's label; the blocks' other label is the candidate.
-        #[arg(long, default_value = "base")]
+        #[arg(long, alias = "baseline", default_value = "base")]
         base: String,
         /// The candidate arm's label: named in the first pair's order (default `candidate`); with blocks, theirs must
         /// match it.
@@ -540,7 +540,7 @@ enum Command {
         #[arg(long, value_name = "DIR", conflicts_with_all = ["blocks", "qualify_base"], required_unless_present_any = ["blocks", "qualify_base"])]
         run_dir: Option<PathBuf>,
         /// The base arm's label; the blocks' other label is the candidate.
-        #[arg(long, default_value = "base")]
+        #[arg(long, alias = "baseline", default_value = "base")]
         base: String,
         /// The candidate arm's label: named in `next` (default `candidate`); with blocks, theirs must match it.
         #[arg(long)]
@@ -721,8 +721,12 @@ enum Command {
     /// a changed KV group layout is printed, not flagged. Exits 1 on a warn flag under `--strict`, 2 on unreadable
     /// input.
     BootAudit {
-        /// The boot log.
-        log: PathBuf,
+        /// The boot log (positional, or pass `--log <PATH>`).
+        #[arg(required_unless_present = "log_flag", conflicts_with = "log_flag")]
+        log: Option<PathBuf>,
+        /// The boot log (alias for positional `<LOG>`).
+        #[arg(long = "log", value_name = "PATH", required_unless_present = "log", conflicts_with = "log")]
+        log_flag: Option<PathBuf>,
         /// Another boot's log, or its audit JSON (--json-out), to compare against.
         #[arg(long)]
         baseline: Option<PathBuf>,
@@ -855,8 +859,8 @@ enum Command {
         /// Also write the JSON index here.
         #[arg(long)]
         json_out: Option<PathBuf>,
-        /// Write a compact release-history SVG and a 1600×900 SVG/PNG pair.
-        #[arg(long)]
+        /// Output directory for `release-history.svg` and the 1600×900 `release-history-wide.{svg,png}` pair.
+        #[arg(long, value_name = "OUT_DIR")]
         chart_out: Option<PathBuf>,
         /// Select and label chart inputs in chronological order (paths relative to DIR).
         #[arg(long, requires = "chart_out")]
@@ -4672,6 +4676,13 @@ fn run_history(
     use sonde_llm::render::history;
     let h = history::scan(&dir).map_err(sonde_llm::schema::config_err)?;
     if let Some(out) = chart_out {
+        let ext = out.extension().and_then(|e| e.to_str()).map(|s| s.to_ascii_lowercase());
+        if matches!(ext.as_deref(), Some("svg" | "png")) || out.is_file() {
+            return Err(sonde_llm::schema::config_err(format!(
+                "--chart-out expects an output directory (e.g. docs/img), not a file path: {}",
+                out.display()
+            )));
+        }
         sonde_llm::render::history_chart::write(&dir, &h, chart_spec.as_deref(), &out)?;
     }
     let text = history::to_markdown(&h);
@@ -5761,9 +5772,9 @@ fn main() -> ExitCode {
             Command::Identity(cmd) => run_identity(cmd).await,
             Command::Kl(cmd) => run_kl(cmd).await,
             Command::Numerics(args) => run_numerics(*args).await,
-            Command::BootAudit { log, baseline, growth_pct, min_growth_s, json_out, json, strict, profile } => {
+            Command::BootAudit { log, log_flag, baseline, growth_pct, min_growth_s, json_out, json, strict, profile } => {
                 run_boot_audit(BootAuditArgs {
-                    log,
+                    log: log.or(log_flag).expect("clap requires <LOG> or --log"),
                     baseline,
                     thresholds: sonde_llm::bootaudit::Thresholds { growth_pct, min_growth_s },
                     json_out,
@@ -5835,15 +5846,47 @@ mod cli_parse_tests {
     #[test]
     fn boot_audit_profile_is_optional() {
         let bare = parse(&["sonde-llm", "boot-audit", "boot.log"]);
-        let Command::BootAudit { profile, log, .. } = bare.command else {
+        let Command::BootAudit { profile, log, log_flag, .. } = bare.command else {
             panic!("parsed a different command");
         };
         assert!(profile.is_none());
-        assert_eq!(log, PathBuf::from("boot.log"));
+        assert_eq!(log, Some(PathBuf::from("boot.log")));
+        assert!(log_flag.is_none());
         let with = parse(&["sonde-llm", "boot-audit", "boot.log", "--profile", "profile.json"]);
         let Command::BootAudit { profile, .. } = with.command else {
             panic!("parsed a different command");
         };
         assert_eq!(profile, Some(PathBuf::from("profile.json")));
+        let flagged = parse(&["sonde-llm", "boot-audit", "--log", "boot.log"]);
+        let Command::BootAudit { log, log_flag, .. } = flagged.command else {
+            panic!("parsed a different command");
+        };
+        assert!(log.is_none());
+        assert_eq!(log_flag, Some(PathBuf::from("boot.log")));
+    }
+
+    #[test]
+    fn verdict_accepts_baseline_alias() {
+        let cli = parse(&["sonde-llm", "verdict", "--guard", "--baseline", "r20", "a.json", "b.json"]);
+        let Command::Verdict { base, guard, .. } = cli.command else {
+            panic!("parsed a different command");
+        };
+        assert_eq!(base, "r20");
+        assert!(guard);
+    }
+
+    #[cfg(feature = "render")]
+    #[test]
+    fn history_rejects_svg_file_as_chart_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let err = run_history(
+            tmp.path().to_path_buf(),
+            None,
+            None,
+            Some(tmp.path().join("release-history.svg")),
+            None,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--chart-out expects an output directory"), "{err}");
     }
 }
