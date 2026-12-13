@@ -56,12 +56,17 @@ Do this before running any multi-boot experiment series. Saving 4 minutes per bo
    - Must exit 0 with no FAIL: verifies basic coherence, deep-context recall, prefix reuse, post-262K decode (N14), VRAM headroom sampled *during* deep cold prefill (N16), and `0` uncorrected ECC errors.
 2. Capture a baseline qualification receipt and reference KL record:
    `sonde-llm kl record --base-url <url>/v1 --profile <profile.json> --image-digest <sha256> --out ref-kl.json`
-   `sonde-llm bench --mode qualify --base-url <url>/v1 --profile <profile.json> --boot-audit boot.log --json-out baseline.json`
+   `sonde-llm qualify --base-url <url>/v1 --profile <profile.json> --launcher <serve.sh> --boot-log boot.log --image-digest <sha256> --out-dir baseline/`
    Compare against Phase 0's roofline ceiling.
 
 ## 3. Profile before optimizing (no blind tuning)
 
-Run one short Kineto / profiler capture across target concurrencies (`c1`, `c4`, `c8`, and `c16` if relevant) with fixed draft width, and bucket step time into:
+Run one short Kineto / profiler capture across target concurrencies (`c1`, `c4`, `c8`, and `c16` if relevant) with fixed draft width, and reduce the traces with **`sonde-llm profile reduce`** (never write ad-hoc Python Chrome-trace parsers):
+
+- **Integrated capture + reduce during `measure`:** pass `--pre-shape-cmd` / `--post-shape-cmd` (to start/stop the server's profiler around each shape) and `--profile-trace-dir <dir> --profile-preset <default|moe-sm80|moe-sm120|dense-cuda> --profile-reduce-out profile.json`.
+- **Offline reduction of existing traces:** `sonde-llm profile reduce <trace.json[.gz]...> --preset <moe-sm80|moe-sm120|dense-cuda|default> [--buckets custom.json] --json-out profile.json`.
+
+Bucket step time into:
 - MoE / MLP compute (by quant format)
 - Dense GEMMs
 - Collectives (all-reduce transfer vs rank-wait, all-gather)
@@ -89,9 +94,11 @@ Never tune kernels or tile shapes inside a slow, noisy end-to-end speculative se
    - **Qualify once per wave:** if a cheap sibling screen is already running or queued that could stack onto the same release, fold its winner in *before* spending ~1 h on `gate --strict` + `bench --mode qualify`.
    - **Match block count to the deciding metric:** use 3–4 blocks when step time + `--guard` decides; do not burn 6+ blocks chasing ±10% single-boot `c1` tok/s noise.
 2. **Confirm on one serving boot:**
+   - **In-boot runtime switches (never hand-roll HTTP A/B scripts):** use `sonde-llm measure --inboot-pairs <N> --run-dir <dir> --toggle-file <path>` (or `--toggle-cmd <cmd>`, `--pre-shape-cmd`/`--post-shape-cmd`) with `--off-val`/`--on-val`, then `sonde-llm verdict --run-dir <dir> --guard`.
+   - **Fail-fast candidate qualification:** pass `--screen-first --baseline <daily-qualify.json>` to `sonde-llm qualify` so regressed candidates abort early with exit code 3 (`screen-abort.json`), while winners continue in the same boot and reuse screened cells.
    - For kernel/graph changes: measure `--class kernel` (one prompt set per block; step time decides, tokens per step reported apart), check fixed-draft step time + `sonde-llm gate --smoke`, then `sonde-llm verdict --kl-report kl.json` (add `--guard` for the 4% regression margin; do not chase `±1%` end-to-end flatness proofs while adaptive speculative decoding is active). The KL report must be re-judged from its metrics against declared thresholds (a `status` label alone is not evidence) and bound to every paired candidate block's image digest, or the kernel `PASS` is withheld.
-   - For numerics/quant/attention/drafter changes: run `sonde-llm kl score --ref ref-kl.json --base-url <url>/v1 --profile <profile.json> --image-digest <sha256> --json-out kl.json` (plus the model's quality gate when applicable) and attach `--kl-report kl.json` and `--boot-audit boot.log` (or `--kv-pool <tokens>`) to `bench --mode qualify` so TPS, KL divergence, and KV pool travel together in the receipt.
-3. **Ship cleanly:** follow `serve-release` (`bake` → `gate --strict` → `bench --mode qualify` → `promote` → `publish`) and update public docs/cards deterministically via `sonde-llm render --readme --card-recipe`.
+   - For numerics/quant/attention/drafter changes: run `sonde-llm kl score --ref ref-kl.json --base-url <url>/v1 --profile <profile.json> --image-digest <sha256> --json-out kl.json` (or `sonde-llm numerics` for multi-stream decode-path KL) and attach `--kl-report kl.json` and `--boot-log boot.log` to `sonde-llm qualify` so TPS, KL divergence, and KV pool travel together in the receipt.
+3. **Compare & ship cleanly:** compare receipts with `sonde-llm diff old.json new.json` or multi-arm `sonde-llm compare --arm base=old.json --arm cand=new.json --html compare.html` (never ad-hoc Python diff scripts). Follow `serve-release` (`bake` → `qualify` → `promote` → `publish` → `release ship`) to update charts, README managed blocks, history, and cards deterministically.
 4. **Record 1-line verdicts** in the track's ledger (winner, key number, receipt link) and archive superseded logs to keep startup context small.
 
 ## Execution & reporting discipline
