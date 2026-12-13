@@ -820,6 +820,10 @@ enum Command {
         /// light. The other set is still written with a -dark/-light suffix.
         #[arg(long, value_enum, default_value = "dark")]
         theme: RenderTheme,
+        /// Write a self-contained dark-mode HTML summary report for this receipt (automatically reads sibling
+        /// `gate.json` and `boot-audit.json` when present).
+        #[arg(long, value_name = "PATH")]
+        html: Option<PathBuf>,
     },
     /// Every receipt under a results directory as one Markdown table, newest first: a recipe's progression table.
     ///
@@ -2753,6 +2757,12 @@ struct QualifyArgs {
     /// Minimum allowed decode throughput delta (%) vs `--baseline` before `--screen-first` aborts.
     #[arg(long, value_name = "PCT", default_value_t = -2.0, allow_hyphen_values = true, requires = "screen_first")]
     screen_min_delta_pct: f64,
+    /// Override path for the self-contained dark-mode HTML summary report (default <out-dir>/report.html).
+    #[arg(long, value_name = "PATH", conflicts_with = "no_html")]
+    html_out: Option<PathBuf>,
+    /// Do not write the HTML summary report (`report.html`).
+    #[arg(long)]
+    no_html: bool,
 }
 
 async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
@@ -2788,6 +2798,8 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         baseline,
         screen_cells,
         screen_min_delta_pct,
+        html_out,
+        no_html,
     } = a;
     let started = Instant::now();
     let strict = !no_strict;
@@ -2806,6 +2818,7 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     let boot_audit_out = boot_audit_out.or_else(|| boot_log.as_ref().map(|_| base_dir.join("boot-audit.json")));
     let gate_out = gate_out.unwrap_or_else(|| base_dir.join("gate.json"));
     let receipt_out = receipt_out.unwrap_or_else(|| base_dir.join("qualify.json"));
+    let html_out = if no_html { None } else { Some(html_out.unwrap_or_else(|| base_dir.join("report.html"))) };
 
     let mut profile = load_profile(&target.profile, target.model.as_deref())?.ok_or_else(|| {
         sonde_llm::schema::config_err(
@@ -2834,6 +2847,7 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     };
 
     // Optional boot-audit phase: write boot-audit.json and feed KV pool / engine args into the receipt.
+    let mut parsed_boot_audit: Option<sonde_llm::bootaudit::Audit> = None;
     let effective_boot_audit = if let Some(ref log_path) = boot_log {
         let text = std::fs::read_to_string(log_path)
             .map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", log_path.display())))?;
@@ -2841,9 +2855,43 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         let out_path = boot_audit_out.as_ref().expect("boot_audit_out set when boot_log is Some");
         write_json(out_path, &audit)?;
         println!("boot-audit: {}", out_path.display());
+        parsed_boot_audit = Some(audit);
         Some(out_path.clone())
     } else {
+        if let Some(ref p) = boot_audit {
+            parsed_boot_audit = read_boot_audit(p).ok();
+        }
         boot_audit
+    };
+
+    #[cfg(feature = "render")]
+    let emit_html = |receipt: Option<&Receipt>,
+                     gate: Option<&GateReport>,
+                     screen: Option<&sonde_llm::bench::ScreenFirstReport>,
+                     stopped_at: Option<&str>| {
+        let Some(ref path) = html_out else { return };
+        let html = sonde_llm::render::qualify_report::render(&sonde_llm::render::qualify_report::Input {
+            receipt,
+            baseline: screen_guard.as_ref().map(|(_, b, _)| b),
+            gate,
+            boot_audit: parsed_boot_audit.as_ref(),
+            screen,
+            stopped_at,
+            elapsed_s: Some(started.elapsed().as_secs_f64()),
+            tool_build: sonde_llm::schema::TOOL_BUILD,
+        });
+        if let Err(e) = write_rendered(path, html.as_bytes()) {
+            eprintln!("warning: could not write HTML report {}: {e}", path.display());
+        } else {
+            println!("report: {}", sonde_llm::render::qualify_report::file_url(path));
+        }
+    };
+    #[cfg(not(feature = "render"))]
+    let emit_html = |_receipt: Option<&Receipt>,
+                     _gate: Option<&GateReport>,
+                     _screen: Option<&sonde_llm::bench::ScreenFirstReport>,
+                     _stopped_at: Option<&str>| {
+        let _ = (&html_out, &parsed_boot_audit);
     };
 
     let named = kl_report.iter().map(|a| kl_report_arg(a)).collect::<anyhow::Result<Vec<_>>>()?;
@@ -2899,6 +2947,7 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         write_json(&gate_out, &report)?;
         print!("{}", report.terminal());
         println!("qualify stopped after preflight: fix the FAIL rows before qualifying the server");
+        emit_html(None, Some(&report), None, Some("preflight"));
         return Ok(report.exit_code());
     }
 
@@ -2914,6 +2963,7 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, model);
         write_json(&gate_out, &report)?;
         print!("{}", report.terminal());
+        emit_html(None, Some(&report), None, Some("discovery"));
         return Ok(report.exit_code());
     };
     let served_model = ctx.client.model.clone();
@@ -2931,6 +2981,7 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         write_json(&gate_out, &report)?;
         print!("{}", report.terminal());
         println!("qualify stopped after live checks: fix the failing rows before running cliff or bench");
+        emit_html(None, Some(&report), None, Some("live checks"));
         return Ok(report.exit_code());
     }
     if behaviour {
@@ -2940,10 +2991,12 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
             write_json(&gate_out, &report)?;
             print!("{}", report.terminal());
             println!("qualify stopped after behaviour checks: fix the failing rows before running cliff or bench");
+            emit_html(None, Some(&report), None, Some("behaviour checks"));
             return Ok(report.exit_code());
         }
     }
 
+    let mut screen_pass_report: Option<sonde_llm::bench::ScreenFirstReport> = None;
     let screen_session = if let Some((ref baseline_path, ref baseline_receipt, ref screen_levels)) = screen_guard {
         let screen_opts = sonde_llm::bench::ScreenFirstOptions {
             baseline: baseline_receipt,
@@ -2963,10 +3016,12 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
                 write_json(&abort_out, &abort_report)?;
                 print!("{}", abort_report.terminal());
                 println!("qualify stopped at screen-first ({})", abort_out.display());
+                emit_html(None, Some(&gate_report), Some(&abort_report), Some("screen-first"));
                 return Ok(3);
             }
             sonde_llm::bench::ScreenFirstOutcome::Pass { report, session } => {
                 print!("{}", report.terminal());
+                screen_pass_report = Some(report);
                 Some(*session)
             }
         }
@@ -2989,6 +3044,7 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         write_json(&gate_out, &report)?;
         print!("{}", report.terminal());
         println!("qualify stopped after gate: fix the failing rows before running bench");
+        emit_html(None, Some(&report), screen_pass_report.as_ref(), Some("gate"));
         return Ok(report.exit_code());
     }
 
@@ -3080,6 +3136,7 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     }
     println!("gate: {}", gate_out.display());
     println!("receipt: {}", receipt_out.display());
+    emit_html(Some(&receipt), Some(&gate_report), screen_pass_report.as_ref(), None);
     let cell_errors = receipt.cells.iter().any(|c| c.errors > 0);
     Ok(if gate_report.exit_code() != 0 || bench_report.exit_code() != 0 || cell_errors { 1 } else { 0 })
 }
@@ -4530,15 +4587,16 @@ struct RenderArgs {
     allow_unpublishable: bool,
     only: Vec<String>,
     theme: RenderTheme,
+    html: Option<PathBuf>,
 }
 
 #[cfg(feature = "render")]
 fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
     use sonde_llm::render::{self, card_data, history as hist, readme};
     use sonde_llm::schema::config_err;
-    let RenderArgs { receipt, history, out, card_recipe, .. } = a;
-    if out.is_none() && a.readme.is_none() {
-        return Err(config_err("render needs --out, --readme or both"));
+    let RenderArgs { receipt, history, out, card_recipe, html, .. } = a;
+    if out.is_none() && a.readme.is_none() && html.is_none() {
+        return Err(config_err("render needs --out, --readme, --html or a combination"));
     }
     // The bytes as read, so the card data's provenance hashes the file its numbers came from.
     let bytes = std::fs::read(&receipt).map_err(|e| config_err(format!("{}: {e}", receipt.display())))?;
@@ -4583,9 +4641,29 @@ fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
             Some((path, readme::plan(path, &current, &opts).map_err(config_err)?))
         }
     };
+    if let Some(ref html_path) = html {
+        let sibling_dir = receipt.parent().unwrap_or(Path::new("."));
+        let gate = read_json::<GateReport>(&sibling_dir.join("gate.json")).ok();
+        let boot_audit = read_boot_audit(&sibling_dir.join("boot-audit.json")).ok();
+        let baseline = history.last().and_then(|p| read_receipt(p).ok());
+        let doc = render::qualify_report::render(&render::qualify_report::Input {
+            receipt: Some(&r),
+            baseline: baseline.as_ref(),
+            gate: gate.as_ref(),
+            boot_audit: boot_audit.as_ref(),
+            screen: None,
+            stopped_at: None,
+            elapsed_s: gate.as_ref().map(|g| g.elapsed_s),
+            tool_build: sonde_llm::schema::TOOL_BUILD,
+        });
+        write_rendered(html_path, doc.as_bytes())?;
+        println!("report: {}", render::qualify_report::file_url(html_path));
+    }
     let Some(out) = out else {
-        let (path, plan) = readme_plan.expect("checked above");
-        return apply_readme(path, &plan);
+        return match readme_plan {
+            Some((path, plan)) => apply_readme(path, &plan),
+            None => Ok(0),
+        };
     };
     let h = history.iter().map(|p| read_receipt(p)).collect::<anyhow::Result<Vec<_>>>()?;
     let stamp = render::Stamp { build: sonde_llm::schema::TOOL_BUILD.into(), receipt_sha256: format!("sha256:{sha}") };
@@ -5750,6 +5828,7 @@ fn main() -> ExitCode {
                 allow_unpublishable,
                 only,
                 theme,
+                html,
             } => run_render(RenderArgs {
                 receipt,
                 history,
@@ -5762,6 +5841,7 @@ fn main() -> ExitCode {
                 allow_unpublishable,
                 only,
                 theme,
+                html,
             }),
             Command::Recipe(cmd) => run_recipe(cmd),
             #[cfg(feature = "render")]

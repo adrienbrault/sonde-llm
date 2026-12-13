@@ -11,6 +11,7 @@ pub mod compare;
 pub mod history;
 pub mod history_chart;
 pub mod markdown;
+pub mod qualify_report;
 pub mod quant_card;
 pub mod readme;
 
