@@ -229,6 +229,8 @@ pub(crate) fn finish(id: &str, kind: CellKind, concurrency: u32, run: &Run, note
         ));
     }
     let ttft: Vec<f64> = ok.iter().filter_map(|c| if prefill { prefill_s(c) } else { first_frame_s(c) }).collect();
+    let ttfa: Vec<f64> = ok.iter().filter_map(|c| c.ttfa_s).collect();
+    let thinking_truncated = ok.iter().filter(|c| c.thinking_truncated()).count() as u32;
     let prompt: Vec<f64> = ok.iter().filter_map(|c| c.prompt_tokens()).map(|p| p as f64).collect();
     let mut cell = Cell {
         id: id.into(),
@@ -250,6 +252,10 @@ pub(crate) fn finish(id: &str, kind: CellKind, concurrency: u32, run: &Run, note
         burst_tok_s: None,
         ttft_s_p50: median(&ttft).map(round3),
         ttft_s_p99: percentile(&ttft, 0.99).map(round3),
+        ttfa_s_p50: median(&ttfa).map(round3),
+        ttfa_samples: ttfa.len() as u32,
+        thinking_truncated,
+        decode_tok_s_samples: Vec::new(),
         step_ms_p50: None,
         tokens_per_step: None,
         prefill_tok_s: None,
@@ -273,6 +279,7 @@ pub(crate) fn finish(id: &str, kind: CellKind, concurrency: u32, run: &Run, note
     }
     cell.decode_tok_s_p50 = median(&rates).map(round3);
     cell.decode_tok_s_p10 = percentile(&rates, 0.10).map(round3);
+    cell.decode_tok_s_samples = rates.iter().map(|r| (r * 10.0).round() / 10.0).collect();
     cell.decode_aggregate_tok_s = aggregate.map(round3);
     cell.burst_tok_s = (!ok.is_empty() && run.wall_s > 0.0).then(|| round3(total / run.wall_s));
     cell.step_ms_p50 = median(&gaps).map(round3);

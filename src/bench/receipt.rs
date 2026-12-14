@@ -16,6 +16,10 @@ pub fn is_receipt_schema(s: &str) -> bool {
     s == RECEIPT_SCHEMA || s == LEGACY_RECEIPT_SCHEMA
 }
 
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Receipt {
     pub schema: String,
@@ -1050,6 +1054,19 @@ pub struct Cell {
     pub ttft_s_p50: Option<f64>,
     #[serde(default)]
     pub ttft_s_p99: Option<f64>,
+    /// Time to the first non-empty answer token after a thinking phase (median over measured requests that reached an
+    /// answer). Absent for non-thinking models or when every request stopped mid-thought.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttfa_s_p50: Option<f64>,
+    /// Count of measured requests that contributed to [`Cell::ttfa_s_p50`].
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub ttfa_samples: u32,
+    /// Measured requests that hit `finish_reason == "length"` mid-thought before emitting any answer token.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub thinking_truncated: u32,
+    /// Per-request decode throughput samples (tok/s, rounded to 0.1) for strip-plot distribution rendering in reports.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decode_tok_s_samples: Vec<f64>,
     /// Median gap between output frames: one engine step (a speculative verify step where enabled).
     #[serde(default)]
     pub step_ms_p50: Option<f64>,

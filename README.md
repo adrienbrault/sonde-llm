@@ -34,6 +34,21 @@ Every check maps to a documented serving failure mode in [NEEDS.md](NEEDS.md):
   - Floor/ceiling qualification receipts, prefix-cached prefill and decode-at-depth curves (`4K → full context`), and closed-loop concurrency sweeps
   - Paired sequential `measure`/`verdict` A/B tests, digest-pinned Docker releases with manifest binding, and receipt-driven SVG/PNG/Markdown rendering
 
+## How it compares
+
+Most LLM benchmark tools focus on load generation and latency/throughput reporting. `sonde-llm` is a **serving qualification, A/B verdict, and release harness** — it trades some load-testing flexibility for strict contract, correctness, and reproducibility gates.
+
+| Tool | Primary job | Strengths | Gaps vs. `sonde-llm` |
+|---|---|---|---|
+| **`vllm bench serve`** / **`sglang.bench_serving`** | Engine-native load & throughput sweeps | Zero extra install; open-loop Poisson/burst arrival rates; direct engine integration. | Engine-specific; no agent-contract probes, KL/identity gates, hardware health checks, or release/recipe workflow. |
+| **[GuideLLM](https://github.com/vllm-project/guidellm)** | Production SLA / SLO load testing | Rich traffic profiles (constant, Poisson, sweep, throughput), polished dashboards, broad ecosystem adoption. | Load generator first — no static launcher preflight, tool/thinking/cache contract gating, teacher-forced KL, or group-sequential A/B verdicts. |
+| **[AIPerf](https://github.com/ai-dynamo/aiperf)** / **GenAI-Perf** | Enterprise / NIM & TRT-LLM benchmarking | Deep NVIDIA/DCGM telemetry, multimodal & multi-turn load profiles, Triton/Dynamo integration. | Heavier runtime; no agent-contract gate (`N01–N23`), greedy token-ID identity diffs, or digest-pinned recipe publishing. |
+| **[BetterBench](https://github.com/GGZ14/BetterBench)** | Lightweight OpenAI-compatible speed reporter | Tiny Python install (stdlib + `numpy`), polished offline HTML report + local comparison gallery, honest speculative update-gap reporting, TTFA, and cold-body prefill sweeps. | Single-stream (`c=1`) A/B only (requires two live endpoints, fixed-horizon CI on sequential peeking); concurrency sweep mixes ramp/drain without a steady overlap window; no KL/identity/contract gates or remote GPU telemetry. |
+| **`llama-bench`** | Offline `llama.cpp` kernel/quant microbenchmark | Fast, zero-HTTP `pp`/`tg` numbers directly on GGUF files. | `llama.cpp` only; bypasses HTTP, tokenizer/template, prefix cache, scheduler, and concurrent serving entirely. |
+| **`sonde-llm`** | End-to-end serving qualification, A/B & release | Single static Rust binary; agent-contract gate (`N01–N23`), steady-overlap concurrent decode, group-sequential paired A/B with boot-floor variance & in-boot switch hooks, teacher-forced KL, Kineto trace reduction, digest-pinned releases, and receipt-driven recipe cards. | Closed-loop fixed-concurrency shapes rather than open-loop Poisson SLO simulation; opinionated profile/recipe schema is heavier than a one-liner if you only want a quick `tok/s` printout. |
+
+**Rule of thumb:** use `GuideLLM` or `AIPerf` when modeling open-loop production traffic and SLOs, `llama-bench` for offline GGUF kernel checks, and `BetterBench` for a fast zero-config Python speed report. Use `sonde-llm` when you are tuning, gating, A/B-testing, and shipping self-hosted serving recipes where silent contract, cache, or quality regressions matter as much as `tok/s`.
+
 ## Install
 
 With Homebrew (macOS or Linux):

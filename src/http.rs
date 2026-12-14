@@ -203,6 +203,10 @@ pub struct Completion {
     pub t_submit: f64,
     pub wall_s: f64,
     pub ttft_s: Option<f64>,
+    /// Time from submission to the first non-empty answer token after a thinking phase (structured
+    /// `reasoning_content`/`reasoning` switching to `content`/`tool_calls`, or inline `</think>` followed by answer
+    /// text). `None` for non-thinking replies and for thinking replies truncated before answering.
+    pub ttfa_s: Option<f64>,
     /// Process-relative seconds of every frame that carried generated content.
     pub frame_times: Vec<f64>,
     /// Process-relative seconds of every frame with an output delta, empty text included (a special token, a
@@ -245,6 +249,17 @@ impl Completion {
     /// A successful terminal choice: stop, length or tool_calls, with [DONE]/a complete body.
     pub fn terminal_ok(&self) -> bool {
         self.done && !self.cancelled && matches!(self.finish.as_deref(), Some("stop" | "length" | "tool_calls" | "eos"))
+    }
+    /// True when a thinking reply hit `finish_reason == "length"` before emitting any answer token.
+    pub fn thinking_truncated(&self) -> bool {
+        if self.finish.as_deref() != Some("length") || self.ttfa_s.is_some() {
+            return false;
+        }
+        let structured_thinking = !self.message.reasoning.is_empty()
+            && self.message.content.trim().is_empty()
+            && self.message.tool_calls.is_empty();
+        let inline_unclosed = self.message.content.contains("<think>") && !self.message.content.contains("</think>");
+        structured_thinking || inline_unclosed
     }
     pub fn metrics(&self) -> Value {
         json!({
@@ -728,6 +743,16 @@ impl Client {
                 out.ttft_s = None;
             } else {
                 out.ttft_s = Some(out.wall_s);
+                if (!out.message.reasoning.is_empty()
+                    && (!out.message.content.trim().is_empty() || !out.message.tool_calls.is_empty()))
+                    || out
+                        .message
+                        .content
+                        .find("</think>")
+                        .is_some_and(|p| !out.message.content[p + "</think>".len()..].trim().is_empty())
+                {
+                    out.ttfa_s = Some(out.wall_s);
+                }
                 out.frame_times.push(end);
                 out.step_times.push(end);
                 if let Some(tx) = &opts.steps {
@@ -737,6 +762,7 @@ impl Client {
         } else {
             let mut calls: BTreeMap<u64, ToolCall> = BTreeMap::new();
             let mut first: Option<f64> = None;
+            let mut answer = AnswerTrack::default();
             let mut events = resp.bytes_stream().eventsource();
             loop {
                 // The idle timeout bounds the wait for each complete event: a stuck or dripping stream ends here.
@@ -770,7 +796,7 @@ impl Client {
                 }
                 let had_first = first.is_some();
                 let had_steps = out.step_times.len();
-                consume(&ev.data, chat, &mut out, &mut calls, &mut first)?;
+                consume(&ev.data, chat, &mut out, &mut calls, &mut first, &mut answer)?;
                 if !had_first && let (Some(t), Some(tx)) = (first, &opts.first) {
                     let _ = tx.send(t);
                 }
@@ -794,6 +820,7 @@ impl Client {
             let end = now_s();
             out.wall_s = end - start;
             out.ttft_s = first.map(|f| f - start);
+            out.ttfa_s = answer.first_answer.map(|f| f - start);
         }
         self.remember(out.excerpt());
         Ok(out)
@@ -1127,12 +1154,22 @@ fn parse_full(data: &Value, chat: bool, out: &mut Completion) -> ApiResult<()> {
     Ok(())
 }
 
+/// Tracks the thinking -> answer transition across SSE frames so `Completion::ttfa_s` reflects the first real answer
+/// token without misclassifying non-thinking responses.
+#[derive(Default)]
+struct AnswerTrack {
+    saw_structured_reasoning: bool,
+    inline_answer_start: Option<usize>,
+    first_answer: Option<f64>,
+}
+
 fn consume(
     payload: &str,
     chat: bool,
     out: &mut Completion,
     calls: &mut BTreeMap<u64, ToolCall>,
     first: &mut Option<f64>,
+    answer: &mut AnswerTrack,
 ) -> ApiResult<()> {
     if payload == "[DONE]" {
         out.done = true;
@@ -1158,6 +1195,8 @@ fn consume(
         Some(_) => return Err(protocol("invalid SSE choices")),
     };
     let (mut generated, mut step) = (false, false);
+    let (mut has_content, mut has_tool_call) = (false, false);
+    let prev_content_len = out.message.content.len();
     for ch in choices {
         let ch = ch.as_object().ok_or_else(|| protocol("invalid SSE choice"))?;
         if ch.get("error").is_some_and(|e| !e.is_null()) {
@@ -1182,6 +1221,7 @@ fn consume(
         {
             out.message.content.push_str(t);
             generated = true;
+            has_content = true;
         }
         for key in ["reasoning_content", "reasoning"] {
             if let Some(t) = opt_str(delta, key, "delta")?
@@ -1189,6 +1229,7 @@ fn consume(
             {
                 out.message.reasoning.push_str(t);
                 out.message.reasoning_key.get_or_insert_with(|| key.to_string());
+                answer.saw_structured_reasoning = true;
                 generated = true;
             }
         }
@@ -1222,6 +1263,7 @@ fn consume(
                         Some(_) => return Err(protocol("invalid SSE tool call function")),
                     }
                     generated = true;
+                    has_tool_call = true;
                 }
             }
             Some(_) => return Err(protocol("invalid SSE tool_calls")),
@@ -1253,6 +1295,29 @@ fn consume(
         if generated {
             if first.is_none() {
                 *first = Some(t);
+            }
+            if answer.first_answer.is_none() {
+                if answer.saw_structured_reasoning {
+                    if has_tool_call || (has_content && !out.message.content.trim().is_empty()) {
+                        answer.first_answer = Some(t);
+                    }
+                } else if has_content {
+                    if answer.inline_answer_start.is_none() {
+                        const CLOSE: &str = "</think>";
+                        let mut from = prev_content_len.saturating_sub(CLOSE.len());
+                        while from > 0 && !out.message.content.is_char_boundary(from) {
+                            from -= 1;
+                        }
+                        if let Some(rel) = out.message.content[from..].find(CLOSE) {
+                            answer.inline_answer_start = Some(from + rel + CLOSE.len());
+                        }
+                    }
+                    if let Some(start_idx) = answer.inline_answer_start
+                        && !out.message.content[start_idx..].trim().is_empty()
+                    {
+                        answer.first_answer = Some(t);
+                    }
+                }
             }
             out.frame_times.push(t);
         }
@@ -1315,10 +1380,113 @@ mod tests {
         assert!(parse_full(&bad, true, &mut out).is_err());
         let mut calls = BTreeMap::new();
         let mut first = None;
-        assert!(consume("[1,2]", true, &mut out, &mut calls, &mut first).is_err());
+        let mut answer = AnswerTrack::default();
+        assert!(consume("[1,2]", true, &mut out, &mut calls, &mut first, &mut answer).is_err());
         assert!(
-            consume(r#"{"choices":[{"delta":{"tool_calls":"x"}}]}"#, true, &mut out, &mut calls, &mut first).is_err()
+            consume(
+                r#"{"choices":[{"delta":{"tool_calls":"x"}}]}"#,
+                true,
+                &mut out,
+                &mut calls,
+                &mut first,
+                &mut answer
+            )
+            .is_err()
         );
+    }
+
+    #[test]
+    fn ttfa_and_thinking_truncation_structured_and_inline() {
+        // Structured reasoning -> answer transition
+        let mut out = Completion::default();
+        let mut calls = BTreeMap::new();
+        let mut first = None;
+        let mut answer = AnswerTrack::default();
+        consume(
+            r#"{"choices":[{"delta":{"reasoning_content":"hmm"}}]}"#,
+            true,
+            &mut out,
+            &mut calls,
+            &mut first,
+            &mut answer,
+        )
+        .unwrap();
+        assert!(first.is_some());
+        assert!(answer.first_answer.is_none());
+        consume(
+            r#"{"choices":[{"delta":{"content":"42"},"finish_reason":"stop"}]}"#,
+            true,
+            &mut out,
+            &mut calls,
+            &mut first,
+            &mut answer,
+        )
+        .unwrap();
+        assert!(answer.first_answer.is_some());
+        assert!(answer.first_answer.unwrap() >= first.unwrap());
+        out.ttfa_s = Some(0.5);
+        assert!(!out.thinking_truncated());
+
+        // Structured reasoning truncated mid-thought at length
+        let mut trunc = Completion::default();
+        let mut calls = BTreeMap::new();
+        let mut first = None;
+        let mut answer = AnswerTrack::default();
+        consume(
+            r#"{"choices":[{"delta":{"reasoning_content":"still thinking"},"finish_reason":"length"}]}"#,
+            true,
+            &mut trunc,
+            &mut calls,
+            &mut first,
+            &mut answer,
+        )
+        .unwrap();
+        assert!(answer.first_answer.is_none());
+        assert!(trunc.thinking_truncated());
+
+        // Inline </think> straddling two chunks
+        let mut inline = Completion::default();
+        let mut calls = BTreeMap::new();
+        let mut first = None;
+        let mut answer = AnswerTrack::default();
+        consume(
+            r#"{"choices":[{"delta":{"content":"<think>step 1</thi"}}]}"#,
+            true,
+            &mut inline,
+            &mut calls,
+            &mut first,
+            &mut answer,
+        )
+        .unwrap();
+        assert!(answer.first_answer.is_none());
+        consume(
+            r#"{"choices":[{"delta":{"content":"nk>\n"}}]}"#,
+            true,
+            &mut inline,
+            &mut calls,
+            &mut first,
+            &mut answer,
+        )
+        .unwrap();
+        assert!(answer.first_answer.is_none(), "whitespace-only after </think> is not an answer yet");
+        consume(
+            r#"{"choices":[{"delta":{"content":"final answer"},"finish_reason":"stop"}]}"#,
+            true,
+            &mut inline,
+            &mut calls,
+            &mut first,
+            &mut answer,
+        )
+        .unwrap();
+        assert!(answer.first_answer.is_some());
+
+        // Non-thinking reply hitting length is NOT thinking_truncated
+        let plain = Completion {
+            message: Message { content: "plain text".into(), ..Default::default() },
+            finish: Some("length".into()),
+            ..Default::default()
+        };
+        assert!(!plain.thinking_truncated());
     }
 
     #[test]
