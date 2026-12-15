@@ -201,6 +201,8 @@ pub fn analyze(text: &str, inputs: &Inputs) -> Result<Analysis, ParseFailure> {
         frames: Vec::new(),
         generated: Vec::new(),
         depth: 0,
+        branch_steps: 0,
+        capture_depth: 0,
         served: false,
         failed: None,
         out: Analysis::default(),
@@ -1292,6 +1294,10 @@ struct Interp<'a> {
     generated: Vec<Generated>,
     /// Subshells, background jobs and pipeline stages being interpreted: their exits end only themselves.
     depth: usize,
+    /// Total branch arms explored across `if`/`case` clauses; bounded to prevent exponential path explosion.
+    branch_steps: usize,
+    /// Current recursion depth of `capture()` for nested `docker run ... bash -c` strings.
+    capture_depth: usize,
     /// Some path ended after starting a server.
     served: bool,
     /// The last error-status exit of a path that started no server.
@@ -1970,12 +1976,22 @@ impl<'a> Interp<'a> {
     }
 
     fn if_clause(&mut self, env: &mut Env, c: &'a IfClauseCommand) -> Flow {
+        const MAX_BRANCH_STEPS: usize = 4096;
         let mut arms = vec![(Some(&c.condition), &c.then)];
         arms.extend(c.elses.iter().flatten().map(|e| (e.condition.as_ref(), &e.body)));
         let (mut alive, mut exit) = (Vec::new(), None);
         // The path on which no earlier condition held.
         let mut pending = Some(env.clone());
         for (cond, body) in arms {
+            self.branch_steps += 1;
+            if self.branch_steps > MAX_BRANCH_STEPS {
+                let at = line(c).unwrap_or(1);
+                let row = (at, format!("line {at}: branch exploration limit ({MAX_BRANCH_STEPS}) exceeded"));
+                if !self.out.unserved.contains(&row) {
+                    self.out.unserved.push(row);
+                }
+                break;
+            }
             let Some(mut path) = pending.take() else { break };
             let holds = match cond.map(|c| self.list(&mut path, c)) {
                 None => Some(true),
@@ -2013,7 +2029,17 @@ impl<'a> Interp<'a> {
         let why = format!("case-fallthrough@line{}", line(c).unwrap_or(1));
         forget(env, &assigned, &why);
         let (mut alive, mut exit, mut matched) = (Vec::new(), None, false);
+        const MAX_BRANCH_STEPS: usize = 4096;
         for item in &c.cases {
+            self.branch_steps += 1;
+            if self.branch_steps > MAX_BRANCH_STEPS {
+                let at = line(c).unwrap_or(1);
+                let row = (at, format!("line {at}: branch exploration limit ({MAX_BRANCH_STEPS}) exceeded"));
+                if !self.out.unserved.contains(&row) {
+                    self.out.unserved.push(row);
+                }
+                break;
+            }
             let mut holds = Some(false);
             for p in &item.patterns {
                 let pattern = expand(env, &p.value, Mode::Glob).concat();
@@ -2471,7 +2497,19 @@ impl<'a> Interp<'a> {
                 // A container whose command is one simple `bash|sh -c` string carries the engine argv inside it.
                 let started = match shell_code(&command) {
                     ShellCode::Simple(code) => match simple_shell_words(code, at) {
-                        Ok(words) if serves_vllm(&words) || serves_vllm(rest) => self.capture(&words, Vec::new(), at),
+                        Ok(words) if serves_vllm(&words) || serves_vllm(rest) => {
+                            const MAX_CAPTURE_DEPTH: usize = 8;
+                            if self.capture_depth >= MAX_CAPTURE_DEPTH {
+                                Started::Unknown(format!(
+                                    "line {at}: nested bash -c depth limit ({MAX_CAPTURE_DEPTH}) exceeded"
+                                ))
+                            } else {
+                                self.capture_depth += 1;
+                                let s = self.capture(&words, Vec::new(), at);
+                                self.capture_depth -= 1;
+                                s
+                            }
+                        }
                         Ok(_) => Started::No,
                         Err(why) => Started::Unknown(format!("line {at}: bash -c string is not read: {why}")),
                     },

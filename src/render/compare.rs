@@ -928,6 +928,9 @@ fn fmt_delta(pct: f64) -> String {
 }
 
 fn ryu_num(value: f64) -> String {
+    if !value.is_finite() {
+        return "—".into();
+    }
     let mut buf = ryu::Buffer::new();
     buf.format_finite(value).to_string()
 }

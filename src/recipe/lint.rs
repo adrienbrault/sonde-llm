@@ -154,7 +154,16 @@ pub fn cards_and_blocks(root: &Path, readme: &str) -> Vec<Finding> {
     let rules = &*RULES;
     let mut out = Vec::new();
     let mut linked = Vec::new();
+    let mut fence = false;
     for (i, line) in readme.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            fence = !fence;
+            continue;
+        }
+        if fence {
+            continue;
+        }
         for c in rules.card_ref.captures_iter(line) {
             let name = format!("recipe-card-{}.png", &c[1]);
             let finding = |detail: String| Finding {

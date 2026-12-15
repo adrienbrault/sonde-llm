@@ -555,15 +555,18 @@ async fn run_profile_hook(
     block: u32,
     out_dir: &Path,
 ) -> Result<(), String> {
-    let out = tokio::process::Command::new("sh")
+    let fut = tokio::process::Command::new("sh")
         .args(["-c", cmd])
         .env("SONDE_PHASE", phase)
         .env("SONDE_SHAPE", shape)
         .env("SONDE_ARM", arm)
         .env("SONDE_BLOCK", block.to_string())
         .env("SONDE_OUT_DIR", out_dir)
-        .output()
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), fut)
         .await
+        .map_err(|_| "timed out after 120s".to_string())?
         .map_err(|e| format!("could not start: {e}"))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -586,7 +589,7 @@ fn stderr_tail(stderr: &str, max_bytes: usize) -> &str {
 
 /// Run `--pre-shape-cmd` or `--post-shape-cmd` around a measured shape.
 async fn run_shape_hook(cmd: &str, phase: &str, shape: &ShapeConfig, arm: &str, block: u32) -> anyhow::Result<()> {
-    let out = tokio::process::Command::new("sh")
+    let fut = tokio::process::Command::new("sh")
         .args(["-c", cmd])
         .env("SONDE_SHAPE_ID", &shape.id)
         .env("SONDE_CONCURRENCY", shape.concurrency.to_string())
@@ -594,8 +597,11 @@ async fn run_shape_hook(cmd: &str, phase: &str, shape: &ShapeConfig, arm: &str, 
         .env("SONDE_ARM", arm)
         .env("SONDE_BLOCK", block.to_string())
         .env("SONDE_PHASE", phase)
-        .output()
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(std::time::Duration::from_secs(120), fut)
         .await
+        .map_err(|_| anyhow::anyhow!("--{phase}-shape-cmd timed out after 120s for shape {}", shape.id))?
         .map_err(|e| anyhow::anyhow!("--{phase}-shape-cmd could not start for shape {}: {e}", shape.id))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -733,13 +739,16 @@ pub(crate) async fn apply_inboot_toggle(
             Ok(())
         }
         InbootToggle::Cmd { cmd, .. } => {
-            let out = tokio::process::Command::new("sh")
+            let fut = tokio::process::Command::new("sh")
                 .args(["-c", cmd])
                 .env("SONDE_ARM", arm)
                 .env("SONDE_VAL", value)
                 .env("SONDE_BLOCK", block.to_string())
-                .output()
+                .kill_on_drop(true)
+                .output();
+            let out = tokio::time::timeout(std::time::Duration::from_secs(120), fut)
                 .await
+                .map_err(|_| anyhow::anyhow!("--toggle-cmd timed out after 120s for arm {arm} block {block}"))?
                 .map_err(|e| anyhow::anyhow!("--toggle-cmd could not start: {e}"))?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
@@ -876,7 +885,9 @@ where
             let path = block_path(&opts.run_dir, &step.arm, k);
             let mut text = serde_json::to_string_pretty(&run.receipt)?;
             text.push('\n');
-            std::fs::write(&path, text)?;
+            let tmp = path.with_extension("json.tmp");
+            std::fs::write(&tmp, text)?;
+            std::fs::rename(&tmp, &path)?;
             results.push((path, run));
         }
         let metric = results.last().and_then(|(_, run)| {

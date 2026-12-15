@@ -251,9 +251,20 @@ impl Runner {
         let written = json.map_err(|label| format!("it matches the {label} rule")).and_then(|bytes| {
             let md = md.into_bytes();
             let write = |p: &std::path::Path, b: &[u8]| super::blocks::write_synced(p, b).map_err(|e| e.to_string());
-            write(&paths[0], &bytes)
-                .and_then(|()| write(&paths[1], &md))
-                .map(|()| (sha256_bytes(&bytes), sha256_bytes(&md)))
+            let tmp_json = self.dir.join("report.json.tmp");
+            let tmp_md = self.dir.join("report.md.tmp");
+            let res = write(&tmp_json, &bytes)
+                .and_then(|()| write(&tmp_md, &md))
+                .and_then(|()| std::fs::rename(&tmp_json, &paths[0]).map_err(|e| e.to_string()))
+                .and_then(|()| std::fs::rename(&tmp_md, &paths[1]).map_err(|e| e.to_string()));
+            if res.is_err() {
+                let _ = std::fs::remove_file(&tmp_json);
+                let _ = std::fs::remove_file(&tmp_md);
+                for p in &paths {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+            res.map(|()| (sha256_bytes(&bytes), sha256_bytes(&md)))
         });
         match written {
             Ok((json, md)) => {

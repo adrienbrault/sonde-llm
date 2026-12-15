@@ -281,7 +281,13 @@ pub fn position_kl(ref_top: &[TopEntry], cand_top: &[TopEntry]) -> f64 {
     let mut p: Vec<(&Token, f64)> = Vec::with_capacity(ref_top.len());
     let mut p_sum = 0.0;
     for TopEntry(tok, lp) in ref_top {
+        if !lp.is_finite() || *lp > 1e-6 {
+            continue;
+        }
         let prob = lp.exp();
+        if !prob.is_finite() {
+            continue;
+        }
         p.push((tok, prob));
         p_sum += prob;
     }
@@ -290,7 +296,13 @@ pub fn position_kl(ref_top: &[TopEntry], cand_top: &[TopEntry]) -> f64 {
     let mut q_sum = 0.0;
     let mut q_kth = f64::INFINITY;
     for TopEntry(tok, lp) in cand_top {
+        if !lp.is_finite() || *lp > 1e-6 {
+            continue;
+        }
         let prob = lp.exp();
+        if !prob.is_finite() {
+            continue;
+        }
         q.insert(tok, prob);
         q_sum += prob;
         if prob < q_kth {
@@ -333,16 +345,6 @@ fn argmax_token(top: &[TopEntry]) -> Option<&Token> {
     top.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).map(|e| &e.0)
 }
 
-fn median(values: &[f64]) -> Option<f64> {
-    if values.is_empty() {
-        return None;
-    }
-    let mut s = values.to_vec();
-    s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mid = s.len() / 2;
-    if s.len() % 2 == 1 { Some(s[mid]) } else { Some(0.5 * (s[mid - 1] + s[mid])) }
-}
-
 /// Compare two capture records stream by stream along their common prefix (up to and including each stream's first fork).
 pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<PairComparison, String> {
     if ref_rec.streams.len() != cand_rec.streams.len() {
@@ -380,9 +382,10 @@ pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<Pair
                 top1_matches += 1;
             }
             let chosen = &rs.ids[j];
-            if let Some(c_entry) = c_top.iter().find(|e| &e.0 == chosen) {
-                let r_lp = r_top.iter().find(|e| &e.0 == chosen).map(|e| e.1).unwrap_or(c_entry.1);
-                dlps.push((r_lp - c_entry.1).abs());
+            if let (Some(r_entry), Some(c_entry)) =
+                (r_top.iter().find(|e| &e.0 == chosen), c_top.iter().find(|e| &e.0 == chosen))
+            {
+                dlps.push((r_entry.1 - c_entry.1).abs());
             }
             if rs.ids[j] != cs.ids[j] {
                 fork = Some(j);
@@ -396,19 +399,16 @@ pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<Pair
         return Err("no comparable token positions found".into());
     }
 
-    let mut kls_sorted = kls.clone();
-    kls_sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let positions = kls.len();
-    let mean_kl = kls.iter().sum::<f64>() / positions as f64;
-    let p95_idx = ((0.95 * positions as f64) as usize).min(positions - 1);
-    let p95_kl = kls_sorted[p95_idx];
-    let max_kl = *kls_sorted.last().unwrap_or(&0.0);
+    let mean_kl = crate::stats::mean(&kls).unwrap_or(0.0);
+    let p95_kl = crate::stats::percentile(&kls, 0.95).unwrap_or(0.0);
+    let max_kl = kls.iter().copied().fold(0.0_f64, f64::max);
     let top1 = top1_matches as f64 / positions as f64;
     let top1_pct = top1 * 100.0;
-    let mean_abs_dlogprob = if dlps.is_empty() { None } else { Some(dlps.iter().sum::<f64>() / dlps.len() as f64) };
+    let mean_abs_dlogprob = crate::stats::mean(&dlps);
     let identical_streams = forks.iter().filter(|f| f.is_none()).count();
     let forked_vals: Vec<f64> = forks.iter().filter_map(|f| f.map(|v| v as f64)).collect();
-    let median_fork = median(&forked_vals);
+    let median_fork = crate::stats::median(&forked_vals);
     let fallback_len = ref_rec.max_tokens.max(1) as f64;
     let effective_fork = median_fork.unwrap_or(fallback_len);
 
@@ -774,7 +774,12 @@ pub async fn capture(opts: &CaptureOpts) -> Result<CaptureRecord, String> {
 /// Read a saved `CaptureRecord` JSON file.
 pub fn read_record(path: &Path) -> Result<CaptureRecord, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("{}: invalid numerics record: {e}", path.display()))
+    let rec: CaptureRecord =
+        serde_json::from_str(&text).map_err(|e| format!("{}: invalid numerics record: {e}", path.display()))?;
+    if rec.schema != NUMERICS_SCHEMA {
+        return Err(format!("{}: expected schema {NUMERICS_SCHEMA}, got {}", path.display(), rec.schema));
+    }
+    Ok(rec)
 }
 
 #[cfg(test)]

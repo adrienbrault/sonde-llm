@@ -135,7 +135,10 @@ fn write_report(path: &Option<PathBuf>, rep: &SlotReport) {
     }
     if let Ok(mut text) = serde_json::to_string_pretty(rep) {
         text.push('\n');
-        let _ = std::fs::write(p, text);
+        let tmp = p.with_extension("json.tmp");
+        if std::fs::write(&tmp, text).is_ok() {
+            let _ = std::fs::rename(&tmp, p);
+        }
     }
 }
 
@@ -256,7 +259,14 @@ async fn run_process(argv: &[String], env: &[(String, String)], budget_s: f64, s
     let deadline = tokio::time::Instant::now() + Duration::from_secs_f64(budget_s.max(1.0));
     tokio::select! {
         res = child.wait() => match res {
-            Ok(status) => outcome.exit_code = status.code(),
+            Ok(status) => {
+                outcome.exit_code = status.code();
+                if outcome.exit_code.is_none() {
+                    use std::os::unix::process::ExitStatusExt;
+                    let sig_num = status.signal().map(|s| format!("signal {s}")).unwrap_or_else(|| "signal".into());
+                    outcome.error = Some(format!("command terminated by {sig_num}"));
+                }
+            }
             Err(e) => outcome.error = Some(format!("command wait failed: {e}")),
         },
         _ = tokio::time::sleep_until(deadline) => {
@@ -582,14 +592,22 @@ pub async fn run(a: SlotArgs) -> i32 {
                 itemized |= v.checks.as_ref().is_some_and(|c| !c.is_empty());
                 if let Err(f) = checked(&v, "post_check") {
                     rep.failed_checks = f.checks;
-                    rep.error = Some(format!("post-check failed: {}", f.detail));
+                    let msg = format!("post-check failed: {}", f.detail);
+                    rep.error = Some(match rep.error.take() {
+                        Some(prev) => format!("{prev}; {msg}"),
+                        None => msg,
+                    });
                     tell!("FAIL: post-check: {}", f.detail);
                 } else {
                     rep.post_check_ok = true;
                 }
             }
             Err(e) => {
-                rep.error = Some(format!("post-check verify failed: {e}"));
+                let msg = format!("post-check verify failed: {e}");
+                rep.error = Some(match rep.error.take() {
+                    Some(prev) => format!("{prev}; {msg}"),
+                    None => msg,
+                });
                 tell!("FAIL: post-check verify: {e}");
             }
         }

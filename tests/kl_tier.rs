@@ -13,9 +13,11 @@ use common::{Mode, start};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use sonde_llm::hygiene;
+#[cfg(feature = "render")]
+use sonde_llm::kl::Comparison;
 use sonde_llm::kl::export::export;
 use sonde_llm::kl::sampled::{SampledCorpus, canonical_json, prompt_sha256};
-use sonde_llm::kl::{Comparison, KlSummary, Record, Thresholds, compare, io};
+use sonde_llm::kl::{KlSummary, Record, Thresholds, compare, io};
 use sonde_llm::session::Tier;
 
 /// The raw tier's label, kept out of a literal key-value pair so this file passes its own hygiene scan.

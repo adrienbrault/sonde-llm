@@ -942,11 +942,13 @@ pub fn render_readme(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
 /// Render only the charts + checkpoint/category/eval Markdown tables (the managed block body).
 pub fn render_tables(card_data: &ResolvedQuantCard, asset_prefix: &str, has_categories: bool) -> String {
     let mut out = String::new();
+    let esc_cell = |s: &str| s.replace('|', "\\|").replace(['\r', '\n'], " ");
+    let img_prefix = asset_prefix.replace(' ', "%20").replace('(', "%28").replace(')', "%29");
     // Charts.
     out.push_str("## Quality vs. Footprint\n\n");
-    out.push_str(&format!("![Pareto frontier: GPU footprint vs. mean forward KL]({}pareto.svg)\n\n", asset_prefix));
+    out.push_str(&format!("![Pareto frontier: GPU footprint vs. mean forward KL]({}pareto.svg)\n\n", img_prefix));
     if has_categories {
-        out.push_str(&format!("![Per-category mean forward KL]({}categories.svg)\n\n", asset_prefix));
+        out.push_str(&format!("![Per-category mean forward KL]({}categories.svg)\n\n", img_prefix));
     }
 
     // Checkpoints table.
@@ -956,7 +958,8 @@ pub fn render_tables(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
     );
     out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
     for c in &card_data.checkpoints {
-        let label = if c.is_served { format!("**{}** (served)", c.label) } else { c.label.clone() };
+        let clabel = esc_cell(&c.label);
+        let label = if c.is_served { format!("**{clabel}** (served)") } else { clabel };
         let host = c.host_gib.map_or_else(|| "—".into(), |v| format!("{v:.1}"));
         let disk = c.disk_gib.map_or_else(|| "—".into(), |v| format!("{v:.1}"));
         let kv = c.kv_pool_tokens.map_or_else(|| "—".into(), |v| fmt_num(v as f64, 0));
@@ -970,7 +973,8 @@ pub fn render_tables(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
         };
         out.push_str(&format!(
             "| {label} | {} | {:.1} | {host} | {disk} | {kv} | {kl_cell} | {top1_cell} | {status_cell} |\n",
-            c.format, c.gpu_gib
+            esc_cell(&c.format),
+            c.gpu_gib
         ));
     }
     out.push('\n');
@@ -990,7 +994,8 @@ pub fn render_tables(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
         out.push_str("| Checkpoint | Category | Scored | Mean KL (nats) | Top-1 (%) |\n");
         out.push_str("| --- | --- | ---: | ---: | ---: |\n");
         for c in &card_data.checkpoints {
-            let label = if c.is_served { format!("**{}**", c.label) } else { c.label.clone() };
+            let clabel = esc_cell(&c.label);
+            let label = if c.is_served { format!("**{clabel}**") } else { clabel };
             if c.status == CheckpointStatus::Pending {
                 out.push_str(&format!("| {label} | — | — | Pending | Pending |\n"));
                 continue;
@@ -999,7 +1004,7 @@ pub fn render_tables(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
                 if let Some(m) = c.categories.iter().find(|m| &m.name == cat_name) {
                     out.push_str(&format!(
                         "| {label} | {} | {} | {:.4} | {:.2}% |\n",
-                        m.name,
+                        esc_cell(&m.name),
                         fmt_num(m.scored as f64, 0),
                         m.mean_kl,
                         m.top1_pct
@@ -1017,13 +1022,14 @@ pub fn render_tables(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
         out.push_str("| Checkpoint | Benchmark | Score | Unit |\n");
         out.push_str("| --- | --- | ---: | --- |\n");
         for c in &card_data.checkpoints {
-            let label = if c.is_served { format!("**{}**", c.label) } else { c.label.clone() };
+            let clabel = esc_cell(&c.label);
+            let label = if c.is_served { format!("**{clabel}**") } else { clabel };
             for ev in &c.evals {
                 out.push_str(&format!(
                     "| {label} | {} | {:.2} | {} |\n",
-                    ev.name,
+                    esc_cell(&ev.name),
                     ev.score,
-                    ev.unit.as_deref().unwrap_or("—")
+                    ev.unit.as_deref().map(esc_cell).unwrap_or_else(|| "—".into())
                 ));
             }
         }

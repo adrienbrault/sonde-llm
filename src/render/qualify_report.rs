@@ -462,12 +462,12 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
         let _ =
             write!(html, "<span><strong>Model:</strong> <span class=\"mono\">{}</span></span>", esc(&r.recipe.model));
         if let Some(ref dig) = r.recipe.image_digest {
-            let short = dig.strip_prefix("sha256:").map(|h| &h[..h.len().min(12)]).unwrap_or(dig);
+            let short: String = dig.strip_prefix("sha256:").unwrap_or(dig).chars().take(12).collect();
             let _ = write!(
                 html,
                 "<span title=\"{}\"><strong>Image:</strong> <span class=\"mono\">sha256:{}</span></span>",
                 esc(dig),
-                esc(short)
+                esc(&short)
             );
         }
         let _ = write!(html, "<span><strong>Measured (UTC):</strong> {}</span>", esc(&r.created_utc));
