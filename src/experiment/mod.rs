@@ -928,6 +928,9 @@ impl Runner {
         let ready_s = boot_log_text.as_deref().and_then(|text| crate::bootaudit::audit(text).phases.ready_s);
         if let Some(text) = &boot_log_text {
             let log_path = self.dir.join("qualify").join(format!("{}-{arm}-boot.log", a.n));
+            if let Some(parent) = log_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
             let _ = std::fs::write(log_path, text);
         }
         let ready = json!({"attempt": a.n, "arm": arm, "boot_id": boot_id, "image_digest": got.image_digest,

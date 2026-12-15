@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::json;
@@ -153,7 +153,7 @@ enum Command {
     /// image pinned by digest and its cache keyed by it) and `<out>/profile.json`, so the first boot starts from what
     /// `preflight --strict` accepts. Host glue (GPU locks, gateways, private paths) wraps the starter rather than
     /// editing it. Exits 2 without writing on invalid options or existing files (see `--force`).
-    Init(InitArgs),
+    Init(Box<InitArgs>),
     /// Static offline checks for launcher flags (never executed), client config, and profile fixtures.
     ///
     /// Prints PREFLIGHT_OK last when the exit code is 0.
@@ -193,53 +193,7 @@ enum Command {
     /// `--only <row>` to replay one row).
     ///
     /// Stops before contacting the server if preflight fails.
-    Gate {
-        #[command(flatten)]
-        target: Target,
-        /// Launcher shell script or JSON argv for the preflight layer; `-` reads either from stdin.
-        #[arg(long)]
-        launcher: Option<PathBuf>,
-        /// Checkpoint config.json (or its directory) for the preflight vision expectation.
-        #[arg(long)]
-        checkpoint: Option<PathBuf>,
-        /// Also run the growing multi-agent replay (N09, N11).
-        #[arg(long)]
-        replay: bool,
-        /// Private local JSONL replayed after the synthetic replay.
-        #[arg(long, requires = "replay")]
-        recorded: Option<PathBuf>,
-        /// Also run the opt-in concurrent behaviour probes (N20 count-churn, N21 two-turn-replay, N22
-        /// decode-prefill, N23 greedy-repeat), each beside its concurrency-1 control; sizes and thresholds come from
-        /// the profile's `behaviour` section.
-        #[arg(long, conflicts_with = "smoke")]
-        behaviour: bool,
-        /// Skip the cliff layer (N14–N16).
-        #[arg(long)]
-        no_cliff: bool,
-        /// Skip N16 Prometheus and GPU telemetry (useful when testing through a shared gateway).
-        #[arg(long, conflicts_with = "no_cliff")]
-        no_telemetry: bool,
-        /// Skip cliff's redundant cold deep prefill (N14) and defer N16 gpu-health / host-memory to a subsequent
-        /// `bench --mode qualify --sample-vram --gate-report <gate.json>` run.
-        #[arg(long, conflicts_with = "no_cliff")]
-        defer_deep_prefill: bool,
-        /// Broken-boot check after a boot, about a minute where cold prefill is fast (the deep cold prefill
-        /// dominates): preflight only with --launcher or --checkpoint, discovery, the six known answers of N12,
-        /// image-read, prefix-cache, effort-and-reasoning, tools-json and reasoning-history, no replay, and the cliff
-        /// layer (N14 with deep prefix reuse and the deep needle, N15's mixed-prefill, N16 with VRAM sampled during
-        /// the deep prefill). The rest of N01–N13, prefill-contention and the replay stay with the full gate. Its report's command is `gate --smoke`: never gate
-        /// evidence for a publishable receipt.
-        #[arg(long, conflicts_with_all = ["replay", "recorded", "no_cliff"])]
-        smoke: bool,
-        /// Hard wall-clock seconds; default the sum of the layers' budgets (180 with --smoke; with --only, the
-        /// profile's live_budget_s per wave of --concurrency repeats).
-        #[arg(long)]
-        budget: Option<f64>,
-        #[command(flatten)]
-        row: RowReplayArgs,
-        #[command(flatten)]
-        out: Output,
-    },
+    Gate(Box<GateCmdArgs>),
     /// Fixed-work floor/ceiling measurements and a determinism digest, written to receipt.json; `--mode sweep`
     /// instead climbs concurrency in one closed loop to the knee.
     ///
@@ -248,79 +202,7 @@ enum Command {
     /// peak KV-cache usage and the preemption counter's growth. A cell that preempted is noted (its throughput
     /// includes recompute); without metrics the cells carry neither and the receipt says so once. `--no-telemetry`
     /// turns the scrapes off.
-    Bench {
-        #[command(flatten)]
-        target: Target,
-        /// `qualify` (the profile's full counts, publishable) or `sweep` (an adaptive concurrency curve with its
-        /// knee; an exploration tool, never publishable). Comparisons between builds use `measure`.
-        #[arg(long, default_value = "qualify")]
-        mode: sonde_llm::bench::Mode,
-        /// Recipe name shown on charts and cards.
-        #[arg(long)]
-        recipe_name: Option<String>,
-        /// The release this run measures (e.g. r3), the label a README progression shows for it (`render --readme
-        /// --history-dir`) instead of the image tag, which can serve several releases: letters, digits, `.`, `_`, `+`
-        /// and `-`. A `<stem>.release.json` beside the receipt overrides it later.
-        #[arg(long)]
-        release: Option<String>,
-        /// What the release changed, one line of Markdown (links and code allowed; no line break and no `|`), shown in
-        /// the README progression's Description column.
-        #[arg(long)]
-        description: Option<String>,
-        /// Image reference as served (e.g. registry/repo:tag).
-        #[arg(long)]
-        image: Option<String>,
-        /// The exact image measured (`sha256:...`); required for a publishable receipt.
-        #[arg(long)]
-        image_digest: Option<String>,
-        /// Gate or check report (JSON) from the same image, attached to the receipt; repeatable.
-        #[arg(long)]
-        gate_report: Vec<PathBuf>,
-        /// A `kl compare` or `kl score` report (--json-out) of the same image, attached to the receipt so its
-        /// divergence from a reference travels with its speed; repeatable. `NAME=PATH` names it (letters, digits,
-        /// `.`, `_`, `+`, `-`; e.g. `bf16=kl-bf16.json`), a bare PATH is named `kl`. An invalid name or one given twice
-        /// exits 2. A raw-tier report is read only from a directory holding `.sonde-private` (else exit 2), keeps its
-        /// tier, and attaches its corpus hash keyed by HMAC-SHA256 under a salt kept beside it.
-        #[arg(long, value_name = "[NAME=]PATH")]
-        kl_report: Vec<String>,
-        /// Served GPU KV pool size in tokens (recorded in the receipt and shown in `history`).
-        #[arg(long, conflicts_with = "boot_audit")]
-        kv_pool: Option<u64>,
-        /// A `boot-audit --json-out` file or raw boot log to read the served KV pool size from, and, with a
-        /// checkpoint, the serving flags its engine-args line records (lines that differ, two boots, exit 2).
-        #[arg(long, conflicts_with = "kv_pool")]
-        boot_audit: Option<PathBuf>,
-        #[command(flatten)]
-        manifest: ManifestArgs,
-        /// Hardware fact for the receipt (CPU, interconnect, power policy); repeatable.
-        #[arg(long)]
-        hardware_note: Vec<String>,
-        /// Where the receipt is written. `--out` is the same flag.
-        #[arg(long, alias = "out", default_value = "receipt.json")]
-        receipt_out: PathBuf,
-        /// Read no Prometheus metrics (a server behind a shared gateway, or no scrapes beside the timed requests):
-        /// qualify cells carry no cache pressure and a sweep does not use its preemptions stop rule; the receipt
-        /// says so.
-        #[arg(long)]
-        no_telemetry: bool,
-        /// Atomically rewrite this JSON file after each qualify cell or sweep level.
-        #[arg(long, value_name = "PATH")]
-        status_file: Option<PathBuf>,
-        /// Always send two dedicated greedy determinism requests instead of reusing compatible ceiling@c1 completions.
-        #[arg(long)]
-        no_reuse_determinism: bool,
-        /// Sample GPU VRAM (nvidia-smi) and host memory around the deep prefill ramp, updating any deferred
-        /// cliff/gpu-health and cliff/host-memory rows in --gate-report.
-        #[arg(long)]
-        sample_vram: bool,
-        /// Override bench.prefill_ramp with explicit token depths (comma-separated, e.g. 32k,64k,128k,256k,500k;
-        /// pass "legacy" or "" for the legacy single-length cold prefill cell).
-        #[arg(long, value_name = "DEPTHS")]
-        prefill_ramp: Option<String>,
-        /// Hard wall-clock seconds; default 2 h for qualify, 15 min for sweep.
-        #[arg(long)]
-        budget: Option<f64>,
-    },
+    Bench(Box<BenchCmdArgs>),
     /// Combined qualification run: optional boot-audit + `gate --replay --strict` + `bench --mode qualify` in one
     /// invocation, deferring cliff's redundant cold deep prefill so N16 VRAM and host-memory watermarks are measured
     /// directly during bench's deeper max-context prefill ramp.
@@ -329,134 +211,7 @@ enum Command {
     ///
     /// Measures every shape of the profile's `bench.shapes` in steady passes on prompts fixed by `--seed` and
     /// `--block`, written as a receipt (never publishable). Exits 1 when a shape could not be measured.
-    Measure {
-        #[command(flatten)]
-        target: Target,
-        /// With --block, fixes every prompt: the same seed and block send byte-identical prompts in both arms.
-        #[arg(long)]
-        seed: String,
-        /// The block's index; blocks with different indexes share no prompt prefix. With --inboot-pairs, the first
-        /// pair's index (default 0).
-        #[arg(long, required_unless_present = "inboot_pairs")]
-        block: Option<u32>,
-        /// The arm's label, e.g. base or candidate. Not used with --inboot-pairs (use --base-arm / --candidate-arm).
-        #[arg(long, required_unless_present = "inboot_pairs", conflicts_with = "inboot_pairs")]
-        arm: Option<String>,
-        /// Run N interleaved OFF/ON pairs against one already-running server without restarting or re-priming,
-        /// stamping every block with one shared boot_id and `inboot: true`. Writes <base>-b<k>.json and
-        /// <candidate>-b<k>.json into --run-dir in the seed's randomized pair order.
-        #[arg(long, value_name = "N", requires = "run_dir", conflicts_with = "receipt_out")]
-        inboot_pairs: Option<usize>,
-        /// Base (OFF) arm label for --inboot-pairs.
-        #[arg(long, default_value = "base")]
-        base_arm: String,
-        /// Candidate (ON) arm label for --inboot-pairs.
-        #[arg(long, default_value = "candidate")]
-        candidate_arm: String,
-        /// Write --off-val / --on-val to this file before each arm's block in --inboot-pairs.
-        #[arg(long, requires = "inboot_pairs", conflicts_with = "toggle_cmd")]
-        toggle_file: Option<PathBuf>,
-        /// Run `sh -c CMD` (with SONDE_ARM, SONDE_VAL, SONDE_BLOCK) before each arm's block in --inboot-pairs.
-        #[arg(long, requires = "inboot_pairs", conflicts_with = "toggle_file")]
-        toggle_cmd: Option<String>,
-        /// Value written or passed in SONDE_VAL for the base (OFF) arm in --inboot-pairs.
-        #[arg(long, default_value = "0")]
-        off_val: String,
-        /// Value written or passed in SONDE_VAL for the candidate (ON) arm in --inboot-pairs.
-        #[arg(long, default_value = "1")]
-        on_val: String,
-        /// Reuse the first pair's prompt prefix across --inboot-pairs (the default), so a deep-context KV cache stays
-        /// warm across OFF/ON toggles. Block numbers on disk still advance.
-        #[arg(long, action = clap::ArgAction::SetTrue, requires = "inboot_pairs", conflicts_with = "no_reuse_prefix")]
-        reuse_prefix: bool,
-        /// Give each --inboot-pairs pair its own prompt prefix (the block index), which drops a deep-context KV cache
-        /// between pairs.
-        #[arg(long, action = clap::ArgAction::SetTrue, requires = "inboot_pairs")]
-        no_reuse_prefix: bool,
-        /// Candidate levers for one boot, comma-separated `NAME=VAL`. Each lever is interleaved with the base arm.
-        #[arg(long, value_name = "NAME=VAL[,NAME=VAL...]", requires = "inboot_pairs")]
-        toggle_matrix: Option<String>,
-        /// One candidate lever `NAME=VAL` for --inboot-pairs. Repeatable. Combined with --toggle-matrix.
-        #[arg(long, value_name = "NAME=VAL", requires = "inboot_pairs")]
-        toggle_arm: Vec<String>,
-        /// Toggle value for the base arm when --toggle-matrix or --toggle-arm is set. Default: --off-val.
-        #[arg(long, requires = "inboot_pairs")]
-        toggle_base: Option<String>,
-        /// Warn when a concurrent shape's steady decode overlap is shorter than this many seconds (`0` disables).
-        #[arg(long, default_value_t = 5.0)]
-        min_overlap_s: f64,
-        /// Atomically rewrite this JSON file after each shape, or after each in-boot pair.
-        #[arg(long, value_name = "PATH")]
-        status_file: Option<PathBuf>,
-        /// Scrape Prometheus /metrics before and after each block to record step_ms, accepted_per_step,
-        /// kv_cache_usage and preemptions in the block receipt.
-        #[arg(long)]
-        telemetry: bool,
-        /// Explicit Prometheus /metrics URL (implies --telemetry); default <server root>/metrics.
-        #[arg(long)]
-        metrics_url: Option<String>,
-        /// Optional white-box profile hook invoked before/after each measured shape (`SONDE_PHASE=before|after`,
-        /// `SONDE_SHAPE`, `SONDE_ARM`, `SONDE_BLOCK`, `SONDE_OUT_DIR`); attaches `$SONDE_OUT_DIR/profile-summary.json`
-        /// to the shape receipt when written.
-        #[arg(long, value_name = "CMD")]
-        profile_hook: Option<String>,
-        /// Run `sh -c CMD` before each measured shape (`SONDE_SHAPE_ID`, `SONDE_CONCURRENCY`,
-        /// `SONDE_CONTEXT_TOKENS`, `SONDE_ARM`, `SONDE_BLOCK`, `SONDE_PHASE=pre`).
-        #[arg(long, value_name = "CMD")]
-        pre_shape_cmd: Option<String>,
-        /// Run `sh -c CMD` after each measured shape (`SONDE_PHASE=post`, even on shape request errors).
-        #[arg(long, value_name = "CMD")]
-        post_shape_cmd: Option<String>,
-        /// Scan this directory for `.json` / `.json.gz` Chrome-trace files after measurement and reduce them.
-        #[arg(long, value_name = "DIR")]
-        profile_trace_dir: Option<PathBuf>,
-        /// Kernel classification preset for --profile-trace-dir (`default`, `moe-sm80`, `moe-sm120`, `dense-cuda`).
-        #[arg(long, value_name = "NAME", default_value = "default")]
-        profile_reduce_preset: String,
-        /// Write the reduced GPU profile JSON (`sonde-llm/profile-reduce/v1`) here when --profile-trace-dir is set.
-        #[arg(long, value_name = "FILE")]
-        profile_reduce_out: Option<PathBuf>,
-        /// What the change may move, named before the data: `identical` (one prompt set per block; decided on step
-        /// time), `numerics` (new prompts per pass; decided on decode rate), or `kernel` (a kernel or graph change: one
-        /// prompt set per block, step time decides, tokens per step reported apart, and verdict --kl-report gates PASS).
-        #[arg(long)]
-        class: sonde_llm::bench::receipt::ChangeClass,
-        /// The serving boot's identity; default the server's process_start_time_seconds when it exports one.
-        #[arg(long)]
-        boot_id: Option<String>,
-        /// Recipe name recorded in the receipt.
-        #[arg(long)]
-        recipe_name: Option<String>,
-        /// Image reference as served.
-        #[arg(long)]
-        image: Option<String>,
-        /// The exact image measured (`sha256:...`), part of the block's comparability key.
-        #[arg(long)]
-        image_digest: Option<String>,
-        /// Hardware fact for the receipt; repeatable.
-        #[arg(long)]
-        hardware_note: Vec<String>,
-        /// Write the block receipt here, overwriting any file; one of --receipt-out or --run-dir.
-        #[arg(long, conflicts_with = "run_dir", required_unless_present = "run_dir")]
-        receipt_out: Option<PathBuf>,
-        /// Write the block to DIR/<arm>-b<N>.json and refuse, before any request, a block of another tool build, seed,
-        /// class, shapes/verdict/request hash or prompt set already in DIR (and an existing file without --force);
-        /// one of --run-dir or --receipt-out.
-        #[arg(long, value_name = "DIR", conflicts_with = "receipt_out", required_unless_present = "receipt_out")]
-        run_dir: Option<PathBuf>,
-        /// The run id recorded in the block (letters, digits, `.`, `_`, `+`, `-`); default the run directory's name.
-        #[arg(long, value_name = "ID")]
-        run: Option<String>,
-        /// Overwrite this block's file in --run-dir (the other blocks are still compared).
-        #[arg(long, requires = "run_dir")]
-        force: bool,
-        /// Also write every timed output frame as JSONL (one line per request).
-        #[arg(long)]
-        raw_out: Option<PathBuf>,
-        /// Hard wall-clock seconds; default 15 min.
-        #[arg(long)]
-        budget: Option<f64>,
-    },
+    Measure(Box<MeasureCmdArgs>),
     /// Fast workload-weighted screen over the top-weight shapes of a private workload profile.
     ///
     /// Runs only the top `--top-cells` highest-weight shapes (default 3) using interleaved in-boot pairs (with
@@ -469,62 +224,7 @@ enum Command {
     /// Pairs blocks of two arms by block index, shape by shape. Reads receipts only. A pair whose cell either arm's
     /// `measure` voided is dropped for that shape; a candidate-heavy void refuses a PASS. Exits 0 PASS, 1 FAIL or
     /// VOID, 2 not comparable, 3 MORE (measure the printed block in the printed arm order, then run verdict again).
-    Verdict {
-        /// Block receipts of both arms, in any order.
-        #[arg(required_unless_present_any = ["seed", "run_dir"], conflicts_with = "run_dir")]
-        blocks: Vec<PathBuf>,
-        /// Before any block: print the first pair's arm order for this seed (exit 3).
-        #[arg(long, conflicts_with = "blocks")]
-        seed: Option<String>,
-        /// Read DIR/<base>-b<N>.json and DIR/<candidate>-b<N>.json instead of naming files (labels from --base and
-        /// --candidate; default base and candidate).
-        #[arg(long, value_name = "DIR", conflicts_with_all = ["blocks", "seed"], required_unless_present_any = ["blocks", "seed"])]
-        run_dir: Option<PathBuf>,
-        /// The base arm's label; the blocks' other label is the candidate.
-        #[arg(long, alias = "baseline", default_value = "base")]
-        base: String,
-        /// The candidate arm's label: named in the first pair's order (default `candidate`); with blocks, theirs must
-        /// match it.
-        #[arg(long)]
-        candidate: Option<String>,
-        /// The arms' shared request extras may differ: the arm switch is a request field.
-        #[arg(long)]
-        allow_request_diff: bool,
-        /// Accept blocks without GPU state; the arms' power caps and clock throttling then go unchecked.
-        #[arg(long)]
-        waive_gpu_state: bool,
-        /// Blocks that carry no boot id ran on the boot of the others: both arms in one process.
-        #[arg(long, conflicts_with = "assume_different_boots")]
-        assume_same_boot: bool,
-        /// Blocks that carry no boot id ran one boot per arm.
-        #[arg(long)]
-        assume_different_boots: bool,
-        /// Use the tighter in-boot sequential noise model (min_pairs = 2, no cross-boot floor); auto-detected when
-        /// all blocks carry `inboot: true`.
-        #[arg(long, conflicts_with = "assume_different_boots")]
-        inboot: bool,
-        /// Override the deciding metric (e.g. `step-ms` or `engine-step-ms` to decide directly on step time without
-        /// speculative acceptance variance masking wins).
-        #[arg(long, value_enum, conflicts_with = "seed")]
-        metric: Option<sonde_llm::bench::verdict::MetricOverride>,
-        /// Read the blocks as a regression guard even under a flatness rule: every margin at least 4 %; under `class
-        /// identical`, step time decides and tokens per step / decode rate refuse a PASS only on a credible loss; under
-        /// `class numerics`, per-stream decode rate decides directly; under `class kernel`, step time decides, tokens
-        /// per step is reported apart, and decode rate refuses a PASS only on a credible loss.
-        #[arg(long, conflicts_with = "seed")]
-        guard: bool,
-        /// A judged KL comparison (`kl compare` / `kl score --json-out`) to show beside the outcome; class `kernel`
-        /// needs one re-judged from its metrics against declared thresholds (status labels are not evidence) and whose
-        /// candidate image digest is on every paired candidate block.
-        #[arg(long, conflicts_with = "seed")]
-        kl_report: Option<PathBuf>,
-        /// Also write the verdict as Markdown.
-        #[arg(long)]
-        markdown_out: Option<PathBuf>,
-        /// Also write the verdict as JSON.
-        #[arg(long)]
-        json_out: Option<PathBuf>,
-    },
+    Verdict(Box<VerdictCmdArgs>),
     /// Score completed paired measure blocks against a private workload profile.
     ///
     /// Runs the same verdict gate once (PASS/FAIL/VOID/MORE) over the blocks, then weighs every covered shape's
@@ -532,61 +232,7 @@ enum Command {
     /// `--workload`. It is not a promotion gate. Exits 0 `decided`; 1 `not_met`, `covered`, `blocked` or
     /// `insufficient`; 2 invalid input, incomparable blocks or `not_decidable` (old qualify receipts). `verdict`'s own
     /// 0/1/2/3 map is unchanged.
-    Score {
-        /// Block receipts of both arms, in any order.
-        #[arg(required_unless_present_any = ["run_dir", "qualify_base"], conflicts_with_all = ["run_dir", "qualify_base"])]
-        blocks: Vec<PathBuf>,
-        /// Read DIR/<base>-b<N>.json and DIR/<candidate>-b<N>.json instead of naming files.
-        #[arg(long, value_name = "DIR", conflicts_with_all = ["blocks", "qualify_base"], required_unless_present_any = ["blocks", "qualify_base"])]
-        run_dir: Option<PathBuf>,
-        /// The base arm's label; the blocks' other label is the candidate.
-        #[arg(long, alias = "baseline", default_value = "base")]
-        base: String,
-        /// The candidate arm's label: named in `next` (default `candidate`); with blocks, theirs must match it.
-        #[arg(long)]
-        candidate: Option<String>,
-        /// Private workload profile (`sonde-llm/workload/v1`): exact shape IDs to baseline request-seconds per
-        /// baseline request-hour.
-        #[arg(long, value_name = "PATH")]
-        workload: PathBuf,
-        /// The arms' shared request extras may differ: the arm switch is a request field.
-        #[arg(long)]
-        allow_request_diff: bool,
-        /// Accept blocks without GPU state; the arms' power caps and clock throttling then go unchecked.
-        #[arg(long)]
-        waive_gpu_state: bool,
-        /// Blocks that carry no boot id ran on the boot of the others: both arms in one process.
-        #[arg(long, conflicts_with = "assume_different_boots")]
-        assume_same_boot: bool,
-        /// Blocks that carry no boot id ran one boot per arm.
-        #[arg(long)]
-        assume_different_boots: bool,
-        /// Read the blocks as a regression guard even under a flatness rule (same forward as `verdict --guard`).
-        #[arg(long)]
-        guard: bool,
-        /// A judged KL comparison to show beside the outcome, and to gate a class `kernel` PASS (as `verdict`).
-        #[arg(long)]
-        kl_report: Option<PathBuf>,
-        /// Two non-measure receipts for the old-receipt path: the result is `not_decidable` (exit 2), never a score.
-        #[arg(long, value_name = "PATH", requires = "qualify_candidate", conflicts_with_all = ["blocks", "run_dir"])]
-        qualify_base: Option<PathBuf>,
-        /// The candidate's non-measure receipt, with --qualify-base.
-        #[arg(long, value_name = "PATH", requires = "qualify_base", conflicts_with_all = ["blocks", "run_dir"])]
-        qualify_candidate: Option<PathBuf>,
-        /// Also write the workload score as Markdown.
-        #[arg(long)]
-        markdown_out: Option<PathBuf>,
-        /// Also write the workload score as JSON.
-        #[arg(long)]
-        json_out: Option<PathBuf>,
-        /// Write workload-score.json, workload-score.md and the exact workload bytes to DIR; refuses an existing score
-        /// receipt of another profile sha256 unless --force, which records reweighted_from.
-        #[arg(long, value_name = "DIR")]
-        out: Option<PathBuf>,
-        /// Overwrite a score receipt of another profile, recording `reweighted_from`.
-        #[arg(long, requires = "out")]
-        force: bool,
-    },
+    Score(Box<ScoreCmdArgs>),
     /// Plan a paired comparison offline: which cells a run can decide, its cost, its faults and the one next action.
     ///
     /// Reads the profile, a private workload profile, declared costs and optional evidence (measure blocks, declared
@@ -594,7 +240,7 @@ enum Command {
     /// Readiness is verdict-level, never a measurement decision; an unknown cost stays unknown. Opens no socket; with
     /// `--created-utc` the same inputs give byte-identical output. Exits 0 decidable, 1 descriptive or blocked, 2
     /// invalid input.
-    Plan(PlanArgs),
+    Plan(Box<PlanArgs>),
     /// Run a saved plan against a host through its adapter, resumably, or read a run directory's state.
     ///
     /// The host adapter (`sonde-llm/host-adapter/v1`, docs/experiment-runner.md) is an executable run once per verb
@@ -602,7 +248,7 @@ enum Command {
     /// RUN/journal.jsonl before it happens, so a later invocation reconciles the host first.
     #[cfg(unix)]
     #[command(subcommand)]
-    Experiment(ExperimentCmd),
+    Experiment(Box<ExperimentCmd>),
     /// Run an arbitrary command inside an exclusive GPU slot managed by a host adapter (`sonde-llm/host-adapter/v1`).
     ///
     /// Pre-checks hardware, acquires the slot / stops the daily, runs optional `--pre-cmd`, executes `<CMD...>` with
@@ -704,11 +350,11 @@ enum Command {
     },
     /// Token-level identity of greedy output (N12): record a frozen prompt set, then compare two records.
     #[command(subcommand)]
-    Identity(IdentityCmd),
+    Identity(Box<IdentityCmd>),
     /// Teacher-forced logprob divergence (N12): score a frozen corpus's prompt logprobs, then measure a candidate's
     /// next-token distributions against a reference's.
     #[command(subcommand)]
-    Kl(KlCmd),
+    Kl(Box<KlCmd>),
     /// Multi-stream decode-path KL numerics gate: capture greedy top-k logprob trajectories (`--save-ref`) and/or
     /// compare against one or more baseline references (`--ref`) for a `WITHIN_FLOOR` / `SHIFT` verdict.
     Numerics(Box<NumericsArgs>),
@@ -872,20 +518,20 @@ enum Command {
     },
     /// A public recipe repository: scaffold one, or lint one before a commit.
     #[command(subcommand)]
-    Recipe(RecipeCmd),
+    Recipe(Box<RecipeCmd>),
     /// Zero-drift release: bake one image, promote it by digest, publish that digest.
     #[command(subcommand)]
-    Release(Release),
+    Release(Box<Release>),
     /// Session corpora (`sonde-llm/session-replay-corpus/v1`), offline: no session command opens a socket.
     #[command(subcommand)]
-    Session(SessionCmd),
+    Session(Box<SessionCmd>),
     /// Replay a session corpus against one serving arm into a private run record, and pair two records offline
     /// (docs/replay.md).
     #[command(subcommand)]
-    Replay(ReplayCmd),
+    Replay(Box<ReplayCmd>),
     /// Offline GPU profile reduction (Kineto / Chrome traces).
     #[command(subcommand)]
-    Profile(ProfileCmd),
+    Profile(Box<ProfileCmd>),
     /// Scan a tree (and the commit messages that touched it) for credentials and private patterns.
     Hygiene {
         #[arg(default_value = ".")]
@@ -909,6 +555,375 @@ enum Command {
         #[arg(long, default_value_t = 5.0)]
         timeout_s: f64,
     },
+}
+
+#[derive(Args)]
+struct GateCmdArgs {
+    #[command(flatten)]
+    target: Target,
+    /// Launcher shell script or JSON argv for the preflight layer; `-` reads either from stdin.
+    #[arg(long)]
+    launcher: Option<PathBuf>,
+    /// Checkpoint config.json (or its directory) for the preflight vision expectation.
+    #[arg(long)]
+    checkpoint: Option<PathBuf>,
+    /// Also run the growing multi-agent replay (N09, N11).
+    #[arg(long)]
+    replay: bool,
+    /// Private local JSONL replayed after the synthetic replay.
+    #[arg(long, requires = "replay")]
+    recorded: Option<PathBuf>,
+    /// Also run the opt-in concurrent behaviour probes (N20 count-churn, N21 two-turn-replay, N22
+    /// decode-prefill, N23 greedy-repeat), each beside its concurrency-1 control; sizes and thresholds come from
+    /// the profile's `behaviour` section.
+    #[arg(long, conflicts_with = "smoke")]
+    behaviour: bool,
+    /// Skip the cliff layer (N14–N16).
+    #[arg(long)]
+    no_cliff: bool,
+    /// Skip N16 Prometheus and GPU telemetry (useful when testing through a shared gateway).
+    #[arg(long, conflicts_with = "no_cliff")]
+    no_telemetry: bool,
+    /// Skip cliff's redundant cold deep prefill (N14) and defer N16 gpu-health / host-memory to a subsequent
+    /// `bench --mode qualify --sample-vram --gate-report <gate.json>` run.
+    #[arg(long, conflicts_with = "no_cliff")]
+    defer_deep_prefill: bool,
+    /// Broken-boot check after a boot, about a minute where cold prefill is fast (the deep cold prefill
+    /// dominates): preflight only with --launcher or --checkpoint, discovery, the six known answers of N12,
+    /// image-read, prefix-cache, effort-and-reasoning, tools-json and reasoning-history, no replay, and the cliff
+    /// layer (N14 with deep prefix reuse and the deep needle, N15's mixed-prefill, N16 with VRAM sampled during
+    /// the deep prefill). The rest of N01–N13, prefill-contention and the replay stay with the full gate. Its report's command is `gate --smoke`: never gate
+    /// evidence for a publishable receipt.
+    #[arg(long, conflicts_with_all = ["replay", "recorded", "no_cliff"])]
+    smoke: bool,
+    /// Hard wall-clock seconds; default the sum of the layers' budgets (180 with --smoke; with --only, the
+    /// profile's live_budget_s per wave of --concurrency repeats).
+    #[arg(long)]
+    budget: Option<f64>,
+    #[command(flatten)]
+    row: RowReplayArgs,
+    #[command(flatten)]
+    out: Output,
+}
+
+#[derive(Args)]
+struct BenchCmdArgs {
+    #[command(flatten)]
+    target: Target,
+    /// `qualify` (the profile's full counts, publishable) or `sweep` (an adaptive concurrency curve with its
+    /// knee; an exploration tool, never publishable). Comparisons between builds use `measure`.
+    #[arg(long, default_value = "qualify")]
+    mode: sonde_llm::bench::Mode,
+    /// Recipe name shown on charts and cards.
+    #[arg(long)]
+    recipe_name: Option<String>,
+    /// The release this run measures (e.g. r3), the label a README progression shows for it (`render --readme
+    /// --history-dir`) instead of the image tag, which can serve several releases: letters, digits, `.`, `_`, `+`
+    /// and `-`. A `<stem>.release.json` beside the receipt overrides it later.
+    #[arg(long)]
+    release: Option<String>,
+    /// What the release changed, one line of Markdown (links and code allowed; no line break and no `|`), shown in
+    /// the README progression's Description column.
+    #[arg(long)]
+    description: Option<String>,
+    /// Image reference as served (e.g. registry/repo:tag).
+    #[arg(long)]
+    image: Option<String>,
+    /// The exact image measured (`sha256:...`); required for a publishable receipt.
+    #[arg(long)]
+    image_digest: Option<String>,
+    /// Gate or check report (JSON) from the same image, attached to the receipt; repeatable.
+    #[arg(long)]
+    gate_report: Vec<PathBuf>,
+    /// A `kl compare` or `kl score` report (--json-out) of the same image, attached to the receipt so its
+    /// divergence from a reference travels with its speed; repeatable. `NAME=PATH` names it (letters, digits,
+    /// `.`, `_`, `+`, `-`; e.g. `bf16=kl-bf16.json`), a bare PATH is named `kl`. An invalid name or one given twice
+    /// exits 2. A raw-tier report is read only from a directory holding `.sonde-private` (else exit 2), keeps its
+    /// tier, and attaches its corpus hash keyed by HMAC-SHA256 under a salt kept beside it.
+    #[arg(long, value_name = "[NAME=]PATH")]
+    kl_report: Vec<String>,
+    /// Served GPU KV pool size in tokens (recorded in the receipt and shown in `history`).
+    #[arg(long, conflicts_with = "boot_audit")]
+    kv_pool: Option<u64>,
+    /// A `boot-audit --json-out` file or raw boot log to read the served KV pool size from, and, with a
+    /// checkpoint, the serving flags its engine-args line records (lines that differ, two boots, exit 2).
+    #[arg(long, conflicts_with = "kv_pool")]
+    boot_audit: Option<PathBuf>,
+    #[command(flatten)]
+    manifest: ManifestArgs,
+    /// Hardware fact for the receipt (CPU, interconnect, power policy); repeatable.
+    #[arg(long)]
+    hardware_note: Vec<String>,
+    /// Where the receipt is written. `--out` is the same flag.
+    #[arg(long, alias = "out", default_value = "receipt.json")]
+    receipt_out: PathBuf,
+    /// Read no Prometheus metrics (a server behind a shared gateway, or no scrapes beside the timed requests):
+    /// qualify cells carry no cache pressure and a sweep does not use its preemptions stop rule; the receipt
+    /// says so.
+    #[arg(long)]
+    no_telemetry: bool,
+    /// Atomically rewrite this JSON file after each qualify cell or sweep level.
+    #[arg(long, value_name = "PATH")]
+    status_file: Option<PathBuf>,
+    /// Always send two dedicated greedy determinism requests instead of reusing compatible ceiling@c1 completions.
+    #[arg(long)]
+    no_reuse_determinism: bool,
+    /// Sample GPU VRAM (nvidia-smi) and host memory around the deep prefill ramp, updating any deferred
+    /// cliff/gpu-health and cliff/host-memory rows in --gate-report.
+    #[arg(long)]
+    sample_vram: bool,
+    /// Override bench.prefill_ramp with explicit token depths (comma-separated, e.g. 32k,64k,128k,256k,500k;
+    /// pass "legacy" or "" for the legacy single-length cold prefill cell).
+    #[arg(long, value_name = "DEPTHS")]
+    prefill_ramp: Option<String>,
+    /// Hard wall-clock seconds; default 2 h for qualify, 15 min for sweep.
+    #[arg(long)]
+    budget: Option<f64>,
+}
+
+#[derive(Args)]
+struct MeasureCmdArgs {
+    #[command(flatten)]
+    target: Target,
+    /// With --block, fixes every prompt: the same seed and block send byte-identical prompts in both arms.
+    #[arg(long)]
+    seed: String,
+    /// The block's index; blocks with different indexes share no prompt prefix. With --inboot-pairs, the first
+    /// pair's index (default 0).
+    #[arg(long, required_unless_present = "inboot_pairs")]
+    block: Option<u32>,
+    /// The arm's label, e.g. base or candidate. Not used with --inboot-pairs (use --base-arm / --candidate-arm).
+    #[arg(long, required_unless_present = "inboot_pairs", conflicts_with = "inboot_pairs")]
+    arm: Option<String>,
+    /// Run N interleaved OFF/ON pairs against one already-running server without restarting or re-priming,
+    /// stamping every block with one shared boot_id and `inboot: true`. Writes <base>-b<k>.json and
+    /// <candidate>-b<k>.json into --run-dir in the seed's randomized pair order.
+    #[arg(long, value_name = "N", requires = "run_dir", conflicts_with = "receipt_out")]
+    inboot_pairs: Option<usize>,
+    /// Base (OFF) arm label for --inboot-pairs.
+    #[arg(long, default_value = "base")]
+    base_arm: String,
+    /// Candidate (ON) arm label for --inboot-pairs.
+    #[arg(long, default_value = "candidate")]
+    candidate_arm: String,
+    /// Write --off-val / --on-val to this file before each arm's block in --inboot-pairs.
+    #[arg(long, requires = "inboot_pairs", conflicts_with = "toggle_cmd")]
+    toggle_file: Option<PathBuf>,
+    /// Run `sh -c CMD` (with SONDE_ARM, SONDE_VAL, SONDE_BLOCK) before each arm's block in --inboot-pairs.
+    #[arg(long, requires = "inboot_pairs", conflicts_with = "toggle_file")]
+    toggle_cmd: Option<String>,
+    /// Value written or passed in SONDE_VAL for the base (OFF) arm in --inboot-pairs.
+    #[arg(long, default_value = "0")]
+    off_val: String,
+    /// Value written or passed in SONDE_VAL for the candidate (ON) arm in --inboot-pairs.
+    #[arg(long, default_value = "1")]
+    on_val: String,
+    /// Reuse the first pair's prompt prefix across --inboot-pairs (the default), so a deep-context KV cache stays
+    /// warm across OFF/ON toggles. Block numbers on disk still advance.
+    #[arg(long, action = clap::ArgAction::SetTrue, requires = "inboot_pairs", conflicts_with = "no_reuse_prefix")]
+    reuse_prefix: bool,
+    /// Give each --inboot-pairs pair its own prompt prefix (the block index), which drops a deep-context KV cache
+    /// between pairs.
+    #[arg(long, action = clap::ArgAction::SetTrue, requires = "inboot_pairs")]
+    no_reuse_prefix: bool,
+    /// Candidate levers for one boot, comma-separated `NAME=VAL`. Each lever is interleaved with the base arm.
+    #[arg(long, value_name = "NAME=VAL[,NAME=VAL...]", requires = "inboot_pairs")]
+    toggle_matrix: Option<String>,
+    /// One candidate lever `NAME=VAL` for --inboot-pairs. Repeatable. Combined with --toggle-matrix.
+    #[arg(long, value_name = "NAME=VAL", requires = "inboot_pairs")]
+    toggle_arm: Vec<String>,
+    /// Toggle value for the base arm when --toggle-matrix or --toggle-arm is set. Default: --off-val.
+    #[arg(long, requires = "inboot_pairs")]
+    toggle_base: Option<String>,
+    /// Warn when a concurrent shape's steady decode overlap is shorter than this many seconds (`0` disables).
+    #[arg(long, default_value_t = 5.0)]
+    min_overlap_s: f64,
+    /// Atomically rewrite this JSON file after each shape, or after each in-boot pair.
+    #[arg(long, value_name = "PATH")]
+    status_file: Option<PathBuf>,
+    /// Scrape Prometheus /metrics before and after each block to record step_ms, accepted_per_step,
+    /// kv_cache_usage and preemptions in the block receipt.
+    #[arg(long)]
+    telemetry: bool,
+    /// Explicit Prometheus /metrics URL (implies --telemetry); default <server root>/metrics.
+    #[arg(long)]
+    metrics_url: Option<String>,
+    /// Optional white-box profile hook invoked before/after each measured shape (`SONDE_PHASE=before|after`,
+    /// `SONDE_SHAPE`, `SONDE_ARM`, `SONDE_BLOCK`, `SONDE_OUT_DIR`); attaches `$SONDE_OUT_DIR/profile-summary.json`
+    /// to the shape receipt when written.
+    #[arg(long, value_name = "CMD")]
+    profile_hook: Option<String>,
+    /// Run `sh -c CMD` before each measured shape (`SONDE_SHAPE_ID`, `SONDE_CONCURRENCY`,
+    /// `SONDE_CONTEXT_TOKENS`, `SONDE_ARM`, `SONDE_BLOCK`, `SONDE_PHASE=pre`).
+    #[arg(long, value_name = "CMD")]
+    pre_shape_cmd: Option<String>,
+    /// Run `sh -c CMD` after each measured shape (`SONDE_PHASE=post`, even on shape request errors).
+    #[arg(long, value_name = "CMD")]
+    post_shape_cmd: Option<String>,
+    /// Scan this directory for `.json` / `.json.gz` Chrome-trace files after measurement and reduce them.
+    #[arg(long, value_name = "DIR")]
+    profile_trace_dir: Option<PathBuf>,
+    /// Kernel classification preset for --profile-trace-dir (`default`, `moe-sm80`, `moe-sm120`, `dense-cuda`).
+    #[arg(long, value_name = "NAME", default_value = "default")]
+    profile_reduce_preset: String,
+    /// Write the reduced GPU profile JSON (`sonde-llm/profile-reduce/v1`) here when --profile-trace-dir is set.
+    #[arg(long, value_name = "FILE")]
+    profile_reduce_out: Option<PathBuf>,
+    /// What the change may move, named before the data: `identical` (one prompt set per block; decided on step
+    /// time), `numerics` (new prompts per pass; decided on decode rate), or `kernel` (a kernel or graph change: one
+    /// prompt set per block, step time decides, tokens per step reported apart, and verdict --kl-report gates PASS).
+    #[arg(long)]
+    class: sonde_llm::bench::receipt::ChangeClass,
+    /// The serving boot's identity; default the server's process_start_time_seconds when it exports one.
+    #[arg(long)]
+    boot_id: Option<String>,
+    /// Recipe name recorded in the receipt.
+    #[arg(long)]
+    recipe_name: Option<String>,
+    /// Image reference as served.
+    #[arg(long)]
+    image: Option<String>,
+    /// The exact image measured (`sha256:...`), part of the block's comparability key.
+    #[arg(long)]
+    image_digest: Option<String>,
+    /// Hardware fact for the receipt; repeatable.
+    #[arg(long)]
+    hardware_note: Vec<String>,
+    /// Write the block receipt here, overwriting any file; one of --receipt-out or --run-dir.
+    #[arg(long, conflicts_with = "run_dir", required_unless_present = "run_dir")]
+    receipt_out: Option<PathBuf>,
+    /// Write the block to DIR/<arm>-b<N>.json and refuse, before any request, a block of another tool build, seed,
+    /// class, shapes/verdict/request hash or prompt set already in DIR (and an existing file without --force);
+    /// one of --run-dir or --receipt-out.
+    #[arg(long, value_name = "DIR", conflicts_with = "receipt_out", required_unless_present = "receipt_out")]
+    run_dir: Option<PathBuf>,
+    /// The run id recorded in the block (letters, digits, `.`, `_`, `+`, `-`); default the run directory's name.
+    #[arg(long, value_name = "ID")]
+    run: Option<String>,
+    /// Overwrite this block's file in --run-dir (the other blocks are still compared).
+    #[arg(long, requires = "run_dir")]
+    force: bool,
+    /// Also write every timed output frame as JSONL (one line per request).
+    #[arg(long)]
+    raw_out: Option<PathBuf>,
+    /// Hard wall-clock seconds; default 15 min.
+    #[arg(long)]
+    budget: Option<f64>,
+}
+
+#[derive(Args)]
+struct VerdictCmdArgs {
+    /// Block receipts of both arms, in any order.
+    #[arg(required_unless_present_any = ["seed", "run_dir"], conflicts_with = "run_dir")]
+    blocks: Vec<PathBuf>,
+    /// Before any block: print the first pair's arm order for this seed (exit 3).
+    #[arg(long, conflicts_with = "blocks")]
+    seed: Option<String>,
+    /// Read DIR/<base>-b<N>.json and DIR/<candidate>-b<N>.json instead of naming files (labels from --base and
+    /// --candidate; default base and candidate).
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["blocks", "seed"], required_unless_present_any = ["blocks", "seed"])]
+    run_dir: Option<PathBuf>,
+    /// The base arm's label; the blocks' other label is the candidate.
+    #[arg(long, alias = "baseline", default_value = "base")]
+    base: String,
+    /// The candidate arm's label: named in the first pair's order (default `candidate`); with blocks, theirs must
+    /// match it.
+    #[arg(long)]
+    candidate: Option<String>,
+    /// The arms' shared request extras may differ: the arm switch is a request field.
+    #[arg(long)]
+    allow_request_diff: bool,
+    /// Accept blocks without GPU state; the arms' power caps and clock throttling then go unchecked.
+    #[arg(long)]
+    waive_gpu_state: bool,
+    /// Blocks that carry no boot id ran on the boot of the others: both arms in one process.
+    #[arg(long, conflicts_with = "assume_different_boots")]
+    assume_same_boot: bool,
+    /// Blocks that carry no boot id ran one boot per arm.
+    #[arg(long)]
+    assume_different_boots: bool,
+    /// Use the tighter in-boot sequential noise model (min_pairs = 2, no cross-boot floor); auto-detected when
+    /// all blocks carry `inboot: true`.
+    #[arg(long, conflicts_with = "assume_different_boots")]
+    inboot: bool,
+    /// Override the deciding metric (e.g. `step-ms` or `engine-step-ms` to decide directly on step time without
+    /// speculative acceptance variance masking wins).
+    #[arg(long, value_enum, conflicts_with = "seed")]
+    metric: Option<sonde_llm::bench::verdict::MetricOverride>,
+    /// Read the blocks as a regression guard even under a flatness rule: every margin at least 4 %; under `class
+    /// identical`, step time decides and tokens per step / decode rate refuse a PASS only on a credible loss; under
+    /// `class numerics`, per-stream decode rate decides directly; under `class kernel`, step time decides, tokens
+    /// per step is reported apart, and decode rate refuses a PASS only on a credible loss.
+    #[arg(long, conflicts_with = "seed")]
+    guard: bool,
+    /// A judged KL comparison (`kl compare` / `kl score --json-out`) to show beside the outcome; class `kernel`
+    /// needs one re-judged from its metrics against declared thresholds (status labels are not evidence) and whose
+    /// candidate image digest is on every paired candidate block.
+    #[arg(long, conflicts_with = "seed")]
+    kl_report: Option<PathBuf>,
+    /// Also write the verdict as Markdown.
+    #[arg(long)]
+    markdown_out: Option<PathBuf>,
+    /// Also write the verdict as JSON.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct ScoreCmdArgs {
+    /// Block receipts of both arms, in any order.
+    #[arg(required_unless_present_any = ["run_dir", "qualify_base"], conflicts_with_all = ["run_dir", "qualify_base"])]
+    blocks: Vec<PathBuf>,
+    /// Read DIR/<base>-b<N>.json and DIR/<candidate>-b<N>.json instead of naming files.
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["blocks", "qualify_base"], required_unless_present_any = ["blocks", "qualify_base"])]
+    run_dir: Option<PathBuf>,
+    /// The base arm's label; the blocks' other label is the candidate.
+    #[arg(long, alias = "baseline", default_value = "base")]
+    base: String,
+    /// The candidate arm's label: named in `next` (default `candidate`); with blocks, theirs must match it.
+    #[arg(long)]
+    candidate: Option<String>,
+    /// Private workload profile (`sonde-llm/workload/v1`): exact shape IDs to baseline request-seconds per
+    /// baseline request-hour.
+    #[arg(long, value_name = "PATH")]
+    workload: PathBuf,
+    /// The arms' shared request extras may differ: the arm switch is a request field.
+    #[arg(long)]
+    allow_request_diff: bool,
+    /// Accept blocks without GPU state; the arms' power caps and clock throttling then go unchecked.
+    #[arg(long)]
+    waive_gpu_state: bool,
+    /// Blocks that carry no boot id ran on the boot of the others: both arms in one process.
+    #[arg(long, conflicts_with = "assume_different_boots")]
+    assume_same_boot: bool,
+    /// Blocks that carry no boot id ran one boot per arm.
+    #[arg(long)]
+    assume_different_boots: bool,
+    /// Read the blocks as a regression guard even under a flatness rule (same forward as `verdict --guard`).
+    #[arg(long)]
+    guard: bool,
+    /// A judged KL comparison to show beside the outcome, and to gate a class `kernel` PASS (as `verdict`).
+    #[arg(long)]
+    kl_report: Option<PathBuf>,
+    /// Two non-measure receipts for the old-receipt path: the result is `not_decidable` (exit 2), never a score.
+    #[arg(long, value_name = "PATH", requires = "qualify_candidate", conflicts_with_all = ["blocks", "run_dir"])]
+    qualify_base: Option<PathBuf>,
+    /// The candidate's non-measure receipt, with --qualify-base.
+    #[arg(long, value_name = "PATH", requires = "qualify_base", conflicts_with_all = ["blocks", "run_dir"])]
+    qualify_candidate: Option<PathBuf>,
+    /// Also write the workload score as Markdown.
+    #[arg(long)]
+    markdown_out: Option<PathBuf>,
+    /// Also write the workload score as JSON.
+    #[arg(long)]
+    json_out: Option<PathBuf>,
+    /// Write workload-score.json, workload-score.md and the exact workload bytes to DIR; refuses an existing score
+    /// receipt of another profile sha256 unless --force, which records reweighted_from.
+    #[arg(long, value_name = "DIR")]
+    out: Option<PathBuf>,
+    /// Overwrite a score receipt of another profile, recording `reweighted_from`.
+    #[arg(long, requires = "out")]
+    force: bool,
 }
 
 #[derive(Args, Clone)]
@@ -4886,6 +4901,10 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             let profile = load_profile(&target.profile, target.model.as_deref())?.ok_or_else(|| {
                 sonde_llm::schema::config_err("promote verifies against a profile: pass --profile or --client-config")
             })?;
+            let restart_timeout = sonde_llm::http::checked_duration(restart_timeout_s, "--restart-timeout")
+                .map_err(|e| sonde_llm::schema::config_err(e.to_string()))?;
+            let health_timeout = sonde_llm::http::checked_duration(health_timeout_s, "--health-timeout")
+                .map_err(|e| sonde_llm::schema::config_err(e.to_string()))?;
             let health = Client::new(
                 &target.base_url,
                 "",
@@ -4897,8 +4916,8 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 pin_file,
                 image,
                 restart,
-                restart_timeout: Duration::from_secs_f64(restart_timeout_s),
-                health_timeout: Duration::from_secs_f64(health_timeout_s),
+                restart_timeout,
+                health_timeout,
                 container,
                 manifest: cleared.manifest.clone(),
                 manifest_pin,
@@ -5523,68 +5542,50 @@ fn main() -> ExitCode {
             Command::Check { target, replay, recorded, behaviour, tier, budget, out } => {
                 run_check(target, replay, recorded, behaviour, tier, budget, out).await
             }
-            Command::Init(args) => run_init(args),
+            Command::Init(args) => run_init(*args),
             Command::Preflight { launcher, profile, model, checkpoint, out } => {
                 run_preflight(launcher, profile, model, checkpoint, out)
             }
             Command::Cliff { target, no_telemetry, budget, out } => run_cliff(target, no_telemetry, budget, out).await,
-            Command::Gate {
-                target,
-                launcher,
-                checkpoint,
-                replay,
-                recorded,
-                behaviour,
-                no_cliff,
-                no_telemetry,
-                defer_deep_prefill,
-                row,
-                smoke,
-                budget,
-                out,
-            } => match row.only {
-                Some(_) => run_row_replay(target, row, budget, out).await,
-                None => {
-                    run_gate(
-                        target,
-                        launcher,
-                        checkpoint,
-                        replay,
-                        recorded,
-                        behaviour,
-                        no_cliff,
-                        no_telemetry,
-                        defer_deep_prefill,
-                        smoke,
-                        budget,
-                        out,
-                    )
-                    .await
+            Command::Gate(cmd) => {
+                let GateCmdArgs {
+                    target,
+                    launcher,
+                    checkpoint,
+                    replay,
+                    recorded,
+                    behaviour,
+                    no_cliff,
+                    no_telemetry,
+                    defer_deep_prefill,
+                    row,
+                    smoke,
+                    budget,
+                    out,
+                } = *cmd;
+                match row.only {
+                    Some(_) => run_row_replay(target, row, budget, out).await,
+                    None => {
+                        run_gate(
+                            target,
+                            launcher,
+                            checkpoint,
+                            replay,
+                            recorded,
+                            behaviour,
+                            no_cliff,
+                            no_telemetry,
+                            defer_deep_prefill,
+                            smoke,
+                            budget,
+                            out,
+                        )
+                        .await
+                    }
                 }
-            },
-            Command::Bench {
-                target,
-                mode,
-                recipe_name,
-                release,
-                description,
-                image,
-                image_digest,
-                gate_report,
-                kl_report,
-                kv_pool,
-                boot_audit,
-                manifest,
-                hardware_note,
-                receipt_out,
-                no_telemetry,
-                status_file,
-                no_reuse_determinism,
-                sample_vram,
-                prefill_ramp,
-                budget,
-            } => {
-                run_bench(BenchArgs {
+            }
+            Command::Bench(cmd) => {
+                let BenchCmdArgs {
                     target,
                     mode,
                     recipe_name,
@@ -5605,51 +5606,37 @@ fn main() -> ExitCode {
                     sample_vram,
                     prefill_ramp,
                     budget,
-                })
-                .await
+                } = *cmd;
+                {
+                    run_bench(BenchArgs {
+                        target,
+                        mode,
+                        recipe_name,
+                        release,
+                        description,
+                        image,
+                        image_digest,
+                        gate_report,
+                        kl_report,
+                        kv_pool,
+                        boot_audit,
+                        manifest,
+                        hardware_note,
+                        receipt_out,
+                        no_telemetry,
+                        status_file,
+                        no_reuse_determinism,
+                        sample_vram,
+                        prefill_ramp,
+                        budget,
+                    })
+                    .await
+                }
             }
             Command::Qualify(args) => run_qualify(*args).await,
-            Command::Measure {
-                target,
-                seed,
-                block,
-                arm,
-                inboot_pairs,
-                base_arm,
-                candidate_arm,
-                toggle_file,
-                toggle_cmd,
-                off_val,
-                on_val,
-                reuse_prefix,
-                no_reuse_prefix,
-                toggle_matrix,
-                toggle_arm,
-                toggle_base,
-                min_overlap_s,
-                status_file,
-                telemetry,
-                metrics_url,
-                profile_hook,
-                pre_shape_cmd,
-                post_shape_cmd,
-                profile_trace_dir,
-                profile_reduce_preset,
-                profile_reduce_out,
-                class,
-                boot_id,
-                recipe_name,
-                image,
-                image_digest,
-                hardware_note,
-                receipt_out,
-                run_dir,
-                run,
-                force,
-                raw_out,
-                budget,
-            } => {
-                let args = MeasureArgs {
+            Command::Measure(cmd) => {
+                let MeasureCmdArgs {
+                    target,
                     seed,
                     block,
                     arm,
@@ -5687,72 +5674,92 @@ fn main() -> ExitCode {
                     force,
                     raw_out,
                     budget,
-                };
-                run_measure(target, args).await
+                } = *cmd;
+                {
+                    let args = MeasureArgs {
+                        seed,
+                        block,
+                        arm,
+                        inboot_pairs,
+                        base_arm,
+                        candidate_arm,
+                        toggle_file,
+                        toggle_cmd,
+                        off_val,
+                        on_val,
+                        reuse_prefix,
+                        no_reuse_prefix,
+                        toggle_matrix,
+                        toggle_arm,
+                        toggle_base,
+                        min_overlap_s,
+                        status_file,
+                        telemetry,
+                        metrics_url,
+                        profile_hook,
+                        pre_shape_cmd,
+                        post_shape_cmd,
+                        profile_trace_dir,
+                        profile_reduce_preset,
+                        profile_reduce_out,
+                        class,
+                        boot_id,
+                        recipe_name,
+                        image,
+                        image_digest,
+                        hardware_note,
+                        receipt_out,
+                        run_dir,
+                        run,
+                        force,
+                        raw_out,
+                        budget,
+                    };
+                    run_measure(target, args).await
+                }
             }
             Command::Screen(args) => run_screen(*args).await,
-            Command::Verdict {
-                blocks,
-                seed,
-                run_dir,
-                base,
-                candidate,
-                allow_request_diff,
-                waive_gpu_state,
-                assume_same_boot,
-                assume_different_boots,
-                inboot,
-                metric,
-                guard,
-                kl_report,
-                markdown_out,
-                json_out,
-            } => {
-                use sonde_llm::bench::verdict::{BootAssumption, Options};
-                let assume = match (assume_same_boot, assume_different_boots) {
-                    (true, _) => Some(BootAssumption::SameBoot),
-                    (_, true) => Some(BootAssumption::DifferentBoots),
-                    _ => None,
-                };
-                let opts = Options {
+            Command::Verdict(cmd) => {
+                let VerdictCmdArgs {
+                    blocks,
+                    seed,
+                    run_dir,
                     base,
                     candidate,
                     allow_request_diff,
                     waive_gpu_state,
-                    assume,
-                    guard,
-                    fidelity: None,
+                    assume_same_boot,
+                    assume_different_boots,
                     inboot,
                     metric,
-                };
-                run_verdict(blocks, run_dir, seed, opts, kl_report, markdown_out, json_out)
+                    guard,
+                    kl_report,
+                    markdown_out,
+                    json_out,
+                } = *cmd;
+                {
+                    use sonde_llm::bench::verdict::{BootAssumption, Options};
+                    let assume = match (assume_same_boot, assume_different_boots) {
+                        (true, _) => Some(BootAssumption::SameBoot),
+                        (_, true) => Some(BootAssumption::DifferentBoots),
+                        _ => None,
+                    };
+                    let opts = Options {
+                        base,
+                        candidate,
+                        allow_request_diff,
+                        waive_gpu_state,
+                        assume,
+                        guard,
+                        fidelity: None,
+                        inboot,
+                        metric,
+                    };
+                    run_verdict(blocks, run_dir, seed, opts, kl_report, markdown_out, json_out)
+                }
             }
-            Command::Score {
-                blocks,
-                run_dir,
-                base,
-                candidate,
-                workload,
-                allow_request_diff,
-                waive_gpu_state,
-                assume_same_boot,
-                assume_different_boots,
-                guard,
-                kl_report,
-                qualify_base,
-                qualify_candidate,
-                markdown_out,
-                json_out,
-                out,
-                force,
-            } => {
-                use sonde_llm::bench::verdict::BootAssumption;
-                let assume = match (assume_same_boot, assume_different_boots) {
-                    (true, _) => Some(BootAssumption::SameBoot),
-                    (_, true) => Some(BootAssumption::DifferentBoots),
-                    _ => None,
-                };
-                run_score(ScoreArgs {
+            Command::Score(cmd) => {
+                let ScoreCmdArgs {
                     blocks,
                     run_dir,
                     base,
@@ -5760,20 +5767,47 @@ fn main() -> ExitCode {
                     workload,
                     allow_request_diff,
                     waive_gpu_state,
-                    assume,
+                    assume_same_boot,
+                    assume_different_boots,
                     guard,
                     kl_report,
                     qualify_base,
                     qualify_candidate,
-                    json_out,
                     markdown_out,
+                    json_out,
                     out,
                     force,
-                })
+                } = *cmd;
+                {
+                    use sonde_llm::bench::verdict::BootAssumption;
+                    let assume = match (assume_same_boot, assume_different_boots) {
+                        (true, _) => Some(BootAssumption::SameBoot),
+                        (_, true) => Some(BootAssumption::DifferentBoots),
+                        _ => None,
+                    };
+                    run_score(ScoreArgs {
+                        blocks,
+                        run_dir,
+                        base,
+                        candidate,
+                        workload,
+                        allow_request_diff,
+                        waive_gpu_state,
+                        assume,
+                        guard,
+                        kl_report,
+                        qualify_base,
+                        qualify_candidate,
+                        json_out,
+                        markdown_out,
+                        out,
+                        force,
+                    })
+                }
             }
-            Command::Plan(args) => run_plan(args),
+            Command::Plan(args) => run_plan(*args),
             #[cfg(unix)]
-            Command::Experiment(cmd) => Ok(run_experiment(cmd).await),
+            Command::Experiment(cmd) => Ok(run_experiment(*cmd).await),
             #[cfg(unix)]
             Command::Run {
                 adapter,
@@ -5846,30 +5880,40 @@ fn main() -> ExitCode {
                 theme,
                 html,
             }),
-            Command::Recipe(cmd) => run_recipe(cmd),
+            Command::Recipe(cmd) => run_recipe(*cmd),
             #[cfg(feature = "render")]
             Command::History { dir, markdown_out, json_out, chart_out, chart_spec } => {
                 run_history(dir, markdown_out, json_out, chart_out, chart_spec)
             }
-            Command::Release(cmd) => run_release(cmd).await,
-            Command::Identity(cmd) => run_identity(cmd).await,
-            Command::Kl(cmd) => run_kl(cmd).await,
+            Command::Release(cmd) => run_release(*cmd).await,
+            Command::Identity(cmd) => run_identity(*cmd).await,
+            Command::Kl(cmd) => run_kl(*cmd).await,
             Command::Numerics(args) => run_numerics(*args).await,
-            Command::BootAudit { log, log_flag, baseline, growth_pct, min_growth_s, json_out, json, strict, profile } => {
-                run_boot_audit(BootAuditArgs {
-                    log: log.or(log_flag).expect("clap requires <LOG> or --log"),
-                    baseline,
-                    thresholds: sonde_llm::bootaudit::Thresholds { growth_pct, min_growth_s },
-                    json_out,
-                    json,
-                    strict,
-                    profile,
-                })
-            }
-            Command::Session(cmd) => run_session(cmd),
-            Command::Replay(cmd @ ReplayCmd::Pair { .. }) => run_replay_pair(cmd),
-            Command::Replay(cmd) => run_replay(cmd).await,
-            Command::Profile(cmd) => run_profile(cmd),
+            Command::BootAudit {
+                log,
+                log_flag,
+                baseline,
+                growth_pct,
+                min_growth_s,
+                json_out,
+                json,
+                strict,
+                profile,
+            } => run_boot_audit(BootAuditArgs {
+                log: log.or(log_flag).expect("clap requires <LOG> or --log"),
+                baseline,
+                thresholds: sonde_llm::bootaudit::Thresholds { growth_pct, min_growth_s },
+                json_out,
+                json,
+                strict,
+                profile,
+            }),
+            Command::Session(cmd) => run_session(*cmd),
+            Command::Replay(cmd) => match *cmd {
+                cmd @ ReplayCmd::Pair { .. } => run_replay_pair(cmd),
+                cmd => run_replay(cmd).await,
+            },
+            Command::Profile(cmd) => run_profile(*cmd),
             Command::Hygiene { root, deny_file, git_history } => run_hygiene(root, deny_file, git_history),
             Command::JudgePython { .. } => unreachable!("handled above"),
         }
@@ -5905,8 +5949,11 @@ mod cli_parse_tests {
                 "--allow-unqualified",
                 "--dry-run",
             ]);
-            let Command::Release(Release::Publish { image_id, repo, dry_run, .. }) = cli.command else {
+            let Command::Release(release) = cli.command else {
                 panic!("parsed a different command");
+            };
+            let Release::Publish { image_id, repo, dry_run, .. } = *release else {
+                panic!("parsed a different release subcommand");
             };
             assert_eq!(
                 (image_id.as_str(), repo.as_str(), dry_run),
@@ -5919,10 +5966,10 @@ mod cli_parse_tests {
     fn bench_accepts_out_as_receipt_out() {
         for flag in ["--receipt-out", "--out"] {
             let cli = parse(&["sonde-llm", "bench", "--base-url", "http://127.0.0.1:9/v1", flag, "block.json"]);
-            let Command::Bench { receipt_out, .. } = cli.command else {
+            let Command::Bench(bench) = cli.command else {
                 panic!("parsed a different command");
             };
-            assert_eq!(receipt_out, PathBuf::from("block.json"));
+            assert_eq!(bench.receipt_out, PathBuf::from("block.json"));
         }
     }
 
@@ -5951,25 +5998,19 @@ mod cli_parse_tests {
     #[test]
     fn verdict_accepts_baseline_alias() {
         let cli = parse(&["sonde-llm", "verdict", "--guard", "--baseline", "r20", "a.json", "b.json"]);
-        let Command::Verdict { base, guard, .. } = cli.command else {
+        let Command::Verdict(verdict) = cli.command else {
             panic!("parsed a different command");
         };
-        assert_eq!(base, "r20");
-        assert!(guard);
+        assert_eq!(verdict.base, "r20");
+        assert!(verdict.guard);
     }
 
     #[cfg(feature = "render")]
     #[test]
     fn history_rejects_svg_file_as_chart_out() {
         let tmp = tempfile::tempdir().unwrap();
-        let err = run_history(
-            tmp.path().to_path_buf(),
-            None,
-            None,
-            Some(tmp.path().join("release-history.svg")),
-            None,
-        )
-        .unwrap_err();
+        let err = run_history(tmp.path().to_path_buf(), None, None, Some(tmp.path().join("release-history.svg")), None)
+            .unwrap_err();
         assert!(err.to_string().contains("--chart-out expects an output directory"), "{err}");
     }
 }

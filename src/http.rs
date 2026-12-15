@@ -452,6 +452,14 @@ pub fn http_client() -> ApiResult<reqwest::Client> {
         .map_err(|e| ApiError::Config(format!("HTTP client: {e}")))
 }
 
+/// Convert a positive finite seconds value into a `Duration` without panicking on `NaN`, `inf`, or negative inputs.
+pub fn checked_duration(secs: f64, name: &str) -> Result<Duration, ApiError> {
+    if !secs.is_finite() || secs <= 0.0 || secs > 1e7 {
+        return Err(ApiError::Config(format!("{name} must be a finite number in (0, 1e7], got {secs}")));
+    }
+    Ok(Duration::from_secs_f64(secs))
+}
+
 impl Client {
     /// `api_key_env` names an environment variable; the key value never appears in argv or output.
     pub fn new(
@@ -479,7 +487,7 @@ impl Client {
             root,
             model: model.to_string(),
             auth,
-            read_timeout: Duration::from_secs_f64(read_timeout_s.max(0.001)),
+            read_timeout: checked_duration(read_timeout_s.max(0.001), "read_timeout_s")?,
             deadline,
             recent: Arc::new(Mutex::new(VecDeque::new())),
             tap: None,

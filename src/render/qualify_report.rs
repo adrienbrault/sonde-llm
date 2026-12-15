@@ -664,30 +664,6 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
             if let Some(strip) = strip_svg {
                 let _ = writeln!(html, "<div class=\"chart-card\">{strip}</div>");
             }
-            if let Some(sc) =
-                input.score.filter(|v| v.get("schema").and_then(|s| s.as_str()) == Some("sonde-llm/workload-score/v1"))
-            {
-                let decision = sc.get("decision").and_then(|v| v.as_str()).unwrap_or("unknown");
-                let saved = sc.pointer("/score/covered_saved_s_per_request_hour").and_then(|v| v.as_f64());
-                let lo = sc.pointer("/score/lower_bound").and_then(|v| v.as_f64());
-                let hi = sc.pointer("/score/upper_bound").and_then(|v| v.as_f64());
-                let prof = sc.pointer("/profile/name").and_then(|v| v.as_str()).unwrap_or("workload");
-                let dcls = match decision {
-                    "decided" => "pass",
-                    "blocked" | "not_met" => "fail",
-                    _ => "warn",
-                };
-                let val_str = saved.map_or_else(|| "—".into(), |s| format!("{s:+.1} s/req-h"));
-                let ci_str = match (lo, hi) {
-                    (Some(a), Some(b)) => format!("[{a:+.1}, {b:+.1}] · {}", esc(prof)),
-                    _ => esc(prof),
-                };
-                let _ = writeln!(
-                    html,
-                    "<div class=\"kpi\"><div class=\"label\">Workload Score <span class=\"badge {dcls}\">{}</span></div><div class=\"val\">{val_str}</div><div class=\"sub\">{ci_str}</div></div>",
-                    esc(decision)
-                );
-            }
             html.push_str("</section>\n");
         }
 
@@ -962,5 +938,14 @@ mod tests {
         assert!(html.contains("<circle cx="));
         assert!(!thin_percentile(500, 0.99));
         assert!(thin_percentile(499, 0.99));
+        let score = serde_json::json!({
+            "schema": "sonde-llm/workload-score/v1",
+            "decision": "decided",
+            "profile": { "name": "coding" },
+            "score": { "covered_saved_s_per_request_hour": 12.3, "lower_bound": 4.0, "upper_bound": 20.0 }
+        });
+        let with_score =
+            render(&Input { receipt: Some(&receipt), score: Some(&score), tool_build: "test", ..Default::default() });
+        assert_eq!(with_score.matches("Workload Score").count(), 1, "Workload Score KPI must render once");
     }
 }

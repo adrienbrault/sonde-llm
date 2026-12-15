@@ -218,27 +218,43 @@ pub fn score_screen(
     if !(selected_weight > 0.0 && total_workload_weight > 0.0) {
         return Err("screen needs positive selected workload weight".into());
     }
-    let mut min_len = usize::MAX;
-    let mut shape_series: Vec<(&str, f64, &verdict::ShapeVerdict)> = Vec::new();
+    let mut shape_series: Vec<(&str, f64, &verdict::ShapeVerdict, std::collections::BTreeMap<usize, f64>)> = Vec::new();
     for (id, w) in selected {
         if let Some(sv) = v.shapes.iter().find(|s| s.id == *id)
             && !sv.d.is_empty()
         {
-            min_len = min_len.min(sv.d.len());
-            shape_series.push((id.as_str(), *w, sv));
+            let indices: Vec<usize> = if sv.void.base.is_empty() && sv.void.candidate.is_empty() {
+                (0..sv.d.len()).collect()
+            } else {
+                (0..v.pairs)
+                    .filter(|&k| !sv.void.base.contains(&(k as u32)) && !sv.void.candidate.contains(&(k as u32)))
+                    .collect()
+            };
+            let by_pair: std::collections::BTreeMap<usize, f64> = if indices.len() == sv.d.len() {
+                indices.into_iter().zip(sv.d.iter().copied()).collect()
+            } else {
+                sv.d.iter().copied().enumerate().collect()
+            };
+            shape_series.push((id.as_str(), *w, sv, by_pair));
         }
     }
-    if shape_series.is_empty() || min_len == 0 || min_len == usize::MAX {
+    let common_pairs: Vec<usize> = match shape_series.first() {
+        Some((_, _, _, first)) => {
+            first.keys().copied().filter(|k| shape_series[1..].iter().all(|(_, _, _, m)| m.contains_key(k))).collect()
+        }
+        None => Vec::new(),
+    };
+    let covered_weight: f64 = shape_series.iter().map(|(_, w, _, _)| *w).sum();
+    if shape_series.is_empty() || common_pairs.is_empty() || !covered_weight.is_finite() || covered_weight <= 0.0 {
         return Err("no usable paired blocks were measured for the selected screen cells".into());
     }
-    let covered_weight: f64 = shape_series.iter().map(|(_, w, _)| *w).sum();
     // Per-pair weighted fractional workload time saved: sum(w_s * (1 - exp(-d_{i,s}))) / sum(w_s).
-    let mut pair_deltas = Vec::with_capacity(min_len);
-    for i in 0..min_len {
-        let saved: f64 = shape_series.iter().map(|(_, w, sv)| *w * (1.0 - (-sv.d[i]).exp())).sum();
+    let mut pair_deltas = Vec::with_capacity(common_pairs.len());
+    for pair_idx in &common_pairs {
+        let saved: f64 = shape_series.iter().map(|(_, w, _, m)| *w * (1.0 - (-m[pair_idx]).exp())).sum();
         pair_deltas.push(saved / covered_weight);
     }
-    let rule = Rule::inboot(0.01, 0.05, v.max_pairs.max(min_len))?;
+    let rule = Rule::inboot(0.01, 0.05, v.max_pairs.max(common_pairs.len()))?;
     let look = rule.look(&pair_deltas);
     let (mean_frac, hw_frac) = match look {
         Some(l) => (l.summary.mean, l.half_width),
@@ -260,8 +276,8 @@ pub fn score_screen(
     }
     let shape_regressions: Vec<String> = shape_series
         .iter()
-        .filter(|(_, _, sv)| sv.decision.is_some_and(|d| d.decision == RuleDecision::Regression))
-        .map(|(id, _, _)| (*id).to_string())
+        .filter(|(_, _, sv, _)| sv.decision.is_some_and(|d| d.decision == RuleDecision::Regression))
+        .map(|(id, _, _, _)| (*id).to_string())
         .collect();
     if !shape_regressions.is_empty() {
         reasons.push(format!("shape regression on {}", shape_regressions.join(", ")));
@@ -272,6 +288,7 @@ pub fn score_screen(
         reasons.push(format!("credible workload regression ({workload_time_pct:+.2}% ±{half_width_pct:.2}%)"));
     }
 
+    let pairs_used = common_pairs.len();
     let decision = if canary_failed || credible_loss || !shape_regressions.is_empty() {
         ScreenDecision::Kill
     } else if credible_gain {
@@ -279,7 +296,7 @@ pub fn score_screen(
         ScreenDecision::Keep
     } else {
         reasons.push(format!(
-            "inconclusive at {min_len} pair(s) ({workload_time_pct:+.2}% ±{half_width_pct:.2}%): escalate to full run"
+            "inconclusive at {pairs_used} pair(s) ({workload_time_pct:+.2}% ±{half_width_pct:.2}%): escalate to full run"
         ));
         ScreenDecision::Escalate
     };
@@ -306,7 +323,7 @@ pub fn score_screen(
         workload_time_pct,
         half_width_pct,
         covered_weight_share: covered_weight / total_workload_weight,
-        pairs: min_len,
+        pairs: pairs_used,
         planned_pairs: None,
         metric,
         cells,

@@ -97,7 +97,13 @@ impl Journal {
         m.insert("seq".into(), seq.into());
         m.insert("unix_s".into(), json!(crate::http::round3(unix_now())));
         m.insert("kind".into(), kind.into());
-        m.extend(fields.as_object().cloned().unwrap_or_default());
+        if let Some(obj) = fields.as_object() {
+            for (k, v) in obj {
+                if !matches!(k.as_str(), "seq" | "unix_s" | "kind") {
+                    m.insert(k.clone(), v.clone());
+                }
+            }
+        }
         let rec = Value::Object(m);
         let mut line = serde_json::to_vec(&rec)?;
         line.push(b'\n');
@@ -183,6 +189,9 @@ pub fn attempts(records: &[Value]) -> Result<Vec<Attempt>, String> {
             r[k].as_str().unwrap_or("").to_string()
         });
         if kind == "attempt_opened" {
+            if out.iter().any(|a| a.n == n) {
+                return Err(format!("journal seq {seq}: attempt {n} was already opened"));
+            }
             out.push(Attempt { n, lease: s("lease"), state: State::Open, seq, failure: None });
             continue;
         }

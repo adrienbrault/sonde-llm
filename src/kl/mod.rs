@@ -600,8 +600,15 @@ enum Key {
 fn distribution(alts: &[Alt], k: usize, by_id: bool) -> Option<Vec<(Key, f64)>> {
     let mut merged: BTreeMap<Key, f64> = BTreeMap::new();
     for a in alts.iter().take(k) {
+        if !a.logprob.is_finite() {
+            return None;
+        }
+        let p = a.logprob.exp();
+        if !p.is_finite() {
+            return None;
+        }
         let key = if by_id { Key::Id(a.id?) } else { Key::Text(a.text.clone()?) };
-        *merged.entry(key).or_insert(0.0) += a.logprob.exp();
+        *merged.entry(key).or_insert(0.0) += p;
     }
     let mut v: Vec<(Key, f64)> = merged.into_iter().collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -615,9 +622,11 @@ fn kl_divergence(p: &[(Key, f64)], q: &[(Key, f64)]) -> f64 {
     let p_sum: f64 = p.iter().map(|x| x.1).sum();
     let scale = if p_sum > 1.0 { 1.0 / p_sum } else { 1.0 };
     let p_tail = (1.0 - p_sum * scale).max(0.0);
-    let qs: HashMap<&Key, f64> = q.iter().map(|(k, v)| (k, *v)).collect();
-    let q_sum: f64 = q.iter().map(|x| x.1).sum::<f64>().min(1.0);
-    let q_kth = q.last().map_or(0.0, |x| x.1);
+    let q_raw_sum: f64 = q.iter().map(|x| x.1).sum();
+    let q_scale = if q_raw_sum > 1.0 { 1.0 / q_raw_sum } else { 1.0 };
+    let qs: HashMap<&Key, f64> = q.iter().map(|(k, v)| (k, *v * q_scale)).collect();
+    let q_sum: f64 = (q_raw_sum * q_scale).min(1.0);
+    let q_kth = q.last().map_or(0.0, |x| x.1 * q_scale);
     let missing = p.iter().filter(|(k, _)| !qs.contains_key(k)).count();
     let unseen = ((1.0 - q_sum) / (missing as f64 + 1.0)).min(q_kth);
     let mut covered = 0.0;
@@ -633,7 +642,7 @@ fn kl_divergence(p: &[(Key, f64)], q: &[(Key, f64)]) -> f64 {
     if p_tail > 0.0 {
         kl += p_tail * (p_tail / (1.0 - covered).max(FLOOR)).ln();
     }
-    kl.max(0.0)
+    if kl.is_nan() { 0.0 } else { kl.max(0.0) }
 }
 
 /// `<engine> <version> via <execution>` of a record, for the provenance note.
@@ -1270,5 +1279,15 @@ mod tests {
         let corrupt = vec![alt("z", -0.01), alt("y", -5.0), alt("x", -8.0)];
         let kl_bad = position_kl(&r, &corrupt, 3).unwrap();
         assert!(kl_bad > 1.0, "corrupt distribution must have high KL, got {kl_bad}");
+        // Slightly over-normalized Q (FP16/BF16 rounding) must not collapse Q's tail to FLOOR.
+        let p_tail = vec![alt("a", -0.1053605), alt("b", -3.0)]; // ~0.90 + 0.05 = 0.95, p_tail = 0.05
+        let q_over = vec![alt("a", -0.04), alt("b", -3.0)]; // ~0.9608 + 0.0498 = 1.0106 > 1.0
+        let kl_over = position_kl(&p_tail, &q_over, 2).unwrap();
+        assert!(kl_over < 1.5, "renormalized Q must not trigger 1e-12 tail collapse, got {kl_over}");
+        // Non-finite logprobs must return None (uncovered), never silently 0.0 KL.
+        let nan_q = vec![alt("a", f64::NAN)];
+        assert!(position_kl(&r, &nan_q, 3).is_none());
+        let inf_q = vec![alt("a", f64::INFINITY)];
+        assert!(position_kl(&r, &inf_q, 3).is_none());
     }
 }
