@@ -4262,6 +4262,32 @@ fn kl_private_outputs(tier: Option<sonde_llm::session::Tier>, outputs: &[(&str, 
     }
 }
 
+/// A raw-tier KL workload may only be sent to loopback (when no profile is given) or to the profile's declared endpoint
+/// (`replay::endpoint_allowed`), matching `replay run`.
+fn kl_raw_endpoint_allowed(
+    tier: Option<sonde_llm::session::Tier>,
+    profile: Option<&TargetProfile>,
+    base_url: &str,
+) -> anyhow::Result<()> {
+    if !sonde_llm::session::is_raw(tier) {
+        return Ok(());
+    }
+    if let Some(p) = profile {
+        return sonde_llm::replay::endpoint_allowed(sonde_llm::session::Tier::Raw, p, base_url)
+            .map_err(sonde_llm::schema::config_err);
+    }
+    let url = sonde_llm::http::check_base_url(base_url).map_err(|e| sonde_llm::schema::config_err(e.to_string()))?;
+    let host = url.host_str().unwrap_or_default().trim_matches(['[', ']']).to_ascii_lowercase();
+    let loopback = host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback());
+    if loopback {
+        Ok(())
+    } else {
+        Err(sonde_llm::schema::config_err(
+            "a raw-tier kl corpus may only be sent to loopback or the profile's server_host:server_port",
+        ))
+    }
+}
+
 /// How a `kl` console line names the file it wrote and its corpus hash: on the raw tier by the flag alone, without the
 /// hash, so a captured log holds neither a private directory's name nor a hash of private text.
 fn kl_shown(tier: Option<sonde_llm::session::Tier>, flag: &str, path: &Path, corpus: &str) -> (String, String) {
@@ -4296,6 +4322,7 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             kl_private_outputs(tier, &[("--out", Some(&out))])?;
             let started = Instant::now();
             let profile = load_profile(&target.profile, target.model.as_deref())?;
+            kl_raw_endpoint_allowed(tier, profile.as_ref(), &target.base_url)?;
             let (ctx, discovery) = context(&target, profile, Deadline::after(budget.unwrap_or(1800.0))).await?;
             let Some(ctx) = ctx else {
                 let report =
@@ -4331,7 +4358,10 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
         }
         KlCmd::Record { target, out, corpus, top_logprobs, tags, budget } => {
             let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
-            kl_private_outputs(loaded.as_ref().and_then(|c| c.text_tier), &[("--out", Some(&out))])?;
+            let tier = loaded.as_ref().and_then(|c| c.text_tier);
+            kl_private_outputs(tier, &[("--out", Some(&out))])?;
+            let profile = load_profile(&target.profile, target.model.as_deref())?;
+            kl_raw_endpoint_allowed(tier, profile.as_ref(), &target.base_url)?;
             let r = match kl_record(&target, loaded.as_ref(), top_logprobs, tags, budget, None).await? {
                 Ok(r) => r,
                 Err(code) => return Ok(code),
@@ -4392,6 +4422,8 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                 }));
             }
             kl_private_outputs(tier, &[("--out", out.as_deref()), ("--json-out", json_out.as_deref())])?;
+            let profile = load_profile(&target.profile, target.model.as_deref())?;
+            kl_raw_endpoint_allowed(tier, profile.as_ref(), &target.base_url)?;
             let t: Thresholds = limits.into();
             t.validate().map_err(config_err)?;
             let c = match kl_record(&target, loaded.as_ref(), r.top_logprobs, tags, budget, Some(&r.method)).await? {

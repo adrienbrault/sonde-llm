@@ -68,7 +68,8 @@ async fn measure(c: &Ctx) -> Result<Probe, ApiError> {
         tokio::spawn(async move { c.client.chat_opts(p, req, opts).await })
     };
     let scale = super::time_scale();
-    let started = tokio::time::timeout(Duration::from_secs_f64(cfg.long_timeout_s), rx.recv()).await.is_ok();
+    let started =
+        tokio::time::timeout(Duration::from_secs_f64(cfg.long_timeout_s), rx.recv()).await.ok().flatten().is_some();
     if started {
         tokio::time::sleep(Duration::from_secs_f64(BASELINE_S * scale)).await;
     }

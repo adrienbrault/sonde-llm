@@ -53,6 +53,13 @@ pub async fn publish(docker: &Docker<'_>, o: &PublishOptions) -> anyhow::Result<
     if o.repo.contains('@') || o.repo.rsplit('/').next().is_some_and(|last| last.contains(':')) {
         bail!("{} must be a repository without a tag or digest", o.repo);
     }
+    if o.date_tag.is_empty()
+        || o.date_tag.len() > 128
+        || !o.date_tag.as_bytes()[0].is_ascii_alphanumeric() && o.date_tag.as_bytes()[0] != b'_'
+        || !o.date_tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        bail!("{} is not a valid Docker tag", o.date_tag);
+    }
     let found = docker.image_id(&o.image_id).await?;
     if found != o.image_id {
         bail!("the engine resolves {} to {found}", o.image_id);

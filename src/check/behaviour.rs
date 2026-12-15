@@ -15,8 +15,8 @@
 //!
 //! Missing evidence is SKIP in auto mode, FAIL against a profile that declares a threshold for the probe and WARN
 //! against one that declares none; a declared threshold missed in either run fails; disagreement without one warns.
-//! `greedy-repeat` can still compare text when token IDs are refused: that evidence is WARN at best, and fails a
-//! declared `min_identical`.
+//! `greedy-repeat` can still compare text when token IDs are refused: identical text is WARN at best (token-level
+//! identity is unproven), while a missed `min_identical` fails.
 
 use futures_util::stream::{self, StreamExt};
 use serde_json::{Map, Value, json};

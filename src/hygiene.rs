@@ -11,11 +11,12 @@ use regex::{Regex, RegexBuilder};
 /// Generic credential shapes, checked on every scan.
 const SECRET_PATTERNS: &[(&str, &str)] = &[
     ("private key block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    ("AWS access key", r"\bAKIA[0-9A-Z]{16}\b"),
+    ("AWS access key", r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     ("GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
     ("API secret key", r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}\b"),
     ("Slack token", r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),
-    ("bearer credential", r"(?i)authorization:\s*bearer\s+[A-Za-z0-9._~+/-]{20,}"),
+    ("bearer credential", r"(?i)authorization:\s*(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{20,}"),
+    ("API key header", r"(?i)\b(?:x-api-key|api-key):\s*[A-Za-z0-9._~+/=-]{20,}"),
     ("GitHub fine-grained token", r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
     ("Hugging Face token", r"\bhf_[A-Za-z0-9]{34,}\b"),
     ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
@@ -105,12 +106,21 @@ fn scan_limited(root: &Path, rules: &[Rule], limit: u64) -> std::io::Result<Vec<
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        let mut bytes = std::fs::read(path)?;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+        let truncated = bytes.len() as u64 > limit;
+        if truncated {
+            bytes.truncate(limit as usize);
+        }
         // A gzipped KL file is read as it decompresses, so a raw-tier copy cannot hide in an archive.
         if bytes.starts_with(&[0x1f, 0x8b]) {
             let mut inflated = Vec::new();
-            // An error keeps what inflated before it: a truncated stream is read that far.
-            let _ = flate2::read::MultiGzDecoder::new(bytes.as_slice()).take(limit + 1).read_to_end(&mut inflated);
+            let res = flate2::read::MultiGzDecoder::new(std::fs::File::open(path)?)
+                .take(limit + 1)
+                .read_to_end(&mut inflated);
+            if res.is_err() {
+                hits.push(Hit { path: rel.to_path_buf(), line: 0, label: "corrupt gzip stream".into() });
+            }
             if inflated.len() as u64 > limit {
                 hits.push(Hit { path: rel.to_path_buf(), line: 0, label: "gzip inflates past the scan limit".into() });
                 inflated.truncate(limit as usize);
@@ -119,12 +129,22 @@ fn scan_limited(root: &Path, rules: &[Rule], limit: u64) -> std::io::Result<Vec<
             bytes = inflated;
         } else if bytes.contains(&0) {
             continue;
+        } else if truncated {
+            hits.push(Hit { path: rel.to_path_buf(), line: 0, label: "file exceeds scan limit".into() });
         }
         let text = String::from_utf8_lossy(&bytes);
         for (n, line) in text.lines().enumerate() {
             for r in rules.iter().filter(|r| r.re.is_match(line)) {
                 hits.push(Hit { path: rel.to_path_buf(), line: n + 1, label: r.label.clone() });
             }
+        }
+        // Decode JSON unicode escapes (e.g. `"text_tier": "\u0072aw"`) so values cannot bypass raw line matching.
+        if (name.ends_with(".json") || name.ends_with(".json.gz"))
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+            && let Some(label) = decoded_hit(&val, rules)
+            && !hits.iter().any(|h| h.path == rel && h.label == label)
+        {
+            hits.push(Hit { path: rel.to_path_buf(), line: 0, label: label.to_string() });
         }
     }
     hits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));

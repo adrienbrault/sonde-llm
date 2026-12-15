@@ -702,16 +702,20 @@ async fn gpu_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot, sampled: &Sampl
     };
     let detail = if failed.is_empty() && unknown.is_empty() {
         // Say only what was read: a board without ECC reporting and an unread kernel log are not "clean".
-        let mut parts = vec![format!(
-            "VRAM free >= {} MiB on every GPU{}, same GPUs after",
-            t.min_free_mib,
-            if t.nvidia_smi { " during the deep prefill and after the run" } else { "" }
-        )];
-        parts.push(if no_ecc.is_empty() {
-            "no uncorrected ECC errors".into()
+        let mut parts = Vec::new();
+        if t.nvidia_smi {
+            parts.push(format!(
+                "VRAM free >= {} MiB on every GPU during the deep prefill and after the run, same GPUs after",
+                t.min_free_mib
+            ));
+            parts.push(if no_ecc.is_empty() {
+                "no uncorrected ECC errors".into()
+            } else {
+                format!("ECC not reported by GPU(s) {no_ecc:?}")
+            });
         } else {
-            format!("ECC not reported by GPU(s) {no_ecc:?}")
-        });
+            parts.push("nvidia-smi not checked".into());
+        }
         parts.push(if t.xid_check { "no Xids".into() } else { "Xids not checked".into() });
         parts.extend(sampled_line);
         parts.join(", ")

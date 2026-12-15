@@ -338,16 +338,20 @@ impl ProfileReport {
 }
 
 fn read_trace_json(path: &Path) -> Result<Value, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let plain = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut dec = GzDecoder::new(&bytes[..]);
-        let mut buf = Vec::new();
-        dec.read_to_end(&mut buf).map_err(|e| format!("{}: invalid gzip: {e}", path.display()))?;
-        buf
+    use std::io::BufReader;
+    const TRACE_LIMIT: u64 = 512 << 20;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut magic = [0u8; 2];
+    let n = f.read(&mut magic).map_err(|e| format!("{}: {e}", path.display()))?;
+    drop(f);
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if n == 2 && magic == [0x1f, 0x8b] {
+        let dec = GzDecoder::new(BufReader::new(f)).take(TRACE_LIMIT);
+        serde_json::from_reader(BufReader::new(dec)).map_err(|e| format!("{}: invalid trace JSON: {e}", path.display()))
     } else {
-        bytes
-    };
-    serde_json::from_slice(&plain).map_err(|e| format!("{}: invalid trace JSON: {e}", path.display()))
+        serde_json::from_reader(BufReader::new(f.take(TRACE_LIMIT)))
+            .map_err(|e| format!("{}: invalid trace JSON: {e}", path.display()))
+    }
 }
 
 fn is_gpu_kernel(ev: &Value) -> bool {
@@ -526,8 +530,12 @@ pub fn collect_trace_files(dir: &Path, exclude: Option<&Path>) -> Result<Vec<Pat
         for entry in entries {
             let entry = entry.map_err(|e| format!("{}: {e}", cur.display()))?;
             let path = entry.path();
-            if path.is_dir() {
+            let ft = entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
+            if ft.is_dir() {
                 stack.push(path);
+                continue;
+            }
+            if !ft.is_file() {
                 continue;
             }
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");

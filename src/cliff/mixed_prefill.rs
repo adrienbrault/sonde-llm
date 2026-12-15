@@ -62,11 +62,14 @@ async fn measure(c: &Ctx) -> Result<Probe, ApiError> {
     drop(opts);
     let started = async {
         for _ in 0..n {
-            rx.recv().await;
+            if rx.recv().await.is_none() {
+                return false;
+            }
         }
+        true
     };
     let scale = super::time_scale();
-    let ready = tokio::time::timeout(Duration::from_secs_f64(cfg.long_timeout_s), started).await.is_ok();
+    let ready = matches!(tokio::time::timeout(Duration::from_secs_f64(cfg.long_timeout_s), started).await, Ok(true));
     // A short settle so each stream has a steady pace to compare against.
     tokio::time::sleep(Duration::from_secs_f64(if ready { 1.0 * scale } else { 0.0 })).await;
 

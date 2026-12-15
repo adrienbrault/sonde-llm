@@ -47,14 +47,30 @@ fn inside(dest: &Path) -> bool {
 pub async fn bake(docker: &Docker<'_>, o: &BakeOptions) -> anyhow::Result<BakeRecord> {
     let dockerfile = o.dockerfile.clone().unwrap_or_else(|| o.context.join("Dockerfile"));
     let dockerfile_sha256 = sha256_file(&dockerfile)?;
+    let canon_ctx =
+        o.context.canonicalize().with_context(|| format!("cannot resolve build context {}", o.context.display()))?;
     let mut staged = Vec::new();
     for (src, dest) in &o.stage {
         if !inside(dest) {
             bail!("stage destination {} must be a relative path inside the context", dest.display());
         }
+        // Reject symlinks anywhere along the staged path so copying cannot escape the build context.
+        let mut walk = o.context.clone();
+        for comp in dest.components() {
+            walk.push(comp);
+            if let Ok(meta) = std::fs::symlink_metadata(&walk)
+                && meta.file_type().is_symlink()
+            {
+                bail!("stage destination {} traverses a symlink at {}", dest.display(), walk.display());
+            }
+        }
         let to = o.context.join(dest);
         if let Some(dir) = to.parent() {
             std::fs::create_dir_all(dir)?;
+            let canon_dir = dir.canonicalize().with_context(|| format!("cannot resolve {}", dir.display()))?;
+            if !canon_dir.starts_with(&canon_ctx) {
+                bail!("stage destination {} resolves outside the build context", dest.display());
+            }
         }
         std::fs::copy(src, &to).with_context(|| format!("cannot stage {} -> {}", src.display(), to.display()))?;
         staged.push((dest.display().to_string(), sha256_file(&to)?));

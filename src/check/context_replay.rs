@@ -358,7 +358,7 @@ pub async fn run(ctx: &Ctx, recorded: Option<&Path>) -> Vec<Finding> {
     {
         let s2 = s.clone();
         handles.push((
-            "session-0".to_string(),
+            "agent0".to_string(),
             tokio::spawn(async move {
                 let r = main_agent(s2.clone()).await;
                 s2.deep_cancel.cancel();
@@ -368,7 +368,16 @@ pub async fn run(ctx: &Ctx, recorded: Option<&Path>) -> Vec<Finding> {
     }
     for sid in 1..agents as u32 {
         let s2 = s.clone();
-        handles.push((format!("session-{sid}"), tokio::spawn(async move { other_agent(s2, sid).await })));
+        handles.push((
+            format!("agent{sid}"),
+            tokio::spawn(async move {
+                let r = other_agent(s2.clone(), sid).await;
+                if r.is_err() {
+                    s2.deep_cancel.cancel();
+                }
+                r
+            }),
+        ));
     }
     for (id, h) in handles {
         let outcome = h.await;
@@ -415,7 +424,7 @@ pub async fn run(ctx: &Ctx, recorded: Option<&Path>) -> Vec<Finding> {
                 Err(e) => s.record("after-cancel", "N11", false, &e.to_string(), None),
             }
         }
-        Err(e) => s.record("cancel-path", "N11", false, &e.to_string(), None),
+        Err(e) => s.record("midstream-cancel", "N11", false, &e.to_string(), None),
     }
     if let Some(path) = recorded {
         replay_file(&s, path).await;

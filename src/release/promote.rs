@@ -251,7 +251,26 @@ where
             return Err(format!("{}{kept}; not restarted", failed.join("; ")));
         }
         match restart(docker, client, o).await {
-            Ok(()) => Ok(restored),
+            Ok(()) => {
+                if let (Some(container), Some(prev)) = (&o.container, &previous)
+                    && prev != &o.image
+                {
+                    let failed_id =
+                        if is_digest(&o.image) { Ok(o.image.clone()) } else { docker.image_id(&o.image).await };
+                    if let Ok(bad) = failed_id {
+                        match docker.run(&["container", "inspect", "--format", "{{.Image}}", container], QUICK).await {
+                            Ok(running) if running.trim() == bad => {
+                                return Err(format!(
+                                    "{restored}, but container {container} still runs the failed image {bad}"
+                                ));
+                            }
+                            Ok(_) => {}
+                            Err(e) => return Err(format!("{restored}, but rollback container check failed: {e:#}")),
+                        }
+                    }
+                }
+                Ok(restored)
+            }
             Err(e) => Err(format!("{restored}, but the restart that followed failed: {e:#}")),
         }
     };

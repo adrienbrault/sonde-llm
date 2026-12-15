@@ -55,7 +55,7 @@ impl Deadline {
     }
 }
 
-#[derive(Debug, Clone, thiserror::Error)]
+#[derive(Clone, thiserror::Error)]
 pub enum ApiError {
     #[error("{path}: HTTP {status} ({category})")]
     Http { path: String, status: u16, category: String, body: String },
@@ -67,6 +67,24 @@ pub enum ApiError {
     Protocol(String),
     #[error("{0}")]
     Config(String),
+}
+
+impl std::fmt::Debug for ApiError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApiError::Http { path, status, category, .. } => f
+                .debug_struct("Http")
+                .field("path", path)
+                .field("status", status)
+                .field("category", category)
+                .field("body", &"<redacted>")
+                .finish(),
+            ApiError::Timeout(s) => f.debug_tuple("Timeout").field(s).finish(),
+            ApiError::Transport(s) => f.debug_tuple("Transport").field(s).finish(),
+            ApiError::Protocol(s) => f.debug_tuple("Protocol").field(s).finish(),
+            ApiError::Config(s) => f.debug_tuple("Config").field(s).finish(),
+        }
+    }
 }
 
 impl ApiError {
@@ -677,7 +695,7 @@ impl Client {
             b.insert(k, v);
         }
         if b.get("stream") == Some(&Value::Bool(true)) {
-            b.insert("stream_options".into(), json!({"include_usage": true}));
+            stream_usage(&mut b);
         }
         self.send("/completions", Value::Object(b), SendOpts::default()).await
     }
@@ -740,7 +758,16 @@ impl Client {
             resp = self.open_with(path, &body, false, opts.idle, &id) => resp?,
         };
         if !stream {
-            let raw = read_capped(resp, 64 << 20, self.idle(opts.idle)?).await?;
+            let idle = self.idle(opts.idle)?;
+            let raw = tokio::select! {
+                biased;
+                _ = stopped(&opts.stop) => {
+                    out.cancelled = true;
+                    out.wall_s = now_s() - start;
+                    return Ok(out);
+                }
+                raw = read_capped(resp, 64 << 20, idle) => raw?,
+            };
             let data: Value = serde_json::from_str(&raw).map_err(|_| protocol("invalid JSON response"))?;
             parse_full(&data, chat, &mut out)?;
             out.done = true;
@@ -771,6 +798,8 @@ impl Client {
             let mut calls: BTreeMap<u64, ToolCall> = BTreeMap::new();
             let mut first: Option<f64> = None;
             let mut answer = AnswerTrack::default();
+            let mut sse_bytes: usize = 0;
+            const SSE_MAX_BYTES: usize = 64 << 20;
             let mut events = resp.bytes_stream().eventsource();
             loop {
                 // The idle timeout bounds the wait for each complete event: a stuck or dripping stream ends here.
@@ -801,6 +830,10 @@ impl Client {
                 };
                 if ev.data.is_empty() {
                     continue;
+                }
+                sse_bytes = sse_bytes.saturating_add(ev.data.len());
+                if sse_bytes > SSE_MAX_BYTES {
+                    return Err(protocol("SSE stream exceeded 64 MiB limit"));
                 }
                 let had_first = first.is_some();
                 let had_steps = out.step_times.len();
@@ -1239,6 +1272,7 @@ fn consume(
                 out.message.reasoning_key.get_or_insert_with(|| key.to_string());
                 answer.saw_structured_reasoning = true;
                 generated = true;
+                break;
             }
         }
         match delta.get("tool_calls") {

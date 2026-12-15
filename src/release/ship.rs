@@ -96,28 +96,41 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         return Err(format!("{}: not a directory", opts.repo.display()));
     }
     let cfg = load_config(opts)?;
-    let readme_path = opts
-        .readme
-        .clone()
-        .or_else(|| cfg.readme.map(|p| resolve_repo_path(&opts.repo, p)))
-        .unwrap_or_else(|| opts.repo.join("README.md"));
-    let chart_out = opts
-        .chart_out
-        .clone()
-        .or_else(|| cfg.chart_out.map(|p| resolve_repo_path(&opts.repo, p)))
-        .unwrap_or_else(|| opts.repo.join("docs/img"));
-    let results = opts
-        .results_dir
-        .clone()
-        .or_else(|| cfg.results_dir.map(|p| resolve_repo_path(&opts.repo, p)))
-        .unwrap_or_else(|| opts.repo.join("bench/results"));
-    let spec_override =
-        opts.history_spec.clone().or_else(|| cfg.history_spec.map(|p| resolve_repo_path(&opts.repo, p)));
+    let readme_path = match &opts.readme {
+        Some(p) => p.clone(),
+        None => match cfg.readme {
+            Some(p) => resolve_config_path(&opts.repo, p, "readme")?,
+            None => opts.repo.join("README.md"),
+        },
+    };
+    let chart_out = match &opts.chart_out {
+        Some(p) => p.clone(),
+        None => match cfg.chart_out {
+            Some(p) => resolve_config_path(&opts.repo, p, "chart_out")?,
+            None => opts.repo.join("docs/img"),
+        },
+    };
+    let results = match &opts.results_dir {
+        Some(p) => p.clone(),
+        None => match cfg.results_dir {
+            Some(p) => resolve_config_path(&opts.repo, p, "results_dir")?,
+            None => opts.repo.join("bench/results"),
+        },
+    };
+    let spec_override = match &opts.history_spec {
+        Some(p) => Some(p.clone()),
+        None => cfg.history_spec.map(|p| resolve_config_path(&opts.repo, p, "history_spec")).transpose()?,
+    };
     let spec = resolve_spec(&opts.repo, spec_override.as_deref())?;
-    let card_recipe_path =
-        opts.card_recipe.clone().or_else(|| cfg.card_recipe.map(|p| resolve_repo_path(&opts.repo, p)));
+    let card_recipe_path = match &opts.card_recipe {
+        Some(p) => Some(p.clone()),
+        None => cfg.card_recipe.map(|p| resolve_config_path(&opts.repo, p, "card_recipe")).transpose()?,
+    };
     let card_cmd = opts.card_cmd.clone().or(cfg.card_cmd);
-    let card_out_src = opts.card_out_src.clone().or_else(|| cfg.card_out_src.map(|p| resolve_repo_path(&opts.repo, p)));
+    let card_out_src = match &opts.card_out_src {
+        Some(p) => Some(p.clone()),
+        None => cfg.card_out_src.map(|p| resolve_config_path(&opts.repo, p, "card_out_src")).transpose()?,
+    };
     let theme = opts.theme.or(cfg.theme).unwrap_or_default();
 
     if let Some(cmd) = &card_cmd
@@ -226,14 +239,19 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         return Ok(Summary { lines, code: 0 });
     }
 
+    // Run card_cmd before mutating any repo files so a command failure leaves the tree untouched.
+    let card_png = match &card_cmd {
+        Some(cmd) => Some(run_card_cmd(&opts.repo, cmd, card_out_src.as_deref())?),
+        None => None,
+    };
+
     if let Some((path, merged_bytes, changed)) = &card_recipe_plan
         && *changed
     {
         std::fs::write(path, merged_bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     }
 
-    if let Some(cmd) = &card_cmd {
-        let png_bytes = run_card_cmd(&opts.repo, cmd, card_out_src.as_deref())?;
+    if let Some(png_bytes) = card_png {
         let card_name = card::file_name(&png_bytes);
         std::fs::create_dir_all(&chart_out).map_err(|e| format!("{}: {e}", chart_out.display()))?;
         let card_dest = chart_out.join(&card_name);
@@ -392,8 +410,13 @@ fn bytes_match(path: &Path, expected: &[u8]) -> Result<bool, String> {
     }
 }
 
-fn resolve_repo_path(repo: &Path, path: PathBuf) -> PathBuf {
-    if path.is_absolute() { path } else { repo.join(path) }
+fn resolve_config_path(repo: &Path, path: PathBuf, field: &str) -> Result<PathBuf, String> {
+    if path.is_absolute()
+        || path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        return Err(format!("ship.json `{field}` ({}) must be a relative path inside the repository", path.display()));
+    }
+    Ok(repo.join(path))
 }
 
 fn load_config(opts: &Options) -> Result<ShipConfig, String> {
@@ -441,10 +464,13 @@ fn run_card_cmd(repo: &Path, cmd: &str, out_src: Option<&Path>) -> Result<Vec<u8
         Some(p) => p.to_path_buf(),
         None => _tmp.as_ref().expect("created above").path().join("card.png"),
     };
-    let expanded = cmd.replace("{card_out}", &src_path.to_string_lossy());
+    let raw_out = src_path.to_string_lossy();
+    let quoted_out = format!("'{}'", raw_out.replace('\'', "'\\''"));
+    let expanded = cmd.replace("{card_out}", &quoted_out);
     let output = Command::new("sh")
         .arg("-c")
         .arg(&expanded)
+        .env("SONDE_CARD_OUT", raw_out.as_ref())
         .current_dir(repo)
         .output()
         .map_err(|e| format!("--card-cmd: {e}"))?;
