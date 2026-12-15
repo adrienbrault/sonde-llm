@@ -2178,11 +2178,11 @@ fn controls(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String
                 .count()
         })
         .collect();
+    let total_tests: usize = tests_for.iter().sum();
     let rules = v
         .shapes
         .iter()
-        .zip(&tests_for)
-        .map(|(s, tests)| shape_rule(cfg, &s.id, v.inboot, false)?.shared_among(v.shapes.len() * tests))
+        .map(|s| shape_rule(cfg, &s.id, v.inboot, false)?.shared_among(total_tests))
         .collect::<Result<Vec<_>, _>>()?;
     for (label, blocks) in &arms {
         for (s, rule) in v.shapes.iter().zip(&rules) {

@@ -342,14 +342,17 @@ fn evaluate_screen_cell(cand: &receipt::Cell, base: &receipt::Cell, min_delta_pc
     let p50_delta = pct_delta(cand.decode_tok_s_p50, base.decode_tok_s_p50);
 
     let mut reasons = Vec::new();
+    if !min_delta_pct.is_finite() {
+        reasons.push("screen min_delta_pct is not finite".into());
+    }
     if cand.errors > 0 {
         reasons.push(format!("errors={} > 0", cand.errors));
     }
     if let Some(b) = base.decode_aggregate_tok_s {
-        if b <= 0.0 {
+        if !b.is_finite() || b <= 0.0 {
             reasons.push("baseline decode_aggregate_tok_s <= 0".into());
         } else if let Some(d) = agg_delta {
-            if d < min_delta_pct {
+            if !d.is_finite() || d < min_delta_pct {
                 reasons.push(format!("decode_aggregate_tok_s {d:+.2}% < {min_delta_pct:+.2}%"));
             }
         } else {
@@ -357,10 +360,10 @@ fn evaluate_screen_cell(cand: &receipt::Cell, base: &receipt::Cell, min_delta_pc
         }
     }
     if let Some(b) = base.decode_tok_s_p50 {
-        if b <= 0.0 {
+        if !b.is_finite() || b <= 0.0 {
             reasons.push("baseline decode_tok_s_p50 <= 0".into());
         } else if let Some(d) = p50_delta {
-            if d < min_delta_pct {
+            if !d.is_finite() || d < min_delta_pct {
                 reasons.push(format!("decode_tok_s_p50 {d:+.2}% < {min_delta_pct:+.2}%"));
             }
         } else {

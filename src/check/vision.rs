@@ -265,8 +265,11 @@ async fn run_ingest(ctx: &Ctx, f: &mut Findings) {
     let c = ctx.clone();
     // Respect small custom min_images profiles while defaulting to 16 screenshots when cap allows.
     let images = INGEST_IMAGES.min(ctx.profile.min_images.max(1));
+    let salt_base = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1000, |d| (d.as_nanos() % 1_000_000_000) as u32);
     let fut = Box::pin(async move {
-        let res = measure_ingest(&c, images, INGEST_WIDTH, INGEST_HEIGHT, 1000).await?;
+        let res = measure_ingest(&c, images, INGEST_WIDTH, INGEST_HEIGHT, salt_base).await?;
         Ok(Probe::ok(res.ok, res.summary(), res.metrics()))
     });
     run_probe(

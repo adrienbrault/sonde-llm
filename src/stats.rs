@@ -14,6 +14,9 @@ pub fn median(xs: &[f64]) -> Option<f64> {
 
 /// Nearest-rank percentile on `round(q * (n - 1))`, q in [0, 1].
 pub fn percentile(xs: &[f64], q: f64) -> Option<f64> {
+    if !q.is_finite() {
+        return None;
+    }
     let mut v: Vec<f64> = xs.iter().copied().filter(|x| x.is_finite()).collect();
     if v.is_empty() {
         return None;
@@ -24,12 +27,15 @@ pub fn percentile(xs: &[f64], q: f64) -> Option<f64> {
 }
 
 pub fn mean(xs: &[f64]) -> Option<f64> {
-    (!xs.is_empty()).then(|| xs.iter().sum::<f64>() / xs.len() as f64)
+    if xs.is_empty() || xs.iter().any(|x| !x.is_finite()) {
+        return None;
+    }
+    Some(xs.iter().sum::<f64>() / xs.len() as f64)
 }
 
 /// Sample standard deviation.
 pub fn stdev(xs: &[f64]) -> Option<f64> {
-    if xs.len() < 2 {
+    if xs.len() < 2 || xs.iter().any(|x| !x.is_finite()) {
         return None;
     }
     let m = mean(xs)?;
@@ -96,6 +102,9 @@ const Z95: f64 = 1.644_853_626_951_472_2;
 /// difference has a variance of at most `dispersion` × their sum when each event adds at most `dispersion` to a count
 /// (a compound Poisson count: one engine stall is one stall gap per stream).
 pub fn count_excess(candidate: f64, base: f64, dispersion: f64) -> bool {
+    if !candidate.is_finite() || !base.is_finite() || !dispersion.is_finite() || candidate < 0.0 || base < 0.0 {
+        return false;
+    }
     candidate - base > Z95 * (dispersion.max(1.0) * (candidate + base)).sqrt()
 }
 

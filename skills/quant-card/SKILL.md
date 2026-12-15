@@ -31,7 +31,7 @@ Choose the gate matching what changed:
 
 ## 2. Generate Pareto/category charts and HF `README.md`
 
-Write a `sonde-llm/quant-card/v1` JSON spec listing the reference and quantized points (size/bpw, mean KL, optional category breakdowns and eval scores), then run:
+Write a `sonde-llm/quant-card/v1` JSON spec listing the reference and quantized points (`gpu_gib`, optional `host_gib`/`disk_gib`/`kv_pool_tokens`, `mean_kl` or `kl_frozen_json`/`kl_sampled_json`, optional category breakdowns and eval scores), then run:
 
 ```bash
 sonde-llm quant-card \

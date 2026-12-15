@@ -54,11 +54,14 @@ pub const FILES: [&str; 11] = [
 /// The files' contents, in [`FILES`] order.
 pub fn render(o: &Options) -> Result<Vec<(&'static str, String)>, String> {
     for (what, v) in [("--name", &o.name), ("--author", &o.author)] {
-        if v.trim().is_empty() || v.contains('\n') {
+        if v.trim().is_empty() || v.contains(['\n', '\r']) {
             return Err(format!("{what} must be one non-empty line"));
         }
     }
     let image = o.image.clone().unwrap_or_else(|| o.engine.default_image().to_string());
+    if image.trim().is_empty() || image.chars().any(char::is_whitespace) {
+        return Err(format!("--image {image:?} must be a non-empty image repository without whitespace"));
+    }
     if image.contains('@') || image.rsplit('/').next().is_some_and(|last| last.contains(':')) {
         return Err(format!("--image {image:?} is a repository: leave the tag and digest to the Dockerfile"));
     }

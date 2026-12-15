@@ -381,7 +381,7 @@ fn overall(levels: &[Level], unchecked: &[String]) -> (Vec<String>, String) {
 /// Every level `o` asks for, after one evidence negotiation; each level warms its own prompts.
 pub async fn run(ctx: &Ctx, o: &Options) -> Result<Report, ApiError> {
     let (plans, unchecked) = plans(ctx, o);
-    let widest = o.concurrency.iter().copied().max().unwrap_or(1) as usize;
+    let widest = o.concurrency.iter().copied().max().unwrap_or(1).max(1) as usize;
     // One distinct prompt per stream, as a measure pass sends; the lead keeps prompts past the sixth distinct.
     let prompts: Vec<(String, String)> = (0..widest)
         .map(|i| {
@@ -437,7 +437,8 @@ impl Report {
 
     /// 0 when every level ran to the end (forks are advice), 1 when a request failed or nothing ran.
     pub fn exit_code(&self) -> i32 {
-        let complete = self.levels.iter().all(|l| l.identical.is_some() && l.error.is_none());
+        let complete =
+            !self.levels.is_empty() && self.levels.iter().all(|l| l.identical.is_some() && l.error.is_none());
         if complete && self.error.is_none() { 0 } else { 1 }
     }
 

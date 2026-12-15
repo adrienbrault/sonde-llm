@@ -1055,10 +1055,20 @@ fn patch_managed_block(
 }
 
 fn yaml_scalar(s: &str) -> String {
-    if s.chars().any(|c| matches!(c, ':' | '#' | '"' | '\'' | '{' | '}' | '[' | ']' | '&' | '*' | '!' | '|' | '>'))
+    let lower = s.to_ascii_lowercase();
+    let special_word = matches!(lower.as_str(), "" | "true" | "false" | "null" | "~" | "yes" | "no" | "on" | "off");
+    let bad_lead = s.starts_with(['-', '?', '%', '@', '`']);
+    let needs_quote = special_word
+        || bad_lead
         || s.trim() != s
-    {
-        format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+        || s.chars().any(|c| {
+            c.is_control()
+                || matches!(c, ':' | '#' | '"' | '\'' | '{' | '}' | '[' | ']' | '&' | '*' | '!' | '|' | '>' | ',')
+        });
+    if needs_quote {
+        let escaped =
+            s.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
+        format!("\"{escaped}\"")
     } else {
         s.to_string()
     }

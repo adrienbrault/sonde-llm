@@ -20,7 +20,7 @@ for arg in "$@"; do
   esac
 done
 
-cargo build --release --all-features
+cargo build --release
 cargo test --lib
 
 dest_dir="${SONDE_INSTALL_DIR:-$HOME/.local/bin}"

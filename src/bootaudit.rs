@@ -471,8 +471,8 @@ fn last_boot(lines: &[Line]) -> (usize, usize) {
             let differs = first.as_ref().is_some_and(|a| a != &these);
             if first.is_some() && (ready || differs) {
                 starts.push(i);
-            }
-            if first.is_none() {
+                first = Some(these);
+            } else if first.is_none() {
                 first = Some(these);
             }
             ready = false;
@@ -686,11 +686,12 @@ pub fn audit(text: &str) -> Audit {
         );
     }
     if boots > 1 {
+        let phys_line = lines.get(from).map_or(from + 1, |l| l.no);
         push(
             "multiple-boots",
             boots,
-            Some(from + 1),
-            format!("{boots} boots in one log; audited the last from line {}", from + 1),
+            Some(phys_line),
+            format!("{boots} boots in one log; audited the last from line {phys_line}"),
             Vec::new(),
         );
     }

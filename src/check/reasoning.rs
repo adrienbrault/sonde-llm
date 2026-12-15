@@ -207,7 +207,14 @@ async fn long_answer(c: &Ctx, budget: Option<u64>) -> Result<Probe, crate::http:
     let p = &c.profile;
     let mut args = p.long_request.clone();
     if let Some(top) = p.efforts.last() {
-        args.insert("reasoning_effort".into(), json!(top));
+        if p.effort_transport == EffortTransport::ChatTemplateKwargs {
+            args.remove("reasoning_effort");
+            let mut kw = args.get("chat_template_kwargs").and_then(Value::as_object).cloned().unwrap_or_default();
+            kw.insert("reasoning_effort".into(), json!(top));
+            args.insert("chat_template_kwargs".into(), Value::Object(kw));
+        } else {
+            args.insert("reasoning_effort".into(), json!(top));
+        }
     }
     if let Some(b) = budget {
         args.insert(p.thinking_budget_field.clone(), json!(b));

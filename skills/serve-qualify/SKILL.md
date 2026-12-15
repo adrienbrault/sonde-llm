@@ -52,7 +52,7 @@ When reporting `qualify` results or promotions to the user, lead with one row pe
 
 `sonde-llm release ship --repo <repo> --receipt out/qualify.json [--card-recipe <card repo>/recipes/<id>.json]`
 
-`release ship` is the primary path to publish a qualified receipt: it renders the decode/prefill/history charts (`docs/img`), updates the recipe repo's `README.md` managed blocks (card, numbers, progression) and nothing else, optionally syncs `<card repo>/recipes/<id>.json` (failing on any broken card invariant), and runs `sonde-llm recipe lint <repo>` (`RECIPE_LINT_OK`) and `sonde-llm hygiene` (`HYGIENE_OK`). Use `--dry-run` to preview steps before writing.
+`release ship` is the primary path to publish a qualified receipt: it renders the decode/prefill/history charts (`docs/img`), updates the recipe repo's `README.md` `numbers` managed block (plus the card PNG reference when `--card-cmd` is configured) and nothing else, optionally syncs `<card repo>/recipes/<id>.json` (failing on any broken card invariant), and runs `sonde-llm recipe lint <repo>` (`RECIPE_LINT_OK`). Run `sonde-llm hygiene <repo> --deny-file <private deny file> --git-history` (`HYGIENE_OK`) before pushing. Use `--dry-run` to preview steps before writing.
 
 When customizing chart or README paths manually, use `sonde-llm render --receipt out/qualify.json [--history older.json ...] --out <docs dir> [--readme <repo>/README.md --history-dir <results>] [--card-recipe <card repo>/recipes/<id>.json]`, `sonde-llm recipe init <dir>`, `sonde-llm recipe lint <repo>`, and `sonde-llm hygiene <repo> --deny-file <private deny file> --git-history`. Numbers in prose come from the generated Markdown, never typed.
 

@@ -17,7 +17,7 @@ cargo fmt --check
 step clippy
 cargo clippy --all-targets --all-features -- -D warnings
 step "lean build (no default features)"
-cargo check --no-default-features
+cargo check --all-targets --no-default-features
 step "full build (all features)"
 cargo check --all-features
 step test
