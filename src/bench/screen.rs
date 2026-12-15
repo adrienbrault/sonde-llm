@@ -402,15 +402,26 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
 
     // Run the cheap KL canary first so a broken quant/kernel aborts before burning GPU minutes on speed pairs.
     let canary = if let (Some(max_pos), Some(ref_rec)) = (opts.kl_canary, &kl_reference) {
-        let on = match &opts.toggle {
-            InbootToggle::File { on_val, .. } | InbootToggle::Cmd { on_val, .. } => on_val.as_str(),
-            InbootToggle::None => "",
+        let (off, on) = match &opts.toggle {
+            InbootToggle::File { off_val, on_val, .. } | InbootToggle::Cmd { off_val, on_val, .. } => {
+                (off_val.as_str(), on_val.as_str())
+            }
+            InbootToggle::None => ("", ""),
         };
         measure::apply_inboot_toggle(&opts.toggle, &opts.candidate_arm, on, 0).await?;
         let thresholds = Thresholds { max_kl: Some(opts.max_kl), min_top1: None };
-        let comp = kl::canary(&filtered_ctx, ref_rec, max_pos, thresholds)
-            .await?
-            .map_err(|e| anyhow::anyhow!("KL canary failed: {e}"))?;
+        let canary_res = kl::canary(&filtered_ctx, ref_rec, max_pos, thresholds).await;
+        let comp = match canary_res {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                let _ = measure::apply_inboot_toggle(&opts.toggle, &opts.base_arm, off, 0).await;
+                return Err(anyhow::anyhow!("KL canary failed: {e}"));
+            }
+            Err(e) => {
+                let _ = measure::apply_inboot_toggle(&opts.toggle, &opts.base_arm, off, 0).await;
+                return Err(e.into());
+            }
+        };
         let mut breaches = comp.breaches.clone();
         if let Some(lim) = opts.max_pos_kl
             && comp.max_kl > lim
@@ -430,6 +441,7 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
             breaches,
         };
         if !summary.passed {
+            let _ = measure::apply_inboot_toggle(&opts.toggle, &opts.base_arm, off, 0).await;
             return Ok(kl_fail_report(summary, &selected, workload.total_weight(), opts.inboot_pairs, opts.metric));
         }
         Some(summary)
@@ -480,6 +492,7 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
         ..Default::default()
     };
     let total_weight = workload.total_weight();
+    let mut stopped_early_at: Option<usize> = None;
     let runs = measure::run_inboot_until(&filtered_ctx, &inboot_opts, |completed, so_far| {
         if completed < 2 || completed >= opts.inboot_pairs {
             return false;
@@ -488,22 +501,24 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
         let Ok(v) = verdict::verdict(&inputs, &vopts) else {
             return false;
         };
-        if v.outcome == verdict::Outcome::Fail {
-            return true;
+        let stop = v.outcome == verdict::Outcome::Fail
+            || score_screen(&v, &selected, total_weight, opts.metric, canary.clone())
+                .is_ok_and(|rep| rep.decision == ScreenDecision::Kill);
+        if stop {
+            stopped_early_at = Some(completed);
         }
-        score_screen(&v, &selected, total_weight, opts.metric, canary.clone())
-            .is_ok_and(|rep| rep.decision == ScreenDecision::Kill)
+        stop
     })
     .await?;
     let inputs = verdict_inputs(&runs);
     let v = verdict::verdict(&inputs, &vopts).map_err(config_err)?;
     let mut report = score_screen(&v, &selected, total_weight, opts.metric, canary).map_err(config_err)?;
-    if report.pairs < opts.inboot_pairs {
-        let unrun = opts.inboot_pairs - report.pairs;
+    if let Some(completed) = stopped_early_at {
+        let unrun = opts.inboot_pairs.saturating_sub(completed);
         report.planned_pairs = Some(opts.inboot_pairs);
         report.reasons.push(format!(
-            "stopped early after {} of {} pairs on decisive regression ({unrun} unrun)",
-            report.pairs, opts.inboot_pairs
+            "stopped early after {completed} of {} pairs on decisive regression ({unrun} unrun)",
+            opts.inboot_pairs
         ));
     }
     Ok(report)

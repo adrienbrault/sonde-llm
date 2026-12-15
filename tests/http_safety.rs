@@ -36,11 +36,27 @@ async fn a_non_terminal_finish_is_an_error_not_a_result() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_key_goes_only_to_the_listener_origin() {
-    // SAFETY: tests in this binary do not read this variable concurrently with the write.
-    unsafe { std::env::set_var("SONDE_LLM_TEST_KEY", "sk-test-only-value") };
+    // Run the body in a subprocess with the env var set before process start, avoiding `std::env::set_var` UB.
+    const KEY_ENV: &str = "SONDE_LLM_TEST_KEY";
+    const KEY_VAL: &str = "sk-test-only-value";
+    if std::env::var(KEY_ENV).ok().as_deref() != Some(KEY_VAL) {
+        let exe = std::env::current_exe().unwrap();
+        let out = std::process::Command::new(exe)
+            .args(["--exact", "the_key_goes_only_to_the_listener_origin", "--nocapture"])
+            .env(KEY_ENV, KEY_VAL)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "subprocess failed: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
     let listener = start(mode(&[])).await;
     let elsewhere = start(mode(&[])).await;
-    let c = Client::new(&listener.base, MODEL, Some("SONDE_LLM_TEST_KEY"), 30.0, Deadline::after(30.0)).unwrap();
+    let c = Client::new(&listener.base, MODEL, Some(KEY_ENV), 30.0, Deadline::after(30.0)).unwrap();
     c.chat(user(), stream(false)).await.unwrap();
     c.get_url(&format!("{}/metrics", elsewhere.root)).await.unwrap();
     let here = listener.state.auth_seen.lock().unwrap().clone();

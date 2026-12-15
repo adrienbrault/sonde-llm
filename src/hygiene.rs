@@ -139,12 +139,22 @@ fn scan_limited(root: &Path, rules: &[Rule], limit: u64) -> std::io::Result<Vec<
             }
         }
         // Decode JSON unicode escapes (e.g. `"text_tier": "\u0072aw"`) so values cannot bypass raw line matching.
-        if (name.ends_with(".json") || name.ends_with(".json.gz"))
-            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
-            && let Some(label) = decoded_hit(&val, rules)
-            && !hits.iter().any(|h| h.path == rel && h.label == label)
-        {
-            hits.push(Hit { path: rel.to_path_buf(), line: 0, label: label.to_string() });
+        if name.ends_with(".json") || name.ends_with(".json.gz") {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(label) = decoded_hit(&val, rules)
+                && !hits.iter().any(|h| h.path == rel && h.label == label)
+            {
+                hits.push(Hit { path: rel.to_path_buf(), line: 0, label: label.to_string() });
+            }
+        } else if name.ends_with(".jsonl") || name.ends_with(".jsonl.gz") {
+            for (n, line) in text.lines().enumerate() {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
+                    && let Some(label) = decoded_hit(&val, rules)
+                    && !hits.iter().any(|h| h.path == rel && h.line == n + 1 && h.label == label)
+                {
+                    hits.push(Hit { path: rel.to_path_buf(), line: n + 1, label: label.to_string() });
+                }
+            }
         }
     }
     hits.sort_by(|a, b| (&a.path, a.line).cmp(&(&b.path, b.line)));
@@ -159,7 +169,11 @@ pub fn decoded_hit<'r>(v: &serde_json::Value, rules: &'r [Rule]) -> Option<&'r s
     match v {
         Value::String(s) => hit(s),
         Value::Array(a) => a.iter().find_map(|x| decoded_hit(x, rules)),
-        Value::Object(m) => m.iter().find_map(|(k, x)| hit(k).or_else(|| decoded_hit(x, rules))),
+        Value::Object(m) => m.iter().find_map(|(k, x)| {
+            hit(k)
+                .or_else(|| x.as_str().and_then(|s| hit(&format!("\"{k}\": \"{s}\""))))
+                .or_else(|| decoded_hit(x, rules))
+        }),
         _ => None,
     }
 }

@@ -1734,7 +1734,7 @@ async fn post_shape_cmd_still_runs_when_shape_fails() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn profile_trace_dir_auto_reduces_synthetic_traces_with_preset() {
-    let server = load_mock(Load { token_ms: 2.0, ..Default::default() }).await;
+    let server = load_mock(Load { token_ms: 6.0, ..Default::default() }).await;
     let dir = tempfile::tempdir().unwrap();
     let profile_path = dir.path().join("profile.json");
     let p = measure_profile(json!([shape("decode@c1", 1, "prose", 32, 2)]), json!({}));

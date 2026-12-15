@@ -839,65 +839,78 @@ where
     // Pair-level progress: a per-shape file inside each block would reset `completed` on every arm.
     let quiet = super::status::Progress::new(None, "measure");
     let mut results = Vec::with_capacity(opts.pairs * (1 + candidates.len()));
-    for offset in 0..opts.pairs {
-        let k = opts.start_block + offset as u32;
-        for step in inboot_steps(&opts.seed, k, &opts.base_arm, &candidates) {
-            let value = toggle_value(opts, &step.arm, step.candidate);
-            apply_inboot_toggle(&opts.toggle, &step.arm, &value, k).await?;
-            if !step.measure {
-                continue;
+    let mut last_toggle_candidate = false;
+    let mut stopped_early = false;
+    let loop_res: anyhow::Result<()> = async {
+        for offset in 0..opts.pairs {
+            let k = opts.start_block + offset as u32;
+            for step in inboot_steps(&opts.seed, k, &opts.base_arm, &candidates) {
+                let value = toggle_value(opts, &step.arm, step.candidate);
+                apply_inboot_toggle(&opts.toggle, &step.arm, &value, k).await?;
+                last_toggle_candidate = step.candidate;
+                if !step.measure {
+                    continue;
+                }
+                // Guard against an unexpected mid-run server restart when the server exports process_start_time_seconds.
+                if let Some(t0) = initial_proc_start
+                    && let Ok(now) = telemetry::scrape(ctx).await
+                    && let Some(t1) = telemetry::process_start(&now)
+                    && t1 != t0
+                {
+                    return Err(anyhow::anyhow!(
+                        "server restarted during in-boot measurement (process_start_time_seconds changed from {t0} to {t1})"
+                    ));
+                }
+                let mopts = MeasureOptions {
+                    seed: opts.seed.clone(),
+                    block: k,
+                    arm: step.arm.clone(),
+                    class: opts.class,
+                    recipe: opts.recipe.clone(),
+                    hardware_notes: opts.hardware_notes.clone(),
+                    boot_id: Some(shared_boot.id.clone()),
+                    run_dir: Some(opts.run_dir.clone()),
+                    run: opts.run.clone(),
+                    force: opts.force,
+                    failures: None,
+                    inboot: true,
+                    telemetry: opts.telemetry,
+                    metrics_url: opts.metrics_url.clone(),
+                    profile_hook: opts.profile_hook.clone(),
+                    pre_shape_cmd: opts.pre_shape_cmd.clone(),
+                    post_shape_cmd: opts.post_shape_cmd.clone(),
+                    prefix_block: opts.reuse_prefix.then_some(opts.start_block),
+                    min_overlap_s: opts.min_overlap_s,
+                    status_file: None,
+                };
+                let pre = precheck_kept(&dataset, &ctx.profile, &mopts)?;
+                let run = run_with(ctx, &mopts, &dataset, pre, &sizing, Some(shared_boot.clone()), &quiet).await?;
+                run.receipt.validate().map_err(|e| anyhow::anyhow!("measure produced an invalid receipt: {e}"))?;
+                let path = block_path(&opts.run_dir, &step.arm, k);
+                let mut text = serde_json::to_string_pretty(&run.receipt)?;
+                text.push('\n');
+                let tmp = path.with_extension("json.tmp");
+                std::fs::write(&tmp, text)?;
+                std::fs::rename(&tmp, &path)?;
+                results.push((path, run));
             }
-            // Guard against an unexpected mid-run server restart when the server exports process_start_time_seconds.
-            if let Some(t0) = initial_proc_start
-                && let Ok(now) = telemetry::scrape(ctx).await
-                && let Some(t1) = telemetry::process_start(&now)
-                && t1 != t0
-            {
-                return Err(anyhow::anyhow!(
-                    "server restarted during in-boot measurement (process_start_time_seconds changed from {t0} to {t1})"
-                ));
+            let metric = results.last().and_then(|(_, run)| {
+                run.block().shapes.iter().rev().find_map(|s| s.summary.as_ref().map(|m| m.step_ms_ex_stalls))
+            });
+            progress.tick(offset + 1, opts.pairs, &shape_name, metric);
+            if should_stop(offset + 1, &results) {
+                stopped_early = true;
+                break;
             }
-            let mopts = MeasureOptions {
-                seed: opts.seed.clone(),
-                block: k,
-                arm: step.arm.clone(),
-                class: opts.class,
-                recipe: opts.recipe.clone(),
-                hardware_notes: opts.hardware_notes.clone(),
-                boot_id: Some(shared_boot.id.clone()),
-                run_dir: Some(opts.run_dir.clone()),
-                run: opts.run.clone(),
-                force: opts.force,
-                failures: None,
-                inboot: true,
-                telemetry: opts.telemetry,
-                metrics_url: opts.metrics_url.clone(),
-                profile_hook: opts.profile_hook.clone(),
-                pre_shape_cmd: opts.pre_shape_cmd.clone(),
-                post_shape_cmd: opts.post_shape_cmd.clone(),
-                prefix_block: opts.reuse_prefix.then_some(opts.start_block),
-                min_overlap_s: opts.min_overlap_s,
-                status_file: None,
-            };
-            let pre = precheck_kept(&dataset, &ctx.profile, &mopts)?;
-            let run = run_with(ctx, &mopts, &dataset, pre, &sizing, Some(shared_boot.clone()), &quiet).await?;
-            run.receipt.validate().map_err(|e| anyhow::anyhow!("measure produced an invalid receipt: {e}"))?;
-            let path = block_path(&opts.run_dir, &step.arm, k);
-            let mut text = serde_json::to_string_pretty(&run.receipt)?;
-            text.push('\n');
-            let tmp = path.with_extension("json.tmp");
-            std::fs::write(&tmp, text)?;
-            std::fs::rename(&tmp, &path)?;
-            results.push((path, run));
         }
-        let metric = results.last().and_then(|(_, run)| {
-            run.block().shapes.iter().rev().find_map(|s| s.summary.as_ref().map(|m| m.step_ms_ex_stalls))
-        });
-        progress.tick(offset + 1, opts.pairs, &shape_name, metric);
-        if should_stop(offset + 1, &results) {
-            break;
-        }
+        Ok(())
     }
+    .await;
+    if (loop_res.is_err() || stopped_early) && last_toggle_candidate && !matches!(opts.toggle, InbootToggle::None) {
+        let base_val = toggle_value(opts, &opts.base_arm, false);
+        let _ = apply_inboot_toggle(&opts.toggle, &opts.base_arm, &base_val, opts.start_block).await;
+    }
+    loop_res?;
     Ok(results)
 }
 

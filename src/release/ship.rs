@@ -239,17 +239,31 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         return Ok(Summary { lines, code: 0 });
     }
 
-    // Run card_cmd before mutating any repo files so a command failure leaves the tree untouched.
-    let card_png = match &card_cmd {
-        Some(cmd) => Some(run_card_cmd(&opts.repo, cmd, card_out_src.as_deref())?),
-        None => None,
-    };
-
+    // Sync card_recipe before running card_cmd (which reads it); restore on card_cmd failure so the tree stays clean.
+    let mut prev_card_recipe: Option<(&PathBuf, Vec<u8>)> = None;
     if let Some((path, merged_bytes, changed)) = &card_recipe_plan
         && *changed
     {
+        if card_cmd.is_some()
+            && let Ok(orig) = std::fs::read(path)
+        {
+            prev_card_recipe = Some((path, orig));
+        }
         std::fs::write(path, merged_bytes).map_err(|e| format!("{}: {e}", path.display()))?;
     }
+
+    let card_png = match &card_cmd {
+        Some(cmd) => match run_card_cmd(&opts.repo, cmd, card_out_src.as_deref()) {
+            Ok(bytes) => Some(bytes),
+            Err(e) => {
+                if let Some((path, orig)) = prev_card_recipe {
+                    let _ = std::fs::write(path, orig);
+                }
+                return Err(e);
+            }
+        },
+        None => None,
+    };
 
     if let Some(png_bytes) = card_png {
         let card_name = card::file_name(&png_bytes);
@@ -412,9 +426,23 @@ fn bytes_match(path: &Path, expected: &[u8]) -> Result<bool, String> {
 
 fn resolve_config_path(repo: &Path, path: PathBuf, field: &str) -> Result<PathBuf, String> {
     if path.is_absolute()
-        || path.components().any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)
+            )
+        })
     {
         return Err(format!("ship.json `{field}` ({}) must be a relative path inside the repository", path.display()));
+    }
+    let mut walk = repo.to_path_buf();
+    for comp in path.components() {
+        walk.push(comp);
+        if let Ok(meta) = std::fs::symlink_metadata(&walk)
+            && meta.file_type().is_symlink()
+        {
+            return Err(format!("ship.json `{field}` ({}) traverses a symlink at {}", path.display(), walk.display()));
+        }
     }
     Ok(repo.join(path))
 }
@@ -465,8 +493,11 @@ fn run_card_cmd(repo: &Path, cmd: &str, out_src: Option<&Path>) -> Result<Vec<u8
         None => _tmp.as_ref().expect("created above").path().join("card.png"),
     };
     let raw_out = src_path.to_string_lossy();
-    let quoted_out = format!("'{}'", raw_out.replace('\'', "'\\''"));
-    let expanded = cmd.replace("{card_out}", &quoted_out);
+    // Substitute quoted and unquoted `{card_out}` via `"$SONDE_CARD_OUT"` so spaces/metacharacters and caller quotes work.
+    let expanded = cmd
+        .replace("\"{card_out}\"", "\"$SONDE_CARD_OUT\"")
+        .replace("'{card_out}'", "\"$SONDE_CARD_OUT\"")
+        .replace("{card_out}", "\"$SONDE_CARD_OUT\"");
     let output = Command::new("sh")
         .arg("-c")
         .arg(&expanded)

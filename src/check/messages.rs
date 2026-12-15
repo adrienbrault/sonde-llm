@@ -87,7 +87,11 @@ pub fn parse_stream(body: &str) -> Result<Message, String> {
             }
             "content_block_delta" => {
                 let d = &v["delta"];
-                let Some(b) = m.blocks.last_mut() else { return Err("a delta before any content block".into()) };
+                let b = match v["index"].as_u64() {
+                    Some(idx) => m.blocks.get_mut(idx as usize),
+                    None => m.blocks.last_mut(),
+                };
+                let Some(b) = b else { return Err("a delta before any content block".into()) };
                 match d["type"].as_str().unwrap_or("") {
                     "text_delta" => b.text.push_str(d["text"].as_str().unwrap_or("")),
                     "thinking_delta" => b.text.push_str(d["thinking"].as_str().unwrap_or("")),
@@ -197,7 +201,7 @@ pub async fn run(ctx: &Ctx, f: &mut Findings) {
         let first = send(&c, &a, extra.clone()).await?;
         let second = send(&c, &a, extra).await?;
         let read = second.cache_read_input_tokens;
-        let ok = second.stopped && read.is_some_and(|n| n > 0);
+        let ok = first.stopped && second.stopped && read.is_some_and(|n| n > 0);
         let detail = match read {
             None => "no usage.cache_read_input_tokens on the resend".to_string(),
             Some(n) => format!(

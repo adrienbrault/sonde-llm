@@ -2833,6 +2833,10 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     let boot_audit_out = boot_audit_out.or_else(|| boot_log.as_ref().map(|_| base_dir.join("boot-audit.json")));
     let gate_out = gate_out.unwrap_or_else(|| base_dir.join("gate.json"));
     let receipt_out = receipt_out.unwrap_or_else(|| base_dir.join("qualify.json"));
+    #[cfg(not(feature = "render"))]
+    if html_out.is_some() && !no_html {
+        return Err(sonde_llm::schema::config_err("--html-out requires sonde-llm built with the `render` feature"));
+    }
     let html_out = if no_html { None } else { Some(html_out.unwrap_or_else(|| base_dir.join("report.html"))) };
 
     let mut profile = load_profile(&target.profile, target.model.as_deref())?.ok_or_else(|| {

@@ -446,6 +446,7 @@ pub async fn run(a: SlotArgs) -> i32 {
     {
         Ok(v) => v,
         Err(e) => {
+            rep.interrupted |= sig.pending().is_some() || !sig.ignored.is_empty();
             rep.error = Some(format!("pre-check verify failed: {e}"));
             tell!("FAIL: pre-check verify: {e}");
             write_report(&a.json_out, &rep);
@@ -518,6 +519,7 @@ pub async fn run(a: SlotArgs) -> i32 {
             rep.pre_check_ok = true;
         }
         Err(e) => {
+            rep.interrupted |= sig.pending().is_some() || !sig.ignored.is_empty();
             rep.error = Some(format!("post-acquire verify failed: {e}"));
             tell!("FAIL: post-acquire verify: {e}");
             let (rest, clean) = restore_slot(&adapter, &mut seq, &lease, t, &mut sig, itemized).await;
@@ -603,6 +605,7 @@ pub async fn run(a: SlotArgs) -> i32 {
                 }
             }
             Err(e) => {
+                rep.interrupted |= sig.pending().is_some() || !sig.ignored.is_empty();
                 let msg = format!("post-check verify failed: {e}");
                 rep.error = Some(match rep.error.take() {
                     Some(prev) => format!("{prev}; {msg}"),

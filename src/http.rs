@@ -505,7 +505,7 @@ impl Client {
             root,
             model: model.to_string(),
             auth,
-            read_timeout: checked_duration(read_timeout_s.max(0.001), "read_timeout_s")?,
+            read_timeout: checked_duration(read_timeout_s, "read_timeout_s")?,
             deadline,
             recent: Arc::new(Mutex::new(VecDeque::new())),
             tap: None,
@@ -625,7 +625,7 @@ impl Client {
             return Err(ApiError::Transport(format!("{path}: redirect refused")));
         }
         if !status.is_success() {
-            let body = read_capped(resp, 400, self.idle(idle)?).await.unwrap_or_default();
+            let body = read_capped_prefix(resp, 400, self.idle(idle)?).await.unwrap_or_default();
             let category = error_category(&body);
             self.remember(json!({"error": format!("HTTP {} ({category})", status.as_u16())}));
             return Err(ApiError::Http { path: path.into(), status: status.as_u16(), category, body });
@@ -997,7 +997,12 @@ fn transport_kind(e: &reqwest::Error) -> &'static str {
     }
 }
 
-async fn read_capped(resp: reqwest::Response, cap: usize, idle: Duration) -> ApiResult<String> {
+async fn read_capped_inner(
+    resp: reqwest::Response,
+    cap: usize,
+    idle: Duration,
+    allow_truncate: bool,
+) -> ApiResult<String> {
     let mut stream = resp.bytes_stream();
     let mut buf: Vec<u8> = Vec::new();
     loop {
@@ -1008,6 +1013,9 @@ async fn read_capped(resp: reqwest::Response, cap: usize, idle: Duration) -> Api
                 return Err(ApiError::Transport(format!("response read {}", transport_kind(&e))));
             }
             Ok(Some(Ok(chunk))) => {
+                if !allow_truncate && buf.len().saturating_add(chunk.len()) > cap {
+                    return Err(protocol("response body exceeded size limit"));
+                }
                 let room = cap.saturating_sub(buf.len());
                 buf.extend_from_slice(&chunk[..chunk.len().min(room)]);
                 if buf.len() >= cap {
@@ -1017,6 +1025,14 @@ async fn read_capped(resp: reqwest::Response, cap: usize, idle: Duration) -> Api
         }
     }
     Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+async fn read_capped(resp: reqwest::Response, cap: usize, idle: Duration) -> ApiResult<String> {
+    read_capped_inner(resp, cap, idle, false).await
+}
+
+async fn read_capped_prefix(resp: reqwest::Response, cap: usize, idle: Duration) -> ApiResult<String> {
+    read_capped_inner(resp, cap, idle, true).await
 }
 
 fn id_list(a: &[Value]) -> Option<Vec<u64>> {
