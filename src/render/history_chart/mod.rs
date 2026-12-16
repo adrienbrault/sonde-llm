@@ -19,6 +19,7 @@ struct Spec {
     title: Option<String>,
     aggregate_concurrency: Option<u32>,
     ttft_concurrency: Option<u32>,
+    allow_mixed_models: bool,
     releases: Vec<Selection>,
 }
 
@@ -31,6 +32,7 @@ struct Selection {
     label: Option<String>,
     floor_method: Option<String>,
     prefill_method: Option<String>,
+    kl_method: Option<String>,
     kl: Option<PinnedFile>,
     kl_nats: Option<f64>,
     boot_log: Option<PinnedFile>,
@@ -79,6 +81,7 @@ struct Row {
     score: Option<ScorePoint>,
     floor_method: Option<String>,
     prefill_method: Option<String>,
+    kl_method: Option<String>,
     // The fingerprint is separate from editorial method names. A human label cannot mask a recorded change.
     fingerprint: Option<String>,
     cold: Option<bool>,
@@ -295,7 +298,7 @@ pub fn write(dir: &Path, history: &history::History, spec_path: Option<&Path>, o
     let (mut cohort, mut profile, mut kl_method, mut previous) = (None, None, None, None);
     let mut projection_profile = None;
     let mut seen = BTreeSet::new();
-    let (mut rows, mut floor_method, mut prefill_method) = (Vec::new(), None, None);
+    let (mut rows, mut floor_method, mut prefill_method, mut kl_method_label) = (Vec::new(), None, None, None);
     for (i, pick) in spec.releases.iter().enumerate() {
         let path = within(&root, Path::new(&pick.source))?;
         let bytes = std::fs::read(&path)?;
@@ -406,11 +409,13 @@ pub fn write(dir: &Path, history: &history::History, spec_path: Option<&Path>, o
             !pick.legacy || (pick.kl.is_none() && pick.score.is_none() && pick.boot_log.is_none()),
             "legacy summaries cannot bind sidecars"
         );
-        same(
-            &mut cohort,
-            (model.clone(), variant.to_string()),
-            "mixed models or variants: select one with --chart-spec",
-        )?;
+        if !spec.allow_mixed_models {
+            same(
+                &mut cohort,
+                (model.clone(), variant.to_string()),
+                "mixed models or variants: select one with --chart-spec",
+            )?;
+        }
         let measured = DateTime::parse_from_rfc3339(time)?.with_timezone(&Utc);
         ensure!(previous.is_none_or(|time| time <= measured), "chart selections must be oldest first");
         previous = Some(measured);
@@ -423,8 +428,12 @@ pub fn write(dir: &Path, history: &history::History, spec_path: Option<&Path>, o
         if let Some(name) = &pick.prefill_method {
             prefill_method = Some(clean_label(name)?);
         }
+        if let Some(name) = &pick.kl_method {
+            kl_method_label = Some(clean_label(name)?);
+        }
         row.floor_method.clone_from(&floor_method);
         row.prefill_method.clone_from(&prefill_method);
+        row.kl_method.clone_from(&kl_method_label);
         if let Some(link) = &pick.projection {
             let bytes = std::fs::read(within(&root, &link.path)?)?;
             let sum = digest(&bytes);

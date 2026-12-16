@@ -125,6 +125,11 @@ fn edge(a: &Row, b: &Row, kind: Kind) -> (bool, Option<String>) {
         return (true, None);
     }
     if kind == Kind::Kl {
+        if a.kl_method != b.kl_method
+            && let Some(s) = &b.kl_method
+        {
+            return (false, Some(s.clone()));
+        }
         return (!a.legacy && !b.legacy, None);
     }
     let (old, new) =
@@ -377,6 +382,7 @@ fn panel_plot(b: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)], hero:
             let method = match p.kind {
                 Kind::Floor => rows[i].floor_method.as_deref(),
                 Kind::Prefill => rows[i].prefill_method.as_deref(),
+                Kind::Kl => rows[i].kl_method.as_deref(),
                 _ => None,
             };
             if let Some(method) = method {
