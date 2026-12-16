@@ -287,18 +287,37 @@ fn panel_plot(b: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)], hero:
     g.append(text(x + inset, y + 49.0, 13.0, MUTED, ellipsize(&p.unit, 13.0, w - inset * 2.0)));
     let mut label_baseline = y + 72.0;
     if !direct {
-        let mut lx = x + inset;
+        let max_w = w - inset * 2.0;
+        let item_gap = 16.0;
+        let mut rows_out: Vec<Vec<(&str, &str, f64)>> = vec![Vec::new()];
+        let mut row_w = 0.0;
         for (color, label) in &values {
-            let needed = text_width(label, 15.0) + 22.0;
-            if lx > x + inset && lx + needed > x + w - inset {
-                lx = x + inset;
+            let item_w = 13.0 + text_width(label, 15.0);
+            let add_w = if rows_out.last().is_some_and(|r| !r.is_empty()) { item_gap + item_w } else { item_w };
+            if !rows_out.last().is_some_and(Vec::is_empty) && row_w + add_w > max_w {
+                rows_out.push(Vec::new());
+                row_w = 0.0;
+            }
+            if !rows_out.last().is_some_and(Vec::is_empty) {
+                row_w += item_gap;
+            }
+            row_w += item_w;
+            rows_out.last_mut().unwrap().push((*color, label.as_str(), item_w));
+        }
+        for (ri, r) in rows_out.iter().enumerate() {
+            if ri > 0 {
                 label_baseline += 18.0;
             }
-            g.append(
-                Circle::new().set("cx", lx + 3.5).set("cy", label_baseline - 5.0).set("r", 3.5).set("fill", *color),
-            );
-            g.append(text(lx + 13.0, label_baseline, 15.0, color, label).set("font-weight", 700));
-            lx += needed;
+            let total_w: f64 =
+                r.iter().map(|(_, _, iw)| *iw).sum::<f64>() + item_gap * r.len().saturating_sub(1) as f64;
+            let mut lx = (x + w - inset - total_w).max(x + inset);
+            for (color, label, item_w) in r {
+                g.append(
+                    Circle::new().set("cx", lx + 3.5).set("cy", label_baseline - 5.0).set("r", 3.5).set("fill", *color),
+                );
+                g.append(text(lx + 13.0, label_baseline, 15.0, color, *label).set("font-weight", 700));
+                lx += item_w + item_gap;
+            }
         }
     }
     let named_methods = direct && p.kind == Kind::Floor;
