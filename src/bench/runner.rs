@@ -44,9 +44,25 @@ pub(crate) async fn closed_loop(
     max_tokens: u64,
     background: Option<Value>,
 ) -> Run {
+    closed_loop_with_extra(ctx, slots, jobs, max_tokens, None, background).await
+}
+
+pub(crate) async fn closed_loop_with_extra(
+    ctx: &Ctx,
+    slots: usize,
+    jobs: Vec<Value>,
+    max_tokens: u64,
+    extra_override: Option<&Map<String, Value>>,
+    background: Option<Value>,
+) -> Run {
     let mut planned = jobs.len();
     let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
-    let extra = bench_request(ctx, max_tokens);
+    let mut extra = bench_request(ctx, max_tokens);
+    if let Some(ov) = extra_override {
+        for (k, v) in ov {
+            extra.insert(k.clone(), v.clone());
+        }
+    }
     let stop = CancellationToken::new();
     let start = now_s();
     let bg = background.map(|m| tokio::spawn(resend(ctx.clone(), m, extra.clone(), stop.clone())));

@@ -181,6 +181,26 @@ pub(crate) async fn floor_cell(ctx: &Ctx, plan: &Plan, c: u32, notes: &mut Vec<S
     Cell { pressure, ..runner::finish(&id, CellKind::Floor, c, &run, notes) }
 }
 
+/// Sampled floor cell (`sampled@c{c}`): measures non-greedy decode (default `temperature=1.0, top_p=0.95` unless
+/// `bench.sampled_request` overrides them) so sampled-path sampler optimizations appear in `qualify.json`.
+pub(crate) async fn sampled_floor_cell(ctx: &Ctx, plan: &Plan, c: u32, notes: &mut Vec<String>) -> Cell {
+    let cfg = &ctx.profile.bench;
+    let configured = if c == 1 { cfg.floor_requests_c1 } else { cfg.floor_requests };
+    let id = format!("sampled@c{c}");
+    let jobs = floor_jobs(ctx, plan, configured.max(c as usize), &id);
+    let mut extra = serde_json::Map::new();
+    if cfg.sampled_request.is_empty() {
+        extra.insert("temperature".into(), json!(1.0));
+        extra.insert("top_p".into(), json!(0.95));
+    } else {
+        extra.extend(cfg.sampled_request.clone());
+    }
+    let watch = plan.pressure.start(ctx, notes).await;
+    let run = runner::closed_loop_with_extra(ctx, c as usize, jobs, cfg.floor_max_tokens, Some(&extra), None).await;
+    let pressure = watch.stop(ctx, &id, notes).await;
+    Cell { pressure, ..runner::finish(&id, CellKind::Floor, c, &run, notes) }
+}
+
 /// The floor-long stream's prompt tokens at top level `c`, or why the cell is skipped.
 pub(crate) fn long_context(ctx: &Ctx, c: u32) -> Result<u64, String> {
     let cfg = &ctx.profile.bench;

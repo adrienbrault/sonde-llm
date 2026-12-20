@@ -216,6 +216,34 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
     PrefillRun { cells, cached_prefix }
 }
 
+/// Measures a single cold prefill rung for `--screen-first` (`--screen-cells prefill@64k,...`), using a fresh nonce
+/// so it never collides with the full chained prefill ramp later in the same boot.
+pub(crate) async fn single_cold_rung(ctx: &Ctx, plan: &Plan, id: &str, target: u64, notes: &mut Vec<String>) -> Cell {
+    let max_tokens = ctx.profile.bench.prefill_decode_tokens.max(1);
+    if ctx.client.deadline.left().is_err() {
+        notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: time budget exhausted (x1)"));
+        return failed_cell(id, target, max_tokens, 0.0);
+    }
+    let words = cliff::words_for(target, plan.tokens_per_word).max(1);
+    let seed = format!("{}-screen-prefill-{id}", plan.seed);
+    let extra = bench_request(ctx, max_tokens);
+    let watch = plan.pressure.start(ctx, notes).await;
+    let t0 = now_s();
+    let resp = ctx.client.chat_opts(ramp_prompt(words, &seed), extra, patient(ctx)).await;
+    let wall_s = now_s() - t0;
+    let pressure = watch.stop(ctx, id, notes).await;
+    match resp {
+        Ok(c) => {
+            let (cell, _) = finish_rung(id, target, &c, max_tokens, wall_s, None, true, 0, notes);
+            Cell { pressure, ..cell }
+        }
+        Err(e) => {
+            notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: {e} (x1)"));
+            Cell { pressure, ..failed_cell(id, target, max_tokens, wall_s) }
+        }
+    }
+}
+
 fn failed_cell(id: &str, target: u64, max_tokens: u64, wall_s: f64) -> Cell {
     Cell {
         id: id.into(),

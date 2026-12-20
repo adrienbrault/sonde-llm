@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use svg::node::element::{Circle, Description, Group, Line, Rectangle, Title};
+use svg::node::element::{Circle, Description, Group, Line, Polygon, Rectangle, Title};
 use svg::{Document, Node};
 
 use super::Row;
@@ -27,6 +27,7 @@ enum Kind {
 struct Series {
     label: String,
     values: Vec<Option<f64>>,
+    bands: Vec<Option<(f64, f64)>>,
 }
 pub(super) struct Panel {
     title: &'static str,
@@ -35,27 +36,78 @@ pub(super) struct Panel {
     series: Vec<Series>,
 }
 
+fn rel_band(v: Option<f64>, pct: Option<f64>) -> Option<(f64, f64)> {
+    let (v, pct) = v.zip(pct)?;
+    let d = v.abs() * pct / 100.0;
+    Some(((v - d).max(0.0), v + d))
+}
+
+fn abs_band(v: Option<f64>, half: Option<f64>) -> Option<(f64, f64)> {
+    let (v, half) = v.zip(half)?;
+    Some(((v - half).max(0.0), v + half))
+}
+
+fn fmt_band_pct(pct: f64) -> String {
+    let s = format!("{pct:.2}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    format!("±{trimmed}%")
+}
+
+fn fmt_band_nats(half: f64) -> String {
+    let s = format!("{half:.4}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    format!("±{trimmed}")
+}
+
+type BandFn = dyn Fn(&Row, Option<f64>) -> Option<(f64, f64)>;
+
 pub(super) fn panels(rows: &[Row], levels: &BTreeSet<u32>, aggregate: u32, ttft: u32) -> Vec<Panel> {
-    let series =
-        |name: String, f: &dyn Fn(&Row) -> Option<f64>| Series { label: name, values: rows.iter().map(f).collect() };
-    let floor = levels.iter().map(|n| series(format!("c{n}"), &|r| r.floor.get(n)?.decode)).collect();
+    let series = |name: String, f: &dyn Fn(&Row) -> Option<f64>| Series {
+        label: name,
+        values: rows.iter().map(f).collect(),
+        bands: vec![None; rows.len()],
+    };
+    let banded = |name: String, f: &dyn Fn(&Row) -> Option<f64>, b: &BandFn| {
+        let values: Vec<Option<f64>> = rows.iter().map(f).collect();
+        let bands = rows.iter().zip(&values).map(|(r, &v)| b(r, v)).collect();
+        Series { label: name, values, bands }
+    };
+    let latest_floor_band = rows.iter().rev().find_map(|r| r.floor_band_pct);
+    let latest_prefill_band = rows.iter().rev().find_map(|r| r.prefill_band_pct);
+    let latest_kl_band = rows.iter().rev().find_map(|r| r.kl_band);
+    let with_band = |base: String, tag: Option<String>| match tag {
+        Some(t) => format!("{base} · band {t}"),
+        None => base,
+    };
+    let floor = levels
+        .iter()
+        .map(|n| banded(format!("c{n}"), &|r| r.floor.get(n)?.decode, &|r, v| rel_band(v, r.floor_band_pct)))
+        .collect();
     let mut panels = vec![
         Panel {
             title: "Per-stream decode",
-            unit: if rows.iter().any(|r| r.mean_decode) {
-                "Output tokens/s per stream · statistic by benchmark"
-            } else {
-                "Median output tokens/s per stream"
-            }
-            .into(),
+            unit: with_band(
+                if rows.iter().any(|r| r.mean_decode) {
+                    "Output tokens/s per stream · statistic by benchmark"
+                } else {
+                    "Median output tokens/s per stream"
+                }
+                .into(),
+                latest_floor_band.map(fmt_band_pct),
+            ),
             kind: Kind::Floor,
             series: floor,
         },
         Panel {
             title: "Aggregate decode",
-            unit: format!("Measured output tokens/s · {}", streams(aggregate)),
+            unit: with_band(
+                format!("Measured output tokens/s · {}", streams(aggregate)),
+                latest_floor_band.map(fmt_band_pct),
+            ),
             kind: Kind::Floor,
-            series: vec![series(String::new(), &|r| r.floor.get(&aggregate)?.aggregate)],
+            series: vec![banded(String::new(), &|r| r.floor.get(&aggregate)?.aggregate, &|r, v| {
+                rel_band(v, r.floor_band_pct)
+            })],
         },
         Panel {
             title: "Time to first token",
@@ -68,14 +120,17 @@ pub(super) fn panels(rows: &[Row], levels: &BTreeSet<u32>, aggregate: u32, ttft:
         },
         Panel {
             title: "Prefill throughput",
-            unit: if rows.iter().any(|r| r.legacy && r.prefill.is_some()) {
-                "Input tokens/s · method by benchmark"
-            } else {
-                "Mean input tokens/s · cached appends when measured"
-            }
-            .into(),
+            unit: with_band(
+                if rows.iter().any(|r| r.legacy && r.prefill.is_some()) {
+                    "Input tokens/s · method by benchmark"
+                } else {
+                    "Mean input tokens/s · cached appends when measured"
+                }
+                .into(),
+                latest_prefill_band.map(fmt_band_pct),
+            ),
             kind: Kind::Prefill,
-            series: vec![series(String::new(), &|r| r.prefill)],
+            series: vec![banded(String::new(), &|r| r.prefill, &|r, v| rel_band(v, r.prefill_band_pct))],
         },
         Panel {
             title: "KV capacity",
@@ -85,9 +140,9 @@ pub(super) fn panels(rows: &[Row], levels: &BTreeSet<u32>, aggregate: u32, ttft:
         },
         Panel {
             title: "Divergence from reference",
-            unit: "Mean KL · nats · lower is better".into(),
+            unit: with_band("Mean KL · nats · lower is better".into(), latest_kl_band.map(fmt_band_nats)),
             kind: Kind::Kl,
-            series: vec![series(String::new(), &|r| r.kl)],
+            series: vec![banded(String::new(), &|r| r.kl, &|r, v| abs_band(v, r.kl_band))],
         },
         Panel {
             title: "Workload score",
@@ -191,7 +246,7 @@ fn scale(p: &Panel, rows: &[Row]) -> (f64, f64, f64) {
     let mut range = p
         .series
         .iter()
-        .flat_map(|s| s.values.iter().flatten().copied())
+        .flat_map(|s| s.values.iter().flatten().copied().chain(s.bands.iter().flatten().flat_map(|&(lo, hi)| [lo, hi])))
         .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), v| (lo.min(v), hi.max(v)));
     if p.kind == Kind::Score {
         for s in rows.iter().filter_map(|r| r.score.as_ref()) {
@@ -382,6 +437,62 @@ fn panel_plot(b: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)], hero:
             );
         }
     }
+    // Draw translucent noise ribbons (with crisp hairline bounds) behind the data lines, breaking at every regime edge.
+    let has_bands = p.series.iter().any(|s| s.bands.iter().any(Option::is_some));
+    let band_opacity = if p.series.len() > 1 { 0.18 } else { 0.26 };
+    for (j, s) in p.series.iter().enumerate() {
+        let color = color_at(j);
+        let mut seg: Vec<(f64, f64, f64)> = Vec::new();
+        let flush = |g: &mut Group, seg: &mut Vec<(f64, f64, f64)>| {
+            if seg.len() >= 2 {
+                let mut pts = Vec::with_capacity(seg.len() * 2);
+                for &(cx, _, hi) in seg.iter() {
+                    pts.push(format!("{},{}", px(cx), px(ay(hi))));
+                }
+                for &(cx, lo, _) in seg.iter().rev() {
+                    pts.push(format!("{},{}", px(cx), px(ay(lo))));
+                }
+                g.append(
+                    Polygon::new()
+                        .set("points", pts.join(" "))
+                        .set("fill", color)
+                        .set("fill-opacity", band_opacity)
+                        .set("stroke", "none"),
+                );
+                for k in 1..seg.len() {
+                    let (x0, lo0, hi0) = seg[k - 1];
+                    let (x1, lo1, hi1) = seg[k];
+                    g.append(rule(x0, ay(hi0), x1, ay(hi1), color, 0.8).set("stroke-opacity", 0.45));
+                    g.append(rule(x0, ay(lo0), x1, ay(lo1), color, 0.8).set("stroke-opacity", 0.45));
+                }
+            } else if let Some(&(cx, lo, hi)) = seg.first() {
+                g.append(rule(cx, ay(lo), cx, ay(hi), color, 1.6).set("stroke-opacity", 0.6));
+                for cap in [lo, hi] {
+                    g.append(rule(cx - 2.5, ay(cap), cx + 2.5, ay(cap), color, 1.0).set("stroke-opacity", 0.6));
+                }
+            }
+            seg.clear();
+        };
+        for (i, band) in s.bands.iter().enumerate() {
+            let connected = i > 0 && !seg.is_empty() && edge(&rows[i - 1], &rows[i], p.kind).0;
+            if !connected {
+                flush(&mut g, &mut seg);
+            }
+            if let Some((lo, hi)) = band {
+                seg.push((at(i), *lo, *hi));
+            } else {
+                flush(&mut g, &mut seg);
+            }
+        }
+        flush(&mut g, &mut seg);
+    }
+    let stroke_w = if hero {
+        if has_bands { 2.2 } else { 2.8 }
+    } else if has_bands {
+        1.6
+    } else {
+        2.1
+    };
     for (j, s) in p.series.iter().enumerate() {
         let color = color_at(j);
         for (i, v) in s.values.iter().enumerate() {
@@ -393,11 +504,14 @@ fn panel_plot(b: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)], hero:
                 && let Some(old) = s.values[i - 1]
                 && edge(&rows[i - 1], &rows[i], p.kind).0
             {
-                let line = rule(at(i - 1), ay(old), cx, cy, color, if hero { 2.8 } else { 2.1 });
+                let line = rule(at(i - 1), ay(old), cx, cy, color, stroke_w);
                 g.append(if rows[i].legacy { line.set("stroke-dasharray", "5 3") } else { line });
             }
             let mut hollow = rows[i].legacy;
             let mut desc = format!("{} · {} UTC · {} {}: {v}", rows[i].label, rows[i].date, p.title, s.label);
+            if let Some((lo, hi)) = s.bands[i] {
+                desc += &format!(" (band {lo:.4}–{hi:.4})");
+            }
             let method = match p.kind {
                 Kind::Floor => rows[i].floor_method.as_deref(),
                 Kind::Prefill => rows[i].prefill_method.as_deref(),

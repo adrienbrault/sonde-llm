@@ -10,6 +10,7 @@
 //! `record` says so instead of measuring something weaker under the same name.
 
 pub mod corpus;
+pub mod diff;
 pub mod export;
 pub mod io;
 pub mod sampled;
@@ -535,6 +536,18 @@ pub struct CategoryStats {
     pub top1_agreement: f64,
 }
 
+/// KL grouped by prompt token length (`short (<128)` vs `long (>=128)`), catching thresholded prefill bugs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LengthBucketStats {
+    pub bucket: String,
+    pub positions: usize,
+    pub mean_kl: f64,
+    pub top1_agreement: f64,
+}
+
+/// Token-length cutoff separating short items from thresholded prefill kernels (e.g. `M >= 128`).
+pub const LENGTH_BUCKET_CUTOFF: usize = 128;
+
 /// `kl compare` output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Comparison {
@@ -579,6 +592,8 @@ pub struct Comparison {
     pub mean_abs_delta_logprob: Option<f64>,
     pub delta_positions: usize,
     pub categories: Vec<CategoryStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub length_buckets: Vec<LengthBucketStats>,
     pub worst: Vec<Worst>,
     pub thresholds: Thresholds,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -803,6 +818,8 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
     }
     let (mut kls, mut top1, mut top5, mut deltas) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut cats: BTreeMap<String, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    let mut short_bucket: (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+    let mut long_bucket: (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     let mut ranked: Vec<(f64, usize, usize)> = Vec::new();
     let (mut uncovered, mut unverified) = (0usize, 0usize);
     for (ii, ri) in r.items.iter().enumerate() {
@@ -851,6 +868,9 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
             let e = cats.entry(ri.category.clone()).or_default();
             e.0.push(d);
             e.1.push(f64::from(u8::from(same1)));
+            let bucket = if ri.positions.len() >= LENGTH_BUCKET_CUTOFF { &mut long_bucket } else { &mut short_bucket };
+            bucket.0.push(d);
+            bucket.1.push(f64::from(u8::from(same1)));
             ranked.push((d, ii, pi));
         }
     }
@@ -954,6 +974,19 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
                 top1_agreement: mean(&t1),
             })
             .collect(),
+        length_buckets: if !short_bucket.0.is_empty() && !long_bucket.0.is_empty() {
+            [("<128 tok", short_bucket), (">=128 tok", long_bucket)]
+                .into_iter()
+                .map(|(bucket, (d, t1))| LengthBucketStats {
+                    bucket: bucket.into(),
+                    positions: d.len(),
+                    mean_kl: mean(&d),
+                    top1_agreement: mean(&t1),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
         worst,
         thresholds: t,
         breaches,
@@ -1001,6 +1034,15 @@ impl Comparison {
                 c.positions,
                 c.mean_kl,
                 c.top1_agreement * 100.0
+            );
+        }
+        for b in &self.length_buckets {
+            s += &format!(
+                "  {:<11} {:>5} positions  mean KL {:.4}  top-1 {:.2} %\n",
+                b.bucket,
+                b.positions,
+                b.mean_kl,
+                b.top1_agreement * 100.0
             );
         }
         let list =

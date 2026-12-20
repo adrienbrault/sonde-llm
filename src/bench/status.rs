@@ -35,10 +35,21 @@ impl Progress {
     }
 
     pub fn tick(&self, completed: usize, total: usize, current_shape: &str, last_metric: Option<f64>) {
-        let Some(path) = &self.path else { return };
+        use std::io::Write as _;
         let elapsed = self.started.elapsed().as_secs_f64();
         let eta =
             if completed == 0 { 0.0 } else { elapsed * (total.saturating_sub(completed) as f64) / completed as f64 };
+        // Line-buffered progress on stderr (ignores EPIPE when stderr is closed).
+        if matches!(self.phase.as_str(), "screen" | "bench") {
+            let metric = last_metric.map_or_else(String::new, |m| format!("  metric={m:.1}"));
+            let _ = writeln!(
+                std::io::stderr(),
+                "[{} {completed}/{total}] {current_shape}{metric}  elapsed={elapsed:.1}s  eta={eta:.0}s",
+                self.phase
+            );
+            let _ = std::io::stderr().flush();
+        }
+        let Some(path) = &self.path else { return };
         let snap = Snapshot {
             phase: self.phase.clone(),
             completed,
@@ -49,7 +60,7 @@ impl Progress {
             last_metric,
         };
         if let Err(e) = write_snapshot(path, &snap) {
-            eprintln!("warning: --status-file {}: {e}", path.display());
+            let _ = writeln!(std::io::stderr(), "warning: --status-file {}: {e}", path.display());
         }
     }
 }

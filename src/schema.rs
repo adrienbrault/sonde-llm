@@ -791,6 +791,12 @@ pub struct BenchConfig {
     pub determinism_advisory: Option<String>,
     /// Concurrency levels for floor and ceiling cells.
     pub concurrency: Vec<u32>,
+    /// Optional concurrency levels for sampled floor cells (`sampled@c*`, empty by default).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sampled_concurrency: Vec<u32>,
+    /// Extra request fields for `sampled@c*` cells (defaults to `temperature=1.0, top_p=0.95` when omitted).
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub sampled_request: Map<String, Value>,
     /// `bench --mode sweep`: the adaptive concurrency curve.
     pub sweep: SweepConfig,
     /// A request field set to each bench request's own `max_tokens` (e.g. `min_tokens`), for servers that ignore
@@ -1275,6 +1281,8 @@ impl Default for BenchConfig {
             reference_digest: None,
             determinism_advisory: None,
             concurrency: vec![1, 4, 8],
+            sampled_concurrency: Vec::new(),
+            sampled_request: Map::new(),
             sweep: SweepConfig::default(),
             length_field: None,
             verdict: VerdictConfig::default(),

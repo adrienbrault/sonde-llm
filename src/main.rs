@@ -1745,6 +1745,22 @@ enum KlCmd {
         #[arg(long)]
         json_out: Option<PathBuf>,
     },
+    /// Offline: paired diff of two `kl compare` / `kl score` JSON reports (`candidate - base`), flagging whether
+    /// `|Δ mean KL|` falls inside the BF16/FP32 rounding noise floor (`--noise-nats`, default 0.002 nats) or
+    /// represents a genuine regression/improvement, with per-category, length-bucket and worst-position deltas.
+    /// Exits 1 when `Δ mean KL > --noise-nats` (regressed), 2 when the two reports are not comparable.
+    Diff {
+        /// Baseline `kl compare` / `kl score` JSON report (plain or gzip).
+        base: PathBuf,
+        /// Candidate `kl compare` / `kl score` JSON report (plain or gzip).
+        candidate: PathBuf,
+        /// Symmetric noise floor in nats (`|Δ mean KL| <= noise_nats` is flagged as `within_noise`).
+        #[arg(long, default_value_t = sonde_llm::kl::diff::DEFAULT_NOISE_NATS)]
+        noise_nats: f64,
+        /// Also write the diff as JSON (`sonde-llm/kl-diff/v1`; gzip when the path ends in `.gz`).
+        #[arg(long)]
+        json_out: Option<PathBuf>,
+    },
 }
 
 /// What `kl record` and `kl score` store about the side they score.
@@ -2766,7 +2782,7 @@ struct QualifyArgs {
     /// Baseline `qualify.json` receipt compared against when `--screen-first` is set.
     #[arg(long, value_name = "QUALIFY_JSON", requires = "screen_first")]
     baseline: Option<PathBuf>,
-    /// Comma-separated floor cell IDs to screen (default: all `floor@c*` cells with concurrency > 1).
+    /// Comma-separated cell IDs to screen: `floor@c*` and/or `prefill@*` (default: all `floor@c*` with concurrency > 1).
     #[arg(long, value_name = "IDS", requires = "screen_first")]
     screen_cells: Option<String>,
     /// Minimum allowed decode throughput delta (%) vs `--baseline` before `--screen-first` aborts.
@@ -2858,9 +2874,10 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         baseline_receipt
             .validate()
             .map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", baseline_path.display())))?;
-        let screen_levels = sonde_llm::bench::resolve_screen_levels(&profile, screen_cells.as_deref())?;
-        sonde_llm::bench::validate_screen_baseline(&baseline_receipt, &screen_levels, baseline_path)?;
-        Some((baseline_path.clone(), baseline_receipt, screen_levels))
+        let screen_targets =
+            sonde_llm::bench::resolve_screen_targets(&profile, Some(&baseline_receipt), screen_cells.as_deref())?;
+        sonde_llm::bench::validate_screen_baseline(&baseline_receipt, &screen_targets, baseline_path)?;
+        Some((baseline_path.clone(), baseline_receipt, screen_targets))
     } else {
         None
     };
@@ -3017,11 +3034,11 @@ async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     }
 
     let mut screen_pass_report: Option<sonde_llm::bench::ScreenFirstReport> = None;
-    let screen_session = if let Some((ref baseline_path, ref baseline_receipt, ref screen_levels)) = screen_guard {
+    let screen_session = if let Some((ref baseline_path, ref baseline_receipt, ref screen_targets)) = screen_guard {
         let screen_opts = sonde_llm::bench::ScreenFirstOptions {
             baseline: baseline_receipt,
             baseline_path,
-            screen_levels,
+            targets: screen_targets,
             min_delta_pct: screen_min_delta_pct,
             hardware_notes: &hardware_note,
             no_telemetry,
@@ -4466,6 +4483,17 @@ async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                 write(&path, &t)?;
             }
             Ok(0)
+        }
+        KlCmd::Diff { base, candidate, noise_nats, json_out } => {
+            let b = sonde_llm::kl::io::read_comparison(&base).map_err(config_err)?;
+            let c = sonde_llm::kl::io::read_comparison(&candidate).map_err(config_err)?;
+            let d = sonde_llm::kl::diff::diff_reports(&b, &c, noise_nats).map_err(config_err)?;
+            kl_private_outputs(d.text_tier, &[("--json-out", json_out.as_deref())])?;
+            print!("{}", d.terminal());
+            if let Some(path) = json_out {
+                write(&path, &d)?;
+            }
+            Ok(i32::from(d.status == Status::Fail))
         }
     }
 }

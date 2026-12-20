@@ -817,3 +817,46 @@ fn legacy_means_connect_within_their_method_and_projections_bind_to_the_measured
     put_json(root, "spec.json", &spec);
     assert!(sonde_llm(&args).2.contains("adjacent pinned releases"));
 }
+
+#[test]
+fn history_chart_renders_noise_bands_and_breaks_at_regime_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let hash = |path: &str| format!("sha256:{}", hex::encode(Sha256::digest(std::fs::read(root.join(path)).unwrap())));
+    for (name, day, kl_val) in [("r1.json", 1, 0.032), ("r2.json", 2, 0.0239), ("r3.json", 3, 0.0226)] {
+        let mut receipt = fixture("sample_receipt.json");
+        receipt["created_utc"] = json!(format!("2026-02-{day:02}T00:00:00Z"));
+        receipt["recipe"]["release"] = json!(format!("rel-{day}"));
+        put_json(root, name, &receipt);
+        let _ = kl_val;
+    }
+    let spec = json!({
+        "floor_noise_pct": 2.5,
+        "prefill_noise_pct": 3.0,
+        "releases": [
+            {"source": "r1.json", "label": "R1", "sha256": hash("r1.json"), "kl_nats": 0.032, "kl_band": 0.002},
+            {"source": "r2.json", "label": "R2", "sha256": hash("r2.json"), "kl_method": "Live KL", "kl_nats": 0.0239, "kl_band": 0.0015},
+            {"source": "r3.json", "label": "R3", "sha256": hash("r3.json"), "kl_nats": 0.0226}
+        ]
+    });
+    put_json(root, "spec.json", &spec);
+    let spec_path = root.join("spec.json");
+    let args = [
+        "history",
+        root.to_str().unwrap(),
+        "--chart-spec",
+        spec_path.to_str().unwrap(),
+        "--chart-out",
+        out.path().to_str().unwrap(),
+    ];
+    let result = sonde_llm(&args);
+    assert_eq!(result.0, Some(0), "{}", result.2);
+    for name in ["release-history.svg", "release-history-wide.svg"] {
+        let svg = std::fs::read_to_string(out.path().join(name)).unwrap();
+        assert!(svg.contains("<polygon"), "{name} missing noise ribbon polygon");
+        assert!(svg.contains("band ±2.5%"), "{name} missing floor band label");
+        assert!(svg.contains("band ±0.0015"), "{name} missing KL band label");
+        assert!(svg.contains("(band 0.0211–0.0241)"), "{name} missing KL tooltip band");
+    }
+}

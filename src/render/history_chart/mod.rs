@@ -20,6 +20,9 @@ struct Spec {
     aggregate_concurrency: Option<u32>,
     ttft_concurrency: Option<u32>,
     allow_mixed_models: bool,
+    floor_noise_pct: Option<f64>,
+    prefill_noise_pct: Option<f64>,
+    kl_noise_nats: Option<f64>,
     releases: Vec<Selection>,
 }
 
@@ -33,6 +36,9 @@ struct Selection {
     floor_method: Option<String>,
     prefill_method: Option<String>,
     kl_method: Option<String>,
+    floor_band_pct: Option<f64>,
+    prefill_band_pct: Option<f64>,
+    kl_band: Option<f64>,
     kl: Option<PinnedFile>,
     kl_nats: Option<f64>,
     boot_log: Option<PinnedFile>,
@@ -82,6 +88,9 @@ struct Row {
     floor_method: Option<String>,
     prefill_method: Option<String>,
     kl_method: Option<String>,
+    floor_band_pct: Option<f64>,
+    prefill_band_pct: Option<f64>,
+    kl_band: Option<f64>,
     // The fingerprint is separate from editorial method names. A human label cannot mask a recorded change.
     fingerprint: Option<String>,
     cold: Option<bool>,
@@ -290,6 +299,23 @@ pub fn write(dir: &Path, history: &history::History, spec_path: Option<&Path>, o
         }
     };
     ensure!(!spec.releases.is_empty(), "no selected qualification measurements");
+    let validate_pct = |v: Option<f64>, name: &str| -> Result<Option<f64>> {
+        if let Some(p) = v {
+            ensure!(p.is_finite() && (0.0..=50.0).contains(&p), "invalid {name}");
+            return Ok((p > 0.0).then_some(p));
+        }
+        Ok(None)
+    };
+    let validate_nats = |v: Option<f64>, name: &str| -> Result<Option<f64>> {
+        if let Some(n) = v {
+            ensure!(n.is_finite() && n >= 0.0, "invalid {name}");
+            return Ok((n > 0.0).then_some(n));
+        }
+        Ok(None)
+    };
+    let default_floor_band = validate_pct(spec.floor_noise_pct, "floor_noise_pct")?;
+    let default_prefill_band = validate_pct(spec.prefill_noise_pct, "prefill_noise_pct")?;
+    let default_kl_band = validate_nats(spec.kl_noise_nats, "kl_noise_nats")?;
     let title = clean_label(spec.title.as_deref().unwrap_or(if spec_path.is_some() {
         "Serving history"
     } else {
@@ -299,6 +325,7 @@ pub fn write(dir: &Path, history: &history::History, spec_path: Option<&Path>, o
     let mut projection_profile = None;
     let mut seen = BTreeSet::new();
     let (mut rows, mut floor_method, mut prefill_method, mut kl_method_label) = (Vec::new(), None, None, None);
+    let (mut floor_band, mut prefill_band, mut kl_band) = (default_floor_band, default_prefill_band, default_kl_band);
     for (i, pick) in spec.releases.iter().enumerate() {
         let path = within(&root, Path::new(&pick.source))?;
         let bytes = std::fs::read(&path)?;
@@ -424,16 +451,33 @@ pub fn write(dir: &Path, history: &history::History, spec_path: Option<&Path>, o
         row.label = clean_label(pick.label.as_ref().or(label.as_ref()).unwrap_or(&date))?;
         if let Some(name) = &pick.floor_method {
             floor_method = Some(clean_label(name)?);
+            floor_band = default_floor_band;
         }
         if let Some(name) = &pick.prefill_method {
             prefill_method = Some(clean_label(name)?);
+            prefill_band = default_prefill_band;
         }
         if let Some(name) = &pick.kl_method {
             kl_method_label = Some(clean_label(name)?);
+            kl_band = default_kl_band;
+        }
+        if pick.floor_band_pct.is_some() {
+            floor_band = validate_pct(pick.floor_band_pct, "floor_band_pct")?;
+        }
+        if pick.prefill_band_pct.is_some() {
+            prefill_band = validate_pct(pick.prefill_band_pct, "prefill_band_pct")?;
+        }
+        if pick.kl_band.is_some() {
+            kl_band = validate_nats(pick.kl_band, "kl_band")?;
         }
         row.floor_method.clone_from(&floor_method);
         row.prefill_method.clone_from(&prefill_method);
         row.kl_method.clone_from(&kl_method_label);
+        row.floor_band_pct =
+            if pick.legacy { validate_pct(pick.floor_band_pct, "floor_band_pct")? } else { floor_band };
+        row.prefill_band_pct =
+            if pick.legacy { validate_pct(pick.prefill_band_pct, "prefill_band_pct")? } else { prefill_band };
+        row.kl_band = if pick.legacy { validate_nats(pick.kl_band, "kl_band")? } else { kl_band };
         if let Some(link) = &pick.projection {
             let bytes = std::fs::read(within(&root, &link.path)?)?;
             let sum = digest(&bytes);
