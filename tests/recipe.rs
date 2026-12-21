@@ -622,13 +622,33 @@ fn lint_checks_chart_stamps_against_the_declared_receipt() {
         "{out}"
     );
 
-    // Regenerated from the declared receipt, every chart passes.
+    // Regenerated from the declared receipt, every chart passes — including a history chart stamped with data-source-sha256.
     std::fs::write(dir.join("docs/img/prefill.svg"), stamped_svg(Some(&correct), Some("0.1.0-abc"))).unwrap();
-    std::fs::write(dir.join("docs/img/ttft.svg"), stamped_svg(Some(&correct), Some("0.1.0-abc"))).unwrap();
+    std::fs::write(
+        dir.join("docs/img/ttft.svg"),
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" data-source-sha256="spec=sha256:{} row1={correct}"><rect width="1" height="1"/></svg>"#,
+            "cd".repeat(32)
+        ),
+    )
+    .unwrap();
     std::fs::write(dir.join("docs/img/gone.svg"), stamped_svg(Some(&correct), Some("0.1.0-abc"))).unwrap();
     let (code, out, _) = lint();
     assert_eq!(code, Some(0), "{out}");
     assert!(out.contains("charts: 4 shown, 4 stamped for the declared receipt"), "{out}");
+
+    // A history chart whose data-source-sha256 omits the declared receipt is flagged stale.
+    std::fs::write(
+        dir.join("docs/img/ttft.svg"),
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" data-source-sha256="spec=sha256:{} row1={stale}"><rect width="1" height="1"/></svg>"#,
+            "cd".repeat(32)
+        ),
+    )
+    .unwrap();
+    let (code, out, _) = lint();
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("data-source-sha256 does not include the declared receipt"), "{out}");
 
     // Without receipt=, charts are not checked: a stale stamp is no finding and the summary says so.
     std::fs::write(dir.join("docs/img/decode.svg"), stamped_svg(Some(&stale), Some("0.1.0-abc"))).unwrap();

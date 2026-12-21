@@ -443,9 +443,12 @@ static HTML_IMAGE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
 });
 /// The chart stamp contract slice E writes on the root `<svg>` element: `data-sonde-llm-receipt="sha256:<hex>"`.
 const RECEIPT_STAMP: &str = "data-sonde-llm-receipt";
+const SOURCE_SHA_STAMP: &str = "data-source-sha256";
 const BUILD_STAMP: &str = "data-sonde-llm-build";
 static SVG_RECEIPT_ATTR: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(&format!(r#"{RECEIPT_STAMP}\s*=\s*["']([^"']*)["']"#)).expect("pattern"));
+static SVG_SOURCE_SHA_ATTR: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(&format!(r#"{SOURCE_SHA_STAMP}\s*=\s*["']([^"']*)["']"#)).expect("pattern"));
 static SVG_BUILD_ATTR: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(&format!(r#"{BUILD_STAMP}\s*=\s*["']([^"']*)["']"#)).expect("pattern"));
 
@@ -675,20 +678,38 @@ fn charts(root: &Path, readme: &str, sha: &str) -> (Vec<Finding>, String) {
                 if let Some(b) = SVG_BUILD_ATTR.captures(tag).map(|c| c[1].to_string()) {
                     builds.insert(b);
                 }
+                let expected_stamp = format!("sha256:{sha}");
                 match SVG_RECEIPT_ATTR.captures(tag).map(|c| c[1].to_string()) {
-                    None => {
-                        unstamped += 1;
-                        out.push(finding(format!(
-                            "{rel}: no {RECEIPT_STAMP} stamp: re-render it from {CARD_DIR} with `render --out {CARD_DIR}`"
-                        )));
-                    }
-                    Some(stamp) if stamp.eq_ignore_ascii_case(&format!("sha256:{sha}")) => ok += 1,
+                    Some(stamp) if stamp.eq_ignore_ascii_case(&expected_stamp) => ok += 1,
                     Some(stamp) => {
                         stale += 1;
                         out.push(finding(format!(
-                            "{rel}: {RECEIPT_STAMP} is {stamp}, the declared receipt is sha256:{sha}: re-render it"
+                            "{rel}: {RECEIPT_STAMP} is {stamp}, the declared receipt is {expected_stamp}: re-render it"
                         )));
                     }
+                    None => match SVG_SOURCE_SHA_ATTR.captures(tag).map(|c| c[1].to_string()) {
+                        // History charts stamp `data-source-sha256="spec=sha256:... rowN=sha256:..."` with every input receipt.
+                        Some(sources)
+                            if sources.split_whitespace().any(|tok| {
+                                tok.split_once('=')
+                                    .is_some_and(|(_, digest)| digest.eq_ignore_ascii_case(&expected_stamp))
+                            }) =>
+                        {
+                            ok += 1;
+                        }
+                        Some(_) => {
+                            stale += 1;
+                            out.push(finding(format!(
+                                "{rel}: {SOURCE_SHA_STAMP} does not include the declared receipt {expected_stamp}: re-render the history chart"
+                            )));
+                        }
+                        None => {
+                            unstamped += 1;
+                            out.push(finding(format!(
+                                "{rel}: no {RECEIPT_STAMP} stamp: re-render it from {CARD_DIR} with `render --out {CARD_DIR}`"
+                            )));
+                        }
+                    },
                 }
             }
         }
