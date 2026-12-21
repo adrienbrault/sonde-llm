@@ -89,12 +89,20 @@ pub async fn publish(docker: &Docker<'_>, o: &PublishOptions) -> anyhow::Result<
     for t in &tags {
         docker.run(&["push", t], LONG).await?;
     }
-    let digests = docker.run(&["image", "inspect", "--format", "{{json .RepoDigests}}", &tags[0]], QUICK).await?;
-    let digests: Vec<String> = serde_json::from_str(digests.trim()).unwrap_or_default();
     let prefix = format!("{}@", o.repo);
-    let repo_digest = digests.into_iter().find(|d| d.starts_with(&prefix));
-    if repo_digest.is_none() {
-        bail!("pushed, but no {prefix}sha256 digest is recorded locally");
+    let mut repo_digest: Option<String> = None;
+    for t in &tags {
+        let digests = docker.run(&["image", "inspect", "--format", "{{json .RepoDigests}}", t], QUICK).await?;
+        let digests: Vec<String> = serde_json::from_str(digests.trim()).unwrap_or_default();
+        let found = digests.into_iter().find(|d| d.starts_with(&prefix));
+        match (&repo_digest, found) {
+            (_, None) => bail!("pushed {t}, but no {prefix}sha256 digest is recorded on the engine"),
+            (None, Some(d)) => repo_digest = Some(d),
+            (Some(prev), Some(curr)) if prev != &curr => {
+                bail!("pushed tags resolved to different digests: {prev} vs {curr} ({t})");
+            }
+            (Some(_), Some(_)) => {}
+        }
     }
     Ok(PublishRecord {
         schema: PUBLISH_SCHEMA.into(),
@@ -131,7 +139,7 @@ mod tests {
         let fake = Fake::default()
             .on(&["{{json .RepoDigests}}"], Ok(&format!("[\"{repo_digest}\"]")))
             .on(&["{{.Id}}"], Ok(&format!("{id}\n")));
-        let docker = Docker { runner: &fake, target: vec!["-H".into(), "ssh://builder".into()] };
+        let docker = Docker { runner: &fake, target: vec!["-H".into(), "ssh://builder".into()], ssh_host: None };
         let rec = publish(&docker, &opts(&id)).await.unwrap();
         assert_eq!(rec.repo_digest.as_deref(), Some(repo_digest.as_str()));
         let calls = fake.calls.lock().unwrap().clone();
@@ -147,7 +155,7 @@ mod tests {
         let id = format!("sha256:{}", "c".repeat(64));
         let other = format!("sha256:{}", "e".repeat(64));
         let fake = Fake::default().on(&["{{.Id}}"], Ok(&format!("{other}\n")));
-        let docker = Docker { runner: &fake, target: vec![] };
+        let docker = Docker { runner: &fake, target: vec![], ssh_host: None };
         assert!(publish(&docker, &opts(&id)).await.is_err());
         assert!(fake.calls().iter().all(|c| !c.contains(" push ") && !c.contains(" tag ")));
     }
@@ -158,7 +166,7 @@ mod tests {
         let fake = Fake::default()
             .on(&["tag", "ghcr.io/example/recipe:latest"], Err("Cannot connect to the Docker daemon"))
             .on(&["{{.Id}}"], Ok(&format!("{id}\n")));
-        let docker = Docker { runner: &fake, target: vec![] };
+        let docker = Docker { runner: &fake, target: vec![], ssh_host: None };
         let err = publish(&docker, &opts(&id)).await.unwrap_err();
         assert!(format!("{err:#}").contains("Docker daemon"), "{err:#}");
         let calls = fake.calls();
@@ -170,7 +178,7 @@ mod tests {
     async fn tags_in_the_repository_are_refused() {
         let id = format!("sha256:{}", "c".repeat(64));
         let fake = Fake::default();
-        let docker = Docker { runner: &fake, target: vec![] };
+        let docker = Docker { runner: &fake, target: vec![], ssh_host: None };
         let mut o = opts(&id);
         o.repo = "ghcr.io/example/recipe:latest".into();
         assert!(publish(&docker, &o).await.is_err());
@@ -179,5 +187,30 @@ mod tests {
         o.repo = "localhost:5000/recipe".into();
         let _ = publish(&docker, &o).await;
         assert!(!fake.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ssh_host_runs_docker_over_ssh_with_remote_credentials() {
+        let id = format!("sha256:{}", "c".repeat(64));
+        let repo_digest = format!("ghcr.io/example/recipe@sha256:{}", "d".repeat(64));
+        let fake = Fake::default()
+            .on(&["ssh", "builder"], Ok(&format!("[\"{repo_digest}\"]")));
+        let runner = crate::release::fake::FnRunner(|argv: &[String], _| {
+            let joined = argv.join(" ");
+            assert_eq!(argv[0], "ssh");
+            assert_eq!(argv[1], "builder");
+            if joined.contains("{{.Id}}") {
+                Ok(format!("{id}\n"))
+            } else if joined.contains("{{json .RepoDigests}}") {
+                Ok(format!("[\"{repo_digest}\"]\n"))
+            } else {
+                Ok(String::new())
+            }
+        });
+        let _ = fake;
+        let docker = Docker { runner: &runner, target: vec![], ssh_host: Some("builder".into()) };
+        let rec = publish(&docker, &opts(&id)).await.unwrap();
+        assert!(rec.pushed);
+        assert_eq!(rec.repo_digest.as_deref(), Some(repo_digest.as_str()));
     }
 }

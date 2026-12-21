@@ -1013,11 +1013,14 @@ fn run_init(a: InitArgs) -> anyhow::Result<i32> {
 #[derive(Args, Clone, Default)]
 struct DockerArgs {
     /// Docker context to run against.
-    #[arg(long, conflicts_with = "docker_host")]
+    #[arg(long, conflicts_with_all = ["docker_host", "ssh_host"])]
     docker_context: Option<String>,
     /// Docker engine to run against, e.g. ssh://user@builder.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "ssh_host")]
     docker_host: Option<String>,
+    /// Run docker on a remote SSH host (`ssh <HOST> docker ...`), using that host's daemon and registry credentials.
+    #[arg(long)]
+    ssh_host: Option<String>,
 }
 
 impl DockerArgs {
@@ -1027,6 +1030,10 @@ impl DockerArgs {
             (_, Some(h)) => vec!["-H".into(), h.clone()],
             _ => Vec::new(),
         }
+    }
+
+    fn docker<'a>(&self, runner: &'a dyn sonde_llm::release::Runner) -> Docker<'a> {
+        Docker { runner, target: self.target(), ssh_host: self.ssh_host.clone() }
     }
 }
 
@@ -2008,6 +2015,32 @@ enum Release {
         /// Decode/prefill chart theme (`dark`, `light`, or `both`; default `both` unless set in `bench/ship.json`).
         #[arg(long, value_enum)]
         theme: Option<ShipThemeArg>,
+        /// Stage and sanitize the receipt (+ sibling `gate.json`, `--kl`, `--publish-record`) into this repo-relative
+        /// directory (e.g. `bench/results/2026-12-21-wave8d`) and upsert it into `bench/history-chart.json`.
+        #[arg(long)]
+        stage_dir: Option<PathBuf>,
+        /// Optional `sonde-llm kl` JSON report to stage as `kl.json`, feed into `history-chart.json`, and sync into
+        /// `--card-recipe` `evals`.
+        #[arg(long)]
+        kl: Option<PathBuf>,
+        /// Optional `sonde-llm release publish` JSON record to stage alongside the receipt as `publish.json`.
+        #[arg(long)]
+        publish_record: Option<PathBuf>,
+        /// Label for the upserted `bench/history-chart.json` entry (defaults to `--release-label`).
+        #[arg(long)]
+        chart_label: Option<String>,
+        /// Override `recipe.image` in the staged `qualify.json`.
+        #[arg(long)]
+        image_ref: Option<String>,
+        /// Override `recipe.release` in the staged `qualify.json`.
+        #[arg(long)]
+        release_label: Option<String>,
+        /// Override `recipe.description` in the staged `qualify.json`.
+        #[arg(long)]
+        release_desc: Option<String>,
+        /// Extra literal `OLD=NEW` sanitization replacement applied to staged JSON files (repeatable).
+        #[arg(long, value_parser = pair)]
+        sanitize: Vec<(String, String)>,
         /// Print the steps without writing files.
         #[arg(long)]
         dry_run: bool,
@@ -4929,7 +4962,7 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             Ok(0)
         }
         Release::Bake { context, dockerfile, tag, platform, build_arg, stage, docker, record_out } => {
-            let d = Docker { runner: &process, target: docker.target() };
+            let d = docker.docker(&process);
             let o = BakeOptions {
                 context,
                 dockerfile,
@@ -4956,7 +4989,7 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             record_out,
             restart,
         } => {
-            let d = Docker { runner: &process, target: docker.target() };
+            let d = docker.docker(&process);
             let digest = image.rsplit_once('@').map_or(image.as_str(), |(_, d)| d);
             let resolved = d.image_id(&image).await.ok();
             let ids: Vec<&str> = std::iter::once(digest).chain(resolved.as_deref()).collect();
@@ -5008,7 +5041,7 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
         }
         Release::Publish { image_id, repo, date_tag, no_latest, dry_run, qualified, docker, record_out } => {
             let cleared = check_qualified(&qualified, &[image_id.as_str()], "release publish")?;
-            let d = Docker { runner: &process, target: docker.target() };
+            let d = docker.docker(&process);
             let o = PublishOptions {
                 image_id,
                 repo,
@@ -5041,6 +5074,14 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             card_cmd,
             card_out_src,
             theme,
+            stage_dir,
+            kl,
+            publish_record,
+            chart_label,
+            image_ref,
+            release_label,
+            release_desc,
+            sanitize,
             dry_run,
             check,
         } => {
@@ -5056,6 +5097,14 @@ async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 card_cmd,
                 card_out_src,
                 theme: theme.map(Into::into),
+                stage_dir,
+                kl_report: kl,
+                publish_record,
+                chart_label,
+                image_ref,
+                release_label,
+                release_desc,
+                sanitize,
                 dry_run,
                 check,
             })

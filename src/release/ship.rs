@@ -22,6 +22,12 @@ const HISTORY_CHARTS: [&str; 3] = ["release-history.svg", "release-history-wide.
 
 static CARD_PNG_REF: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"recipe-card-[0-9a-f]{8}\.png").expect("pattern"));
+static DOCKER_PULL_DIGEST: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"(docker pull [^\s@]+)@sha256:[0-9a-f]{64}").expect("pattern"));
+static LAUNCHER_PATH_RE: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"[A-Za-z0-9_./-]+/launcher\.json").expect("pattern"));
+static BOOT_LOG_PATH_RE: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"[A-Za-z0-9_./-]+/boot\.log").expect("pattern"));
 
 /// A file staged for `--chart-out`: its name in that directory, and the bytes to write.
 type ChartFile = (String, Vec<u8>);
@@ -77,6 +83,24 @@ pub struct Options {
     pub card_out_src: Option<PathBuf>,
     /// Decode/prefill chart theme (`dark`, `light`, or `both`).
     pub theme: Option<ShipTheme>,
+    /// Stage and sanitize the receipt (plus sibling `gate.json`, `--kl`, `--publish-record`) into this repo-relative
+    /// directory (e.g. `bench/results/2026-12-21-wave8d`) and upsert it into `bench/history-chart.json`.
+    pub stage_dir: Option<PathBuf>,
+    /// Optional `sonde-llm kl` JSON report to stage as `kl.json`, feed into `history-chart.json`, and sync into
+    /// `--card-recipe` `evals`.
+    pub kl_report: Option<PathBuf>,
+    /// Optional `sonde-llm release publish` JSON record to copy into `--stage-dir` as `publish.json`.
+    pub publish_record: Option<PathBuf>,
+    /// Chart label for `bench/history-chart.json` upsert (defaults to `--release-label` or `receipt.recipe.release`).
+    pub chart_label: Option<String>,
+    /// Override `recipe.image` in the staged `qualify.json` (e.g. `ghcr.io/org/recipe:2026-12-21-wave8d`).
+    pub image_ref: Option<String>,
+    /// Override `recipe.release` in the staged `qualify.json` (e.g. `1214-wave8d`).
+    pub release_label: Option<String>,
+    /// Override `recipe.description` in the staged `qualify.json`.
+    pub release_desc: Option<String>,
+    /// Extra literal `OLD=NEW` sanitization replacements applied to staged JSON files.
+    pub sanitize: Vec<(String, String)>,
     pub dry_run: bool,
     /// Verify that all generated artifacts on disk match what `ship` would write, without modifying any files.
     pub check: bool,
@@ -142,34 +166,84 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         );
     }
 
-    let bytes = std::fs::read(&opts.receipt).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
-    let receipt: Receipt = serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
-    receipt.validate().map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
+    let mut stage_lines: Vec<String> = Vec::new();
+    let (active_receipt_path, bytes, staged_kl_value) = if let Some(rel_stage) = &opts.stage_dir {
+        let stage_abs = resolve_config_path(&opts.repo, rel_stage.clone(), "stage_dir")?;
+        let planned = plan_stage(opts, &stage_abs, spec.as_deref(), &results)?;
+        let verb = if opts.dry_run { "would write" } else { "wrote" };
+        for (p, _) in &planned.files {
+            stage_lines.push(format!("[stage] {verb} {}", p.display()));
+        }
+        if let Some((hc_path, _)) = &planned.history_spec {
+            let hc_verb = if opts.dry_run { "would update" } else { "updated" };
+            stage_lines.push(format!("[stage] {hc_verb} {}", hc_path.display()));
+        }
+        if !opts.dry_run && !opts.check {
+            std::fs::create_dir_all(&stage_abs).map_err(|e| format!("{}: {e}", stage_abs.display()))?;
+            for (p, data) in &planned.files {
+                std::fs::write(p, data).map_err(|e| format!("{}: {e}", p.display()))?;
+            }
+            if let Some((hc_path, hc_bytes)) = &planned.history_spec {
+                std::fs::write(hc_path, hc_bytes).map_err(|e| format!("{}: {e}", hc_path.display()))?;
+            }
+        }
+        (stage_abs.join("qualify.json"), planned.qualify_bytes, planned.kl_value)
+    } else {
+        let raw = std::fs::read(&opts.receipt).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
+        let kl_val = load_kl_value(opts.kl_report.as_deref(), &opts.receipt)?;
+        (opts.receipt.clone(), raw, kl_val)
+    };
+
+    let receipt: Receipt =
+        serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", active_receipt_path.display()))?;
+    receipt.validate().map_err(|e| format!("{}: {e}", active_receipt_path.display()))?;
     let receipt_sha = hex::encode(Sha256::digest(&bytes));
-    let waivers = load_waivers(&opts.receipt, &receipt, &receipt_sha)?;
+    let waivers = load_waivers(&active_receipt_path, &receipt, &receipt_sha)?;
+
+    let results_rel = active_receipt_path
+        .parent()
+        .and_then(|p| p.strip_prefix(&opts.repo).ok())
+        .map(|p| p.to_string_lossy().replace('\\', "/"));
 
     let card_recipe_plan = match &card_recipe_path {
-        Some(path) => Some(plan_card_recipe(path, &receipt, &bytes)?),
+        Some(path) => Some(plan_card_recipe(
+            path,
+            &receipt,
+            &bytes,
+            staged_kl_value.as_ref(),
+            results_rel.as_deref(),
+        )?),
         None => None,
     };
 
     let charts = decode_prefill(&receipt, &bytes, theme);
     let current = std::fs::read_to_string(&readme_path).map_err(|e| format!("{}: {e}", readme_path.display()))?;
-    let has_numbers = check_numbers_block(&current)?;
-    let mut plan = if has_numbers {
-        let only = vec!["numbers".to_string()];
+    let (has_numbers, has_progression) = check_managed_blocks(&current)?;
+    let scanned_history = if has_progression && results.is_dir() {
+        Some(history::scan(&results).map_err(|e| format!("history: {e}"))?)
+    } else {
+        None
+    };
+    let mut only_blocks: Vec<String> = Vec::new();
+    if has_numbers {
+        only_blocks.push("numbers".into());
+    }
+    if has_progression && scanned_history.is_some() {
+        only_blocks.push("progression".into());
+    }
+    let mut plan = if !only_blocks.is_empty() {
         readme::plan(
             &readme_path,
             &current,
             &readme::Options {
                 receipt: &receipt,
                 receipt_bytes: &bytes,
-                history: None,
+                history: scanned_history.as_ref(),
                 card: None,
                 force: false,
                 allow_unpublishable: false,
                 waivers: &waivers,
-                only: &only,
+                only: &only_blocks,
             },
         )?
     } else {
@@ -177,9 +251,16 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
             readme: current.clone(),
             write: Vec::new(),
             remove: Vec::new(),
-            report: vec!["no numbers block; skipped".into()],
+            report: vec!["no managed numbers/progression block; skipped".into()],
         }
     };
+    if let Some(digest) = receipt.recipe.image_digest.as_deref().filter(|d| super::is_digest(d)) {
+        let updated = DOCKER_PULL_DIGEST.replace_all(&plan.readme, format!("$1@{digest}"));
+        if updated != plan.readme {
+            plan.readme = updated.into_owned();
+            plan.report.push(format!("updated docker pull digest to {}", &digest[..15.min(digest.len())]));
+        }
+    }
     // Drawn aside so a spec the history chart refuses does not leave charts or a README half-updated.
     let history_files = stage_history(spec.as_deref(), &results)?;
 
@@ -199,7 +280,7 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
     }
 
     let verb = if opts.dry_run { "would write" } else { "wrote" };
-    let mut lines = Vec::new();
+    let mut lines = stage_lines;
     if let Some((path, _, changed)) = &card_recipe_plan {
         let status = match (opts.dry_run, *changed) {
             (_, false) => "unchanged",
@@ -467,7 +548,154 @@ fn load_config(opts: &Options) -> Result<ShipConfig, String> {
     serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-fn plan_card_recipe(path: &Path, receipt: &Receipt, receipt_bytes: &[u8]) -> Result<(PathBuf, Vec<u8>, bool), String> {
+struct StagePlan {
+    files: Vec<(PathBuf, Vec<u8>)>,
+    qualify_bytes: Vec<u8>,
+    kl_value: Option<serde_json::Value>,
+    history_spec: Option<(PathBuf, Vec<u8>)>,
+}
+
+fn sanitize_json_value(v: serde_json::Value, extra: &[(String, String)]) -> serde_json::Value {
+    match v {
+        serde_json::Value::String(mut s) => {
+            s = LAUNCHER_PATH_RE.replace_all(&s, "scripts/serve.sh").into_owned();
+            s = BOOT_LOG_PATH_RE.replace_all(&s, "boot.log").into_owned();
+            for (from, to) in extra {
+                if !from.is_empty() {
+                    s = s.replace(from.as_str(), to.as_str());
+                }
+            }
+            serde_json::Value::String(s)
+        }
+        serde_json::Value::Array(arr) => {
+            serde_json::Value::Array(arr.into_iter().map(|x| sanitize_json_value(x, extra)).collect())
+        }
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.into_iter().map(|(k, val)| (k, sanitize_json_value(val, extra))).collect(),
+        ),
+        other => other,
+    }
+}
+
+fn load_kl_value(kl_opt: Option<&Path>, receipt_path: &Path) -> Result<Option<serde_json::Value>, String> {
+    let candidate = match kl_opt {
+        Some(p) => Some(p.to_path_buf()),
+        None => {
+            let sibling = receipt_path.with_file_name("kl.json");
+            if sibling.is_file() { Some(sibling) } else { None }
+        }
+    };
+    let Some(path) = candidate else { return Ok(None) };
+    let raw = std::fs::read(&path).map_err(|e| format!("--kl {}: {e}", path.display()))?;
+    let val: serde_json::Value =
+        serde_json::from_slice(&raw).map_err(|e| format!("--kl {}: {e}", path.display()))?;
+    Ok(Some(val))
+}
+
+fn plan_stage(
+    opts: &Options,
+    stage_abs: &Path,
+    spec_path: Option<&Path>,
+    results_dir: &Path,
+) -> Result<StagePlan, String> {
+    let raw_q = std::fs::read(&opts.receipt).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
+    let mut q_val: serde_json::Value =
+        serde_json::from_slice(&raw_q).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
+    q_val = sanitize_json_value(q_val, &opts.sanitize);
+    if let Some(rec) = q_val.get_mut("recipe").and_then(serde_json::Value::as_object_mut) {
+        if let Some(img) = &opts.image_ref {
+            rec.insert("image".into(), serde_json::Value::String(img.clone()));
+        }
+        if let Some(rel) = &opts.release_label {
+            rec.insert("release".into(), serde_json::Value::String(rel.clone()));
+        }
+        if let Some(desc) = &opts.release_desc {
+            rec.insert("description".into(), serde_json::Value::String(desc.clone()));
+        }
+    }
+    let mut qualify_bytes = serde_json::to_vec_pretty(&q_val).map_err(|e| format!("stage qualify: {e}"))?;
+    qualify_bytes.push(b'\n');
+    let qualify_sha = hex::encode(Sha256::digest(&qualify_bytes));
+
+    let mut files = vec![(stage_abs.join("qualify.json"), qualify_bytes.clone())];
+
+    let src_gate = opts.receipt.with_file_name("gate.json");
+    if src_gate.is_file() {
+        let raw_g = std::fs::read(&src_gate).map_err(|e| format!("{}: {e}", src_gate.display()))?;
+        let g_val: serde_json::Value =
+            serde_json::from_slice(&raw_g).map_err(|e| format!("{}: {e}", src_gate.display()))?;
+        let g_clean = sanitize_json_value(g_val, &opts.sanitize);
+        let mut g_bytes = serde_json::to_vec_pretty(&g_clean).map_err(|e| format!("stage gate: {e}"))?;
+        g_bytes.push(b'\n');
+        files.push((stage_abs.join("gate.json"), g_bytes));
+    }
+
+    let kl_value = match load_kl_value(opts.kl_report.as_deref(), &opts.receipt)? {
+        Some(v) => {
+            let clean = sanitize_json_value(v, &opts.sanitize);
+            let mut k_bytes = serde_json::to_vec_pretty(&clean).map_err(|e| format!("stage kl: {e}"))?;
+            k_bytes.push(b'\n');
+            files.push((stage_abs.join("kl.json"), k_bytes));
+            Some(clean)
+        }
+        None => None,
+    };
+
+    if let Some(pub_path) = &opts.publish_record {
+        let raw_p = std::fs::read(pub_path).map_err(|e| format!("--publish-record {}: {e}", pub_path.display()))?;
+        let p_val: serde_json::Value =
+            serde_json::from_slice(&raw_p).map_err(|e| format!("--publish-record {}: {e}", pub_path.display()))?;
+        let mut p_bytes = serde_json::to_vec_pretty(&p_val).map_err(|e| format!("stage publish: {e}"))?;
+        p_bytes.push(b'\n');
+        files.push((stage_abs.join("publish.json"), p_bytes));
+    }
+
+    let history_spec = if let Some(hc_path) = spec_path
+        && let Ok(rel_from_results) = stage_abs.strip_prefix(results_dir)
+    {
+        let raw_hc = std::fs::read(hc_path).map_err(|e| format!("{}: {e}", hc_path.display()))?;
+        let mut hc: serde_json::Value =
+            serde_json::from_slice(&raw_hc).map_err(|e| format!("{}: {e}", hc_path.display()))?;
+        let src_key = format!("{}/qualify.json", rel_from_results.to_string_lossy().replace('\\', "/"));
+        let label = opts
+            .chart_label
+            .clone()
+            .or_else(|| opts.release_label.clone())
+            .or_else(|| q_val.pointer("/recipe/release").and_then(serde_json::Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| rel_from_results.to_string_lossy().into_owned());
+        let mut entry = serde_json::json!({
+            "source": src_key,
+            "label": label,
+            "sha256": format!("sha256:{qualify_sha}"),
+        });
+        if let Some(kl_mean) = kl_value.as_ref().and_then(|k| k.get("mean_kl")).and_then(serde_json::Value::as_f64) {
+            let rounded = (kl_mean * 10000.0).round() / 10000.0;
+            entry["kl_nats"] = serde_json::json!(rounded);
+        }
+        if let Some(arr) = hc.get_mut("releases").and_then(serde_json::Value::as_array_mut) {
+            if let Some(slot) = arr.iter_mut().find(|r| r.get("source").and_then(serde_json::Value::as_str) == Some(&src_key)) {
+                *slot = entry;
+            } else {
+                arr.push(entry);
+            }
+        }
+        let mut hc_bytes = serde_json::to_vec_pretty(&hc).map_err(|e| format!("stage history-chart: {e}"))?;
+        hc_bytes.push(b'\n');
+        Some((hc_path.to_path_buf(), hc_bytes))
+    } else {
+        None
+    };
+
+    Ok(StagePlan { files, qualify_bytes, kl_value, history_spec })
+}
+
+fn plan_card_recipe(
+    path: &Path,
+    receipt: &Receipt,
+    receipt_bytes: &[u8],
+    kl_value: Option<&serde_json::Value>,
+    results_rel: Option<&str>,
+) -> Result<(PathBuf, Vec<u8>, bool), String> {
     let existing_bytes = std::fs::read(path).map_err(|e| format!("--card-recipe {}: {e}", path.display()))?;
     let existing: serde_json::Value =
         serde_json::from_slice(&existing_bytes).map_err(|e| format!("--card-recipe {}: {e}", path.display()))?;
@@ -476,7 +704,9 @@ fn plan_card_recipe(path: &Path, receipt: &Receipt, receipt_bytes: &[u8]) -> Res
         .ok_or_else(|| {
         format!("--card-recipe {}: card data comes from a qualify receipt, not mode {}", path.display(), receipt.mode)
     })?;
-    let merged = card_data::merge(existing, &card).map_err(|e| format!("--card-recipe {}: {e}", path.display()))?;
+    let ctx = card_data::CardContext { kl: kl_value, results_rel };
+    let merged = card_data::merge_with_context(existing, &card, receipt, &ctx)
+        .map_err(|e| format!("--card-recipe {}: {e}", path.display()))?;
     let mut merged_bytes = serde_json::to_vec_pretty(&merged).map_err(|e| format!("--card-recipe: {e}"))?;
     merged_bytes.push(b'\n');
     let changed = merged_bytes != existing_bytes;
@@ -553,17 +783,21 @@ fn resolve_spec(repo: &Path, spec_override: Option<&Path>) -> Result<Option<Path
     if default.is_file() { Ok(Some(default)) } else { Ok(None) }
 }
 
-fn check_numbers_block(readme: &str) -> Result<bool, String> {
+fn check_managed_blocks(readme: &str) -> Result<(bool, bool), String> {
     let found = blocks::parse(readme).map_err(|errs| {
         errs.iter().map(|e| format!("line {}: {}", e.line, e.message)).collect::<Vec<_>>().join("; ")
     })?;
-    let Some(numbers) = found.iter().find(|b| b.name == "numbers") else {
-        return Ok(false);
+    let has_numbers = match found.iter().find(|b| b.name == "numbers") {
+        Some(numbers) => {
+            if numbers.attr(blocks::RECEIPT_ATTR).is_none() {
+                return Err("the numbers block has no receipt= path, so its hash cannot be verified".into());
+            }
+            true
+        }
+        None => false,
     };
-    if numbers.attr(blocks::RECEIPT_ATTR).is_none() {
-        return Err("the numbers block has no receipt= path, so its hash cannot be verified".into());
-    }
-    Ok(true)
+    let has_progression = found.iter().any(|b| b.name == "progression");
+    Ok((has_numbers, has_progression))
 }
 
 fn decode_prefill(receipt: &Receipt, bytes: &[u8], theme: ShipTheme) -> Vec<ChartFile> {
@@ -636,6 +870,14 @@ mod tests {
             card_cmd: None,
             card_out_src: None,
             theme: None,
+            stage_dir: None,
+            kl_report: None,
+            publish_record: None,
+            chart_label: None,
+            image_ref: None,
+            release_label: None,
+            release_desc: None,
+            sanitize: Vec::new(),
             dry_run: false,
             check: false,
         };
@@ -931,5 +1173,61 @@ mod tests {
         std::fs::write(&sidecar, b"{not json").unwrap();
         let err = ship(&opts).unwrap_err();
         assert!(err.contains("qualify.waivers.json"), "{err}");
+    }
+
+    #[test]
+    fn ship_stage_dir_sanitizes_upserts_history_and_updates_docker_pull_digest() {
+        let (_tmp, mut opts) = fixture(false);
+        let src_dir = tempfile::tempdir().unwrap();
+        let mut r: serde_json::Value = serde_json::from_str(RECEIPT).unwrap();
+        let new_digest = format!("sha256:{}", "a".repeat(64));
+        r["recipe"]["image_digest"] = json!(new_digest);
+        r["gates"][0]["location"] = json!("opera/dsv41/release/results/raw/launcher.json:1");
+        std::fs::write(src_dir.path().join("qualify.json"), serde_json::to_vec_pretty(&r).unwrap()).unwrap();
+        std::fs::write(
+            src_dir.path().join("gate.json"),
+            br#"{"location":"opera/dsv41/release/results/raw/launcher.json:1","note":"opera_true_ring"}"#,
+        )
+        .unwrap();
+        std::fs::write(src_dir.path().join("kl.json"), br#"{"mean_kl":0.02483,"top1_agreement":0.9454}"#).unwrap();
+
+        let hc_path = opts.repo.join("bench/history-chart.json");
+        std::fs::write(&hc_path, br#"{"title":"Test","releases":[]}"#).unwrap();
+        let old_digest = format!("sha256:{}", "0".repeat(64));
+        std::fs::write(
+            opts.repo.join("README.md"),
+            format!(
+                "# Test\n\n```sh\ndocker pull ghcr.io/org/recipe@{old_digest}\n```\n\n\
+                 <!-- sonde-llm:progression:start variant=base -->\nold\n<!-- sonde-llm:progression:end -->\n"
+            ),
+        )
+        .unwrap();
+
+        opts.receipt = src_dir.path().join("qualify.json");
+        opts.stage_dir = Some(PathBuf::from("bench/results/2026-12-21-wave8d"));
+        opts.kl_report = Some(src_dir.path().join("kl.json"));
+        opts.chart_label = Some("Wave 8D".into());
+        opts.release_label = Some("1214-wave8d".into());
+        opts.image_ref = Some("ghcr.io/org/recipe:2026-12-21-wave8d".into());
+        opts.sanitize = vec![("opera_true_ring".into(), "dsv41_true_ring".into())];
+
+        let summary = ship(&opts).unwrap();
+        let out_q = std::fs::read_to_string(opts.repo.join("bench/results/2026-12-21-wave8d/qualify.json")).unwrap();
+        assert!(!out_q.contains("opera/dsv41"));
+        assert!(out_q.contains("scripts/serve.sh"));
+        assert!(out_q.contains("1214-wave8d"));
+
+        let out_g = std::fs::read_to_string(opts.repo.join("bench/results/2026-12-21-wave8d/gate.json")).unwrap();
+        assert!(out_g.contains("scripts/serve.sh") && out_g.contains("dsv41_true_ring"));
+
+        let hc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&hc_path).unwrap()).unwrap();
+        assert_eq!(hc["releases"].as_array().unwrap().len(), 1);
+        assert_eq!(hc["releases"][0]["label"], json!("Wave 8D"));
+        assert_eq!(hc["releases"][0]["kl_nats"], json!(0.0248));
+
+        let readme = std::fs::read_to_string(opts.repo.join("README.md")).unwrap();
+        assert!(readme.contains(&format!("docker pull ghcr.io/org/recipe@{new_digest}")), "{readme}");
+        assert!(readme.contains("1214-wave8d"), "{readme}");
+        assert!(joined(&summary).contains("[stage] wrote"), "{}", joined(&summary));
     }
 }

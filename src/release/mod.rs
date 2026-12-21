@@ -62,18 +62,36 @@ impl Runner for Process {
     }
 }
 
-/// The docker CLI, optionally aimed at another engine (`--context NAME` or `-H ssh://host`).
+/// The docker CLI, optionally aimed at another engine (`--context NAME`, `-H ssh://host`, or `ssh <host> docker ...`).
 pub struct Docker<'a> {
     pub runner: &'a dyn Runner,
     pub target: Vec<String>,
+    /// When set, runs `docker` on this remote host via `ssh <host>` so the remote host's daemon and registry
+    /// credentials (`~/.docker/config.json`) are used directly.
+    pub ssh_host: Option<String>,
+}
+
+fn shell_quote(arg: &str) -> String {
+    if !arg.is_empty() && arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"@%+=:,./-_".contains(&b)) {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\\''"))
+    }
 }
 
 impl Docker<'_> {
     pub async fn run(&self, args: &[&str], timeout: Duration) -> anyhow::Result<String> {
-        let argv: Vec<String> = std::iter::once("docker".to_string())
+        let docker_argv: Vec<String> = std::iter::once("docker".to_string())
             .chain(self.target.iter().cloned())
             .chain(args.iter().map(|s| s.to_string()))
             .collect();
+        let argv = match &self.ssh_host {
+            Some(host) => {
+                let remote_cmd = docker_argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+                vec!["ssh".to_string(), host.clone(), remote_cmd]
+            }
+            None => docker_argv,
+        };
         self.runner.run(&argv, timeout).await
     }
 

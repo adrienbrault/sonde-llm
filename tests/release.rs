@@ -104,7 +104,7 @@ async fn promote_with(
         let fs = run_check(&ctx, false, None, ctx.client.deadline).await;
         Ok(GateReport::new("check", fs, 0.0, false, None))
     };
-    let docker = Docker { runner, target: vec!["--context".into(), "serving".into()] };
+    let docker = Docker { runner, target: vec!["--context".into(), "serving".into()], ssh_host: None };
     let rec = promote(&docker, client, &o, verify).await.unwrap();
     Run {
         rec,
@@ -267,7 +267,7 @@ async fn a_tag_is_refused_before_anything_changes() {
         waivers: Vec::new(),
     };
     let host = Host::default();
-    let docker = Docker { runner: &host, target: vec![] };
+    let docker = Docker { runner: &host, target: vec![], ssh_host: None };
     let verify = async || -> anyhow::Result<GateReport> { unreachable!() };
     assert!(promote(&docker, &common::client(&server, 5.0), &o, verify).await.is_err());
     assert_eq!(std::fs::read_to_string(&pin).unwrap(), "old\n");
@@ -298,7 +298,7 @@ async fn a_verify_that_only_warns_rolls_back() {
             sonde_llm::check::row("live", "chat-mult", "N02", sonde_llm::schema::Status::Warn, "timed out", "");
         Ok(GateReport::new("check", vec![timed_out], 0.0, false, None))
     };
-    let docker = Docker { runner: &host, target: vec![] };
+    let docker = Docker { runner: &host, target: vec![], ssh_host: None };
     let rec = promote(&docker, &common::client(&server, 60.0), &o, verify).await.unwrap();
     assert_eq!(rec.outcome, "rolled-back", "{}", rec.detail);
     assert_eq!(std::fs::read_to_string(&pin).unwrap().trim(), digest('0'));

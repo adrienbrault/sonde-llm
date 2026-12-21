@@ -336,7 +336,7 @@ mod tests {
         let pin = dir.path().join("image.pin");
         std::fs::create_dir(&pin).unwrap();
         let fake = crate::release::fake::Fake::default();
-        let docker = Docker { runner: &fake, target: vec![] };
+        let docker = Docker { runner: &fake, target: vec![], ssh_host: None };
         let client = Client::new("http://127.0.0.1:9/v1", "m", None, 1.0, Deadline::after(1.0)).unwrap();
         let o = PromoteOptions {
             pin_file: pin.clone(),
@@ -360,7 +360,7 @@ mod tests {
         let pin = dir.path().join("image.pin");
         std::fs::write(&pin, "old").unwrap();
         let fake = crate::release::fake::Fake::default();
-        let docker = Docker { runner: &fake, target: vec![] };
+        let docker = Docker { runner: &fake, target: vec![], ssh_host: None };
         let client = Client::new("http://127.0.0.1:9/v1", "m", None, 1.0, Deadline::after(1.0)).unwrap();
         let image = format!("sha256:{}", "a".repeat(64));
         let flags = crate::release::manifest::Flags::new("launcher", [("--a".to_string(), "1".to_string())]);

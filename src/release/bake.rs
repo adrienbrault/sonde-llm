@@ -137,7 +137,7 @@ mod tests {
             }
             Ok(format!("{id}\n"))
         });
-        let docker = Docker { runner: &runner, target: vec!["--context".into(), "builder".into()] };
+        let docker = Docker { runner: &runner, target: vec!["--context".into(), "builder".into()], ssh_host: None };
         let o = BakeOptions {
             context: dir.path().into(),
             tag: "example/recipe:dev".into(),
@@ -162,7 +162,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("Dockerfile"), "FROM scratch\n").unwrap();
         let fake = Fake::default();
-        let docker = Docker { runner: &fake, target: vec![] };
+        let docker = Docker { runner: &fake, target: vec![], ssh_host: None };
         let o = BakeOptions {
             context: dir.path().into(),
             tag: "example/recipe:dev".into(),
