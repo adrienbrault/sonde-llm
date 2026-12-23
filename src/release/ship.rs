@@ -22,6 +22,8 @@ const HISTORY_CHARTS: [&str; 3] = ["release-history.svg", "release-history-wide.
 
 static CARD_PNG_REF: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"recipe-card-[0-9a-f]{8}\.png").expect("pattern"));
+static CARD_ALT_DATE: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"(!\[Recipe card:[^\]]*, measured )\d{4}-\d{2}-\d{2}(\])").expect("pattern"));
 static DOCKER_PULL_DIGEST: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"(docker pull [^\s@]+)@sha256:[0-9a-f]{64}").expect("pattern"));
 static LAUNCHER_PATH_RE: std::sync::LazyLock<Regex> =
@@ -356,9 +358,11 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
             lines.push(format!("[card] removed {}", old.display()));
         }
         let updated = CARD_PNG_REF.replace_all(&plan.readme, card_name.as_str());
+        let date = render::measured_on(&receipt);
+        let updated = CARD_ALT_DATE.replace_all(&updated, format!("${{1}}{date}${{2}}"));
         if updated != plan.readme {
             plan.readme = updated.into_owned();
-            lines.push(format!("[card] updated README card reference to {card_name}"));
+            lines.push(format!("[card] updated README card reference to {card_name} (measured {date})"));
         }
     }
 

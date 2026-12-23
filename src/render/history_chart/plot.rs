@@ -394,14 +394,27 @@ fn panel_plot(b: Rect, p: &Panel, rows: &[Row], notes: &[(usize, String)], hero:
     if low < 0.0 && high > 0.0 {
         g.append(rule(left, ay(0.0), right, ay(0.0), MUTED, 1.0));
     }
-    let tick_count = (((right - left) / 68.0) as usize).max(2).min(rows.len());
-    for k in 0..tick_count {
-        let i = if tick_count > 1 { (k * (rows.len() - 1) + (tick_count - 1) / 2) / (tick_count - 1) } else { 0 };
-        let space = ((right - left) / (tick_count.max(2) - 1) as f64 - 4.0).clamp(35.0, 145.0);
-        g.append(
-            text(at(i), bottom + 18.0, 12.0, MUTED, ellipsize(&rows[i].label, 12.0, space))
-                .set("text-anchor", "middle"),
-        );
+    let tick_count = (((right - left) / 96.0) as usize).max(2).min(rows.len());
+    let space = ((right - left) / (tick_count.max(2) - 1) as f64 - 10.0).clamp(40.0, 140.0);
+    let mut chosen: Vec<usize> = (0..tick_count)
+        .map(|k| if tick_count > 1 { (k * (rows.len() - 1) + (tick_count - 1) / 2) / (tick_count - 1) } else { 0 })
+        .collect();
+    chosen.dedup();
+    let last_idx = rows.len() - 1;
+    let last_label = ellipsize(&rows[last_idx].label, 12.0, space);
+    let last_left = at(last_idx) - text_width(&last_label, 12.0) / 2.0;
+    let mut prev_right = f64::NEG_INFINITY;
+    for &i in &chosen {
+        let lbl = ellipsize(&rows[i].label, 12.0, space);
+        let lw = text_width(&lbl, 12.0);
+        let cx = at(i);
+        let x_left = cx - lw / 2.0;
+        let x_right = cx + lw / 2.0;
+        if i != 0 && i != last_idx && (x_left < prev_right + 10.0 || x_right > last_left - 10.0) {
+            continue;
+        }
+        g.append(text(cx, bottom + 18.0, 12.0, MUTED, lbl).set("text-anchor", "middle"));
+        prev_right = x_right;
     }
     // Put the method name on the hero where the segment is long enough to read it.
     if named_methods {

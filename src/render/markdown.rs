@@ -31,8 +31,7 @@ const PRESSURE_DEFINITIONS: &str = "Peak KV is the highest KV-cache usage the se
 const HEADLINE_DEFINITIONS: &str = "One-agent rates are per-stream decode p50 at one stream; the summed rate is the \
                                     decode aggregate of the floor cell with the most streams, and each is its \
                                     per-stream p50. First token is TTFT p50; request time is TTFT p50 plus median \
-                                    generated tokens over decode p50. These are the numbers of card-data.json, \
-                                    rounded the same way.";
+                                    generated tokens over decode p50.";
 
 /// What a sweep's columns mean (no digits, as above).
 const SWEEP_DEFINITIONS: &str = "Each level adds streams to one closed loop without draining it. A level's window \
@@ -147,39 +146,97 @@ pub fn render_with(r: &Receipt, history: &[Receipt], waivers: &[Waiver]) -> Stri
     out.join("\n")
 }
 
-/// A recipe README's numbers block: when, how and on which image the receipt measured, the headline table, and
-/// every cell's numbers folded under it. `receipt_sha8` names the receipt file the numbers came from.
+/// A recipe README's numbers block: a concise provenance lead and clean collapsed `<details>` tables for
+/// decode and prefill (keeping the charts above the fold scannable, with zero redundant vertical tables).
 pub(crate) fn readme_numbers(r: &Receipt, receipt_sha8: &str) -> String {
-    let mut lead = format!("Measured {} with {} in {} mode", measured_on(r), md(&r.tool), md(&r.mode));
+    let date = measured_on(r);
+    let mut lead = format!("Measured {date} with {} in {} mode", md(&r.tool), md(&r.mode));
     if let Some(d) = &r.recipe.image_digest {
         lead.push_str(&format!(" on {}", code(&pinned(r.recipe.image.as_deref(), d))));
     }
     lead.push_str(&format!(", variant {}, receipt sha256 {}.", code(r.recipe.variant()), code(receipt_sha8)));
-    let hardware = hardware_line(r);
-    if !hardware.is_empty() {
-        lead.push_str(&format!(" Hardware: {}.", md(&hardware)));
-    }
     let mut out = vec![lead];
     let why = r.unpublishable();
     if !why.is_empty() {
         out.extend(["".into(), format!("**Not publishable:** {}.", md(&why.join("; ")))]);
-    }
-    if let Ok(Some(n)) = Numbers::of(r) {
-        out.extend(["".into()]);
-        out.extend(headline(&n, r));
-        out.extend(["".into(), HEADLINE_DEFINITIONS.into()]);
     }
     let kls = r.named_kl();
     if !kls.is_empty() {
         out.push(String::new());
         out.extend(kl_table(&kls));
     }
-    out.extend(["".into(), "<details>".into(), "<summary>Every cell</summary>".into(), "".into()]);
-    out.extend(numbers(r));
-    out.push(String::new());
-    out.push(DEFINITIONS.into());
-    out.extend(pressure(r));
-    out.extend(["".into(), "</details>".into()]);
+    let cells = sorted_cells(r);
+    let decode_cells: Vec<&&Cell> = cells.iter().filter(|c| c.kind != CellKind::Prefill).collect();
+    let prefill_cells: Vec<&&Cell> = cells.iter().filter(|c| c.kind == CellKind::Prefill).collect();
+    if !decode_cells.is_empty() {
+        out.extend([
+            "".into(),
+            "<details>".into(),
+            format!("<summary>Fresh prompts and cached code full table ({date} UTC)</summary>"),
+            "".into(),
+            table_row(
+                &[
+                    "Cell",
+                    "Requests",
+                    "Decode p50 (tok/s)",
+                    "Decode p10 (tok/s)",
+                    "Decode aggregate (tok/s)",
+                    "Burst (tok/s)",
+                    "TTFT p50 / p99 (s)",
+                    "Step p50 (ms)",
+                ]
+                .map(String::from),
+            ),
+            table_row(&["---", "---:", "---:", "---:", "---:", "---:", "---:", "---:"].map(String::from)),
+        ]);
+        for c in &decode_cells {
+            let ttft = match (c.ttft_s_p50, c.ttft_s_p99) {
+                (Some(p50), Some(p99)) => format!("{} / {}", fmt_secs(p50), fmt_secs(p99)),
+                (Some(p50), None) => fmt_secs(p50),
+                _ => ABSENT.into(),
+            };
+            out.push(table_row(&[
+                md(&cell_label(c)),
+                c.requests.to_string(),
+                c.decode_tok_s_p50.map_or_else(|| ABSENT.into(), fmt_rate),
+                c.decode_tok_s_p10.map_or_else(|| ABSENT.into(), fmt_rate),
+                c.decode_aggregate_tok_s.map_or_else(|| ABSENT.into(), fmt_rate),
+                c.burst_tok_s.map_or_else(|| ABSENT.into(), fmt_rate),
+                ttft,
+                c.step_ms_p50.map_or_else(|| ABSENT.into(), |v| fmt_num(v, 1)),
+            ]));
+        }
+        out.extend(["".into(), DEFINITIONS.into(), "".into(), "</details>".into()]);
+    }
+    if !prefill_cells.is_empty() {
+        out.extend([
+            "".into(),
+            "<details>".into(),
+            format!("<summary>Prefill and decode at depth full table ({date} UTC)</summary>"),
+            "".into(),
+            table_row(&["Depth", "Prompt tokens", "TTFT p50 (s)", "Prefill (tok/s)", "Decode p50 (tok/s)"].map(String::from)),
+            table_row(&["---", "---:", "---:", "---:", "---:"].map(String::from)),
+        ]);
+        for c in &prefill_cells {
+            let depth = c.depth_label().unwrap_or_else(|| md(&cell_label(c)));
+            out.push(table_row(&[
+                depth,
+                c.prompt_tokens_p50.map_or_else(|| ABSENT.into(), |v| fmt_num(v, 0)),
+                c.ttft_s_p50.map_or_else(|| ABSENT.into(), fmt_secs),
+                c.prefill_tok_s.map_or_else(|| ABSENT.into(), fmt_rate),
+                c.decode_tok_s_p50.map_or_else(|| ABSENT.into(), fmt_rate),
+            ]));
+        }
+        out.extend(["".into(), "</details>".into()]);
+    }
+    if decode_cells.is_empty() && prefill_cells.is_empty() {
+        out.extend(["".into(), "<details>".into(), "<summary>Every cell</summary>".into(), "".into()]);
+        out.extend(numbers(r));
+        out.push(String::new());
+        out.push(DEFINITIONS.into());
+        out.extend(pressure(r));
+        out.extend(["".into(), "</details>".into()]);
+    }
     out.join("\n")
 }
 
@@ -197,11 +254,8 @@ fn headline(n: &Numbers, r: &Receipt) -> Vec<String> {
     let mut rows: Vec<[String; 2]> =
         n.one.iter().map(|b| [format!("1 agent · {}{}", b.label, bound(b.bound)), tok_s(b.rate)]).collect();
     rows.push(["1 agent · first token".into(), n.one_ttft.clone()]);
-    if let Some(rt) = r
-        .cells
-        .iter()
-        .find(|c| c.kind == CellKind::Floor && c.concurrency == 1)
-        .and_then(Cell::request_time_s_p50)
+    if let Some(rt) =
+        r.cells.iter().find(|c| c.kind == CellKind::Floor && c.concurrency == 1).and_then(Cell::request_time_s_p50)
     {
         rows.push(["1 agent · request time".into(), format!("{} s", fmt_secs(rt))]);
     }

@@ -806,6 +806,8 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64
                 .set("stroke-linejoin", "round")
                 .set("stroke-linecap", "round"),
         );
+        let mut prev_right = f64::NEG_INFINITY;
+        let mut prev_ly = f64::NEG_INFINITY;
         for (i, (&(x, y), (label, tip))) in coords.iter().zip(marks).enumerate() {
             let anchor = if i == 0 {
                 "start"
@@ -814,11 +816,25 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64
             } else {
                 "middle"
             };
+            let est_w = label.len() as f64 * 6.8;
+            let lx_left = match anchor {
+                "start" => x,
+                "end" => x - est_w,
+                _ => x - est_w / 2.0,
+            };
+            let lx_right = lx_left + est_w;
+            let mut ly = (y - 9.0).max(panel_top + 10.0);
+            if lx_left < prev_right + 4.0 && (ly - prev_ly).abs() < 14.0 {
+                let below = y + 16.0;
+                ly = if below <= panel_bottom - 4.0 { below } else { (prev_ly - 14.0).max(panel_top + 10.0) };
+            }
+            prev_right = lx_right;
+            prev_ly = ly;
             d = d.add(
                 Group::new()
                     .add(Title::new(tip.as_str()))
                     .add(dot(x, y, 4.0, color, t))
-                    .add(value_label(x, (y - 9.0).max(panel_top + 10.0), anchor, label.clone(), t))
+                    .add(value_label(x, ly, anchor, label.clone(), t))
                     .add(hit(x, y)),
             );
         }
