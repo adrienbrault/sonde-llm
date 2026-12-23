@@ -31,24 +31,47 @@ const FONTS: &str = "system-ui, -apple-system, 'Segoe UI', 'DejaVu Sans', sans-s
 const LABEL: f64 = 11.5;
 const SMALL: f64 = 11.0;
 
-type Chart = fn(&Receipt, &Theme, &Stamp) -> Option<String>;
+/// Optional symmetric run-to-run noise bands (percentage, e.g. `2.5` for `±2.5%`) drawn on single-receipt charts.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct NoiseBands {
+    pub decode_pct: Option<f64>,
+    pub prefill_pct: Option<f64>,
+}
+
+fn fmt_band_pct(pct: f64) -> String {
+    let s = format!("{pct:.2}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    format!("±{trimmed}%")
+}
 
 /// `(file name, SVG)` for every chart the receipt has data for. The chosen theme is written to the canonical name
 /// (`decode.svg`); the other set keeps its theme suffix (`decode-light.svg` or `decode-dark.svg`). Every chart's root
 /// carries `stamp`.
 pub fn all(r: &Receipt, choice: ThemeChoice, stamp: &Stamp) -> Vec<(String, String)> {
-    let charts: [(&str, Chart); 4] =
-        [("decode", decode_svg), ("ttft", ttft_svg), ("prefill", prefill_svg), ("sweep", sweep_svg)];
+    all_with_bands(r, choice, stamp, &NoiseBands::default())
+}
+
+/// Like [`all`], with optional run-to-run noise bands drawn on `decode.svg` and `prefill.svg`.
+pub fn all_with_bands(r: &Receipt, choice: ThemeChoice, stamp: &Stamp, bands: &NoiseBands) -> Vec<(String, String)> {
     let (canonical, other) = match choice {
         ThemeChoice::Dark => (&DARK, &LIGHT),
         ThemeChoice::Light => (&LIGHT, &DARK),
     };
+    let render_one = |stem: &str, t: &Theme| -> Option<String> {
+        match stem {
+            "decode" => decode_svg_with_band(r, t, stamp, bands.decode_pct),
+            "ttft" => ttft_svg(r, t, stamp),
+            "prefill" => prefill_svg_with_bands(r, t, stamp, bands),
+            "sweep" => sweep_svg(r, t, stamp),
+            _ => None,
+        }
+    };
     let mut out = Vec::new();
-    for (stem, chart) in charts {
-        if let Some(svg) = chart(r, canonical, stamp) {
+    for stem in ["decode", "ttft", "prefill", "sweep"] {
+        if let Some(svg) = render_one(stem, canonical) {
             out.push((format!("{stem}.svg"), svg));
         }
-        if let Some(svg) = chart(r, other, stamp) {
+        if let Some(svg) = render_one(stem, other) {
             out.push((format!("{stem}{}.svg", other.suffix), svg));
         }
     }
@@ -239,11 +262,12 @@ fn spread(desired: &[f64], gap: f64, top: f64, bottom: f64) -> Vec<f64> {
     placed
 }
 
-/// One point of a decode trace: streams, the plotted value, the p10 below it (per-stream panel) and its tooltip.
+/// One point of a decode trace: streams, the plotted value, optional `[low, high]` band bounds and its tooltip.
 struct Point {
     n: u32,
     value: f64,
     low: Option<f64>,
+    high: Option<f64>,
     tip: String,
     /// Drawn hollow: a sweep level whose numbers carry a caution flag.
     flagged: bool,
@@ -269,6 +293,11 @@ fn long_prompt(c: &Cell) -> String {
 /// Decode aggregate (sum of concurrent streams' rates) by concurrency: one full-width panel comparing Floor, Ceiling
 /// (coding), and Floor + long context.
 pub fn decode_svg(r: &Receipt, t: &Theme, stamp: &Stamp) -> Option<String> {
+    decode_svg_with_band(r, t, stamp, None)
+}
+
+fn decode_svg_with_band(r: &Receipt, t: &Theme, stamp: &Stamp, band_pct: Option<f64>) -> Option<String> {
+    let band_pct = band_pct.filter(|p| *p > 0.0);
     let cells = sorted_cells(r);
     let mut aggregate = Vec::new();
     let mut keys = Vec::new();
@@ -281,8 +310,15 @@ pub fn decode_svg(r: &Receipt, t: &Theme, stamp: &Stamp) -> Option<String> {
                 let each =
                     c.decode_tok_s_p50.map(|p| format!(" ({} tok/s per stream)", fmt_rate(p))).unwrap_or_default();
                 let long = long_prompt(c);
+                let (low, high) = match band_pct {
+                    Some(pct) => {
+                        let d = v.abs() * pct / 100.0;
+                        (Some((v - d).max(0.0)), Some(v + d))
+                    }
+                    None => (None, None),
+                };
                 let tip = format!("{}: {} tok/s decode aggregate{each}{long}", cell_label(c), fmt_rate(v));
-                Some(Point { n: c.concurrency, value: v, low: None, tip, flagged: false })
+                Some(Point { n: c.concurrency, value: v, low, high, tip, flagged: false })
             })
             .collect();
         if agg.is_empty() {
@@ -293,6 +329,9 @@ pub fn decode_svg(r: &Receipt, t: &Theme, stamp: &Stamp) -> Option<String> {
     }
     if keys.is_empty() {
         return None;
+    }
+    if let Some(pct) = band_pct {
+        keys.push((Key::Band, format!("{} noise band", fmt_band_pct(pct))));
     }
     let xs: BTreeSet<u32> = aggregate.iter().flat_map(|tr| tr.points.iter().map(|p| p.n)).collect();
     let xs: Vec<u32> = xs.into_iter().collect();
@@ -309,7 +348,11 @@ pub fn decode_svg(r: &Receipt, t: &Theme, stamp: &Stamp) -> Option<String> {
     );
     doc = legend(doc, t, 80.0, &keys);
     let (x0, w) = (PAD, PAIR_W - 2.0 * PAD);
-    doc = panel(doc, t, x0, w, PAIR_PLOT_BOTTOM, "Decode aggregate · tok/s", &aggregate, &xs, None, XScale::Discrete);
+    let panel_title = match band_pct {
+        Some(pct) => format!("Decode aggregate · tok/s · band {}", fmt_band_pct(pct)),
+        None => "Decode aggregate · tok/s".to_string(),
+    };
+    doc = panel(doc, t, x0, w, PAIR_PLOT_BOTTOM, &panel_title, &aggregate, &xs, None, XScale::Discrete);
     Some(doc.to_string())
 }
 
@@ -328,7 +371,7 @@ pub fn sweep_svg(r: &Receipt, t: &Theme, stamp: &Stamp) -> Option<String> {
         let refined = if l.refinement { " (refinement)" } else { "" };
         let flagged = if flags.is_empty() { String::new() } else { format!(" · flagged: {}", flags.join(", ")) };
         let tip = format!("{}{refined}: {} tok/s {what}{flagged}", streams(l.concurrency), fmt_rate(value));
-        Point { n: l.concurrency, value, low, tip, flagged: !flags.is_empty() }
+        Point { n: l.concurrency, value, low, high: None, tip, flagged: !flags.is_empty() }
     };
     let trace = |colour: &'static str, get: fn(&SweepLevel) -> Option<f64>, what: &str| Trace {
         colour,
@@ -421,8 +464,12 @@ fn panel(
         let mid = (PLOT_TOP + bottom) / 2.0;
         return doc.add(text(x0 + w / 2.0, mid, 12.0, t.ink2, "Not measured").set("text-anchor", "middle"));
     }
-    let max =
-        traces.iter().flat_map(|tr| &tr.points).flat_map(|p| [Some(p.value), p.low]).flatten().fold(0.0, f64::max);
+    let max = traces
+        .iter()
+        .flat_map(|tr| &tr.points)
+        .flat_map(|p| [Some(p.value), p.low, p.high])
+        .flatten()
+        .fold(0.0, f64::max);
     let (top, step) = nice_axis(max);
     let ticks: Vec<f64> = (0..=(top / step).round() as usize).map(|i| step * i as f64).collect();
     let tick_w = max_width(ticks.iter().map(|v| tick_label(*v, top, step)), SMALL);
@@ -487,20 +534,52 @@ fn panel(
     }
 
     for tr in traces {
-        let ranged: Vec<(f64, f64, f64)> =
-            tr.points.iter().filter_map(|p| Some((x(p.n), y(p.low?), y(p.value)))).collect();
+        let ranged: Vec<(f64, f64, f64, bool)> = tr
+            .points
+            .iter()
+            .filter_map(|p| {
+                let lo = p.low?;
+                let hi = p.high.unwrap_or(p.value);
+                Some((x(p.n), y(lo), y(hi), p.high.is_some()))
+            })
+            .collect();
+        let symmetric = ranged.iter().any(|(_, _, _, s)| *s);
         if ranged.len() > 1 {
             let outline: Vec<(f64, f64)> = ranged
                 .iter()
-                .map(|(bx, _, hi)| (*bx, *hi))
-                .chain(ranged.iter().rev().map(|(bx, lo, _)| (*bx, *lo)))
+                .map(|(bx, _, hi, _)| (*bx, *hi))
+                .chain(ranged.iter().rev().map(|(bx, lo, _, _)| (*bx, *lo)))
                 .collect();
-            doc = doc.add(Path::new().set("d", path(&outline).close()).set("fill", tr.colour).set("fill-opacity", 0.1));
-        } else if let Some((bx, lo, hi)) = ranged.first() {
-            // A lone point has no band to draw, so its p10 range becomes a whisker.
+            let fill_opacity = if symmetric { 0.22 } else { 0.1 };
             doc = doc.add(
-                line(*bx, *lo, *bx, *hi, tr.colour, 2.0).set("stroke-opacity", 0.5).set("stroke-linecap", "round"),
+                Path::new().set("d", path(&outline).close()).set("fill", tr.colour).set("fill-opacity", fill_opacity),
             );
+            if symmetric {
+                let hi_pts: Vec<(f64, f64)> = ranged.iter().map(|(bx, _, hi, _)| (*bx, *hi)).collect();
+                let lo_pts: Vec<(f64, f64)> = ranged.iter().map(|(bx, lo, _, _)| (*bx, *lo)).collect();
+                for edge in [&hi_pts, &lo_pts] {
+                    doc = doc.add(
+                        Path::new()
+                            .set("d", path(edge))
+                            .set("fill", "none")
+                            .set("stroke", tr.colour)
+                            .set("stroke-width", 0.8)
+                            .set("stroke-opacity", 0.45),
+                    );
+                }
+            }
+        } else if let Some(&(bx, lo, hi, sym)) = ranged.first() {
+            // A lone point has no band to draw, so its range becomes a whisker (with caps for symmetric noise bands).
+            doc = doc.add(
+                line(bx, lo, bx, hi, tr.colour, if sym { 1.6 } else { 2.0 })
+                    .set("stroke-opacity", if sym { 0.65 } else { 0.5 })
+                    .set("stroke-linecap", "round"),
+            );
+            if sym {
+                doc = doc
+                    .add(line(bx - 4.0, hi, bx + 4.0, hi, tr.colour, 1.2).set("stroke-opacity", 0.65))
+                    .add(line(bx - 4.0, lo, bx + 4.0, lo, tr.colour, 1.2).set("stroke-opacity", 0.65));
+            }
         }
     }
     for tr in traces.iter().filter(|tr| tr.points.len() > 1) {
@@ -647,6 +726,10 @@ const TILES_PER_ROW: usize = 2;
 /// Prefill input rate: a line chart across context depths when multiple rungs were measured, or a single stat tile
 /// when only one prompt length was measured.
 pub fn prefill_svg(r: &Receipt, t: &Theme, stamp: &Stamp) -> Option<String> {
+    prefill_svg_with_bands(r, t, stamp, &NoiseBands::default())
+}
+
+fn prefill_svg_with_bands(r: &Receipt, t: &Theme, stamp: &Stamp, bands: &NoiseBands) -> Option<String> {
     let cells: Vec<(&Cell, f64)> = sorted_cells(r)
         .into_iter()
         .filter(|c| c.kind == CellKind::Prefill)
@@ -656,7 +739,7 @@ pub fn prefill_svg(r: &Receipt, t: &Theme, stamp: &Stamp) -> Option<String> {
         return None;
     }
     if cells.len() >= 2 && cells.iter().all(|(c, _)| c.prompt_tokens_p50.is_some_and(|n| n > 0.0)) {
-        return Some(prefill_curve_svg(r, t, stamp, &cells));
+        return Some(prefill_curve_svg(r, t, stamp, &cells, bands));
     }
     let tile_rows = cells.len().div_ceil(TILES_PER_ROW);
     let tiles_h = tile_rows as f64 * (TILE_H + TILE_GAP) - TILE_GAP;
@@ -718,11 +801,13 @@ pub(crate) fn fmt_depth_tick(tokens: f64) -> String {
     fmt_depth(tokens.max(0.0).round() as u64)
 }
 
-fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64)]) -> String {
+fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64)], bands: &NoiseBands) -> String {
     let has_append = cells.iter().any(|(c, _)| c.cached_tokens_p50.is_some_and(|v| v > 0.0));
     let decode_pts: Vec<(usize, &Cell, f64)> =
         cells.iter().enumerate().filter_map(|(i, (c, _))| Some((i, *c, c.decode_tok_s_p50?))).collect();
     let has_decode = decode_pts.len() >= 2;
+    let p_band = bands.prefill_pct.filter(|p| *p > 0.0);
+    let d_band = bands.decode_pct.filter(|p| *p > 0.0);
 
     let (title, subtitle) = match (has_append, has_decode) {
         (true, true) => {
@@ -769,6 +854,7 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64
                          y_max: f64,
                          y_step: f64,
                          coords: &[(f64, f64)],
+                         band_coords: Option<&[(f64, f64, f64)]>,
                          marks: &[(String, String)],
                          show_x_labels: bool| {
         let ph = panel_bottom - panel_top;
@@ -790,14 +876,36 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64
                 d = d.add(text(x, panel_bottom + 18.0, SMALL, t.ink2, label.clone()).set("text-anchor", "middle"));
             }
         }
-        let mut area = path(coords);
-        if let (Some(&(fx, _)), Some(&(lx, _))) = (coords.first(), coords.last()) {
-            area = area
-                .line_to((px(lx) as f32, px(panel_bottom) as f32))
-                .line_to((px(fx) as f32, px(panel_bottom) as f32))
-                .close();
+        if let Some(bc) = band_coords.filter(|b| b.len() >= 2) {
+            let outline: Vec<(f64, f64)> = bc
+                .iter()
+                .map(|&(bx, _, hi)| (bx, hi))
+                .chain(bc.iter().rev().map(|&(bx, lo, _)| (bx, lo)))
+                .collect();
+            let hi_pts: Vec<(f64, f64)> = bc.iter().map(|&(bx, _, hi)| (bx, hi)).collect();
+            let lo_pts: Vec<(f64, f64)> = bc.iter().map(|&(bx, lo, _)| (bx, lo)).collect();
+            d = d.add(Path::new().set("d", path(&outline).close()).set("fill", color).set("fill-opacity", 0.24));
+            for edge in [&hi_pts, &lo_pts] {
+                d = d.add(
+                    Path::new()
+                        .set("d", path(edge))
+                        .set("fill", "none")
+                        .set("stroke", color)
+                        .set("stroke-width", 0.8)
+                        .set("stroke-opacity", 0.48),
+                );
+            }
+        } else {
+            let mut area = path(coords);
+            if let (Some(&(fx, _)), Some(&(lx, _))) = (coords.first(), coords.last()) {
+                area = area
+                    .line_to((px(lx) as f32, px(panel_bottom) as f32))
+                    .line_to((px(fx) as f32, px(panel_bottom) as f32))
+                    .close();
+            }
+            d = d.add(Path::new().set("d", area).set("fill", color).set("fill-opacity", 0.08));
         }
-        d = d.add(Path::new().set("d", area).set("fill", color).set("fill-opacity", 0.08)).add(
+        d = d.add(
             Path::new()
                 .set("d", path(coords))
                 .set("fill", "none")
@@ -823,9 +931,13 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64
                 _ => x - est_w / 2.0,
             };
             let lx_right = lx_left + est_w;
-            let mut ly = (y - 9.0).max(panel_top + 10.0);
+            let (top_edge, bot_edge) = band_coords
+                .and_then(|b| b.get(i))
+                .map(|&(_, lo, hi)| (hi.min(y), lo.max(y)))
+                .unwrap_or((y, y));
+            let mut ly = (top_edge - 8.0).max(panel_top + 10.0);
             if lx_left < prev_right + 4.0 && (ly - prev_ly).abs() < 14.0 {
-                let below = y + 16.0;
+                let below = bot_edge + 15.0;
                 ly = if below <= panel_bottom - 4.0 { below } else { (prev_ly - 14.0).max(panel_top + 10.0) };
             }
             prev_right = lx_right;
@@ -841,9 +953,18 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64
         d
     };
 
-    let max_prefill = cells.iter().map(|(_, v)| *v).fold(0.0_f64, f64::max);
+    let max_prefill = cells.iter().map(|(_, v)| *v * (1.0 + p_band.unwrap_or(0.0) / 100.0)).fold(0.0_f64, f64::max);
     let (y_max_p, y_step_p) = nice_axis(max_prefill * 1.22);
     let compact_step = |ym: f64, ys: f64| if ym / ys > 3.5 { ys * 2.0 } else { ys };
+
+    let p_heading = match p_band {
+        Some(pct) => format!("Prefill · tok/s · band {}", fmt_band_pct(pct)),
+        None => "Prefill · tok/s".to_string(),
+    };
+    let d_heading = match d_band {
+        Some(pct) => format!("Decode · tok/s · band {}", fmt_band_pct(pct)),
+        None => "Decode · tok/s".to_string(),
+    };
 
     let p_marks: Vec<(String, String)> = cells
         .iter()
@@ -868,26 +989,53 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64
                 (x_of(i, c.prompt_tokens_p50.unwrap()), bot1 - (*rate / y_max_p).clamp(0.0, 1.0) * ph1)
             })
             .collect();
+        let p_band_coords: Option<Vec<(f64, f64, f64)>> = p_band.map(|pct| {
+            cells
+                .iter()
+                .enumerate()
+                .map(|(i, (c, rate))| {
+                    let cx = x_of(i, c.prompt_tokens_p50.unwrap());
+                    let d = rate.abs() * pct / 100.0;
+                    let lo_y = bot1 - ((rate - d).max(0.0) / y_max_p).clamp(0.0, 1.0) * ph1;
+                    let hi_y = bot1 - ((rate + d) / y_max_p).clamp(0.0, 1.0) * ph1;
+                    (cx, lo_y, hi_y)
+                })
+                .collect()
+        });
         doc = draw_subpanel(
             doc,
             top1,
             bot1,
-            "Prefill · tok/s",
+            &p_heading,
             p_color,
             y_max_p,
             compact_step(y_max_p, y_step_p),
             &p_coords,
+            p_band_coords.as_deref(),
             &p_marks,
             false,
         );
 
-        let max_decode = decode_pts.iter().map(|(_, _, v)| *v).fold(0.0_f64, f64::max);
+        let max_decode =
+            decode_pts.iter().map(|(_, _, v)| *v * (1.0 + d_band.unwrap_or(0.0) / 100.0)).fold(0.0_f64, f64::max);
         let (y_max_d, y_step_d) = nice_axis(max_decode * 1.22);
         let ph2 = bot2 - top2;
         let d_coords: Vec<(f64, f64)> = decode_pts
             .iter()
             .map(|&(i, c, rate)| (x_of(i, c.prompt_tokens_p50.unwrap()), bot2 - (rate / y_max_d).clamp(0.0, 1.0) * ph2))
             .collect();
+        let d_band_coords: Option<Vec<(f64, f64, f64)>> = d_band.map(|pct| {
+            decode_pts
+                .iter()
+                .map(|&(i, c, rate)| {
+                    let cx = x_of(i, c.prompt_tokens_p50.unwrap());
+                    let d = rate.abs() * pct / 100.0;
+                    let lo_y = bot2 - ((rate - d).max(0.0) / y_max_d).clamp(0.0, 1.0) * ph2;
+                    let hi_y = bot2 - ((rate + d) / y_max_d).clamp(0.0, 1.0) * ph2;
+                    (cx, lo_y, hi_y)
+                })
+                .collect()
+        });
         let d_marks: Vec<(String, String)> = decode_pts
             .iter()
             .map(|&(_, c, rate)| {
@@ -900,11 +1048,12 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64
             doc,
             top2,
             bot2,
-            "Decode · tok/s",
+            &d_heading,
             d_color,
             y_max_d,
             compact_step(y_max_d, y_step_d),
             &d_coords,
+            d_band_coords.as_deref(),
             &d_marks,
             true,
         );
@@ -918,7 +1067,32 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64
                 (x_of(i, c.prompt_tokens_p50.unwrap()), bot1 - (*rate / y_max_p).clamp(0.0, 1.0) * ph1)
             })
             .collect();
-        doc = draw_subpanel(doc, top1, bot1, "Prefill · tok/s", p_color, y_max_p, y_step_p, &p_coords, &p_marks, true);
+        let p_band_coords: Option<Vec<(f64, f64, f64)>> = p_band.map(|pct| {
+            cells
+                .iter()
+                .enumerate()
+                .map(|(i, (c, rate))| {
+                    let cx = x_of(i, c.prompt_tokens_p50.unwrap());
+                    let d = rate.abs() * pct / 100.0;
+                    let lo_y = bot1 - ((rate - d).max(0.0) / y_max_p).clamp(0.0, 1.0) * ph1;
+                    let hi_y = bot1 - ((rate + d) / y_max_p).clamp(0.0, 1.0) * ph1;
+                    (cx, lo_y, hi_y)
+                })
+                .collect()
+        });
+        doc = draw_subpanel(
+            doc,
+            top1,
+            bot1,
+            &p_heading,
+            p_color,
+            y_max_p,
+            y_step_p,
+            &p_coords,
+            p_band_coords.as_deref(),
+            &p_marks,
+            true,
+        );
     }
 
     doc = doc.add(

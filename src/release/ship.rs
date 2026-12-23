@@ -218,7 +218,8 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         None => None,
     };
 
-    let charts = decode_prefill(&receipt, &bytes, theme);
+    let noise_bands = load_noise_bands(spec.as_deref());
+    let charts = decode_prefill(&receipt, &bytes, theme, &noise_bands);
     let current = std::fs::read_to_string(&readme_path).map_err(|e| format!("{}: {e}", readme_path.display()))?;
     let (has_numbers, has_progression) = check_managed_blocks(&current)?;
     let scanned_history = if has_progression && results.is_dir() {
@@ -804,13 +805,23 @@ fn check_managed_blocks(readme: &str) -> Result<(bool, bool), String> {
     Ok((has_numbers, has_progression))
 }
 
-fn decode_prefill(receipt: &Receipt, bytes: &[u8], theme: ShipTheme) -> Vec<ChartFile> {
+fn load_noise_bands(spec: Option<&Path>) -> charts::NoiseBands {
+    let Some(path) = spec else { return charts::NoiseBands::default() };
+    let Ok(bytes) = std::fs::read(path) else { return charts::NoiseBands::default() };
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else { return charts::NoiseBands::default() };
+    charts::NoiseBands {
+        decode_pct: val.get("floor_noise_pct").and_then(serde_json::Value::as_f64).filter(|v| *v > 0.0),
+        prefill_pct: val.get("prefill_noise_pct").and_then(serde_json::Value::as_f64).filter(|v| *v > 0.0),
+    }
+}
+
+fn decode_prefill(receipt: &Receipt, bytes: &[u8], theme: ShipTheme, bands: &charts::NoiseBands) -> Vec<ChartFile> {
     let stamp = render::Stamp::of(TOOL_BUILD, bytes);
     let choice = match theme {
         ShipTheme::Light => ThemeChoice::Light,
         ShipTheme::Dark | ShipTheme::Both => ThemeChoice::Dark,
     };
-    charts::all(receipt, choice, &stamp)
+    charts::all_with_bands(receipt, choice, &stamp, bands)
         .into_iter()
         .filter(|(name, _)| match theme {
             ShipTheme::Both => is_decode_or_prefill(name),
