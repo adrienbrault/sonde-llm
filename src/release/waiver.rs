@@ -182,7 +182,12 @@ fn read(path: &Path) -> Result<Option<WaiverFile>, String> {
 /// The waivers recorded beside `receipt_path` that apply to `r` as it is: its file's sha256 and a row it still records
 /// as FAIL; the earliest entry per row. No sidecar is no waiver; an unreadable one is an error.
 pub fn applying(receipt_path: &Path, r: &Receipt, receipt_sha256: &str) -> Result<Vec<Waiver>, String> {
-    let Some(f) = read(&sidecar_path(receipt_path))? else {
+    applying_file(&sidecar_path(receipt_path), r, receipt_sha256)
+}
+
+/// Same as [`applying`], reading an explicit waivers file path instead of the receipt's sidecar.
+pub fn applying_file(path: &Path, r: &Receipt, receipt_sha256: &str) -> Result<Vec<Waiver>, String> {
+    let Some(f) = read(path)? else {
         return Ok(Vec::new());
     };
     let mut out: Vec<Waiver> = Vec::new();

@@ -113,8 +113,8 @@ pub(crate) struct MeasureCmdArgs {
     /// Image reference as served.
     #[arg(long)]
     pub(super) image: Option<String>,
-    /// The exact image measured (`sha256:...`), part of the block's comparability key.
-    #[arg(long)]
+    /// The exact image measured (`sha256:...`), part of the block's comparability key. `--image-id` is the same flag.
+    #[arg(long, alias = "image-id")]
     pub(super) image_digest: Option<String>,
     /// Hardware fact for the receipt; repeatable.
     #[arg(long)]
@@ -430,7 +430,7 @@ pub(crate) enum ProfileCmd {
     /// Without either, the legacy generic rules are used. `--json-out` includes per-bucket `us`, `pct`, `count`, and
     /// `top_kernels` (the three longest kernels in that bucket).
     Reduce {
-        /// Chrome-trace `.json` or `.json.gz` files to aggregate.
+        /// Chrome-trace `.json` or `.json.gz` files to aggregate (pass `-` to stream plain or gzip JSON from stdin).
         #[arg(required = true)]
         traces: Vec<PathBuf>,
         /// Built-in architecture map: `default`, `moe-sm80`, `moe-sm120`, or `dense-cuda`.
@@ -454,6 +454,16 @@ pub(crate) enum ProfileCmd {
         #[arg(long, value_name = "FILE")]
         json_out: Option<PathBuf>,
     },
+    /// Compare two `profile reduce --json-out` reports side by side (step time, bucket deltas, top kernel movers).
+    Diff {
+        /// Baseline `profile-reduce/v1` JSON report.
+        base: PathBuf,
+        /// Candidate `profile-reduce/v1` JSON report.
+        candidate: PathBuf,
+        /// Also write the structured diff (`sonde-llm/profile-diff/v1`) as JSON.
+        #[arg(long, value_name = "FILE")]
+        json_out: Option<PathBuf>,
+    },
 }
 
 pub(super) fn run_profile(cmd: ProfileCmd) -> anyhow::Result<i32> {
@@ -473,6 +483,18 @@ pub(super) fn run_profile(cmd: ProfileCmd) -> anyhow::Result<i32> {
             print!("{}", report.markdown());
             if let Some(out) = json_out {
                 write_json(&out, &report)?;
+            }
+            Ok(0)
+        }
+        ProfileCmd::Diff { base, candidate, json_out } => {
+            let b = sonde_llm::profile::read_report(&base).map_err(sonde_llm::schema::config_err)?;
+            let c = sonde_llm::profile::read_report(&candidate).map_err(sonde_llm::schema::config_err)?;
+            let bl = base.file_stem().and_then(|s| s.to_str()).unwrap_or("base");
+            let cl = candidate.file_stem().and_then(|s| s.to_str()).unwrap_or("candidate");
+            let diff = sonde_llm::profile::diff_reports(&b, &c, bl, cl);
+            print!("{}", diff.markdown());
+            if let Some(out) = json_out {
+                write_json(&out, &diff)?;
             }
             Ok(0)
         }

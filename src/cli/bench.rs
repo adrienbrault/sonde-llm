@@ -45,8 +45,8 @@ pub(crate) struct BenchCmdArgs {
     /// Image reference as served (e.g. registry/repo:tag).
     #[arg(long)]
     pub(super) image: Option<String>,
-    /// The exact image measured (`sha256:...`); required for a publishable receipt.
-    #[arg(long)]
+    /// The exact image measured (`sha256:...`); required for a publishable receipt. `--image-id` is the same flag.
+    #[arg(long, alias = "image-id")]
     pub(super) image_digest: Option<String>,
     /// Gate or check report (JSON) from the same image, attached to the receipt; repeatable.
     #[arg(long)]
@@ -456,8 +456,8 @@ pub(crate) struct QualifyArgs {
     /// Image reference as served (e.g. registry/repo:tag).
     #[arg(long)]
     pub(super) image: Option<String>,
-    /// Exact image digest (`sha256:...`); required for a publishable receipt.
-    #[arg(long)]
+    /// Exact image digest (`sha256:...`); required for a publishable receipt. `--image-id` is the same flag.
+    #[arg(long, alias = "image-id")]
     pub(super) image_digest: Option<String>,
     /// A `kl compare` or `kl score` report (--json-out) attached to the receipt; repeatable.
     #[arg(long, value_name = "[NAME=]PATH")]

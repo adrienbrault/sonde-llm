@@ -27,8 +27,9 @@ static CARD_ALT_DATE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
 });
 static DOCKER_PULL_DIGEST: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"(docker pull [^\s@]+)@sha256:[0-9a-f]{64}").expect("pattern"));
-static LAUNCHER_PATH_RE: std::sync::LazyLock<Regex> =
-    std::sync::LazyLock::new(|| Regex::new(r"[A-Za-z0-9_./-]+/launcher\.json").expect("pattern"));
+static LAUNCHER_PATH_RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r"[A-Za-z0-9_./-]+/(?:launcher\.json|(?:[A-Za-z0-9_.-]+-)?serve\.sh)").expect("pattern")
+});
 static BOOT_LOG_PATH_RE: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"[A-Za-z0-9_./-]+/boot\.log").expect("pattern"));
 
@@ -96,6 +97,9 @@ pub struct Options {
     pub kl_report: Option<PathBuf>,
     /// Optional `sonde-llm release publish` JSON record to copy into `--stage-dir` as `publish.json`.
     pub publish_record: Option<PathBuf>,
+    /// Optional waivers JSON (`sonde-llm/waivers/v1`) matching the source receipt; when `--stage-dir` sanitizes the
+    /// receipt, valid waivers are staged as `qualify.waivers.json` re-bound to the sanitized receipt's sha256.
+    pub waivers: Option<PathBuf>,
     /// Chart label for `bench/history-chart.json` upsert (defaults to `--release-label` or `receipt.recipe.release`).
     pub chart_label: Option<String>,
     /// Override `recipe.image` in the staged `qualify.json` (e.g. `ghcr.io/org/recipe:2026-12-21-r2`).
@@ -209,7 +213,10 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", active_receipt_path.display()))?;
     receipt.validate().map_err(|e| format!("{}: {e}", active_receipt_path.display()))?;
     let receipt_sha = hex::encode(Sha256::digest(&bytes));
-    let waivers = load_waivers(&active_receipt_path, &receipt, &receipt_sha)?;
+    let waivers = match &stage_plan {
+        Some(planned) if !planned.waivers.is_empty() => planned.waivers.clone(),
+        _ => load_waivers(&active_receipt_path, opts.waivers.as_deref(), &receipt, &receipt_sha)?,
+    };
 
     let results_rel = active_receipt_path
         .parent()
@@ -429,8 +436,26 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
     Ok(Summary { lines, code })
 }
 
-fn load_waivers(receipt_path: &Path, receipt: &Receipt, receipt_sha256: &str) -> Result<Vec<Waiver>, String> {
-    let mut out = waiver::applying(receipt_path, receipt, receipt_sha256)?;
+fn load_waivers(
+    receipt_path: &Path,
+    explicit: Option<&Path>,
+    receipt: &Receipt,
+    receipt_sha256: &str,
+) -> Result<Vec<Waiver>, String> {
+    let mut out = match explicit {
+        Some(path) => {
+            if !path.is_file() {
+                return Err(format!("--waivers {}: file not found", path.display()));
+            }
+            waiver::applying_file(path, receipt, receipt_sha256)?
+        }
+        None => Vec::new(),
+    };
+    for w in waiver::applying(receipt_path, receipt, receipt_sha256)? {
+        if !out.iter().any(|existing| existing.check == w.check) {
+            out.push(w);
+        }
+    }
     let qualify_probe = receipt_path.with_file_name("qualify.json");
     if waiver::sidecar_path(receipt_path) != waiver::sidecar_path(&qualify_probe) {
         for w in waiver::applying(&qualify_probe, receipt, receipt_sha256)? {
@@ -602,6 +627,7 @@ struct StagePlan {
     qualify_bytes: Vec<u8>,
     kl_value: Option<serde_json::Value>,
     history_spec: Option<(PathBuf, Vec<u8>)>,
+    waivers: Vec<Waiver>,
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
@@ -658,18 +684,20 @@ fn build_stage_overlay(
     Ok((Some(tmp), overlay_results, overlay_spec))
 }
 
+fn sanitize_string(mut s: String, extra: &[(String, String)]) -> String {
+    s = LAUNCHER_PATH_RE.replace_all(&s, "scripts/serve.sh").into_owned();
+    s = BOOT_LOG_PATH_RE.replace_all(&s, "boot.log").into_owned();
+    for (from, to) in extra {
+        if !from.is_empty() {
+            s = s.replace(from.as_str(), to.as_str());
+        }
+    }
+    s
+}
+
 fn sanitize_json_value(v: serde_json::Value, extra: &[(String, String)]) -> serde_json::Value {
     match v {
-        serde_json::Value::String(mut s) => {
-            s = LAUNCHER_PATH_RE.replace_all(&s, "scripts/serve.sh").into_owned();
-            s = BOOT_LOG_PATH_RE.replace_all(&s, "boot.log").into_owned();
-            for (from, to) in extra {
-                if !from.is_empty() {
-                    s = s.replace(from.as_str(), to.as_str());
-                }
-            }
-            serde_json::Value::String(s)
-        }
+        serde_json::Value::String(s) => serde_json::Value::String(sanitize_string(s, extra)),
         serde_json::Value::Array(arr) => {
             serde_json::Value::Array(arr.into_iter().map(|x| sanitize_json_value(x, extra)).collect())
         }
@@ -701,6 +729,11 @@ fn plan_stage(
     results_dir: &Path,
 ) -> Result<StagePlan, String> {
     let raw_q = std::fs::read(&opts.receipt).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
+    let source_sha = hex::encode(Sha256::digest(&raw_q));
+    let source_receipt: Receipt =
+        serde_json::from_slice(&raw_q).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
+    let source_waivers = load_waivers(&opts.receipt, opts.waivers.as_deref(), &source_receipt, &source_sha)?;
+
     let mut q_val: serde_json::Value =
         serde_json::from_slice(&raw_q).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
     q_val = sanitize_json_value(q_val, &opts.sanitize);
@@ -720,6 +753,21 @@ fn plan_stage(
     let qualify_sha = hex::encode(Sha256::digest(&qualify_bytes));
 
     let mut files = vec![(stage_abs.join("qualify.json"), qualify_bytes.clone())];
+
+    let staged_waivers: Vec<Waiver> = source_waivers
+        .into_iter()
+        .map(|mut w| {
+            w.receipt_sha256 = qualify_sha.clone();
+            w.reason = sanitize_string(w.reason, &opts.sanitize);
+            w
+        })
+        .collect();
+    if !staged_waivers.is_empty() {
+        let wf = waiver::WaiverFile { schema: waiver::WAIVERS_SCHEMA.into(), waivers: staged_waivers.clone() };
+        let mut w_bytes = serde_json::to_vec_pretty(&wf).map_err(|e| format!("stage waivers: {e}"))?;
+        w_bytes.push(b'\n');
+        files.push((stage_abs.join("qualify.waivers.json"), w_bytes));
+    }
 
     let src_gate = opts.receipt.with_file_name("gate.json");
     if src_gate.is_file() {
@@ -791,7 +839,7 @@ fn plan_stage(
         None
     };
 
-    Ok(StagePlan { files, qualify_bytes, kl_value, history_spec })
+    Ok(StagePlan { files, qualify_bytes, kl_value, history_spec, waivers: staged_waivers })
 }
 
 fn plan_card_recipe(
@@ -1057,6 +1105,7 @@ mod tests {
             stage_dir: None,
             kl_report: None,
             publish_record: None,
+            waivers: None,
             chart_label: None,
             image_ref: None,
             release_label: None,
@@ -1334,7 +1383,7 @@ mod tests {
         let sha = hex::encode(Sha256::digest(&receipt_bytes));
 
         // No sidecar -> empty waivers.
-        assert!(load_waivers(&opts.receipt, &r, &sha).unwrap().is_empty());
+        assert!(load_waivers(&opts.receipt, None, &r, &sha).unwrap().is_empty());
 
         // Record a sidecar waiver in qualify.waivers.json next to bench/receipt.json.
         let waivers = crate::release::waiver::WaiverFile {
@@ -1349,7 +1398,7 @@ mod tests {
         };
         let sidecar = opts.repo.join("bench/qualify.waivers.json");
         std::fs::write(&sidecar, serde_json::to_string_pretty(&waivers).unwrap()).unwrap();
-        let loaded = load_waivers(&opts.receipt, &r, &sha).unwrap();
+        let loaded = load_waivers(&opts.receipt, None, &r, &sha).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].check, "live/chat-canberra");
 
@@ -1357,6 +1406,67 @@ mod tests {
         std::fs::write(&sidecar, b"{not json").unwrap();
         let err = ship(&opts).unwrap_err();
         assert!(err.contains("qualify.waivers.json"), "{err}");
+    }
+
+    #[test]
+    fn ship_stage_dir_rebinds_waivers_and_sanitizes_serve_sh_paths() {
+        let (_tmp, mut opts) = fixture(false);
+        let src_dir = tempfile::tempdir().unwrap();
+        let mut r: Receipt = serde_json::from_str(RECEIPT).unwrap();
+        r.gates[0].status = crate::schema::Status::Fail;
+        r.gates[0].counts.fail = 1;
+        r.gates[0].rows.push(crate::bench::receipt::RowSummary {
+            layer: "live".into(),
+            id: "chat-canberra".into(),
+            need: "N12".into(),
+            status: crate::schema::Status::Fail,
+        });
+        let raw_q = serde_json::to_vec_pretty(&r).unwrap();
+        let src_sha = hex::encode(Sha256::digest(&raw_q));
+        std::fs::write(src_dir.path().join("qualify.json"), &raw_q).unwrap();
+        let wf = crate::release::waiver::WaiverFile {
+            schema: crate::release::waiver::WAIVERS_SCHEMA.into(),
+            waivers: vec![Waiver {
+                receipt_sha256: src_sha,
+                check: "live/chat-canberra".into(),
+                reason: "waived against /tmp/private/candidate-serve.sh".into(),
+                waived_utc: "2026-12-27T00:00:00Z".into(),
+                command: "release ship".into(),
+            }],
+        };
+        std::fs::write(src_dir.path().join("qualify.waivers.json"), serde_json::to_vec_pretty(&wf).unwrap()).unwrap();
+        std::fs::write(
+            src_dir.path().join("gate.json"),
+            br#"{"location":"/tmp/private/results/candidate-serve.sh:12","alt":"/srv/box/serve.sh"}"#,
+        )
+        .unwrap();
+        std::fs::write(opts.repo.join("bench/history-chart.json"), br#"{"title":"Test","releases":[]}"#).unwrap();
+        std::fs::write(
+            opts.repo.join("README.md"),
+            "# Test\n\n<!-- sonde-llm:progression:start variant=base -->\nold\n<!-- sonde-llm:progression:end -->\n",
+        )
+        .unwrap();
+
+        opts.receipt = src_dir.path().join("qualify.json");
+        opts.stage_dir = Some(PathBuf::from("bench/results/2026-12-27-r13"));
+        opts.release_label = Some("r13".into());
+
+        let summary = ship(&opts).unwrap();
+        assert!(joined(&summary).contains("qualify.waivers.json"), "{}", joined(&summary));
+
+        let staged_dir = opts.repo.join("bench/results/2026-12-27-r13");
+        let staged_q_bytes = std::fs::read(staged_dir.join("qualify.json")).unwrap();
+        let staged_sha = hex::encode(Sha256::digest(&staged_q_bytes));
+        let staged_wf: crate::release::waiver::WaiverFile =
+            serde_json::from_slice(&std::fs::read(staged_dir.join("qualify.waivers.json")).unwrap()).unwrap();
+        assert_eq!(staged_wf.waivers.len(), 1);
+        assert_eq!(staged_wf.waivers[0].receipt_sha256, staged_sha);
+        assert!(staged_wf.waivers[0].reason.contains("scripts/serve.sh"));
+        assert!(!staged_wf.waivers[0].reason.contains("/tmp/private"));
+
+        let staged_gate = std::fs::read_to_string(staged_dir.join("gate.json")).unwrap();
+        assert!(!staged_gate.contains("/tmp/private") && !staged_gate.contains("/srv/box"), "{staged_gate}");
+        assert_eq!(staged_gate.matches("scripts/serve.sh").count(), 2, "{staged_gate}");
     }
 
     #[test]

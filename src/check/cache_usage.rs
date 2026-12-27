@@ -170,8 +170,9 @@ pub async fn run_prefix_append(ctx: &Ctx, f: &mut Findings) {
         let mut messages = user(&format!("{}\nCopy record 10 exactly as written, and nothing else.", doc.join("\n")));
         let mut kw = p.cache_request.clone();
         kw.insert("stream".into(), json!(true));
-        // One token asked: the row measures the first token over the cached prefix, not a decode.
-        kw.insert("max_tokens".into(), json!(1));
+        // Eight tokens rather than 1: reasoning parsers (e.g. Mistral `[THINK]`, Qwen `<think>`) can swallow the opener
+        // token into an empty delta, leaving `ttft_s` None under `max_tokens: 1` even when the prefix hit cache.
+        kw.insert("max_tokens".into(), json!(8));
         let cold = c.client.chat(messages.clone(), kw.clone()).await?;
         let reply = cold.message.content.trim();
         let assistant_turn = if reply.is_empty() { "OK." } else { reply };

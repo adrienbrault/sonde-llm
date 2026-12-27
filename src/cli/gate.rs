@@ -100,7 +100,8 @@ pub(crate) struct InitArgs {
     #[arg(long)]
     pub(super) image: Option<String>,
     /// The image's digest (`sha256:...`); without it serve.sh carries a placeholder that cannot be pulled.
-    #[arg(long)]
+    /// `--image-id` is the same flag.
+    #[arg(long, alias = "image-id")]
     pub(super) image_digest: Option<String>,
     /// The chat template's reasoning parser (vLLM --reasoning-parser; TabbyAPI's own parser is always on and the name
     /// is recorded in the profile). Also declares reasoning_history.

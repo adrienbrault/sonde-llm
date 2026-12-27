@@ -631,6 +631,11 @@ async fn a_short_new_turn_over_a_cached_prefix_is_timed_against_the_cold_prefill
         assert!(fs[0].detail.contains("not under"), "{}", fs[0].detail);
         assert!(fs[0].metrics.as_ref().unwrap()["ttft_ratio"].as_f64().unwrap() > 0.7, "{}", fs[0].detail);
     }
+    // A reasoning parser that swallows the opener token (`[THINK]` / `<think>`) must still yield TTFT and pass.
+    let fs = append(&["swallow_first"], healthy_profile(), false).await;
+    assert_eq!(fs[0].status, Status::Pass, "{}", fs[0].detail);
+    assert!(fs[0].metrics.as_ref().unwrap()["ttft_ratio"].as_f64().unwrap() < 0.7, "{}", fs[0].detail);
+
     // The first hit after boot pays a one-time compile: a second hit decides the timing, the first is reported.
     let fs = append(&["cache_jit"], healthy_profile(), false).await;
     let row = &fs[0];

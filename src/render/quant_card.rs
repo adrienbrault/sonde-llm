@@ -76,6 +76,9 @@ pub struct CheckpointSpec {
     pub evals: Option<Vec<EvalMetric>>,
     #[serde(default)]
     pub status: Option<CheckpointStatus>,
+    /// Optional short qualifier shown beside the checkpoint in the README (e.g. `"Option A"` vs full checkpoint).
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -104,6 +107,7 @@ pub struct ResolvedCheckpoint {
     pub top1_pct: Option<f64>,
     pub categories: Vec<CategoryMetric>,
     pub evals: Vec<EvalMetric>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -239,6 +243,7 @@ pub fn resolve_spec(spec: &QuantCardSpec, base_dir: &Path) -> anyhow::Result<Res
             top1_pct,
             categories,
             evals: c.evals.clone().unwrap_or_default(),
+            note: c.note.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string),
         });
     }
 
@@ -586,15 +591,21 @@ pub fn pareto_svg(card_data: &ResolvedQuantCard) -> String {
         lx -= 28.0;
     }
 
-    // Pareto frontier polyline.
+    // Pareto frontier polyline + segments for label collision avoidance.
     let frontier = pareto_frontier_indices(&measured);
+    let mut frontier_segments: Vec<(f64, f64, f64, f64)> = Vec::new();
     if frontier.len() >= 2 {
         let mut data = Data::new();
+        let mut prev: Option<(f64, f64)> = None;
         for (i, &idx) in frontier.iter().enumerate() {
             let pt = measured[idx];
-            let x = px(map_x(pt.gpu_gib));
-            let y = px(map_y(pt.mean_kl.unwrap_or(0.0)));
-            data = if i == 0 { data.move_to((x, y)) } else { data.line_to((x, y)) };
+            let x = map_x(pt.gpu_gib);
+            let y = map_y(pt.mean_kl.unwrap_or(0.0));
+            if let Some((px0, py0)) = prev {
+                frontier_segments.push((px0, py0, x, y));
+            }
+            prev = Some((x, y));
+            data = if i == 0 { data.move_to((px(x), px(y))) } else { data.line_to((px(x), px(y))) };
         }
         doc = doc.add(
             SvgPath::new()
@@ -677,8 +688,9 @@ pub fn pareto_svg(card_data: &ResolvedQuantCard) -> String {
             cy,
             lw,
             lh,
-            &RectBox { x0: plot_x0 + 4.0, y0: plot_y0 + 4.0, x1: plot_x1 - 4.0, y1: plot_y1 - 4.0 },
+            &RectBox { x0: plot_x0 + 4.0, y0: plot_y0 + 4.0, x1: plot_x1 - 4.0, y1: plot_y1 - 8.0 },
             &dot_boxes,
+            &frontier_segments,
             &mut placed_boxes,
         );
 
@@ -933,9 +945,10 @@ pub fn render_readme(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
         (CheckpointStatus::Measured, Some(kl), None) => format!("mean forward KL **{kl:.4} nats**"),
         _ => "**Pending** KL evaluation".to_string(),
     };
+    let served_note = served.note.as_deref().map(|n| format!(" · {n}")).unwrap_or_default();
     out.push_str(&format!(
-        "- **Candidate (`{}`):** {} · **{:.1} GiB** GPU weights · {}\n",
-        served.label, served.format, served.gpu_gib, kl_summary
+        "- **Candidate (`{}`):** {}{} · **{:.1} GiB** GPU weights · {}\n",
+        served.label, served.format, served_note, served.gpu_gib, kl_summary
     ));
     if let Some(kv) = served.kv_pool_tokens {
         out.push_str(&format!("- **KV pool capacity:** {} tokens\n", fmt_num(kv as f64, 0)));
@@ -982,7 +995,13 @@ pub fn render_tables(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
     out.push_str("| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |\n");
     for c in &card_data.checkpoints {
         let clabel = esc_cell(&c.label);
-        let label = if c.is_served { format!("**{clabel}** (served)") } else { clabel };
+        let note_part = c.note.as_deref().map(esc_cell);
+        let label = match (c.is_served, note_part) {
+            (true, Some(n)) => format!("**{clabel}** (served; {n})"),
+            (true, None) => format!("**{clabel}** (served)"),
+            (false, Some(n)) => format!("{clabel} ({n})"),
+            (false, None) => clabel,
+        };
         let host = c.host_gib.map_or_else(|| "—".into(), |v| format!("{v:.1}"));
         let disk = c.disk_gib.map_or_else(|| "—".into(), |v| format!("{v:.1}"));
         let kv = c.kv_pool_tokens.map_or_else(|| "—".into(), |v| fmt_num(v as f64, 0));
@@ -1147,6 +1166,38 @@ impl RectBox {
     fn inside(&self, bounds: &RectBox) -> bool {
         self.x0 >= bounds.x0 && self.x1 <= bounds.x1 && self.y0 >= bounds.y0 && self.y1 <= bounds.y1
     }
+
+    fn padded(&self, pad: f64) -> RectBox {
+        RectBox { x0: self.x0 - pad, y0: self.y0 - pad, x1: self.x1 + pad, y1: self.y1 + pad }
+    }
+
+    /// Liang-Barsky segment-vs-AABB intersection check.
+    fn intersects_segment(&self, x1: f64, y1: f64, x2: f64, y2: f64) -> bool {
+        let (dx, dy) = (x2 - x1, y2 - y1);
+        let mut t0 = 0.0_f64;
+        let mut t1 = 1.0_f64;
+        for (p, q) in [(-dx, x1 - self.x0), (dx, self.x1 - x1), (-dy, y1 - self.y0), (dy, self.y1 - y1)] {
+            if p.abs() < 1e-12 {
+                if q < 0.0 {
+                    return false;
+                }
+            } else {
+                let r = q / p;
+                if p < 0.0 {
+                    if r > t1 {
+                        return false;
+                    }
+                    t0 = t0.max(r);
+                } else {
+                    if r < t0 {
+                        return false;
+                    }
+                    t1 = t1.min(r);
+                }
+            }
+        }
+        t0 <= t1
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1157,20 +1208,27 @@ fn place_label(
     lh: f64,
     bounds: &RectBox,
     dots: &[RectBox],
+    frontier: &[(f64, f64, f64, f64)],
     placed: &mut Vec<RectBox>,
 ) -> (f64, f64, &'static str, bool) {
-    // Candidate positions: (dx, dy_baseline, text_anchor, needs_leader)
-    let candidates: [(f64, f64, &str, bool); 10] = [
-        (10.0, -8.0, "start", false),
+    // Candidate positions: (dx, dy_baseline, text_anchor, needs_leader). Upward candidates come first so points on
+    // the X-axis (kl = 0.0) or along the Pareto frontier lift cleanly clear of the curve and axis.
+    let candidates: [(f64, f64, &str, bool); 15] = [
+        (10.0, -10.0, "start", false),
+        (-10.0, -10.0, "end", false),
+        (0.0, -16.0, "middle", false),
         (10.0, 14.0, "start", false),
-        (-10.0, -8.0, "end", false),
         (-10.0, 14.0, "end", false),
-        (0.0, -14.0, "middle", false),
         (0.0, 20.0, "middle", false),
-        (18.0, -22.0, "start", true),
+        (18.0, -24.0, "start", true),
+        (-18.0, -24.0, "end", true),
+        (0.0, -28.0, "middle", true),
+        (-12.0, -34.0, "end", true),
+        (12.0, -34.0, "start", true),
         (18.0, 26.0, "start", true),
-        (-18.0, -22.0, "end", true),
         (-18.0, 26.0, "end", true),
+        (-24.0, -44.0, "end", true),
+        (24.0, -44.0, "start", true),
     ];
 
     let make_box = |lx: f64, ly: f64, anchor: &str| -> RectBox {
@@ -1193,12 +1251,15 @@ fn place_label(
         }
         let dot_hit = dots.iter().any(|d| b.overlaps(d));
         let lbl_hit = placed.iter().any(|e| b.overlaps(e));
-        if !dot_hit && !lbl_hit {
+        let line_hit = frontier.iter().any(|&(x1, y1, x2, y2)| b.padded(3.0).intersects_segment(x1, y1, x2, y2));
+        if !dot_hit && !lbl_hit && !line_hit {
             placed.push(b);
             return (lx, ly, anchor, leader);
         }
-        let penalty =
-            dots.iter().map(|d| b.overlap_area(d)).sum::<f64>() + placed.iter().map(|e| b.overlap_area(e)).sum::<f64>();
+        let line_penalty = if line_hit { 400.0 } else { 0.0 };
+        let penalty = dots.iter().map(|d| b.overlap_area(d)).sum::<f64>()
+            + placed.iter().map(|e| b.overlap_area(e)).sum::<f64>()
+            + line_penalty;
         if best.as_ref().is_none_or(|(bp, ..)| penalty < *bp) {
             best = Some((penalty, lx, ly, anchor, true, b));
         }
@@ -1296,6 +1357,7 @@ mod tests {
                     ]),
                     evals: None,
                     status: Some(CheckpointStatus::Measured),
+                    note: None,
                 },
                 CheckpointSpec {
                     label: "FP8".into(),
@@ -1314,6 +1376,7 @@ mod tests {
                     ]),
                     evals: Some(vec![EvalMetric { name: "MMLU".into(), score: 84.2, unit: Some("%".into()) }]),
                     status: Some(CheckpointStatus::Measured),
+                    note: None,
                 },
                 CheckpointSpec {
                     label: "NVFP4".into(),
@@ -1329,6 +1392,7 @@ mod tests {
                     categories: None,
                     evals: None,
                     status: Some(CheckpointStatus::Pending),
+                    note: None,
                 },
             ],
             credits: Vec::new(),
@@ -1397,6 +1461,7 @@ mod tests {
             top1_pct: None,
             categories: vec![],
             evals: vec![],
+            note: None,
         };
         let b_dom = ResolvedCheckpoint {
             label: "B".into(),
@@ -1411,6 +1476,7 @@ mod tests {
             top1_pct: None,
             categories: vec![],
             evals: vec![],
+            note: None,
         };
         let c = ResolvedCheckpoint {
             label: "C".into(),
@@ -1425,9 +1491,34 @@ mod tests {
             top1_pct: None,
             categories: vec![],
             evals: vec![],
+            note: None,
         };
         // B (80 GiB, 0.05) is dominated by C (40 GiB, 0.03).
         let frontier = pareto_frontier_indices(&[&a, &b_dom, &c]);
         assert_eq!(frontier, vec![2, 0]);
+    }
+
+    #[test]
+    fn place_label_avoids_frontier_segments_and_readme_renders_checkpoint_note() {
+        let bounds = RectBox { x0: 100.0, y0: 108.0, x1: 812.0, y1: 420.0 };
+        let dots = vec![RectBox { x0: 745.0, y0: 421.0, x1: 759.0, y1: 435.0 }];
+        // Frontier sloping from left-up down into the bottom-right ref point at (752, 428).
+        let frontier = vec![(450.0, 390.0, 752.0, 428.0)];
+        let mut placed = Vec::new();
+        let (_lx, ly, _anchor, _leader) =
+            place_label(752.0, 428.0, 180.0, 13.0, &bounds, &dots, &frontier, &mut placed);
+        assert!(ly <= bounds.y1, "label baseline {ly} must stay above bottom axis clearance {}", bounds.y1);
+        assert!(
+            !placed[0].padded(2.0).intersects_segment(450.0, 390.0, 752.0, 428.0),
+            "label hit frontier: {:?}",
+            placed[0]
+        );
+
+        let mut spec = sample_inline_spec();
+        spec.checkpoints[2].note = Some("Option A".into());
+        let resolved = resolve_spec(&spec, Path::new("")).unwrap();
+        let md = render_readme(&resolved, "", true);
+        assert!(md.contains("**NVFP4** (served; Option A)"), "{md}");
+        assert!(md.contains("NVFP4 · Option A ·"), "{md}");
     }
 }

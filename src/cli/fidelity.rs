@@ -281,8 +281,8 @@ pub(crate) struct KlTags {
     /// A label stored in the record (e.g. the arm or quantization).
     #[arg(long)]
     pub(super) label: Option<String>,
-    /// The exact image scored (`sha256:...`), stored in the record.
-    #[arg(long)]
+    /// The exact image scored (`sha256:...`), stored in the record. `--image-id` is the same flag.
+    #[arg(long, alias = "image-id")]
     pub(super) image_digest: Option<String>,
     /// The checkpoint scored (`org/repo@revision`, a file's `sha256:...`), stored as the record's
     /// `producer.checkpoint`; `kl table` groups boots of one checkpoint by it.

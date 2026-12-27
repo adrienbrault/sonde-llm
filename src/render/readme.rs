@@ -117,7 +117,7 @@ pub fn plan(path: &Path, current: &str, o: &Options) -> Result<Plan, String> {
             r.mode
         ));
     }
-    let why = r.unpublishable();
+    let why = r.unpublishable_waiving(&crate::release::waiver::checks(o.waivers));
     if !why.is_empty() && !o.allow_unpublishable {
         return Err(format!("the receipt is not publishable ({}); --allow-unpublishable renders it labelled", why[0]));
     }

@@ -157,8 +157,8 @@ pub(crate) enum RecipeCmd {
         #[arg(long)]
         file: Vec<PathBuf>,
         /// The owner's private patterns (the `hygiene --deny-file` format, kept outside the recipe): a README line
-        /// matching one is internal jargon, reported by pattern number.
-        #[arg(long)]
+        /// matching one is internal jargon, reported by pattern number. `--patterns` is the same flag.
+        #[arg(long, alias = "patterns")]
         deny_file: Option<PathBuf>,
     },
     /// Record attribution in `<dir>/SOURCE-INVENTORY.json` for an adapted kernel, patch, quant format, calibration
@@ -192,8 +192,8 @@ pub(crate) enum Release {
     /// boot audit's engine-args line, else the launcher) under one canonical sha256, for `promote --manifest` and
     /// `publish --manifest`. Exits 2 when a part is missing or the flags are not known statically.
     Manifest {
-        /// The image (`sha256:...`).
-        #[arg(long)]
+        /// The image (`sha256:...`). `--image-id` is the same flag.
+        #[arg(long, alias = "image-id")]
         image_digest: String,
         #[command(flatten)]
         parts: ManifestArgs,
@@ -261,8 +261,8 @@ pub(crate) enum Release {
     },
     /// Tag the qualified image ID with a date and `latest`, push both, record the registry digest.
     Publish {
-        /// The image ID. `--image` is the same flag.
-        #[arg(long, alias = "image")]
+        /// The image ID. `--image` and `--image-digest` are the same flag.
+        #[arg(long, aliases = ["image", "image-digest"])]
         image_id: String,
         /// Repository without a tag, e.g. registry.example/org/recipe.
         #[arg(long)]
@@ -339,6 +339,10 @@ pub(crate) enum Release {
         /// Optional `sonde-llm release publish` JSON record to stage alongside the receipt as `publish.json`.
         #[arg(long)]
         publish_record: Option<PathBuf>,
+        /// Optional waivers JSON (`sonde-llm/waivers/v1`) matching the source receipt; staged and re-bound to the
+        /// sanitized receipt's sha256 when `--stage-dir` is used.
+        #[arg(long)]
+        waivers: Option<PathBuf>,
         /// Label for the upserted `bench/history-chart.json` entry (defaults to `--release-label`).
         #[arg(long)]
         chart_label: Option<String>,
@@ -862,6 +866,7 @@ pub(super) async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             stage_dir,
             kl,
             publish_record,
+            waivers,
             chart_label,
             image_ref,
             release_label,
@@ -886,6 +891,7 @@ pub(super) async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 stage_dir,
                 kl_report: kl,
                 publish_record,
+                waivers,
                 chart_label,
                 image_ref,
                 release_label,

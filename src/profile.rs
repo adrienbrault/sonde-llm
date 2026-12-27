@@ -20,6 +20,7 @@ use crate::bench::receipt::KernelStat;
 use crate::http::round3;
 
 pub const PROFILE_SCHEMA: &str = "sonde-llm/profile-reduce/v1";
+pub const PROFILE_DIFF_SCHEMA: &str = "sonde-llm/profile-diff/v1";
 const TOP_KERNELS: usize = 15;
 const TOP_BUCKET_KERNELS: usize = 3;
 /// Built-in `--preset` names, in help order.
@@ -262,6 +263,19 @@ pub struct BucketRow {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraceSummary {
+    pub trace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u64>,
+    pub total_gpu_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_ms: Option<f64>,
+    /// Percentage slower than the fastest trace in the set (0.0 for the fastest rank/trace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skew_vs_min_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProfileReport {
     pub schema: String,
     pub traces: usize,
@@ -274,6 +288,9 @@ pub struct ProfileReport {
     pub buckets: BTreeMap<String, f64>,
     pub bucket_rows: Vec<BucketRow>,
     pub top_kernels: Vec<KernelStat>,
+    /// Per-trace totals and TP rank skew when more than one trace file was reduced together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_trace: Vec<TraceSummary>,
 }
 
 impl ProfileReport {
@@ -321,6 +338,18 @@ impl ProfileReport {
                 }
             }
         }
+        if self.per_trace.len() > 1 {
+            out.push_str("\n### Per-Trace / Rank Skew\n\n");
+            out.push_str("| Trace | Steps | Total ms | ms/step | Skew vs min |\n");
+            out.push_str("|---|---:|---:|---:|---:|\n");
+            for t in &self.per_trace {
+                let st = t.steps.map_or_else(|| "—".to_string(), |v| v.to_string());
+                let ps = t.step_ms.map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
+                let sk = t.skew_vs_min_pct.map_or_else(|| "—".to_string(), |v| format!("{v:+.1}%"));
+                let name = t.trace.replace('|', "\\|");
+                out.push_str(&format!("| `{name}` | {st} | {:.3} | {ps} | {sk} |\n", t.total_gpu_ms));
+            }
+        }
         out.push_str("\n### Top Kernels\n\n");
         out.push_str("| Kernel | Bucket | Calls | Total ms | ms/step | Share |\n");
         out.push_str("|---|---|---:|---:|---:|---:|\n");
@@ -337,21 +366,35 @@ impl ProfileReport {
     }
 }
 
-fn read_trace_json(path: &Path) -> Result<Value, String> {
-    use std::io::BufReader;
+fn read_trace_reader<R: std::io::Read>(mut r: R, label: &str) -> Result<Value, String> {
+    use std::io::{BufReader, Cursor};
     const TRACE_LIMIT: u64 = 512 << 20;
-    let mut f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut magic = [0u8; 2];
-    let n = f.read(&mut magic).map_err(|e| format!("{}: {e}", path.display()))?;
-    drop(f);
-    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    if n == 2 && magic == [0x1f, 0x8b] {
-        let dec = GzDecoder::new(BufReader::new(f)).take(TRACE_LIMIT);
-        serde_json::from_reader(BufReader::new(dec)).map_err(|e| format!("{}: invalid trace JSON: {e}", path.display()))
-    } else {
-        serde_json::from_reader(BufReader::new(f.take(TRACE_LIMIT)))
-            .map_err(|e| format!("{}: invalid trace JSON: {e}", path.display()))
+    let mut got = 0usize;
+    while got < 2 {
+        let n = r.read(&mut magic[got..]).map_err(|e| format!("{label}: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        got += n;
     }
+    let chained = Cursor::new(magic[..got].to_vec()).chain(r);
+    if got == 2 && magic == [0x1f, 0x8b] {
+        let dec = GzDecoder::new(BufReader::new(chained)).take(TRACE_LIMIT);
+        serde_json::from_reader(BufReader::new(dec)).map_err(|e| format!("{label}: invalid trace JSON: {e}"))
+    } else {
+        serde_json::from_reader(BufReader::new(chained.take(TRACE_LIMIT)))
+            .map_err(|e| format!("{label}: invalid trace JSON: {e}"))
+    }
+}
+
+fn read_trace_json(path: &Path) -> Result<Value, String> {
+    if path == Path::new("-") {
+        let stdin = std::io::stdin();
+        return read_trace_reader(stdin.lock(), "<stdin>");
+    }
+    let f = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    read_trace_reader(f, &path.display().to_string())
 }
 
 fn is_gpu_kernel(ev: &Value) -> bool {
@@ -411,6 +454,7 @@ pub fn reduce_files(
     // (name, bucket) -> (count, microseconds). Chrome-trace `dur` is already microseconds.
     let mut kernels: BTreeMap<(String, String), (u64, f64)> = BTreeMap::new();
     let mut detected_steps: u64 = 0;
+    let mut raw_traces: Vec<(String, u64, f64)> = Vec::with_capacity(paths.len());
 
     for path in paths {
         let v = read_trace_json(path)?;
@@ -419,9 +463,12 @@ pub fn reduce_files(
             .and_then(Value::as_array)
             .or_else(|| v.as_array())
             .ok_or_else(|| format!("{}: expected Chrome trace object with traceEvents array", path.display()))?;
+        let mut trace_steps: u64 = 0;
+        let mut trace_us: f64 = 0.0;
         for ev in events {
             if is_step_marker(ev) {
                 detected_steps += 1;
+                trace_steps += 1;
                 continue;
             }
             if !is_gpu_kernel(ev) {
@@ -431,12 +478,45 @@ pub fn reduce_files(
                 continue;
             };
             let dur_us = ev.get("dur").and_then(Value::as_f64).unwrap_or(0.0);
+            trace_us += dur_us;
             let bucket = classify(&compiled, name, unmatched).to_string();
             let e = kernels.entry((name.to_string(), bucket)).or_insert((0, 0.0));
             e.0 += 1;
             e.1 += dur_us;
         }
+        let label = if path == Path::new("-") {
+            "<stdin>".to_string()
+        } else {
+            path.file_name().and_then(|s| s.to_str()).unwrap_or_else(|| path.to_str().unwrap_or("")).to_string()
+        };
+        raw_traces.push((label, trace_steps, trace_us));
     }
+
+    let per_trace: Vec<TraceSummary> = if raw_traces.len() > 1 {
+        let basis_ms: Vec<f64> = raw_traces
+            .iter()
+            .map(|(_, st, us)| {
+                let total_ms = us / 1000.0;
+                let s = steps_override.or_else(|| (*st > 0).then_some(*st));
+                s.filter(|&n| n > 0).map_or(total_ms, |n| total_ms / n as f64)
+            })
+            .collect();
+        let min_basis = basis_ms.iter().copied().filter(|v| *v > 0.0).fold(f64::INFINITY, f64::min);
+        raw_traces
+            .into_iter()
+            .zip(basis_ms)
+            .map(|((trace, st, us), basis)| {
+                let total_gpu_ms = round3(us / 1000.0);
+                let st_opt = steps_override.or_else(|| (st > 0).then_some(st));
+                let step_ms = st_opt.filter(|&n| n > 0).map(|n| round3(us / 1000.0 / n as f64));
+                let skew = (min_basis.is_finite() && min_basis > 0.0 && basis > 0.0)
+                    .then(|| round3((basis - min_basis) * 100.0 / min_basis));
+                TraceSummary { trace, steps: st_opt, total_gpu_ms, step_ms, skew_vs_min_pct: skew }
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let steps = steps_override.or_else(|| (detected_steps > 0).then_some(detected_steps));
     let total_us: f64 = kernels.values().map(|(_, us)| *us).sum();
@@ -511,7 +591,164 @@ pub fn reduce_files(
         buckets,
         bucket_rows,
         top_kernels,
+        per_trace,
     })
+}
+
+/// Read a `sonde-llm/profile-reduce/v1` JSON report produced by `profile reduce --json-out`.
+pub fn read_report(path: &Path) -> Result<ProfileReport, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let report: ProfileReport = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if report.schema != PROFILE_SCHEMA {
+        return Err(format!("{}: schema {:?}, expected {PROFILE_SCHEMA:?}", path.display(), report.schema));
+    }
+    Ok(report)
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BucketDelta {
+    pub bucket: String,
+    pub base_ms: f64,
+    pub candidate_ms: f64,
+    pub delta_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KernelDelta {
+    pub name: String,
+    pub bucket: String,
+    pub base_ms: f64,
+    pub candidate_ms: f64,
+    pub delta_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_pct: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileDiff {
+    pub schema: String,
+    pub base: String,
+    pub candidate: String,
+    /// `"ms/step"` when both reports have step counts, else `"total_ms"`.
+    pub unit: String,
+    pub base_total_ms: f64,
+    pub candidate_total_ms: f64,
+    pub delta_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_pct: Option<f64>,
+    pub buckets: Vec<BucketDelta>,
+    pub top_kernel_deltas: Vec<KernelDelta>,
+}
+
+/// Compare two `profile reduce` reports side by side: overall step time, every bucket, and top kernel movers.
+pub fn diff_reports(base: &ProfileReport, cand: &ProfileReport, base_label: &str, cand_label: &str) -> ProfileDiff {
+    let per_step = base.step_ms.is_some() && cand.step_ms.is_some();
+    let unit = if per_step { "ms/step" } else { "total_ms" }.to_string();
+    let base_total = if per_step { base.step_ms.unwrap() } else { base.total_gpu_ms };
+    let cand_total = if per_step { cand.step_ms.unwrap() } else { cand.total_gpu_ms };
+    let delta_pct = |b: f64, c: f64| (b > 0.0).then(|| round3((c - b) * 100.0 / b));
+
+    let bucket_val = |r: &ProfileReport, name: &str| -> f64 {
+        r.bucket_rows
+            .iter()
+            .find(|b| b.bucket == name)
+            .map_or(0.0, |b| if per_step { b.per_step_ms.unwrap_or(b.total_ms) } else { b.total_ms })
+    };
+    let mut bucket_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for b in base.bucket_rows.iter().chain(cand.bucket_rows.iter()) {
+        bucket_names.insert(b.bucket.clone());
+    }
+    let mut buckets: Vec<BucketDelta> = bucket_names
+        .into_iter()
+        .map(|name| {
+            let bm = bucket_val(base, &name);
+            let cm = bucket_val(cand, &name);
+            BucketDelta {
+                bucket: name,
+                base_ms: round3(bm),
+                candidate_ms: round3(cm),
+                delta_ms: round3(cm - bm),
+                delta_pct: delta_pct(bm, cm),
+            }
+        })
+        .collect();
+    buckets.sort_by(|a, b| b.delta_ms.abs().total_cmp(&a.delta_ms.abs()).then_with(|| a.bucket.cmp(&b.bucket)));
+
+    let mut k_map: BTreeMap<String, (String, f64, f64)> = BTreeMap::new();
+    for k in &base.top_kernels {
+        let v = if per_step { k.per_step_ms.unwrap_or(k.total_ms) } else { k.total_ms };
+        k_map.insert(k.name.clone(), (k.bucket.clone(), v, 0.0));
+    }
+    for k in &cand.top_kernels {
+        let v = if per_step { k.per_step_ms.unwrap_or(k.total_ms) } else { k.total_ms };
+        k_map.entry(k.name.clone()).and_modify(|e| e.2 = v).or_insert_with(|| (k.bucket.clone(), 0.0, v));
+    }
+    let mut top_kernel_deltas: Vec<KernelDelta> = k_map
+        .into_iter()
+        .map(|(name, (bucket, bm, cm))| KernelDelta {
+            name,
+            bucket,
+            base_ms: round3(bm),
+            candidate_ms: round3(cm),
+            delta_ms: round3(cm - bm),
+            delta_pct: delta_pct(bm, cm),
+        })
+        .filter(|d| d.delta_ms.abs() >= 0.001)
+        .collect();
+    top_kernel_deltas.sort_by(|a, b| b.delta_ms.abs().total_cmp(&a.delta_ms.abs()).then_with(|| a.name.cmp(&b.name)));
+    top_kernel_deltas.truncate(TOP_KERNELS);
+
+    ProfileDiff {
+        schema: PROFILE_DIFF_SCHEMA.into(),
+        base: base_label.into(),
+        candidate: cand_label.into(),
+        unit,
+        base_total_ms: round3(base_total),
+        candidate_total_ms: round3(cand_total),
+        delta_ms: round3(cand_total - base_total),
+        delta_pct: delta_pct(base_total, cand_total),
+        buckets,
+        top_kernel_deltas,
+    }
+}
+
+impl ProfileDiff {
+    pub fn markdown(&self) -> String {
+        let mut out = String::new();
+        let pct_str = self.delta_pct.map_or_else(|| "—".to_string(), |p| format!("{p:+.1}%"));
+        out.push_str(&format!(
+            "### GPU Profile Diff: `{}` vs `{}` ({}: {:.3} -> {:.3}, {:+.3} / {})\n\n",
+            self.base, self.candidate, self.unit, self.base_total_ms, self.candidate_total_ms, self.delta_ms, pct_str
+        ));
+        out.push_str(&format!("| Bucket | Base ({}) | Cand ({}) | Delta | Delta % |\n", self.unit, self.unit));
+        out.push_str("|---|---:|---:|---:|---:|\n");
+        for b in &self.buckets {
+            let p = b.delta_pct.map_or_else(|| "—".to_string(), |v| format!("{v:+.1}%"));
+            out.push_str(&format!(
+                "| {} | {:.3} | {:.3} | {:+.3} | {} |\n",
+                b.bucket, b.base_ms, b.candidate_ms, b.delta_ms, p
+            ));
+        }
+        if !self.top_kernel_deltas.is_empty() {
+            out.push_str("\n### Top Kernel Movers\n\n");
+            out.push_str(&format!(
+                "| Kernel | Bucket | Base ({}) | Cand ({}) | Delta | Delta % |\n",
+                self.unit, self.unit
+            ));
+            out.push_str("|---|---|---:|---:|---:|---:|\n");
+            for k in &self.top_kernel_deltas {
+                let p = k.delta_pct.map_or_else(|| "—".to_string(), |v| format!("{v:+.1}%"));
+                let name = k.name.replace('|', "\\|");
+                out.push_str(&format!(
+                    "| `{name}` | {} | {:.3} | {:.3} | {:+.3} | {} |\n",
+                    k.bucket, k.base_ms, k.candidate_ms, k.delta_ms, p
+                ));
+            }
+        }
+        out
+    }
 }
 
 /// Collect `.json` and `.json.gz` trace files under `dir` (recursively), sorted by path.
@@ -827,5 +1064,60 @@ mod tests {
         assert!(read_buckets(&bad).unwrap_err().contains("invalid regex"));
         std::fs::write(&bad, r#"{"nope": true}"#).unwrap();
         assert!(read_buckets(&bad).unwrap_err().contains("patterns"));
+    }
+
+    #[test]
+    fn read_trace_reader_handles_plain_and_gzip_streams_and_reports_rank_skew_and_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let make_trace = |moe_us: u64, attn_us: u64| {
+            json!({
+                "traceEvents": [
+                    {"name": "ProfilerStep#1", "cat": "user_annotation", "ph": "X", "ts": 0, "dur": 10000},
+                    {"name": "ProfilerStep#2", "cat": "user_annotation", "ph": "X", "ts": 10000, "dur": 10000},
+                    {"name": "fused_moe_kernel_fp8", "cat": "kernel", "ph": "X", "ts": 100, "dur": moe_us},
+                    {"name": "flash_fwd_splitkv_kernel", "cat": "kernel", "ph": "X", "ts": 5000, "dur": attn_us}
+                ]
+            })
+        };
+
+        // Reader auto-detects both plain and gzip streams (the `-` stdin codepath).
+        let raw_bytes = serde_json::to_vec(&make_trace(4000, 1000)).unwrap();
+        let v_plain = read_trace_reader(std::io::Cursor::new(&raw_bytes), "<stdin>").unwrap();
+        assert!(v_plain.get("traceEvents").is_some());
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        gz.write_all(&raw_bytes).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        let v_gz = read_trace_reader(std::io::Cursor::new(&gz_bytes), "<stdin>").unwrap();
+        assert_eq!(v_plain, v_gz);
+
+        // Multi-rank reduction populates per_trace with TP straggler skew vs fastest rank.
+        let r0 = dir.path().join("rank0.json");
+        let r1 = dir.path().join("rank1.json");
+        std::fs::write(&r0, serde_json::to_vec(&make_trace(4000, 1000)).unwrap()).unwrap();
+        std::fs::write(&r1, serde_json::to_vec(&make_trace(6000, 1000)).unwrap()).unwrap();
+        let base_report = reduce_files(&[r0, r1], &preset_rules("moe-sm80").unwrap(), None).unwrap();
+        assert_eq!(base_report.per_trace.len(), 2);
+        assert_eq!(base_report.per_trace[0].skew_vs_min_pct, Some(0.0));
+        assert_eq!(base_report.per_trace[1].skew_vs_min_pct, Some(40.0));
+        let md = base_report.markdown();
+        assert!(md.contains("### Per-Trace / Rank Skew") && md.contains("+40.0%"), "{md}");
+
+        // Profile diff compares two saved profile-reduce/v1 JSON reports side by side.
+        let base_path = dir.path().join("w16.json");
+        let cand_trace = dir.path().join("cand.json");
+        let cand_path = dir.path().join("w17.json");
+        std::fs::write(&base_path, serde_json::to_vec_pretty(&base_report).unwrap()).unwrap();
+        std::fs::write(&cand_trace, serde_json::to_vec(&make_trace(3000, 1000)).unwrap()).unwrap();
+        let cand_report = reduce_files(&[cand_trace], &preset_rules("moe-sm80").unwrap(), None).unwrap();
+        std::fs::write(&cand_path, serde_json::to_vec_pretty(&cand_report).unwrap()).unwrap();
+
+        let b_in = read_report(&base_path).unwrap();
+        let c_in = read_report(&cand_path).unwrap();
+        let diff = diff_reports(&b_in, &c_in, "w16", "w17");
+        assert_eq!(diff.unit, "ms/step");
+        assert!(diff.delta_ms < 0.0, "{diff:?}");
+        let dmd = diff.markdown();
+        assert!(dmd.contains("### GPU Profile Diff: `w16` vs `w17`"), "{dmd}");
+        assert!(dmd.contains("moe_gemm") && dmd.contains("fused_moe_kernel_fp8"), "{dmd}");
     }
 }

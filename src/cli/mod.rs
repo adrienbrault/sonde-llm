@@ -571,8 +571,9 @@ pub(crate) enum Command {
         root: PathBuf,
         /// Private patterns, one regex per line; keep this file outside the scanned tree. A line
         /// `@acknowledged-commit <sha> [why]` lists an already pushed commit whose message is to be reworded when the
-        /// history is published: its hits are printed as acknowledged instead of failing the scan.
-        #[arg(long)]
+        /// history is published: its hits are printed as acknowledged instead of failing the scan. `--patterns` is the
+        /// same flag.
+        #[arg(long, alias = "patterns")]
         deny_file: Option<PathBuf>,
         /// Also scan the commit messages of every commit that touched the tree.
         #[arg(long)]

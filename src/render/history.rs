@@ -714,7 +714,7 @@ const README_VISIBLE: usize = 5;
 pub fn readme_table(h: &History, model: &str, variant: &str, allow_unpublishable: bool) -> Option<(String, usize)> {
     let kept: Vec<&Entry> = (h.receipts.iter())
         .filter(|e| e.mode == "qualify" && e.model == model && e.variant == variant)
-        .filter(|e| e.publishable || allow_unpublishable)
+        .filter(|e| e.publishable || e.publishable_with_waivers == Some(true) || allow_unpublishable)
         .collect();
     let rows = kept.len();
     if kept.is_empty() {

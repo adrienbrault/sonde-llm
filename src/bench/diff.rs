@@ -157,6 +157,14 @@ pub struct ComponentChange {
     pub new: Option<serde_json::Value>,
 }
 
+fn is_sampling_component(path: &str) -> bool {
+    let leaf = path.rsplit('.').next().unwrap_or(path);
+    matches!(
+        leaf,
+        "temperature" | "top_p" | "top_k" | "min_p" | "floor_temperature" | "sampled_concurrency" | "sampled_request"
+    )
+}
+
 fn workload_change(base: Option<&Workload>, new: Option<&Workload>) -> WorkloadChange {
     match (base, new) {
         (Some(b), Some(n)) if b.sha256 == n.sha256 => WorkloadChange::Same,
@@ -623,13 +631,29 @@ impl Diff {
         h
     }
 
-    /// What sits right under the header, as (label, text): the workload note (none when both ran one workload),
-    /// then the builds when they differ. `code` formats a component path or value for the output.
+    /// What sits right under the header, as (label, text): sampling-regime mismatch (when temperature/top_p/top_k or
+    /// sampled settings differ), the workload note (none when both ran one workload), then the builds when they differ.
+    /// `code` formats a component path or value for the output.
     fn workload_notes(&self, code: fn(&str) -> String) -> Vec<(&'static str, String)> {
         let mut out = Vec::new();
         match &self.workload {
             WorkloadChange::Same => {}
             WorkloadChange::Changed { components } => {
+                let sampling: Vec<String> = components
+                    .iter()
+                    .filter(|c| is_sampling_component(&c.path))
+                    .map(|c| format!("{} ({} -> {})", code(&c.path), code(&value(&c.base)), code(&value(&c.new))))
+                    .collect();
+                if !sampling.is_empty() {
+                    out.push((
+                        "Sampling regime changed",
+                        format!(
+                            "greedy vs sampled settings differ ({}); speculative acceptance and decode rates are not \
+                             apples-to-apples",
+                            sampling.join(", ")
+                        ),
+                    ));
+                }
                 let named: Vec<String> = components
                     .iter()
                     .map(|c| format!("{} ({} -> {})", code(&c.path), code(&value(&c.base)), code(&value(&c.new))))
@@ -673,8 +697,12 @@ impl Diff {
             self.threshold_pct
         );
         for (label, text) in self.workload_notes(|s| s.to_string()) {
-            // Upper case for the workload note, so it stands out above the metric lines.
-            let label = if label.starts_with("Workload") { label.to_uppercase() } else { label.to_lowercase() };
+            // Upper case for the workload/sampling notes, so they stand out above the metric lines.
+            let label = if label.starts_with("Workload") || label.starts_with("Sampling") {
+                label.to_uppercase()
+            } else {
+                label.to_lowercase()
+            };
             let _ = writeln!(out, "  {label}: {text}");
         }
         for note in &self.notes {
@@ -1189,5 +1217,25 @@ mod tests {
         let same = diff(&base, &base, DEFAULT_THRESHOLD_PCT);
         assert!(same.gates.is_empty() && same.determinism.is_none() && !same.has_regressions());
         assert!(same.terminal().ends_with("no regressions\n"));
+    }
+
+    #[test]
+    fn diff_highlights_sampling_regime_changes() {
+        let mut base = receipt(vec![]);
+        let mut new = receipt(vec![]);
+        let make_wl = |req: serde_json::Value, sha: &str| {
+            let mut components = serde_json::Map::new();
+            components.insert("request".into(), req);
+            Workload { sha256: sha.into(), components }
+        };
+        base.workload = Some(make_wl(serde_json::json!({"temperature": 0}), "sha256:base"));
+        new.workload = Some(make_wl(serde_json::json!({"temperature": 1.0, "top_p": 0.95}), "sha256:new"));
+        let d = diff(&base, &new, DEFAULT_THRESHOLD_PCT);
+        let term = d.terminal();
+        assert!(term.contains("SAMPLING REGIME CHANGED:"), "{term}");
+        assert!(term.contains("request.temperature (0 -> 1.0)"), "{term}");
+        assert!(term.contains("request.top_p"), "{term}");
+        let md = to_markdown(&d);
+        assert!(md.contains("Sampling regime changed"), "{md}");
     }
 }
