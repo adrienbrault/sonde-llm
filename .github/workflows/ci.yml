@@ -14,14 +14,21 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy, Tests & Hygiene
-    runs-on: ubuntu-latest
+    name: Format, Clippy, Unit Tests & Hygiene
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v4
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-check-v1
+          cache-on-failure: true
       - name: Format check
         run: cargo fmt --check
       - name: Clippy
@@ -30,14 +37,61 @@ jobs:
         run: cargo check --no-default-features --locked
       - name: Full build (all features)
         run: cargo check --all-features --locked
-      - name: Test suite
-        run: cargo test --all-features --locked --no-fail-fast -- --test-threads=2
+      - name: Library unit & doc tests
+        run: |
+          cargo test --lib --all-features --locked
+          cargo test --doc --all-features --locked
       - name: Hygiene scan
         run: cargo run --locked -- hygiene .
 
+  integration:
+    name: Integration Tests (${{ matrix.shard }})
+    runs-on: ubuntu-24.04
+    env:
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [runner, verdict, live, other]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install mold linker
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-it-v1
+          cache-on-failure: true
+      - name: Run integration test shard
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.shard }}" in
+            runner)
+              tests=(--test experiment_runner)
+              ;;
+            verdict)
+              tests=(--test verdict --test measure --test cliff)
+              ;;
+            live)
+              tests=(--test check_live --test cli --test qualify --test replay_cohort --test replay_pair --test replay --test sweep)
+              ;;
+            other)
+              tests=()
+              for f in tests/*.rs; do
+                t=$(basename "$f" .rs)
+                case "$t" in
+                  experiment_runner|verdict|measure|cliff|check_live|cli|qualify|replay_cohort|replay_pair|replay|sweep) ;;
+                  *) tests+=(--test "$t") ;;
+                esac
+              done
+              ;;
+          esac
+          cargo test "${tests[@]}" --all-features --locked --no-fail-fast -- --test-threads=2
+
   docker:
     name: Distroless Docker Image
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
@@ -47,7 +101,12 @@ jobs:
           context: .
           load: true
           tags: sonde-llm:ci
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          build-args: |
+            CARGO_PROFILE_RELEASE_LTO=off
+            CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          cache-from: type=gha,scope=docker-ci-v1
+          cache-to: type=gha,mode=max,scope=docker-ci-v1
       - name: Smoke-test image
-        run: docker run --rm sonde-llm:ci --help >/dev/null
+        run: |
+          docker run --rm sonde-llm:ci --version | tee /dev/stderr | grep -q '^sonde-llm '
+          docker run --rm sonde-llm:ci --help | grep -q 'preflight'

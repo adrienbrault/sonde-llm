@@ -186,7 +186,7 @@ async fn determinism_reuses_ceiling_c1_and_preserves_token_ids_evidence() {
 
     // Default sampled qualify (temperature=1.0, top_p=0.95): floor/ceiling/prefill send sampled defaults, while
     // N12 determinism runs its own two greedy (temperature=0) requests so determinism stays genuinely greedy.
-    let sampled_server = start(Mock { faults: vec!["gen_token_ids"], token_delay_ms: 1, ..Default::default() }).await;
+    let sampled_server = start(Mock { faults: vec!["gen_token_ids"], token_delay_ms: 10, ..Default::default() }).await;
     let sampled_ctx = Ctx::new(
         common::client(&sampled_server, 120.0),
         profile(p.clone()),
@@ -229,7 +229,7 @@ async fn determinism_reuses_ceiling_c1_and_preserves_token_ids_evidence() {
     // Explicit greedy profile (temperature=0) with reuse_determinism=true: reuses ceiling@c1 with zero standalone N12 requests.
     let mut p_greedy = p.clone();
     p_greedy["bench"]["request"] = json!({"ignore_eos": true, "temperature": 0});
-    let server = start(Mock { faults: vec!["gen_token_ids"], token_delay_ms: 1, ..Default::default() }).await;
+    let server = start(Mock { faults: vec!["gen_token_ids"], token_delay_ms: 10, ..Default::default() }).await;
     let ctx = Ctx::new(
         common::client(&server, 120.0),
         profile(p_greedy.clone()),

@@ -113,19 +113,19 @@ async fn above_the_slot_limit_per_stream_decode_holds_while_throughput_is_flat()
 
 #[tokio::test(flavor = "multi_thread")]
 async fn decode_rates_match_the_mock_pace_with_several_tokens_per_frame() {
-    // Three tokens per 5 ms step and no slowdown: every stream decodes exactly 600 tok/s. Two constant factors would
+    // Three tokens per 10 ms step and no slowdown: every stream decodes exactly 300 tok/s. Two constant factors would
     // show here and are removed: the mock paces its steps on a fixed schedule (relative sleeps overshoot by up to a
-    // timer tick, up to 20 % slower), and a request's first frame ends its prefill, so it is not decode (ten frames
-    // over nine gaps would read 11 % fast).
-    let load = Load { token_ms: 5.0, slowdown: 0.0, tokens_per_frame: 3, ..Default::default() };
-    let (r, s) = sweep(load, json!({"levels": [1, 2], "max_tokens": 30}), 120.0).await;
+    // timer tick, up to 20 % slower), and a request's first frame ends its prefill, so it is not decode (six frames
+    // over five gaps would read 20 % fast).
+    let load = Load { token_ms: 10.0, slowdown: 0.0, tokens_per_frame: 3, ..Default::default() };
+    let (r, s) = sweep(load, json!({"levels": [1, 2], "max_tokens": 18}), 120.0).await;
     let table = terminal(&s);
     assert_eq!(s.stop_reason, StopReason::LevelsExhausted, "{table}");
     for c in [1u32, 2] {
         let l = s.level(c).unwrap();
         let near = |v: f64, want: f64| (v / want - 1.0).abs() < 0.05;
-        assert!(near(p50(&s, c), 600.0), "c{c} per-stream decode: {table}");
-        assert!(near(l.decode_aggregate_tok_s.unwrap(), 600.0 * f64::from(c)), "c{c} decode aggregate: {table}");
+        assert!(near(p50(&s, c), 300.0), "c{c} per-stream decode: {table}");
+        assert!(near(l.decode_aggregate_tok_s.unwrap(), 300.0 * f64::from(c)), "c{c} decode aggregate: {table}");
         // Throughput also pays each request's first step and resubmission: below the decode aggregate.
         assert!(thr(&s, c) < l.decode_aggregate_tok_s.unwrap(), "c{c}: {table}");
     }

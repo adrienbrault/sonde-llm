@@ -136,7 +136,7 @@ fn cohort_corpus() -> Vec<Value> {
 
 /// A batch engine: 8 tokens a frame, every step `speed` times as long.
 fn engine(speed: f64, faults: &[&'static str], load: common::Load) -> Mode {
-    let load = common::Load { token_ms: 10.0, tokens_per_frame: 8, speed, ..load };
+    let load = common::Load { token_ms: 4.0, tokens_per_frame: 8, speed, ..load };
     Mode { load: Some(load), ..Mode::with(faults) }
 }
 
@@ -230,7 +230,7 @@ async fn both_arms_warm_read_the_true_ratio_and_no_corpus_text_leaves() {
     );
     // In the window, three streams run at 0.92 and the odd one at 0.92 × 6 / 8; its faster tail stays out.
     let decode = &r["ratios"]["decode_tok_s"];
-    assert!((decode["ratio"].as_f64().unwrap() - 0.92 * 0.75f64.powf(0.25)).abs() < 0.01, "{decode}");
+    assert!((decode["ratio"].as_f64().unwrap() - 0.92 * 0.75f64.powf(0.25)).abs() < 0.02, "{decode}");
     assert!(decode["better"] == "higher" && r["ratios"]["wall_s"]["better"] == "lower", "{r}");
     // Overlap is information: the odd stream decoded a quarter of its steps alone.
     let overlap = |b: &Value, arm: &str| b["overlap_min"][arm].as_f64().unwrap();

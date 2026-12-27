@@ -433,9 +433,9 @@ async fn drift_in_one_arm_makes_the_comparison_void() {
     // throughout: the arms are switched inside one process. The shape freezes flat (or gains) at three pairs, both a
     // PASS that the base's own A/A then contradicts.
     let (early, late, cand) = (
-        mock(Load { tokens_per_frame: 3, ..steady(8.0, 1.0) }).await,
-        mock(Load { tokens_per_frame: 3, ..steady(8.0, 1.2) }).await,
-        mock(Load { tokens_per_frame: 3, ..steady(8.0, 1.01) }).await,
+        mock(Load { tokens_per_frame: 3, ..steady(STEP_MS, 1.0) }).await,
+        mock(Load { tokens_per_frame: 3, ..steady(STEP_MS, 1.2) }).await,
+        mock(Load { tokens_per_frame: 3, ..steady(STEP_MS, 1.01) }).await,
     );
     let dir = tempfile::tempdir().unwrap();
     let p = verdict_profile(64, json!({}));
