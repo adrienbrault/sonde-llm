@@ -189,10 +189,8 @@ async fn both_arms_warm_read_the_true_ratio_and_no_corpus_text_leaves() {
     let cand = common::start(engine(1.0 / 0.92, &[], odd)).await;
     let mut console = String::new();
     for b in 0..3 {
-        let ((cb, ab, rb), (cc, ac, rc)) = tokio::join!(
-            block(&base.base, dir.path(), "base", b, 3, &[]),
-            block(&cand.base, dir.path(), "cand", b, 3, &[])
-        );
+        let (cb, ab, rb) = block(&base.base, dir.path(), "base", b, 3, &[]).await;
+        let (cc, ac, rc) = block(&cand.base, dir.path(), "cand", b, 3, &[]).await;
         assert_eq!((cb, cc), (0, 0), "{ab}{ac}");
         console += &format!("{ab}{ac}");
         assert_eq!(

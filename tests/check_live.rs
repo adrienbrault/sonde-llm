@@ -9,7 +9,7 @@ use sonde_llm::check::{Ctx, Probe, cache_usage, reasoning_history, run_live, run
 use sonde_llm::schema::{Findings, Status};
 
 fn mode(faults: &[&'static str]) -> Mode {
-    Mode { faults: faults.to_vec(), prefill_us_per_token: 80, ..Default::default() }
+    Mode { faults: faults.to_vec(), prefill_us_per_token: 30, ..Default::default() }
 }
 
 async fn live(m: Mode, auto: bool, p: serde_json::Value) -> Vec<sonde_llm::schema::Finding> {

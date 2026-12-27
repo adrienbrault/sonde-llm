@@ -287,7 +287,7 @@ async fn qualify_command_produces_publishable_receipt_with_deferred_vram_samplin
     // prefill_us_per_token=30 makes the 8192-token prefill ramp take ~250ms so Sampler reliably captures >= 1 sample.
     let server = start(Mock {
         faults: vec!["gen_token_ids"],
-        prefill_us_per_token: 80,
+        prefill_us_per_token: 40,
         token_delay_ms: 2,
         ..Default::default()
     })
@@ -352,7 +352,7 @@ async fn qualify_command_produces_publishable_receipt_with_deferred_vram_samplin
 async fn qualify_catches_vram_dip_during_bench_deep_prefill() {
     let server = start(Mock {
         faults: vec!["gen_token_ids"],
-        prefill_us_per_token: 80,
+        prefill_us_per_token: 40,
         token_delay_ms: 2,
         ..Default::default()
     })
@@ -398,7 +398,7 @@ async fn qualify_catches_vram_dip_during_bench_deep_prefill() {
 async fn two_command_defer_deep_prefill_and_sample_vram_completes_gate_report() {
     let server = start(Mock {
         faults: vec!["gen_token_ids"],
-        prefill_us_per_token: 80,
+        prefill_us_per_token: 40,
         token_delay_ms: 2,
         ..Default::default()
     })
@@ -509,7 +509,7 @@ async fn qualify_aborts_after_live_check_failure_without_running_cliff_or_bench(
 async fn qualify_screen_first_aborts_early_on_regression_without_running_cliff_or_full_bench() {
     let fast_server = start(Mock {
         faults: vec!["gen_token_ids"],
-        prefill_us_per_token: 80,
+        prefill_us_per_token: 40,
         token_delay_ms: 2,
         ..Default::default()
     })
@@ -543,7 +543,7 @@ async fn qualify_screen_first_aborts_early_on_regression_without_running_cliff_o
     // Candidate is ~6x slower per decode token, so floor@c2 regresses well below -2.0%.
     let slow_server = start(Mock {
         faults: vec!["gen_token_ids"],
-        prefill_us_per_token: 80,
+        prefill_us_per_token: 40,
         token_delay_ms: 15,
         ..Default::default()
     })
@@ -598,7 +598,7 @@ async fn qualify_screen_first_aborts_early_on_regression_without_running_cliff_o
 async fn qualify_screen_first_passes_reuses_cells_and_writes_publishable_receipt() {
     let base_server = start(Mock {
         faults: vec!["gen_token_ids"],
-        prefill_us_per_token: 80,
+        prefill_us_per_token: 40,
         token_delay_ms: 2,
         ..Default::default()
     })
@@ -634,7 +634,7 @@ async fn qualify_screen_first_passes_reuses_cells_and_writes_publishable_receipt
     // Candidate is faster (1ms vs 2ms per token) so it passes the default -2.0% screen guard reliably.
     let cand_server = start(Mock {
         faults: vec!["gen_token_ids"],
-        prefill_us_per_token: 80,
+        prefill_us_per_token: 40,
         token_delay_ms: 1,
         ..Default::default()
     })

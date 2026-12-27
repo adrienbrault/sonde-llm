@@ -38,8 +38,8 @@ async fn cliff(faults: &[&'static str], p: serde_json::Value, auto: bool) -> Vec
     cliff_on(faults, profile(p), auto, !auto).await
 }
 
-/// A prefill slow enough (10 µs a token) that resending a cached long prompt is measurably faster than its cold
-/// prefill, as in the check tests.
+/// A prefill slow enough (6 µs a token) that resending a cached long prompt is measurably faster than its cold
+/// prefill even on busy debug runners, as in the check tests.
 async fn cliff_on(
     faults: &[&'static str],
     p: sonde_llm::schema::TargetProfile,
@@ -48,7 +48,7 @@ async fn cliff_on(
 ) -> Vec<Finding> {
     sonde_llm::cliff::set_time_scale_for_tests(0.1);
     let server =
-        start(Mode { faults: faults.to_vec(), token_delay_ms: 1, prefill_us_per_token: 2, ..Default::default() }).await;
+        start(Mode { faults: faults.to_vec(), token_delay_ms: 3, prefill_us_per_token: 6, ..Default::default() }).await;
     let max_len = window.then_some(server.state.mode.max_model_len);
     let ctx = Ctx::new(common::client(&server, 300.0), p, auto, max_len);
     let fs = sonde_llm::cliff::run_cliff(&ctx, false).await;
@@ -176,7 +176,7 @@ async fn a_panicking_cliff_probe_is_a_row_never_a_pass() {
     // An infinite long_timeout_s (validation refuses it; set on the loaded profile) makes N14 and N15 panic at
     // their first use of it, inside the probe task. Every row is still there, and the run is not a PASS.
     sonde_llm::cliff::set_time_scale_for_tests(0.1);
-    let server = start(Mode { token_delay_ms: 1, prefill_us_per_token: 80, ..Default::default() }).await;
+    let server = start(Mode { token_delay_ms: 1, prefill_us_per_token: 30, ..Default::default() }).await;
     let mut p = profile(cliff_profile());
     p.cliff.long_timeout_s = f64::INFINITY;
     let ctx = Ctx::new(common::client(&server, 300.0), p, false, Some(server.state.mode.max_model_len));
@@ -223,7 +223,7 @@ async fn short_answers_that_end_before_the_last_stream_starts_are_measured_again
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prefill_that_freezes_decode_fails_n15() {
-    let fs = cliff(&["prefill_stall"], cliff_profile(), false).await;
+    let fs = cliff(&["prefill_stall"], fast_cliff_profile(), false).await;
     let f = status_of(&fs, "mixed-prefill").unwrap();
     assert_eq!(f.status, Status::Fail, "{}", show(&fs));
     assert!(f.metrics.as_ref().unwrap()["gap_max_during_ms"].as_f64().unwrap() >= 1000.0, "{}", f.detail);
@@ -233,11 +233,12 @@ async fn a_prefill_that_freezes_decode_fails_n15() {
 async fn a_decode_slowed_by_a_cold_prefill_warns_without_a_floor_and_fails_below_a_declared_one() {
     let mut p_floor = fast_cliff_profile();
     p_floor["cliff"]["prefill_contention_min"] = json!(0.8);
-    let (fs_warn, fs_fail, fs_pass) = tokio::join!(
+    let (fs_warn, fs_fail) = tokio::join!(
         cliff(&["prefill_stall"], fast_cliff_profile(), false),
         cliff(&["prefill_stall"], p_floor.clone(), false),
-        cliff(&[], p_floor, false),
     );
+    // Run the healthy pass alone so concurrent cliff runs on small CI runners do not starve its contention ratio.
+    let fs_pass = cliff(&[], p_floor, false).await;
     let f = status_of(&fs_warn, "prefill-contention").unwrap();
     assert_eq!(f.status, Status::Warn, "{}", show(&fs_warn));
     assert!(f.metrics.as_ref().unwrap()["ratio"].as_f64().unwrap() < 0.5, "{}", f.detail);
@@ -252,10 +253,10 @@ async fn a_decode_slowed_by_a_cold_prefill_warns_without_a_floor_and_fails_below
 #[tokio::test(flavor = "multi_thread")]
 async fn the_smoke_leaves_out_the_prefill_contention_row() {
     sonde_llm::cliff::set_time_scale_for_tests(0.1);
-    let server = start(Mode { token_delay_ms: 1, prefill_us_per_token: 2, ..Default::default() }).await;
+    let server = start(Mode { token_delay_ms: 1, prefill_us_per_token: 6, ..Default::default() }).await;
     let ctx = Ctx::new(
         common::client(&server, 300.0),
-        profile(cliff_profile()),
+        profile(fast_cliff_profile()),
         false,
         Some(server.state.mode.max_model_len),
     );
@@ -301,7 +302,7 @@ async fn host_memory_is_reported_and_fails_below_its_floor() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn preemptions_fail_n16() {
-    let fs = cliff(&["preempt"], cliff_profile(), false).await;
+    let fs = cliff(&["preempt"], fast_cliff_profile(), false).await;
     let f = status_of(&fs, "telemetry").unwrap();
     assert_eq!(f.status, Status::Fail, "{}", show(&fs));
     assert!(f.detail.contains("preemption"), "{}", f.detail);
@@ -328,14 +329,14 @@ async fn a_cacheless_server_still_shows_its_cliff() {
 #[tokio::test(flavor = "multi_thread")]
 async fn decode_frozen_past_the_prefill_fails_n15() {
     // The prefill returns at once but decode stays frozen for 3 s: the open gap counts.
-    let fs = cliff(&["late_stall"], cliff_profile(), false).await;
+    let fs = cliff(&["late_stall"], fast_cliff_profile(), false).await;
     let f = status_of(&fs, "mixed-prefill").unwrap();
     assert_eq!(f.status, Status::Fail, "{}", f.detail);
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_counter_reset_is_reported_not_passed() {
-    let fs = cliff(&["counter_reset"], cliff_profile(), false).await;
+    let fs = cliff(&["counter_reset"], fast_cliff_profile(), false).await;
     let f = status_of(&fs, "telemetry").unwrap();
     assert_eq!(f.status, Status::Warn, "{}", f.detail);
     assert!(f.detail.contains("went backwards"), "{}", f.detail);
@@ -344,7 +345,7 @@ async fn a_counter_reset_is_reported_not_passed() {
 #[tokio::test(flavor = "multi_thread")]
 async fn no_gpus_seen_is_not_a_healthy_gpu() {
     // A command prefix that runs nothing: nvidia-smi output is empty.
-    let mut p = cliff_profile();
+    let mut p = fast_cliff_profile();
     p["telemetry"]["nvidia_smi"] = json!(true);
     p["telemetry"]["command_prefix"] = json!(["true"]);
     let fs = cliff(&[], p, false).await;
@@ -366,7 +367,7 @@ async fn the_hit_rate_floor_reads_a_warm_turn() {
 #[tokio::test(flavor = "multi_thread")]
 async fn another_backends_metrics_are_not_this_servers_health() {
     // Found live: a gateway's /metrics belonged to a different server; its zero preemptions read as a PASS.
-    let fs = cliff(&["foreign_metrics"], cliff_profile(), false).await;
+    let fs = cliff(&["foreign_metrics"], fast_cliff_profile(), false).await;
     let f = status_of(&fs, "telemetry").unwrap();
     assert_eq!(f.status, Status::Warn, "{}", f.detail);
     assert!(f.detail.contains("other models (another-model)"), "{}", f.detail);
@@ -385,7 +386,7 @@ async fn one_stream_frozen_through_the_prefill_fails_n15() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn metrics_that_never_saw_the_run_are_not_a_pass() {
-    let fs = cliff(&["stale_metrics"], cliff_profile(), false).await;
+    let fs = cliff(&["stale_metrics"], fast_cliff_profile(), false).await;
     let f = status_of(&fs, "telemetry").unwrap();
     assert_eq!(f.status, Status::Warn, "{}", f.detail);
     assert!(f.detail.contains("saw none of the run"), "{}", f.detail);
@@ -393,7 +394,7 @@ async fn metrics_that_never_saw_the_run_are_not_a_pass() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_alias_reads_the_label_the_profile_names() {
-    let mut p = cliff_profile();
+    let mut p = fast_cliff_profile();
     p["telemetry"]["metrics_model"] = json!("another-model");
     let fs = cliff(&["foreign_metrics"], p, false).await;
     assert_eq!(status_of(&fs, "telemetry").unwrap().status, Status::Pass, "{}", show(&fs));

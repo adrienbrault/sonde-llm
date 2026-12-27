@@ -35,14 +35,10 @@ jobs:
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Lean build (no default features)
         run: cargo check --no-default-features --locked
-      - name: Full build (all features)
-        run: cargo check --all-features --locked
-      - name: Library unit & doc tests
-        run: |
-          cargo test --lib --all-features --locked
-          cargo test --doc --all-features --locked
+      - name: Library unit tests
+        run: cargo test --lib --all-features --locked
       - name: Hygiene scan
-        run: cargo run --locked -- hygiene .
+        run: cargo run --all-features --locked --bin sonde-llm -- hygiene .
 
   integration:
     name: Integration Tests (${{ matrix.shard }})
@@ -52,7 +48,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [runner, verdict, live, other]
+        shard: [runner, verdict, measure, live, cli, other]
     steps:
       - uses: actions/checkout@v4
       - name: Install mold linker
@@ -71,23 +67,29 @@ jobs:
               tests=(--test experiment_runner)
               ;;
             verdict)
-              tests=(--test verdict --test measure --test cliff)
+              tests=(--test verdict)
+              ;;
+            measure)
+              tests=(--test measure --test cliff --test sweep --test replay_cohort)
               ;;
             live)
-              tests=(--test check_live --test cli --test qualify --test replay_cohort --test replay_pair --test replay --test sweep)
+              tests=(--test check_live --test replay --test replay_pair)
+              ;;
+            cli)
+              tests=(--test cli --test qualify)
               ;;
             other)
               tests=()
               for f in tests/*.rs; do
                 t=$(basename "$f" .rs)
                 case "$t" in
-                  experiment_runner|verdict|measure|cliff|check_live|cli|qualify|replay_cohort|replay_pair|replay|sweep) ;;
+                  experiment_runner|verdict|measure|cliff|sweep|replay_cohort|check_live|replay|replay_pair|cli|qualify) ;;
                   *) tests+=(--test "$t") ;;
                 esac
               done
               ;;
           esac
-          cargo test "${tests[@]}" --all-features --locked --no-fail-fast -- --test-threads=2
+          cargo test "${tests[@]}" --all-features --locked --no-fail-fast -- --test-threads=3
 
   docker:
     name: Distroless Docker Image

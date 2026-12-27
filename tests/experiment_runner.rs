@@ -1248,7 +1248,7 @@ fn deciding(scenario: Value, plan: &[&str]) -> Lab {
         (p["bench"]["continuous_usage"], p["bench"]["verdict"]["margin"]) = (false.into(), 0.1.into());
         (w["objective"], w["margin_s_per_request_hour"]) = ("rebase".into(), 1000.0.into());
     };
-    paced(Lab::build_with("same-boot", scenario, &COSTS, Some(coarse(30.0)), edit, plan).pairs("6"), 30.0, 0.8)
+    paced(Lab::build_with("same-boot", scenario, &COSTS, Some(coarse(20.0)), edit, plan).pairs("6"), 20.0, 0.8)
 }
 
 /// The candidate on a second [`coarse`] mock, its step time `speed` times `token_ms`.
@@ -1680,7 +1680,7 @@ fn exit_codes_keep_measurement_verdict_and_restore_apart() {
     row(&lab, 6, json!({"verdict": "PASS", "qualification": "failed", "restoration": "restored"}));
 
     // 1: a FAIL (the candidate 25 % slower).
-    let lab = paced(deciding(json!({"same_boot": true}), &[]), 30.0, 1.25).qualify();
+    let lab = paced(deciding(json!({"same_boot": true}), &[]), 20.0, 1.25).qualify();
     row(&lab, 1, json!({"measurement": "complete", "verdict": "FAIL", "qualification": "not_run"}));
 
     // 1: a PASS on a descriptive plan.

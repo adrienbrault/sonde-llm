@@ -30,6 +30,7 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::ListenerExt as _;
 use serde_json::{Value, json};
 
 pub const MODEL: &str = "mock-model";
@@ -384,6 +385,10 @@ pub async fn start(mode: Mode) -> Mock {
         .with_state(state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind loopback");
     let addr = listener.local_addr().unwrap();
+    // Disable Nagle so small SSE chunks flush immediately on Linux loopback instead of stalling 40 ms on delayed ACK.
+    let listener = listener.tap_io(|stream| {
+        let _ = stream.set_nodelay(true);
+    });
     tokio::spawn(async move {
         let _ = axum::serve(listener, app).await;
     });
@@ -551,18 +556,23 @@ fn render(st: &St, req: &Value) -> Rendered {
     };
     let fields: &[&str] =
         if mode.has("only_reasoning_content") { &["reasoning_content"] } else { &["reasoning_content", "reasoning"] };
+    let track_raw = mode.has("gateway_count_only");
     let (mut text, mut raw) = (String::new(), String::new());
     let mut images = 0;
     let (mut has_reasoning_field, mut has_alt_field, mut has_tool_role) = (false, false, false);
     if req.get("tools").is_some() {
         text.push_str("<tools> read_file </tools> ");
-        raw.push_str("<tools> read_file </tools> ");
+        if track_raw {
+            raw.push_str("<tools> read_file </tools> ");
+        }
     }
     if let Some(e) = effort_of(req)
         && !mode.has("ignored_effort")
     {
         text.push_str(&format!("Reasoning Effort: {e} "));
-        raw.push_str(&format!("Reasoning Effort: {e} "));
+        if track_raw {
+            raw.push_str(&format!("Reasoning Effort: {e} "));
+        }
     }
     for (i, m) in msgs.iter().enumerate() {
         let role = m["role"].as_str().unwrap_or("user");
@@ -571,13 +581,17 @@ fn render(st: &St, req: &Value) -> Rendered {
         images += n;
         let line = format!("<|{role}|> {t} ");
         text.push_str(&line);
-        raw.push_str(&line);
+        if track_raw {
+            raw.push_str(&line);
+        }
         if role == "assistant" {
             for f in ["reasoning_content", "reasoning"] {
                 if let Some(r) = m.get(f).and_then(Value::as_str).filter(|r| !r.is_empty()) {
                     has_reasoning_field = true;
                     has_alt_field |= f == "reasoning";
-                    raw.push_str(&format!("<think> {r} </think> "));
+                    if track_raw {
+                        raw.push_str(&format!("<think> {r} </think> "));
+                    }
                     if keep(i, m) && fields.contains(&f) {
                         text.push_str(&format!("<think> {r} </think> "));
                     }
@@ -592,13 +606,17 @@ fn render(st: &St, req: &Value) -> Rendered {
                         c["function"]["arguments"].as_str().unwrap_or("")
                     );
                     text.push_str(&s);
-                    raw.push_str(&s);
+                    if track_raw {
+                        raw.push_str(&s);
+                    }
                 }
             }
         }
     }
     text.push_str("<|assistant|>");
-    raw.push_str("<|assistant|>");
+    if track_raw {
+        raw.push_str("<|assistant|>");
+    }
     Rendered { text, raw_text: raw, images, has_reasoning_field, has_alt_field, has_tool_role }
 }
 
@@ -1085,16 +1103,19 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
     };
     // The legacy completions logprobs (`logprobs: n`): the sampled tokens with theirs.
     let want_legacy_logprobs = !chat && req["logprobs"].as_u64().is_some() && mode.has("gen_logprobs");
-    let (prompt_ids, raw_ids, rendered) = if chat {
+    let (prompt_ids, raw_len, rendered) = if chat {
         let r = render(&st, &req);
-        (tokens(&r.text, 0), tokens(&r.raw_text, 0), Some(r))
+        let ids = tokens(&r.text, 0);
+        let raw_len = if mode.has("gateway_count_only") { tokens(&r.raw_text, 0).len() } else { ids.len() };
+        (ids, raw_len, Some(r))
     } else {
         // A token-ID prompt is taken as given.
         let ids = match req["prompt"].as_array() {
             Some(a) => a.iter().filter_map(Value::as_u64).collect(),
             None => tokens(req["prompt"].as_str().unwrap_or(""), 0),
         };
-        (ids.clone(), ids, None)
+        let n = ids.len();
+        (ids, n, None)
     };
     // ignore_cache_salt: a server that takes cache_salt and does not isolate a salted request's cache.
     let salt = req["cache_salt"].as_str().filter(|_| !mode.has("ignore_cache_salt"));
@@ -1129,7 +1150,7 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
         return bad(StatusCode::BAD_REQUEST, &format!("This model's maximum context length is exceeded{input}"));
     }
     let echo = rendered.as_ref().is_some_and(|r| r.has_reasoning_field);
-    let usage_prompt = if mode.has("gateway_count_only") { raw_ids.len() } else { prompt_ids.len() } as u64;
+    let usage_prompt = raw_len as u64;
     // The appended turn of prefix-append carries this text as its last user message.
     let appended = chat && prompt_text(&req, chat).contains("In one word, name the sensor on record 3");
     let cached = cached_prefix(&st, &prompt_ids, salt);
