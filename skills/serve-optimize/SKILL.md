@@ -63,7 +63,7 @@ Do this before running any multi-boot experiment series. Saving 4 minutes per bo
 
 Run one short Kineto / profiler capture across target concurrencies (`c1`, `c4`, `c8`, and `c16` if relevant) with fixed draft width, and reduce the traces with **`sonde-llm profile reduce`** (never write ad-hoc Python Chrome-trace parsers):
 
-- **Integrated capture + reduce during `measure`:** pass `--pre-shape-cmd` / `--post-shape-cmd` (to start/stop the server's profiler around each shape) and `--profile-trace-dir <dir> --profile-preset <default|moe-sm80|moe-sm120|dense-cuda> --profile-reduce-out profile.json`.
+- **Integrated capture + reduce during `measure`:** pass `--pre-shape-cmd` / `--post-shape-cmd` (to start/stop the server's profiler around each shape) and `--profile-trace-dir <dir> --profile-reduce-preset <default|moe-sm80|moe-sm120|dense-cuda> --profile-reduce-out profile.json`.
 - **Offline reduction of existing traces:** `sonde-llm profile reduce <trace.json[.gz]...> --preset <moe-sm80|moe-sm120|dense-cuda|default> [--buckets custom.json] --json-out profile.json`.
 
 Bucket step time into:

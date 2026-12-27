@@ -136,10 +136,10 @@ pub struct EngineArgs {
 }
 
 /// vLLM prints its non-default arguments as a Python dict literal. It is parsed as Python (never evaluated): each key
-/// a string literal, each value kept as printed except that a string literal is unquoted. None when it does not parse.
+/// a string literal, each value kept as printed except that a string literal is unquoted and nested dicts/sequences
+/// have credential entries redacted. None when it does not parse.
 pub fn engine_args(dict: &str) -> Option<EngineArgs> {
     use ruff_python_ast::Expr;
-    use ruff_text_size::Ranged;
     let parsed = ruff_python_parser::parse_expression(dict).ok()?;
     let Expr::Dict(d) = parsed.expr() else {
         return None;
@@ -156,13 +156,91 @@ pub fn engine_args(dict: &str) -> Option<EngineArgs> {
         }
         let value = match &item.value {
             Expr::StringLiteral(v) => v.value.to_str().to_string(),
-            v => dict.get(v.range().to_std_range())?.to_string(),
+            v => redact_expr(dict, v, &key, &mut out.withheld)?,
         };
         out.args.insert(key, value);
     }
     out.withheld.sort();
     out.withheld.dedup();
     Some(out)
+}
+
+/// Renders a non-string Python literal while scrubbing any nested dict entries whose keys look like credentials.
+fn redact_expr(src: &str, expr: &ruff_python_ast::Expr, prefix: &str, withheld: &mut Vec<String>) -> Option<String> {
+    use ruff_python_ast::Expr;
+    use ruff_text_size::Ranged;
+    match expr {
+        Expr::Dict(d) => {
+            let mut has_cred = false;
+            let mut parts = Vec::with_capacity(d.items.len());
+            for item in &d.items {
+                if let Some(Expr::StringLiteral(k)) = &item.key {
+                    let kstr = k.value.to_str();
+                    let full = format!("{prefix}.{kstr}");
+                    if is_credential(kstr) {
+                        withheld.push(full);
+                        has_cred = true;
+                        let k_raw = src.get(k.range().to_std_range())?;
+                        parts.push(format!("{k_raw}: '<withheld>'"));
+                        continue;
+                    }
+                    let before = withheld.len();
+                    let v_redacted = redact_expr(src, &item.value, &full, withheld)?;
+                    if withheld.len() > before {
+                        has_cred = true;
+                    }
+                    let k_raw = src.get(k.range().to_std_range())?;
+                    parts.push(format!("{k_raw}: {v_redacted}"));
+                } else {
+                    let before = withheld.len();
+                    let v_redacted = redact_expr(src, &item.value, prefix, withheld)?;
+                    if withheld.len() > before {
+                        has_cred = true;
+                    }
+                    let k_raw = match &item.key {
+                        Some(k) => src.get(k.range().to_std_range())?,
+                        None => "**",
+                    };
+                    parts.push(if item.key.is_some() {
+                        format!("{k_raw}: {v_redacted}")
+                    } else {
+                        format!("**{v_redacted}")
+                    });
+                }
+            }
+            if has_cred {
+                Some(format!("{{{}}}", parts.join(", ")))
+            } else {
+                Some(src.get(expr.range().to_std_range())?.to_string())
+            }
+        }
+        Expr::List(l) => {
+            let before = withheld.len();
+            let mut parts = Vec::with_capacity(l.elts.len());
+            for e in &l.elts {
+                parts.push(redact_expr(src, e, prefix, withheld)?);
+            }
+            if withheld.len() > before {
+                Some(format!("[{}]", parts.join(", ")))
+            } else {
+                Some(src.get(expr.range().to_std_range())?.to_string())
+            }
+        }
+        Expr::Tuple(t) => {
+            let before = withheld.len();
+            let mut parts = Vec::with_capacity(t.elts.len());
+            for e in &t.elts {
+                parts.push(redact_expr(src, e, prefix, withheld)?);
+            }
+            if withheld.len() > before {
+                let inner = if parts.len() == 1 { format!("{},", parts[0]) } else { parts.join(", ") };
+                Some(format!("({inner})"))
+            } else {
+                Some(src.get(expr.range().to_std_range())?.to_string())
+            }
+        }
+        _ => Some(src.get(expr.range().to_std_range())?.to_string()),
+    }
 }
 
 /// The names whose values two engine-args lines disagree on (`unset` where one lacks the name, `withheld` for a
@@ -1089,6 +1167,16 @@ mod tests {
         .unwrap();
         assert_eq!(args.args.keys().collect::<Vec<_>>(), ["max_num_batched_tokens", "tokenizer"]);
         assert_eq!(args.withheld, ["HF_TOKEN", "admin_api_key", "model_loader_extra_config", "otlp_headers"]);
+        // Nested dicts also redact credential entries recursively instead of leaking secrets verbatim.
+        let nested = engine_args(
+            "{'kv_transfer_config': {'kv_connector': 'Nixl', 'api_key': 'supersecret', 'nested': {'token': 't1'}}, \
+             'tensor_parallel_size': 2}",
+        )
+        .unwrap();
+        assert!(!nested.args["kv_transfer_config"].contains("supersecret"), "{:?}", nested.args);
+        assert!(!nested.args["kv_transfer_config"].contains("t1"), "{:?}", nested.args);
+        assert!(nested.args["kv_transfer_config"].contains("Nixl"), "{:?}", nested.args);
+        assert_eq!(nested.withheld, ["kv_transfer_config.api_key", "kv_transfer_config.nested.token"]);
     }
 
     #[test]

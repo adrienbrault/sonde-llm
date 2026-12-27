@@ -119,8 +119,7 @@ async fn send(c: &Ctx, cfg: &AnthropicConfig, extra: Map<String, Value>) -> Resu
     body.insert("max_tokens".into(), json!(1024));
     body.insert("stream".into(), json!(true));
     body.extend(extra);
-    let text =
-        c.client.post_root_text(&cfg.path, &Value::Object(body), &[("anthropic-version", &cfg.version)], None).await?;
+    let text = c.client.post_anthropic_text(&cfg.path, &Value::Object(body), &cfg.version, None).await?;
     parse_stream(&text).map_err(|e| ApiError::Protocol(format!("{}: {e}", cfg.path)))
 }
 

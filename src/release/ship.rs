@@ -747,7 +747,8 @@ fn plan_stage(
         let raw_p = std::fs::read(pub_path).map_err(|e| format!("--publish-record {}: {e}", pub_path.display()))?;
         let p_val: serde_json::Value =
             serde_json::from_slice(&raw_p).map_err(|e| format!("--publish-record {}: {e}", pub_path.display()))?;
-        let mut p_bytes = serde_json::to_vec_pretty(&p_val).map_err(|e| format!("stage publish: {e}"))?;
+        let p_clean = sanitize_json_value(p_val, &opts.sanitize);
+        let mut p_bytes = serde_json::to_vec_pretty(&p_clean).map_err(|e| format!("stage publish: {e}"))?;
         p_bytes.push(b'\n');
         files.push((stage_abs.join("publish.json"), p_bytes));
     }

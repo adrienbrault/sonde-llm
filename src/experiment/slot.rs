@@ -624,6 +624,7 @@ pub async fn run(a: SlotArgs) -> i32 {
         && post_ok
         && rep.pre_check_ok
         && rep.post_check_ok
+        && !rep.correctness_failed
         && !rep.interrupted
         && !rep.timed_out
         && sig.pending().is_none()
@@ -655,7 +656,7 @@ pub async fn run(a: SlotArgs) -> i32 {
         && let Some(code) = rep.post_exit.filter(|c| *c != 0)
     {
         code
-    } else if result_file_invalid && rep.exit_code == Some(0) {
+    } else if (result_file_invalid || rep.correctness_failed) && rep.exit_code == Some(0) {
         EXIT_REFUSED
     } else {
         rep.exit_code.unwrap_or(if rep.error.is_none() { EXIT_OK } else { EXIT_INCOMPLETE })

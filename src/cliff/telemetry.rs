@@ -270,46 +270,116 @@ pub(crate) fn metrics_url(ctx: &Ctx) -> String {
     ctx.profile.telemetry.metrics_url.clone().unwrap_or_else(|| format!("{}/metrics", ctx.client.root))
 }
 
+/// Cached static macOS hardware metadata (`hw.memsize`, brand string, GPU core count) so 1 Hz polling avoids
+/// spawning three invariant subprocesses every second.
+struct AppleStaticInfo {
+    total_bytes: u64,
+    name: String,
+    gpu_cores: Option<u32>,
+}
+
+static APPLE_STATIC: tokio::sync::OnceCell<AppleStaticInfo> = tokio::sync::OnceCell::const_new();
+
+async fn apple_static_info(ctx: &Ctx) -> Result<&'static AppleStaticInfo, String> {
+    APPLE_STATIC
+        .get_or_try_init(|| async {
+            let mem_str = command(ctx, &["sysctl", "-n", "hw.memsize"]).await?;
+            let total_bytes: u64 = mem_str.trim().parse().map_err(|_| format!("unexpected hw.memsize: {mem_str:?}"))?;
+            let brand = command(ctx, &["sysctl", "-n", "machdep.cpu.brand_string"])
+                .await
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "Apple Silicon Unified Memory".into());
+            let gpu_cores = command(ctx, &["ioreg", "-r", "-c", "AGXAccelerator", "-d", "1"])
+                .await
+                .ok()
+                .and_then(|t| parse_ioreg_gpu_cores(&t));
+            let name = match gpu_cores {
+                Some(c) => format!("{brand} ({c}-core GPU, unified)"),
+                None => format!("{brand} (unified)"),
+            };
+            Ok(AppleStaticInfo { total_bytes, name, gpu_cores })
+        })
+        .await
+}
+
 async fn apple_silicon_gpu(ctx: &Ctx) -> Result<(Gpu, Option<u32>, Option<u32>), String> {
-    let mem_str = command(ctx, &["sysctl", "-n", "hw.memsize"]).await?;
-    let total_bytes: u64 = mem_str.trim().parse().map_err(|_| format!("unexpected hw.memsize: {mem_str:?}"))?;
+    let info = apple_static_info(ctx).await?;
     let vm = command(ctx, &["vm_stat"]).await?;
-    let (total_mib, free_mib) = parse_vm_stat(&vm, total_bytes)?;
-    let brand = command(ctx, &["sysctl", "-n", "machdep.cpu.brand_string"])
-        .await
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "Apple Silicon Unified Memory".into());
+    let (total_mib, free_mib) = parse_vm_stat(&vm, info.total_bytes)?;
     let pressure_pct = command(ctx, &["memory_pressure", "-Q"]).await.ok().and_then(|t| parse_memory_pressure_pct(&t));
-    let gpu_cores = command(ctx, &["ioreg", "-r", "-c", "AGXAccelerator", "-d", "1"])
-        .await
-        .ok()
-        .and_then(|t| parse_ioreg_gpu_cores(&t));
-    let name = match gpu_cores {
-        Some(c) => format!("{brand} ({c}-core GPU, unified)"),
-        None => format!("{brand} (unified)"),
-    };
-    Ok((Gpu { index: 0, name, total_mib, free_mib, ecc_uncorrected: None }, pressure_pct, gpu_cores))
+    Ok((
+        Gpu { index: 0, name: info.name.clone(), total_mib, free_mib, ecc_uncorrected: None },
+        pressure_pct,
+        info.gpu_cores,
+    ))
 }
 
 async fn apple_silicon_host_memory(ctx: &Ctx) -> Result<HostMemory, String> {
-    let mem_str = command(ctx, &["sysctl", "-n", "hw.memsize"]).await?;
-    let total_bytes: u64 = mem_str.trim().parse().map_err(|_| format!("unexpected hw.memsize: {mem_str:?}"))?;
+    let info = apple_static_info(ctx).await?;
     let vm = command(ctx, &["vm_stat"]).await?;
-    let (_, available_mib) = parse_vm_stat(&vm, total_bytes)?;
+    let (_, available_mib) = parse_vm_stat(&vm, info.total_bytes)?;
     let (swap_total_mib, swap_free_mib) =
         command(ctx, &["sysctl", "vm.swapusage"]).await.ok().and_then(|t| parse_macos_swapusage(&t)).unwrap_or((0, 0));
     Ok(HostMemory { available_mib, swap_total_mib, swap_free_mib })
 }
 
+/// Parses `rocm-smi --showproductname --showmeminfo vram --csv` into live GPU memory rows.
+pub fn parse_rocm_smi_vram_csv(csv: &str) -> Result<Vec<Gpu>, String> {
+    let mut lines = csv.lines().map(str::trim).filter(|l| !l.is_empty());
+    let header = lines.next().ok_or_else(|| "empty rocm-smi CSV".to_string())?;
+    let cols: Vec<String> = header.split(',').map(|h| h.trim().to_ascii_lowercase()).collect();
+    let col = |needles: &[&str]| cols.iter().position(|h| needles.iter().any(|n| h.contains(n)));
+    let name_col = col(&["card series", "card model", "product name"]);
+    let total_col = col(&["vram total memory"]);
+    let used_col = col(&["vram total used memory", "vram used memory"]);
+    let Some(total_i) = total_col else {
+        return Err("rocm-smi CSV missing VRAM total column".into());
+    };
+    let mut out = Vec::new();
+    for (idx, line) in lines.enumerate() {
+        let f: Vec<&str> = line.split(',').map(str::trim).collect();
+        if f.len() < 2 || !f[0].to_ascii_lowercase().starts_with("card") {
+            continue;
+        }
+        let index =
+            f[0].to_ascii_lowercase().strip_prefix("card").and_then(|s| s.parse::<u32>().ok()).unwrap_or(idx as u32);
+        let name = name_col
+            .and_then(|i| f.get(i))
+            .copied()
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("n/a"))
+            .unwrap_or("AMD GPU")
+            .to_string();
+        let total_b = f.get(total_i).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let used_b = used_col.and_then(|i| f.get(i)).and_then(|s| s.parse::<f64>().ok()).unwrap_or(0.0);
+        let total_mib = (total_b / (1024.0 * 1024.0)).round().max(0.0) as u64;
+        let used_mib = (used_b / (1024.0 * 1024.0)).round().max(0.0) as u64;
+        let free_mib = total_mib.saturating_sub(used_mib);
+        out.push(Gpu { index, name, total_mib, free_mib, ecc_uncorrected: None });
+    }
+    if out.is_empty() {
+        return Err("rocm-smi CSV listed no GPUs".into());
+    }
+    Ok(out)
+}
+
+async fn rocm_gpus(ctx: &Ctx) -> Result<Vec<Gpu>, String> {
+    let out = command(ctx, &["rocm-smi", "--showproductname", "--showmeminfo", "vram", "--csv"]).await?;
+    parse_rocm_smi_vram_csv(&out)
+}
+
 async fn gpus(ctx: &Ctx) -> Result<Vec<Gpu>, String> {
+    if cfg!(target_os = "macos") && ctx.profile.telemetry.command_prefix.is_empty() {
+        return apple_silicon_gpu(ctx).await.map(|(g, _, _)| vec![g]);
+    }
     let q = format!("--query-gpu={NVIDIA_QUERY}");
     match command(ctx, &["nvidia-smi", &q, "--format=csv,noheader,nounits"]).await.and_then(|o| parse_nvidia_smi(&o)) {
         Ok(g) if !g.is_empty() => Ok(g),
-        Err(e) if cfg!(target_os = "macos") && ctx.profile.telemetry.command_prefix.is_empty() => {
-            apple_silicon_gpu(ctx).await.map(|(g, _, _)| vec![g]).map_err(|mac_e| format!("{e}; macOS: {mac_e}"))
-        }
+        Err(e) => match rocm_gpus(ctx).await {
+            Ok(g) => Ok(g),
+            Err(_) => Err(e),
+        },
         other => other,
     }
 }
@@ -317,28 +387,25 @@ async fn gpus(ctx: &Ctx) -> Result<Vec<Gpu>, String> {
 type GpuReading = (Vec<Gpu>, bool, Option<u32>, Option<u32>);
 
 async fn sample_gpu_reading(ctx: &Ctx) -> Result<GpuReading, String> {
+    if cfg!(target_os = "macos") && ctx.profile.telemetry.command_prefix.is_empty() {
+        return apple_silicon_gpu(ctx).await.map(|(g, p, cores)| (vec![g], true, p, cores));
+    }
     let q = format!("--query-gpu={NVIDIA_QUERY}");
     match command(ctx, &["nvidia-smi", &q, "--format=csv,noheader,nounits"]).await.and_then(|o| parse_nvidia_smi(&o)) {
         Ok(g) if !g.is_empty() => Ok((g, false, None, None)),
-        Err(e) if cfg!(target_os = "macos") && ctx.profile.telemetry.command_prefix.is_empty() => {
-            apple_silicon_gpu(ctx)
-                .await
-                .map(|(g, p, cores)| (vec![g], true, p, cores))
-                .map_err(|me| format!("{e}; macOS: {me}"))
-        }
         Ok(_) => Err("nvidia-smi listed no GPUs".into()),
-        Err(e) => Err(e),
+        Err(e) => match rocm_gpus(ctx).await {
+            Ok(g) => Ok((g, false, None, None)),
+            Err(_) => Err(e),
+        },
     }
 }
 
 async fn host_memory(ctx: &Ctx) -> Result<HostMemory, String> {
-    match command(ctx, &["cat", "/proc/meminfo"]).await.and_then(|t| parse_meminfo(&t)) {
-        Ok(h) => Ok(h),
-        Err(e) if cfg!(target_os = "macos") && ctx.profile.telemetry.command_prefix.is_empty() => {
-            apple_silicon_host_memory(ctx).await.map_err(|me| format!("{e}; macOS: {me}"))
-        }
-        Err(e) => Err(e),
+    if cfg!(target_os = "macos") && ctx.profile.telemetry.command_prefix.is_empty() {
+        return apple_silicon_host_memory(ctx).await;
     }
+    command(ctx, &["cat", "/proc/meminfo"]).await.and_then(|t| parse_meminfo(&t))
 }
 
 pub async fn snapshot(ctx: &Ctx) -> Snapshot {
@@ -395,9 +462,12 @@ impl Sampled {
                     self.gpu_cores = cores;
                 }
                 for g in gpus {
-                    let m = self.min_free_mib.entry(g.index).or_insert(g.free_mib);
-                    *m = (*m).min(g.free_mib);
-                    self.total_mib.entry(g.index).or_insert(g.total_mib);
+                    // Unified-memory NVIDIA GPUs (GB10/Grace Hopper/Jetson) report [N/A] -> total_mib=0; skip fake 0 MiB free.
+                    if g.total_mib > 0 {
+                        let m = self.min_free_mib.entry(g.index).or_insert(g.free_mib);
+                        *m = (*m).min(g.free_mib);
+                        self.total_mib.entry(g.index).or_insert(g.total_mib);
+                    }
                 }
             }
             Ok(_) => (self.errors, self.last_error) = (self.errors + 1, Some("nvidia-smi listed no GPUs".into())),
@@ -844,7 +914,9 @@ async fn gpu_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot, sampled: &Sampl
                     failed.push(format!("GPUs {seen_b:?} before the run, {seen_a:?} after: a board dropped out"));
                 }
                 for g in a {
-                    if g.free_mib < t.min_free_mib {
+                    // Unified-memory GPUs (GB10/Grace Hopper/Jetson) report [N/A] VRAM (total_mib == 0); do not
+                    // false-fail them against discrete VRAM free floors.
+                    if g.total_mib > 0 && g.free_mib < t.min_free_mib {
                         failed.push(format!("GPU {} free {} MiB < {}", g.index, g.free_mib, t.min_free_mib));
                     }
                     // Volatile counters reset at boot: any uncorrected error since then disqualifies the board.
@@ -1151,5 +1223,25 @@ Pages purgeable:                               10000.
 
         let swap = "vm.swapusage: total = 2048.00M  used = 935.38M  free = 1112.62M  (encrypted)\n";
         assert_eq!(parse_macos_swapusage(swap), Some((2048, 1113)));
+    }
+
+    #[test]
+    fn rocm_vram_csv_and_unified_nvidia_na_are_handled() {
+        let rocm = "device,Card series,VRAM Total Memory (B),VRAM Total Used Memory (B)\n\
+                    card0,Instinct MI300X,206158430208,53687091200\n";
+        let g = parse_rocm_smi_vram_csv(rocm).unwrap();
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].index, 0);
+        assert_eq!(g[0].name, "Instinct MI300X");
+        assert_eq!(g[0].total_mib, 196_608);
+        assert_eq!(g[0].free_mib, 145_408);
+
+        // Unified-memory NVIDIA GPU reporting [N/A] VRAM produces total_mib=0 and does not record fake 0 MiB free.
+        let unified = parse_nvidia_smi("0, NVIDIA GB10, [N/A], [N/A], [N/A], [N/A], 0x0\n").unwrap();
+        assert_eq!((unified[0].total_mib, unified[0].free_mib), (0, 0));
+        let mut s = Sampled::default();
+        s.record_reading(Ok((unified, false, None, None)));
+        assert_eq!(s.samples, 1);
+        assert!(s.min_free_mib.is_empty());
     }
 }

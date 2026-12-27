@@ -1,4 +1,5 @@
-//! Multi-arm comparison of qualify receipts as one self-contained dark HTML report.
+//! Multi-arm comparison of qualify receipts as a dark HTML report (interactive ECharts via CDN with offline fallback),
+//! dark PNG/SVG card, Markdown table, and JSON.
 //!
 //! Charts are built as `charming::Chart` ECharts options serialized deterministically into the HTML alongside a
 //! pure-HTML/CSS dark-mode comparison table so the report remains readable offline and without JavaScript. The same
@@ -60,8 +61,10 @@ impl KlMetrics {
     fn from_summary(s: &crate::kl::KlSummary) -> Self {
         KlMetrics {
             mean_kl: s.mean_kl.is_finite().then_some(s.mean_kl),
-            p95_kl: (s.p95_kl.is_finite() && s.p95_kl > 0.0).then_some(s.p95_kl),
-            top1_agreement: (s.top1_agreement.is_finite() && s.top1_agreement > 0.0).then_some(s.top1_agreement),
+            p95_kl: (s.p95_kl.is_finite() && (s.p95_kl > 0.0 || s.positions > 0 || s.mean_kl == 0.0))
+                .then_some(s.p95_kl),
+            top1_agreement: (s.top1_agreement.is_finite() && (s.top1_agreement > 0.0 || s.positions > 0))
+                .then_some(s.top1_agreement),
             decode_agreement: None,
             hiconf_flips: s.high_conf_flips.map(|v| v as u64),
             hiconf_total: s.high_conf_positions.map(|v| v as u64),
@@ -392,10 +395,10 @@ fn fmt_card_val(v: f64, unit: &str) -> String {
     }
 }
 
-/// Percent change of `value` against `baseline`. `None` when the baseline is zero or either side is not finite,
-/// so a missing baseline never becomes an infinite delta.
+/// Percent change of `value` against `baseline`. `None` when the baseline is zero, negative, or either side is not
+/// finite, so missing or signed baselines (such as negative ΔNLL) never produce infinite or sign-inverted deltas.
 pub fn delta_pct(value: f64, baseline: f64) -> Option<f64> {
-    if !value.is_finite() || !baseline.is_finite() || baseline == 0.0 {
+    if !value.is_finite() || !baseline.is_finite() || baseline <= 0.0 {
         return None;
     }
     let d = (value - baseline) / baseline * 100.0;
@@ -1768,6 +1771,34 @@ mod tests {
         let svg = r.svg();
         assert!(svg.contains("Fidelity"), "{svg}");
         assert!(svg.contains("0.0085") && svg.contains("hc-flips 0/412"), "{svg}");
+        // Negative baseline never emits a sign-inverted percentage delta.
+        assert_eq!(delta_pct(-0.001, -0.002), None);
+        // Lossless p95_kl = 0.0 and catastrophic top1_agreement = 0.0 are preserved when positions > 0.
+        let zero_summary = crate::kl::KlSummary {
+            status: crate::schema::Status::Fail,
+            reference_model: "ref".into(),
+            reference_label: None,
+            candidate_model: "cand".into(),
+            candidate_label: None,
+            candidate_image_digest: None,
+            corpus_sha256: "x".into(),
+            top_logprobs: 5,
+            thresholds: crate::kl::Thresholds::default(),
+            positions: 100,
+            uncovered: 0,
+            mean_kl: 0.0,
+            p95_kl: 0.0,
+            top1_agreement: 0.0,
+            top5_agreement: 0.0,
+            mean_abs_delta_logprob: None,
+            high_conf_positions: None,
+            high_conf_flips: None,
+            delta_nll: None,
+            exact_vocab: None,
+            text_tier: None,
+        };
+        let km = KlMetrics::from_summary(&zero_summary);
+        assert_eq!((km.p95_kl, km.top1_agreement), (Some(0.0), Some(0.0)));
         assert!(r.html.contains("fidelity-strip") && r.html.contains("hc-flips 0/412"));
     }
 }

@@ -243,6 +243,10 @@ pub(crate) async fn single_cold_rung(ctx: &Ctx, plan: &Plan, id: &str, target: u
     match resp {
         Ok(c) => {
             let (cell, _) = finish_rung(id, target, &c, max_tokens, wall_s, None, true, 0, notes);
+            notes.push(format!(
+                "{id}: measured as a single cold prefill (not chained onto prior rungs; quadratic attention work is \
+                 ~1.5x lower than a chained N/2-append rung at the same depth)"
+            ));
             Cell { pressure, ..cell }
         }
         Err(e) => {

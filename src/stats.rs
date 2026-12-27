@@ -98,14 +98,43 @@ pub fn credible_upper(d: &[f64]) -> Option<f64> {
 /// One-sided 95 % normal quantile.
 const Z95: f64 = 1.644_853_626_951_472_2;
 
+/// Exact one-sided Binomial(n, 0.5) upper tail P(X >= k).
+fn binom_upper_tail_half(n: u32, k: u32) -> f64 {
+    if k == 0 {
+        return 1.0;
+    }
+    if k > n {
+        return 0.0;
+    }
+    let mut coeff = 1.0_f64;
+    let mut sum = 0.0_f64;
+    for i in 0..=n {
+        if i >= k {
+            sum += coeff;
+        }
+        coeff = coeff * f64::from(n - i) / f64::from(i + 1);
+    }
+    sum * 0.5_f64.powi(n as i32)
+}
+
 /// Whether a `candidate` count exceeds a `base` count by more than chance, one-sided at 5 %. Under equal rates their
 /// difference has a variance of at most `dispersion` × their sum when each event adds at most `dispersion` to a count
-/// (a compound Poisson count: one engine stall is one stall gap per stream).
+/// (a compound Poisson count: one engine stall is one stall gap per stream). For small effective counts (n <= 64) the
+/// exact conditional Binomial(n, 0.5) upper tail guards against normal-approximation false positives such as (3, 0).
 pub fn count_excess(candidate: f64, base: f64, dispersion: f64) -> bool {
     if !candidate.is_finite() || !base.is_finite() || !dispersion.is_finite() || candidate < 0.0 || base < 0.0 {
         return false;
     }
-    candidate - base > Z95 * (dispersion.max(1.0) * (candidate + base)).sqrt()
+    if candidate <= base {
+        return false;
+    }
+    let disp = dispersion.max(1.0);
+    let kc = (candidate / disp).floor();
+    let kb = (base / disp).ceil();
+    if kc + kb <= 64.0 {
+        return binom_upper_tail_half((kc + kb) as u32, kc as u32) <= 0.05;
+    }
+    candidate - base > Z95 * (disp * (candidate + base)).sqrt()
 }
 
 #[cfg(test)]
@@ -164,11 +193,13 @@ mod tests {
 
     #[test]
     fn count_excess_needs_more_than_chance() {
-        // One stall against none is chance; three against none is not, unless each event can stall four streams.
+        // Exact conditional Binomial: P(Bin(3, 0.5) >= 3) = 0.125 and P(Bin(4, 0.5) >= 4) = 0.0625 > 0.05; 5 vs 0 is 0.03125.
         assert!(!count_excess(1.0, 0.0, 1.0));
-        assert!(count_excess(3.0, 0.0, 1.0));
-        assert!(!count_excess(3.0, 0.0, 4.0));
-        assert!(count_excess(12.0, 0.0, 4.0));
+        assert!(!count_excess(3.0, 0.0, 1.0));
+        assert!(!count_excess(4.0, 0.0, 1.0));
+        assert!(count_excess(5.0, 0.0, 1.0));
+        assert!(!count_excess(12.0, 0.0, 4.0));
+        assert!(count_excess(20.0, 0.0, 4.0));
         assert!(!count_excess(34.0, 24.0, 1.0) && count_excess(40.0, 24.0, 1.0));
         assert!(!count_excess(0.0, 5.0, 1.0));
     }

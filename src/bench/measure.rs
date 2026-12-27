@@ -1257,14 +1257,19 @@ async fn measure_warm_append_contention(
     };
     let append_units =
         ((append_tokens as f64) * (units as f64) / (shape.context_tokens.max(1) as f64)).ceil().max(1.0) as usize;
-    let append_prompts: Vec<Value> = (0..append_reps)
-        .map(|r| {
-            let suffix_tag = tag(&opts.seed, prompt_block(opts), &shape.id, 2, r);
-            let suffix = match shape.content {
-                ContentKind::Prose => filler(append_units, &suffix_tag),
-                ContentKind::Code => code_text(append_units, &suffix_tag),
-            };
-            json!([{"role": "user", "content": format!("{append_base_text}\n\n{suffix}")}])
+    // Distinct suffixes per (pass, rep) so neither an earlier pass nor the idle reference pre-caches a timed append.
+    let append_prompts: Vec<Vec<Value>> = (0..shape.passes)
+        .map(|p| {
+            (0..append_reps)
+                .map(|r| {
+                    let suffix_tag = tag(&opts.seed, prompt_block(opts), &shape.id, 2 + p, r);
+                    let suffix = match shape.content {
+                        ContentKind::Prose => filler(append_units, &suffix_tag),
+                        ContentKind::Code => code_text(append_units, &suffix_tag),
+                    };
+                    json!([{"role": "user", "content": format!("{append_base_text}\n\n{suffix}")}])
+                })
+                .collect()
         })
         .collect();
 
@@ -1273,7 +1278,7 @@ async fn measure_warm_append_contention(
     digest.update(serde_json::to_vec(&append_prompts).unwrap_or_default());
     m.prompts_sha256 = format!("sha256:{}", hex::encode(digest.finalize()));
 
-    // Prefill background decode prompts and the shared warm-append base prefix.
+    // Prefill background decode prompts and the shared warm-append base prefix (never the timed suffixes).
     let pre_bg = pass::send(ctx, bg_prompts.clone(), &request(ctx, shape, 1), Some(job.ids)).await;
     if let Err(why) = pass::complete(&pre_bg.done, 1) {
         m.unmeasured = Some(format!("prefill of background prompts: {why}"));
@@ -1285,28 +1290,17 @@ async fn measure_warm_append_contention(
         return m;
     }
 
-    // Idle reference: record first-token top-k logprobs for each append rep without contention.
     let app_req = append_request(ctx, shape, top_k);
-    let mut ref_tops: Vec<Vec<crate::kl::Alt>> = Vec::with_capacity(append_reps);
-    for (r, p) in append_prompts.iter().enumerate() {
-        match ctx.client.chat(p.clone(), app_req.clone()).await {
-            Ok(comp) => ref_tops.push(first_token_alts(&comp)),
-            Err(e) => {
-                m.unmeasured = Some(format!("idle reference for append rep {r}: {e}"));
-                return m;
-            }
-        }
-    }
-
     let bg_req = request(ctx, shape, shape.answer_tokens.saturating_mul(8).max(256));
     let mut all_ttfts = Vec::new();
     let mut all_bg_paces = Vec::new();
     let mut all_bg_ratios = Vec::new();
     let mut all_kls = Vec::new();
+    let mut contention_tops: Vec<(usize, usize, Vec<crate::kl::Alt>)> = Vec::new();
     let mut pace_unit = "steps/s".to_string();
     let mut prompt_tokens = Vec::new();
 
-    for p in 0..shape.passes {
+    for (p, pass_prompts) in append_prompts.iter().enumerate() {
         let pass_started = pass::unix_now();
         let stop = CancellationToken::new();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1344,7 +1338,7 @@ async fn measure_warm_append_contention(
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 
         let mut rep_windows: Vec<(f64, f64, f64)> = Vec::with_capacity(append_reps);
-        for (r, ap) in append_prompts.iter().enumerate() {
+        for (r, ap) in pass_prompts.iter().enumerate() {
             match ctx.client.chat(ap.clone(), app_req.clone()).await {
                 Ok(comp) => {
                     let ttft = comp.ttft_s.unwrap_or(comp.wall_s);
@@ -1353,10 +1347,7 @@ async fn measure_warm_append_contention(
                     if let Some(pt) = comp.prompt_tokens() {
                         prompt_tokens.push(pt as f64);
                     }
-                    let got = first_token_alts(&comp);
-                    if let Some(kl_val) = crate::kl::position_kl(&ref_tops[r], &got, top_k as usize) {
-                        all_kls.push(kl_val);
-                    }
+                    contention_tops.push((p, r, first_token_alts(&comp)));
                     rep_windows.push((w0, w1, ttft));
                 }
                 Err(e) => {
@@ -1456,6 +1447,22 @@ async fn measure_warm_append_contention(
             stats: Some(stats),
             unmeasured: None,
         });
+    }
+
+    // Idle reference runs AFTER timed passes so the timed suffixes are never pre-cached before contention.
+    for (p, r, got) in &contention_tops {
+        match ctx.client.chat(append_prompts[*p][*r].clone(), app_req.clone()).await {
+            Ok(comp) => {
+                let ref_tops = first_token_alts(&comp);
+                if let Some(kl_val) = crate::kl::position_kl(&ref_tops, got, top_k as usize) {
+                    all_kls.push(kl_val);
+                }
+            }
+            Err(e) => {
+                m.unmeasured = Some(format!("idle reference for pass {p} append rep {r}: {e}"));
+                return m;
+            }
+        }
     }
 
     let append_ttft_s_p50 = round6(median(&all_ttfts).unwrap_or(0.0));

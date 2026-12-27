@@ -128,6 +128,88 @@ const ALPHA_LOOK: &[(usize, usize, f64, f64)] = &[
     (4, 24, 0.1, 0.02152),
 ];
 
+/// Per-look one-sided levels α′ for in-boot sequential monitoring (`min_pairs = 2`, `max_pairs = 2..=16`,
+/// `α ∈ {0.025, 0.05, 0.10}`). Derived by `print_inboot_alpha_look_table` over 1,000,000 seeded null runs and verified
+/// on independent seeds by `alpha_look_table_holds`.
+const INBOOT_ALPHA_LOOK: &[(usize, f64, f64)] = &[
+    (2, 0.025, 0.02500),
+    (2, 0.05, 0.05000),
+    (2, 0.1, 0.10000),
+    (3, 0.025, 0.01377),
+    (3, 0.05, 0.02883),
+    (3, 0.1, 0.06182),
+    (4, 0.025, 0.01000),
+    (4, 0.05, 0.02156),
+    (4, 0.1, 0.04760),
+    (5, 0.025, 0.00815),
+    (5, 0.05, 0.01775),
+    (5, 0.1, 0.03985),
+    (6, 0.025, 0.00699),
+    (6, 0.05, 0.01543),
+    (6, 0.1, 0.03490),
+    (7, 0.025, 0.00623),
+    (7, 0.05, 0.01384),
+    (7, 0.1, 0.03144),
+    (8, 0.025, 0.00569),
+    (8, 0.05, 0.01263),
+    (8, 0.1, 0.02893),
+    (9, 0.025, 0.00526),
+    (9, 0.05, 0.01170),
+    (9, 0.1, 0.02693),
+    (10, 0.025, 0.00492),
+    (10, 0.05, 0.01098),
+    (10, 0.1, 0.02539),
+    (11, 0.025, 0.00465),
+    (11, 0.05, 0.01037),
+    (11, 0.1, 0.02403),
+    (12, 0.025, 0.00442),
+    (12, 0.05, 0.00988),
+    (12, 0.1, 0.02295),
+    (13, 0.025, 0.00422),
+    (13, 0.05, 0.00945),
+    (13, 0.1, 0.02204),
+    (14, 0.025, 0.00403),
+    (14, 0.05, 0.00910),
+    (14, 0.1, 0.02125),
+    (15, 0.025, 0.00388),
+    (15, 0.05, 0.00877),
+    (15, 0.1, 0.02055),
+    (16, 0.025, 0.00375),
+    (16, 0.05, 0.00848),
+    (16, 0.1, 0.01992),
+];
+
+/// Calibrated per-look one-sided level for `Rule::inboot` (`min_pairs = 2`): exact from [`INBOOT_ALPHA_LOOK`] for
+/// common caps (`2..=16`) and levels (`0.025`, `0.05`, `0.10`), conservative ratio scaling for intermediate levels in
+/// `[0.025, 0.5)`, and Bonferroni `alpha / (max_pairs - 1)` otherwise.
+fn inboot_alpha_look(max_pairs: usize, alpha: f64) -> f64 {
+    if max_pairs <= 2 {
+        return alpha;
+    }
+    if let Some(&(_, _, level)) =
+        INBOOT_ALPHA_LOOK.iter().find(|&&(hi, a, _)| hi == max_pairs && (a - alpha).abs() < 1e-12)
+    {
+        return level;
+    }
+    // For smaller α, the calibrated per-look ratio α′/α shrinks toward Bonferroni 1/(max_pairs - 1), so scaling by the
+    // calibrated ratio at the next-lower α in the table stays conservative (FWER <= α) with no cliff.
+    if alpha >= 0.025 {
+        let base_a = if alpha >= 0.10 {
+            0.10
+        } else if alpha >= 0.05 {
+            0.05
+        } else {
+            0.025
+        };
+        if let Some(&(_, _, base_level)) =
+            INBOOT_ALPHA_LOOK.iter().find(|&&(hi, a, _)| hi == max_pairs && (a - base_a).abs() < 1e-12)
+        {
+            return (alpha * (base_level / base_a)).min(alpha);
+        }
+    }
+    alpha / (max_pairs - 1) as f64
+}
+
 /// The baked per-look level for these looks and α, if that combination was calibrated.
 pub fn alpha_look(min_pairs: usize, max_pairs: usize, alpha: f64) -> Option<f64> {
     ALPHA_LOOK
@@ -208,14 +290,7 @@ impl Rule {
             return Err("alpha must be in (0, 0.5)".into());
         }
         let max_pairs = max_pairs.max(2);
-        // Per-look level scaled for 2..=max_pairs looks (Pocock-style for common small caps, Bonferroni fallback).
-        let per_look = match max_pairs {
-            2 => alpha,
-            3..=4 => (alpha * 0.44).min(alpha),
-            5..=8 => (alpha * 0.30).min(alpha),
-            9..=12 => (alpha * 0.23).min(alpha),
-            _ => alpha / (max_pairs - 1) as f64,
-        };
+        let per_look = inboot_alpha_look(max_pairs, alpha);
         Self::build(margin, per_look, 2, max_pairs, 0.0)
     }
 
@@ -416,10 +491,10 @@ mod tests {
     use super::sim::Gauss;
     use super::*;
 
-    /// The paired t statistic of every look 3..=`max` over `runs` runs with no effect, `max - 2` values per run.
+    /// The paired t statistic of every look 2..=`max` over `runs` runs with no effect, `max - 1` values per run.
     fn null_t_paths(max: usize, runs: usize, seed: &str) -> Vec<f64> {
         let mut g = Gauss::new(seed);
-        let mut out = Vec::with_capacity(runs * (max - 2));
+        let mut out = Vec::with_capacity(runs * (max - 1));
         for _ in 0..runs {
             let (mut mean, mut m2) = (0.0, 0.0);
             for n in 1..=max {
@@ -428,8 +503,9 @@ mod tests {
                 let delta = x - mean;
                 mean += delta / n as f64;
                 m2 += delta * (x - mean);
-                if n >= 3 {
-                    out.push(mean / (m2 / (n - 1) as f64 / n as f64).sqrt());
+                if n >= 2 {
+                    let sd = (m2 / (n - 1) as f64).sqrt();
+                    out.push(if sd == 0.0 { 0.0 } else { mean / (sd / (n as f64).sqrt()) });
                 }
             }
         }
@@ -440,13 +516,13 @@ mod tests {
     /// paths (bisection: that fraction grows with the level, from at most alpha at the Bonferroni level to at least
     /// alpha at alpha itself).
     fn calibrate(paths: &[f64], path_max: usize, min: usize, max: usize, alpha: f64) -> f64 {
-        let width = path_max - 2;
+        let width = path_max - 1;
         let runs = paths.len() / width;
         let crossing = |level: f64| {
             let crit: Vec<f64> = (min..=max).map(|n| t_upper(level, (n - 1) as f64)).collect();
             let hits = paths
                 .chunks_exact(width)
-                .filter(|p| p[min - 3..=max - 3].iter().zip(&crit).any(|(t, c)| t > c))
+                .filter(|p| p[min - 2..=max - 2].iter().zip(&crit).any(|(t, c)| t > c))
                 .count();
             hits as f64 / runs as f64
         };
@@ -475,6 +551,18 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "derives the baked inboot table: cargo test --release print_inboot_alpha_look_table -- --ignored --nocapture"]
+    fn print_inboot_alpha_look_table() {
+        let max = 16;
+        let paths = null_t_paths(max, 1_000_000, "inboot-alpha-look/bake");
+        for hi in 2..=max {
+            for alpha in [0.025, 0.05, 0.10] {
+                println!("    ({hi}, {alpha}, {:.5}),", calibrate(&paths, max, 2, hi, alpha));
+            }
+        }
+    }
+
+    #[test]
     fn alpha_look_table_holds() {
         let max = table_max();
         let paths = null_t_paths(max, 40_000, "alpha-look/check");
@@ -482,6 +570,13 @@ mod tests {
             let baked = alpha_look(lo, hi, alpha).unwrap();
             let derived = calibrate(&paths, max, lo, hi, alpha);
             assert!((derived / baked - 1.0).abs() < 0.12, "({lo}, {hi}, {alpha}): baked {baked}, derived {derived}");
+        }
+        for &(hi, alpha, baked) in INBOOT_ALPHA_LOOK {
+            let derived = calibrate(&paths, max, 2, hi, alpha);
+            assert!(
+                (derived / baked - 1.0).abs() < 0.12,
+                "inboot (2, {hi}, {alpha}): baked {baked}, derived {derived}"
+            );
         }
         // The plan's scratch Monte Carlo found about 0.013 for looks at 3 to 12 pairs and α = 5 %.
         assert!((0.0115..0.0135).contains(&alpha_look(3, 12, 0.05).unwrap()));

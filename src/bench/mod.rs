@@ -1039,10 +1039,10 @@ fn is_loopback_url(base_url: &str) -> bool {
     host == "localhost" || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// GPUs from nvidia-smi when the profile enables it (through its command prefix); in zero-profile (`auto`) or
-/// `--quick` runs targeting loopback without a command prefix, silently auto-detect local NVIDIA, AMD ROCm
-/// (`amd-smi` / `rocm-smi`), or Apple Silicon (`sysctl`) hardware.
-async fn hardware(ctx: &Ctx, mode: Mode, declared: &[String], notes: &mut Vec<String>) -> Hardware {
+/// GPUs from nvidia-smi when the profile enables it (through its command prefix); otherwise when targeting loopback
+/// without a command prefix (zero-profile, `--quick`, or `--profile-only` on Mac/AMD), silently auto-detect local
+/// NVIDIA, AMD ROCm (`amd-smi` / `rocm-smi`), or Apple Silicon (`sysctl`) hardware.
+async fn hardware(ctx: &Ctx, _mode: Mode, declared: &[String], notes: &mut Vec<String>) -> Hardware {
     let mut hw = Hardware { gpus: Vec::new(), notes: declared.to_vec(), ..Default::default() };
     if ctx.profile.telemetry.nvidia_smi {
         let out = cliff::telemetry::command(ctx, &["nvidia-smi", GPU_QUERY, "--format=csv,noheader,nounits"]).await;
@@ -1052,9 +1052,7 @@ async fn hardware(ctx: &Ctx, mode: Mode, declared: &[String], notes: &mut Vec<St
         }
         return hw;
     }
-    let auto_detect = (ctx.auto || mode == Mode::Quick)
-        && ctx.profile.telemetry.command_prefix.is_empty()
-        && is_loopback_url(&ctx.client.base);
+    let auto_detect = ctx.profile.telemetry.command_prefix.is_empty() && is_loopback_url(&ctx.client.base);
     if auto_detect {
         hw.gpus = detect_local_gpus(ctx).await;
     }
@@ -1103,13 +1101,11 @@ fn parse_gpus(csv: &str) -> Result<Vec<GpuInfo>, String> {
             let &[name, vram, power] = &f[..] else {
                 return Err(format!("unexpected nvidia-smi row ({} fields)", f.len()));
             };
-            let vram = vram.parse::<f64>().map_err(|_| format!("unexpected nvidia-smi memory.total {vram:?}"))?;
-            Ok(GpuInfo {
-                name: name.into(),
-                vram_mib: vram as u64,
-                power_limit_w: power.parse().ok(),
-                ..Default::default()
-            })
+            let vram = match cliff::telemetry::smi_value(vram) {
+                Some(v) => v.parse::<f64>().map_err(|_| format!("unexpected nvidia-smi memory.total {vram:?}"))? as u64,
+                None => 0,
+            };
+            Ok(GpuInfo { name: name.into(), vram_mib: vram, power_limit_w: power.parse().ok(), ..Default::default() })
         })
         .collect()
 }

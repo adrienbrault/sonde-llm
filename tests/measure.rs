@@ -64,7 +64,7 @@ const STEP_MS: f64 = 10.0;
 /// holds every stream's frame back together up to about 13 ms, and frames half a step late are read as the next step's
 /// (a step lost, the window's step time a step's share off). At 10 ms two such wakes in one window, 5 ms each, fail
 /// it; at 20 ms each takes 10 ms.
-const WIDE_STEP_MS: f64 = 14.0;
+const WIDE_STEP_MS: f64 = 20.0;
 
 fn near(got: f64, want: f64, tolerance: f64) -> bool {
     (got / want - 1.0).abs() <= tolerance
@@ -1112,14 +1112,18 @@ async fn warm_append_contention_measures_all_reps_and_gates_on_logprob_kl() {
         routing::{get, post},
     };
     use std::sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     };
 
     let corrupt = Arc::new(AtomicBool::new(false));
     let non_stream_calls = Arc::new(AtomicUsize::new(0));
+    let timed_prompts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_before_timed = Arc::new(AtomicBool::new(false));
     let corrupt_c = corrupt.clone();
     let calls_c = non_stream_calls.clone();
+    let prompts_c = timed_prompts.clone();
+    let seen_c = seen_before_timed.clone();
 
     let app = Router::new()
         .route(
@@ -1131,12 +1135,23 @@ async fn warm_append_contention_measures_all_reps_and_gates_on_logprob_kl() {
             post(move |Json(body): Json<Value>| {
                 let corrupt = corrupt_c.clone();
                 let calls = calls_c.clone();
+                let timed_prompts = prompts_c.clone();
+                let seen_before = seen_c.clone();
                 async move {
                     let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
                     if !stream {
-                        let n = calls.fetch_add(1, Ordering::SeqCst);
-                        let is_ref = n < 2; // first 2 non-stream logprob calls are idle references (append_reps=2)
                         let want_lp = body.get("logprobs").and_then(Value::as_bool).unwrap_or(false);
+                        let n = if want_lp { calls.fetch_add(1, Ordering::SeqCst) } else { 0 };
+                        // First 4 logprob calls are timed contention passes (2 passes x 2 reps); last 4 are idle refs.
+                        let is_ref = want_lp && n >= 4;
+                        if want_lp && !is_ref {
+                            let content = body["messages"][0]["content"].as_str().unwrap_or_default().to_string();
+                            let mut seen = timed_prompts.lock().unwrap();
+                            if seen.contains(&content) {
+                                seen_before.store(true, Ordering::SeqCst);
+                            }
+                            seen.push(content);
+                        }
                         let (tok, top) = if !want_lp {
                             ("ok", json!([]))
                         } else if is_ref {
@@ -1242,9 +1257,12 @@ async fn warm_append_contention_measures_all_reps_and_gates_on_logprob_kl() {
     assert!(ct["max_kl"].as_f64().unwrap() < 0.001, "{ct}");
     assert!(ct["append_ttft_s_p50"].as_f64().unwrap() > 0.0, "{ct}");
     assert!(ct["bg_decode_pace_p50"].as_f64().unwrap() > 0.0, "{ct}");
+    assert!(!seen_before_timed.load(Ordering::SeqCst), "every timed warm-append suffix must be unique and uncached");
+    assert_eq!(timed_prompts.lock().unwrap().len(), 4);
 
     // 2. Corrupted logprobs case: fails KL gate and marks shape void (kl_breach).
     non_stream_calls.store(0, Ordering::SeqCst);
+    timed_prompts.lock().unwrap().clear();
     corrupt.store(true, Ordering::SeqCst);
     let out2 = profile_dir.path().join("bad.json");
     let args2: Vec<String> = [
@@ -1511,7 +1529,7 @@ async fn screen_kl_canary_fails_fast_before_running_speed_pairs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn screen_stops_early_on_decisive_regression() {
     use axum::{Router, body::Body, extract::Request, routing::any};
-    let fast = start(Mode { faults: vec!["no_metrics"], token_delay_ms: 1, ..Default::default() }).await;
+    let fast = start(Mode { faults: vec!["no_metrics"], token_delay_ms: 8, ..Default::default() }).await;
     let slow = start(Mode { faults: vec!["no_metrics"], token_delay_ms: 40, ..Default::default() }).await;
     let dir = tempfile::tempdir().unwrap();
     let toggle_file = dir.path().join("flag");

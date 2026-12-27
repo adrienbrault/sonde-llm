@@ -148,7 +148,9 @@ pub async fn run(ctx: &Ctx, cases: &[WorkloadCaseConfig]) -> (Vec<WorkloadResult
             continue;
         }
         let messages = json!([{"role": "user", "content": case.prompt}]);
-        let mut extra = Map::new();
+        // Start from profile bench.request extras so server-wide settings (chat_template_kwargs, reasoning_effort,
+        // etc.) apply to diverse workloads too, while case-specific sampling/tool fields take precedence.
+        let mut extra = ctx.profile.bench.request.clone();
         extra.insert("stream".into(), json!(true));
         extra.insert("max_tokens".into(), json!(case.max_tokens));
         extra.insert("temperature".into(), json!(case.temperature));

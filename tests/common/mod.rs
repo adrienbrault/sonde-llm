@@ -1034,7 +1034,7 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
         && prompt_text(&req, chat).contains("In one word, name the sensor on record 3")
         && let Some(messages) = req["messages"].as_array_mut()
     {
-        messages.pop();
+        messages.truncate(1);
     }
     let stream = req["stream"] == json!(true);
     let nth = st.served.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -269,9 +269,11 @@ def kl_parts(p, q):
     p_sum = sum(prob for _, prob in p)
     scale = 1.0 / p_sum if p_sum > 1.0 else 1.0
     p_tail = max(1.0 - p_sum * scale, 0.0)
-    qs = dict(q)
-    q_sum = min(sum(prob for _, prob in q), 1.0)
-    q_kth = q[-1][1] if q else 0.0
+    q_raw_sum = sum(prob for _, prob in q)
+    q_scale = 1.0 / q_raw_sum if q_raw_sum > 1.0 else 1.0
+    qs = {k: v * q_scale for k, v in q}
+    q_sum = min(q_raw_sum * q_scale, 1.0)
+    q_kth = q[-1][1] * q_scale if q else 0.0
     missing = sum(1 for key, _ in p if key not in qs)
     unseen = min((1.0 - q_sum) / (missing + 1.0), q_kth)
     covered = 0.0

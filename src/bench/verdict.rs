@@ -621,6 +621,14 @@ pub fn verdict(inputs: &[Input], opts: &Options) -> Result<Verdict, String> {
     let Prepared { first, candidate, base, cand, warnings, ids, cfg, guard, pairs, design, boots, inboot } =
         prepare(inputs, opts)?;
     let (metric, auto_step) = resolve_metric(inputs, opts.metric);
+    if metric == Some(MetricOverride::EngineStepMs) && ids.len() > 1 {
+        return Err(format!(
+            "--metric engine-step-ms uses block-wide telemetry.step_ms and cannot compare {} shapes ({}) in one \
+             block: use --metric step-ms for per-shape step times or measure one shape per block",
+            ids.len(),
+            ids.join(", ")
+        ));
+    }
     let arms = Arms { base: blocks(&base), cand: blocks(&cand), pairs };
     let mut shapes = Vec::new();
     let mut shadows = Vec::new();
@@ -1542,15 +1550,10 @@ fn shape_verdict(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    // Automatic step time (every block carries telemetry.step_ms) is named before an explicit `--metric`, which
-    // overrides the class default. Otherwise class `identical`/`kernel` decide on stall-free step time (unless frames
-    // are flagged) and class `numerics` decides on per-stream decode rate.
-    let (statistic, statistic_reason) = if auto_step {
-        (
-            Statistic::StepMsExStalls,
-            "auto: paired blocks carry telemetry.step_ms; step time decides (lower is better)".to_string(),
-        )
-    } else if let Some(m) = metric {
+    // Explicit `--metric` overrides everything; otherwise flagged frames fall back to decode rate (frames may not be
+    // engine steps) even when `auto_step` is active; otherwise automatic step time (every block carries
+    // telemetry.step_ms) decides on stall-free step time, or the class default applies.
+    let (statistic, statistic_reason) = if let Some(m) = metric.filter(|_| !auto_step) {
         match m {
             MetricOverride::StepMs => (Statistic::StepMsExStalls, "--metric step-ms".to_string()),
             MetricOverride::EngineStepMs => (Statistic::EngineStepMs, "--metric engine-step-ms".to_string()),
@@ -1560,6 +1563,11 @@ fn shape_verdict(
     } else if !any.is_empty() {
         let names = any.iter().map(|s| s.as_str()).collect::<Vec<_>>().join(", ");
         (Statistic::DecodeTokS, format!("frames flagged {names}: frames may not be steps"))
+    } else if auto_step {
+        (
+            Statistic::StepMsExStalls,
+            "auto: paired blocks carry telemetry.step_ms; step time decides (lower is better)".to_string(),
+        )
     } else {
         match class {
             ChangeClass::Identical => (Statistic::StepMsExStalls, "class identical".to_string()),
@@ -1608,9 +1616,10 @@ fn shape_verdict(
     // the decode-rate look refuses a PASS on a credible regression past the margin. When `--metric step-ms` or
     // `engine-step-ms` is explicit, step time decides directly without decode-rate/acceptance masking wins. Automatic
     // step time still records the look so a loss past the guard margin can refuse a PASS.
-    let decode_rate = if auto_step {
+    let decode_rate = if auto_step && statistic == Statistic::StepMsExStalls {
         decode_logs.as_ref().and_then(|d| rule.look(&cap(d)).map(LookRecord::from))
-    } else if metric.is_none_or(|m| !m.is_step_time())
+    } else if !auto_step
+        && metric.is_none_or(|m| !m.is_step_time())
         && (cfg.guard || class == ChangeClass::Kernel)
         && statistic == Statistic::StepMsExStalls
     {
@@ -2005,7 +2014,7 @@ fn pass_blockers(
     // Automatic step time decides on the step, but a decode or acceptance loss whose whole interval sits past the
     // guard margin still refuses a PASS. The shape's own margin is tighter than that guard, so the look's decision
     // is not what flags it.
-    if auto_step {
+    if auto_step && s.statistic == Statistic::StepMsExStalls {
         if let Some(l) = s.acceptance.filter(|l| l.mean + l.half_width < -GUARD_MARGIN) {
             out.push(format!(
                 "{}: tokens per step fell {} ±{:.2} %, past the {:.2} % guard margin",
@@ -2110,6 +2119,23 @@ fn shadow_blockers(v: &Verdict, cfg: &VerdictConfig, shadows: &[ShapeVerdict]) -
     out
 }
 
+/// Symmetric two-sided A/A drift check: `rule` already carries the per-tail level `α′ / (2 × total_tests)`, so
+/// either direction (`mean - h > 0` or `mean + h < 0`) flags drift equally (never hiding a thermal slowdown behind
+/// a wide guard margin), an interval straddling 0 inside `±margin` is flat, and a wider interval is undecided.
+fn aa_control_look(rule: &Rule, d: &[f64]) -> Option<LookRecord> {
+    let mut look = LookRecord::from(rule.look(d)?);
+    look.decision = if look.mean - look.half_width > 0.0 {
+        Decision::Gain
+    } else if look.mean + look.half_width < 0.0 {
+        Decision::Regression
+    } else if look.mean.abs() + look.half_width < rule.margin() {
+        Decision::Flat
+    } else {
+        Decision::Undecided
+    };
+    Some(look)
+}
+
 /// The same-arm controls over every block of each arm, void cells and unpaired blocks included: a PASS must also be
 /// free of drift the reported (non-void) controls cannot see. Only shapes with a void block are checked; with no voids
 /// the live controls read the same blocks.
@@ -2126,7 +2152,10 @@ fn shadow_control_drift(
     let rules = shadows
         .iter()
         .zip(&tests_for)
-        .map(|(s, tests)| shape_rule(cfg, &s.id, v.inboot, false)?.shared_among(shadows.len() * tests))
+        .map(|(s, tests)| {
+            shape_rule(cfg, &s.id, v.inboot, false)?
+                .shared_among(shadows.len().saturating_mul(*tests).saturating_mul(2))
+        })
         .collect::<Result<Vec<_>, _>>()?;
     for (label, blocks) in &arms {
         for (s, rule) in shadows.iter().zip(&rules) {
@@ -2152,8 +2181,7 @@ fn shadow_control_drift(
                     speed_log_ratio(bx, by, s.statistic.faster())
                 })
                 .collect::<Option<Vec<f64>>>()
-                .and_then(|d| rule.look(&d))
-                .map(LookRecord::from)
+                .and_then(|d| aa_control_look(rule, &d))
             else {
                 continue;
             };
@@ -2231,7 +2259,7 @@ fn controls(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String
     let rules = v
         .shapes
         .iter()
-        .map(|s| shape_rule(cfg, &s.id, v.inboot, false)?.shared_among(total_tests))
+        .map(|s| shape_rule(cfg, &s.id, v.inboot, false)?.shared_among(total_tests.saturating_mul(2)))
         .collect::<Result<Vec<_>, _>>()?;
     for (label, blocks) in &arms {
         for (s, rule) in v.shapes.iter().zip(&rules) {
@@ -2254,7 +2282,7 @@ fn controls(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms) -> Result<(), String
                     })
                 })
                 .collect::<Result<Vec<f64>, _>>()?;
-            let Some(look) = rule.look(&d).map(LookRecord::from) else { continue };
+            let Some(look) = aa_control_look(rule, &d) else { continue };
             match look.decision {
                 Decision::Gain | Decision::Regression => drift.push(format!(
                     "{label} A/A, {}: its later {half} blocks ran {} against its earlier {half} ({}, ±{:.2} %): drift \
@@ -2673,7 +2701,7 @@ pub fn to_markdown(v: &Verdict) -> String {
     let mut out = format!("# Verdict: {}\n\n{}\n\n", v.outcome.as_str(), esc(&header(v)).replace('\n', "  \n"));
     out.push_str(
         "| Shape | Decision | All pairs | d (%) | ±h (%) | Pairs | Statistic | Step (%) | Tokens/step (%) | \
-         Decode (%) | Lag-1 | Stalls base/candidate | Flags |\n|---|---|---|--:|--:|--:|---|--:|--:|--:|--:|--:|--:|---|\n",
+         Decode (%) | Lag-1 | Stalls base/candidate | Flags |\n|---|---|---|--:|--:|--:|---|--:|--:|--:|--:|--:|---|\n",
     );
     for s in &v.shapes {
         let r = Row::of(s, v.max_pairs);
@@ -4656,5 +4684,38 @@ mod tests {
             i.block.key.shapes_sha256 = shapes_sha.clone();
         }
         assert_eq!(run(&same_boot).unwrap().outcome, Outcome::Pass);
+    }
+
+    #[test]
+    fn auto_step_falls_back_on_flagged_frames_engine_step_refuses_multishape_and_markdown_aligns() {
+        let cfg = VerdictConfig::default();
+        let mut x = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+        stamp_step_telemetry(&mut x);
+        // Flagged frames on decode@c1 must fall back to DecodeTokS even under auto_step.
+        by_name(&mut x, "candidate-0.json").shapes[0].flags = vec!["merged_outputs".into()];
+        let v = run(&x).unwrap();
+        assert!(v.auto_step);
+        assert_eq!(v.shapes[0].statistic, Statistic::DecodeTokS);
+        assert_eq!(v.shapes[1].statistic, Statistic::StepMsExStalls);
+
+        // Multi-shape blocks cannot use block-wide --metric engine-step-ms.
+        let err =
+            verdict(&x, &Options { metric: Some(MetricOverride::EngineStepMs), ..Default::default() }).unwrap_err();
+        assert!(err.contains("block-wide telemetry.step_ms"), "{err}");
+
+        // Markdown table header and separator row have the same column count (13).
+        let md = to_markdown(&v);
+        let mut table_lines = md.lines().filter(|l| l.starts_with('|'));
+        let header_cols = table_lines.next().unwrap().matches('|').count();
+        let sep_cols = table_lines.next().unwrap().matches('|').count();
+        assert_eq!(header_cols, sep_cols, "{md}");
+
+        // Symmetric A/A drift catches a -3.5 % thermal slowdown even in 4 % guard mode.
+        let guard_cfg = VerdictConfig { guard: true, margin: GUARD_MARGIN, ..VerdictConfig::default() };
+        let mut slow_base = steps(3, 1.0);
+        slow_base.extend(steps(3, 1.036));
+        let v = run(&arms(&guard_cfg, &slow_base, &steps(6, 1.0))).unwrap();
+        assert_eq!(v.outcome, Outcome::Void, "{}", terminal(&v));
+        assert!(v.reasons.iter().any(|r| r.contains("base A/A")), "{:?}", v.reasons);
     }
 }

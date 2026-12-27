@@ -15,8 +15,8 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
     ("GitHub token", r"\bgh[pousr]_[A-Za-z0-9]{36,}\b"),
     ("API secret key", r"\bsk-(?:proj-|ant-)?[A-Za-z0-9_-]{32,}\b"),
     ("Slack token", r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b"),
-    ("bearer credential", r"(?i)authorization:\s*(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{20,}"),
-    ("API key header", r"(?i)\b(?:x-api-key|api-key):\s*[A-Za-z0-9._~+/=-]{20,}"),
+    ("bearer credential", r#"(?i)authorization["']?\s*:\s*["']?(?:bearer|basic)\s+[A-Za-z0-9._~+/=-]{20,}"#),
+    ("API key header", r#"(?i)\b(?:x-api-key|api-key)["']?\s*:\s*["']?[A-Za-z0-9._~+/=-]{20,}"#),
     ("GitHub fine-grained token", r"\bgithub_pat_[A-Za-z0-9_]{22,}\b"),
     ("Hugging Face token", r"\bhf_[A-Za-z0-9]{34,}\b"),
     ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
@@ -430,5 +430,16 @@ mod tests {
         ] {
             assert!(hits.iter().any(|h| h.path == Path::new(file) && h.label == label), "{file} {label}: {hits:?}");
         }
+    }
+
+    #[test]
+    fn json_quoted_bearer_and_api_key_headers_are_caught() {
+        let dir = tempfile::tempdir().unwrap();
+        let json_sample =
+            format!("{{\"Authorization\": \"Bearer {}\", \"x-api-key\": \"{}\"}}\n", "A".repeat(28), "B".repeat(28));
+        std::fs::write(dir.path().join("headers.json"), json_sample).unwrap();
+        let hits = scan(dir.path(), &rules(None).unwrap()).unwrap();
+        assert!(hits.iter().any(|h| h.label == "bearer credential"), "{hits:?}");
+        assert!(hits.iter().any(|h| h.label == "API key header"), "{hits:?}");
     }
 }

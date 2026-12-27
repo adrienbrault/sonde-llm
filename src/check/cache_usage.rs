@@ -173,7 +173,11 @@ pub async fn run_prefix_append(ctx: &Ctx, f: &mut Findings) {
         // One token asked: the row measures the first token over the cached prefix, not a decode.
         kw.insert("max_tokens".into(), json!(1));
         let cold = c.client.chat(messages.clone(), kw.clone()).await?;
+        let reply = cold.message.content.trim();
+        let assistant_turn = if reply.is_empty() { "OK." } else { reply };
         if let Some(a) = messages.as_array_mut() {
+            // Alternate user -> assistant -> user so strict chat templates (Mistral/Gemma/Llama) accept the turn.
+            a.push(json!({"role": "assistant", "content": assistant_turn}));
             a.push(json!({"role": "user", "content": APPEND_TURN}));
         }
         let append = c.client.chat(messages.clone(), kw.clone()).await?;

@@ -35,9 +35,9 @@ fn known(name: &str, text: &str) -> bool {
             ("chat-reverse", re(r"(?i)^\s*TNAHPELE[.!]?\s*$")),
         ]
     });
-    // Bold, italic and inline code are how a model writes the one word, not a different answer.
+    // Bold, italic and inline code are how a model writes a one-word or one-number chat answer, not a different answer.
     let normalized;
-    let text = if name == "chat-canberra" {
+    let text = if matches!(name, "chat-canberra" | "chat-mult" | "chat-reverse") {
         normalized = plain_answer(text);
         normalized.as_str()
     } else {

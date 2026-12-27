@@ -517,7 +517,7 @@ pub(crate) struct QualifyArgs {
     /// Minimum allowed decode throughput delta (%) vs `--baseline` before `--screen-first` aborts.
     #[arg(long, value_name = "PCT", default_value_t = -2.0, allow_hyphen_values = true, requires = "screen_first")]
     pub(super) screen_min_delta_pct: f64,
-    /// Override path for the self-contained dark-mode HTML summary report (default <out-dir>/report.html).
+    /// Override path for the dark-mode HTML summary report (default <out-dir>/report.html).
     #[arg(long, value_name = "PATH", conflicts_with = "no_html")]
     pub(super) html_out: Option<PathBuf>,
     /// Do not write the HTML summary report (`report.html`).

@@ -633,6 +633,25 @@ impl Client {
         }
     }
 
+    /// POST to an Anthropic-compatible root route (`/v1/messages`), forwarding the configured API key via both
+    /// `Authorization` and `x-api-key` strictly on the listener's own origin.
+    pub async fn post_anthropic_text(
+        &self,
+        path: &str,
+        body: &Value,
+        version: &str,
+        idle: Option<Duration>,
+    ) -> ApiResult<String> {
+        let mut headers: Vec<(&'static str, &str)> = vec![("anthropic-version", version)];
+        let url = self.url(path, true);
+        if let Some(key) = self.auth.as_deref().and_then(|a| a.strip_prefix("Bearer "))
+            && origin(&url).is_some_and(|o| Some(o) == origin(&self.base))
+        {
+            headers.push(("x-api-key", key));
+        }
+        self.post_root_text(path, body, &headers, idle).await
+    }
+
     async fn open_with(
         &self,
         path: &str,
