@@ -31,7 +31,7 @@ jobs:
       - name: Full build (all features)
         run: cargo check --all-features --locked
       - name: Test suite
-        run: cargo test --all-features --locked -- --test-threads=2
+        run: cargo test --all-features --locked --no-fail-fast -- --test-threads=2
       - name: Hygiene scan
         run: cargo run --locked -- hygiene .
 

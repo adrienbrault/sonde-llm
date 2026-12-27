@@ -136,7 +136,7 @@ fn cohort_corpus() -> Vec<Value> {
 
 /// A batch engine: 8 tokens a frame, every step `speed` times as long.
 fn engine(speed: f64, faults: &[&'static str], load: common::Load) -> Mode {
-    let load = common::Load { token_ms: 2.0, tokens_per_frame: 8, speed, ..load };
+    let load = common::Load { token_ms: 10.0, tokens_per_frame: 8, speed, ..load };
     Mode { load: Some(load), ..Mode::with(faults) }
 }
 

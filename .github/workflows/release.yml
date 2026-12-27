@@ -1,11 +1,10 @@
 name: Release
 
-# Every push to main builds the release binaries (a broken target shows before a tag does); a `v*` tag that matches
-# Cargo.toml's version also publishes them, with checksums and build provenance, as a GitHub release. The Homebrew
+# A `v*` tag matching Cargo.toml's version builds and publishes the release binaries with checksums and build
+# provenance as a GitHub release; `workflow_dispatch` runs a dry-run build of all four targets on demand. The Homebrew
 # tap updates itself from the latest release (its own workflow, with its own token), so this one holds no secret.
 on:
   push:
-    branches: [main]
     tags: ["v*"]
   workflow_dispatch:
 

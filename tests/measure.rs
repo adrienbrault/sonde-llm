@@ -1529,8 +1529,8 @@ async fn screen_kl_canary_fails_fast_before_running_speed_pairs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn screen_stops_early_on_decisive_regression() {
     use axum::{Router, body::Body, extract::Request, routing::any};
-    let fast = start(Mode { faults: vec!["no_metrics"], token_delay_ms: 8, ..Default::default() }).await;
-    let slow = start(Mode { faults: vec!["no_metrics"], token_delay_ms: 40, ..Default::default() }).await;
+    let fast = start(Mode { faults: vec!["no_metrics"], token_delay_ms: 20, ..Default::default() }).await;
+    let slow = start(Mode { faults: vec!["no_metrics"], token_delay_ms: 60, ..Default::default() }).await;
     let dir = tempfile::tempdir().unwrap();
     let toggle_file = dir.path().join("flag");
     std::fs::write(&toggle_file, "0").unwrap();
@@ -1586,7 +1586,7 @@ async fn screen_stops_early_on_decisive_regression() {
             "skip_steps": 1,
             "request": {"ignore_eos": true},
             "shapes": [
-                {"id": "big@c1", "concurrency": 1, "context_tokens": 32, "content": "prose", "answer_tokens": 12, "passes": 2}
+                {"id": "big@c1", "concurrency": 1, "context_tokens": 32, "content": "prose", "answer_tokens": 24, "passes": 2}
             ]
         }
     });

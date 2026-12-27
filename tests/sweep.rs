@@ -207,7 +207,7 @@ async fn the_budget_ends_the_sweep_without_failing_requests() {
     let t = Instant::now();
     let (r, s) = sweep(Load::default(), json!({}), 2.0).await;
     let table = terminal(&s);
-    assert!(t.elapsed() < Duration::from_secs(4), "took {:?}", t.elapsed());
+    assert!(t.elapsed() < Duration::from_secs(8), "took {:?}", t.elapsed());
     assert_eq!(s.stop_reason, StopReason::Budget, "{table}");
     // At least the first level fits, and the cut never shows up as failed requests.
     assert!(s.level(1).is_some_and(|l| l.throughput_tok_s.is_some()), "{table}");

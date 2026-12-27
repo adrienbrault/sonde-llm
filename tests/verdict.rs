@@ -28,7 +28,7 @@ const MARGIN: f64 = 0.05;
 
 /// The mock engine's step: long enough that a busy host's late timer wakes, a few milliseconds, rarely move a frame by
 /// half a step, where the clock could lose a step and flag one arm.
-const STEP_MS: f64 = 12.0;
+const STEP_MS: f64 = 20.0;
 
 /// The card's identity, driver and PCIe link as the second nvidia-smi query reports them.
 const LINK: &str = "0, GPU-0a, 00000000:01:00.0, 500.10.01, P1, 5, 8";
@@ -454,7 +454,7 @@ async fn candidate_only_stalls_become_candidate_heavy_voids_that_refuse_a_pass()
     // retry still carries the stall cost, and it is void (`verdict`'s unit tests cover the stall blocker on blocks
     // measured before the retry existed).
     let base = mock(steady(STEP_MS, 1.0)).await;
-    let cand = mock(Load { stall_every: Some(8), stall_ms: 40.0, tokens_per_frame: 2, ..steady(STEP_MS, 1.01) }).await;
+    let cand = mock(Load { stall_every: Some(8), stall_ms: 80.0, tokens_per_frame: 2, ..steady(STEP_MS, 1.01) }).await;
     let dir = tempfile::tempdir().unwrap();
     let p = verdict_profile(48, json!({}));
     let (b, c) = (
