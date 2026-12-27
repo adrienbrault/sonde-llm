@@ -344,6 +344,9 @@ pub(crate) struct NumericsArgs {
     /// Wall-clock budget in seconds for live capture.
     #[arg(long, value_name = "S", default_value_t = 3600.0)]
     pub(super) budget: f64,
+    /// POST `/reset_prefix_cache` on the server root before priming so cross-boot comparisons start from an empty KV cache.
+    #[arg(long)]
+    pub(super) reset_prefix_cache: bool,
     /// Save the captured compact JSON reference record here.
     #[arg(long, value_name = "FILE")]
     pub(super) save_ref: Option<PathBuf>,
@@ -396,6 +399,7 @@ pub(super) async fn run_numerics(a: NumericsArgs) -> anyhow::Result<i32> {
             top_logprobs: a.top_logprobs,
             seed: a.seed,
             budget_s: a.budget,
+            reset_prefix_cache: a.reset_prefix_cache,
         };
         let rec = sonde_llm::numerics::capture(&opts).await.map_err(|e| anyhow::anyhow!("{e}"))?;
         if let Some(save_path) = &a.save_ref {

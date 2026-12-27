@@ -183,6 +183,158 @@ pub async fn run_stop(ctx: &Ctx, f: &mut Findings) {
     run_probe(f, &ctx.client, STOP_ID, "N12", STOP_FIX, fut).await;
 }
 
+const SAMPLING_ID: &str = "sampling-sanity";
+const SAMPLING_FIX: &str = "Verify the sampler honors temperature=0 (repeatable greedy decode), temperature>0 with \
+                            top_p (non-degenerate stochastic draws), and explicit seed.";
+pub const SAMPLING_PROMPT: &str =
+    "Invent one brand-new fictional planet name (1-2 words only). Reply with the name only.";
+
+/// `sampling-sanity` (N12): checks three sampling regimes on one short high-entropy prompt:
+/// 1) `temperature=0` repeats cleanly across 2 calls;
+/// 2) `temperature=1.0, top_p=0.95` (unseeded, 3 calls) stays non-degenerate and does not stay stuck on the greedy
+///    output across all 3 draws;
+/// 3) `temperature=1.0, top_p=0.95, seed=42` (2 calls) stays non-degenerate and reports seed reproducibility.
+pub async fn run_sampling(ctx: &Ctx, f: &mut Findings) {
+    let c = ctx.clone();
+    let fut = Box::pin(async move {
+        let max_tokens = c.profile.max_tokens().min(1024);
+        let prompt = user(SAMPLING_PROMPT);
+
+        let check_reply = |label: &str, r: &Completion| -> Option<String> {
+            let text = r.message.content.trim();
+            if !r.terminal_ok() {
+                return Some(format!("{label}: non-terminal finish {:?}", r.finish));
+            }
+            if text.is_empty() {
+                return Some(format!("{label}: empty visible content"));
+            }
+            if repeated(text) {
+                return Some(format!("{label}: degenerate repetition"));
+            }
+            None
+        };
+
+        // 1. Greedy (temperature = 0): 2 sequential calls.
+        let mut greedy = Vec::with_capacity(2);
+        for i in 0..2 {
+            let r = c
+                .client
+                .chat(prompt.clone(), opts(&[("max_tokens", json!(max_tokens)), ("temperature", json!(0.0))]))
+                .await?;
+            c.note_reasoning(&r);
+            if let Some(err) = check_reply(&format!("greedy[{i}]"), &r) {
+                return Ok(Probe::new(Status::Fail, err, r.metrics()));
+            }
+            greedy.push(r.message.content.trim().to_string());
+        }
+        let greedy_match = greedy[0] == greedy[1];
+
+        // 2. Unseeded stochastic (temperature = 1.0, top_p = 0.95): 3 sequential calls.
+        let mut unseeded = Vec::with_capacity(3);
+        for i in 0..3 {
+            let r = c
+                .client
+                .chat(
+                    prompt.clone(),
+                    opts(&[("max_tokens", json!(max_tokens)), ("temperature", json!(1.0)), ("top_p", json!(0.95))]),
+                )
+                .await?;
+            c.note_reasoning(&r);
+            if let Some(err) = check_reply(&format!("sampled[{i}]"), &r) {
+                return Ok(Probe::new(Status::Fail, err, r.metrics()));
+            }
+            unseeded.push(r.message.content.trim().to_string());
+        }
+        let unique_unseeded: std::collections::BTreeSet<&str> = unseeded.iter().map(String::as_str).collect();
+        let unseeded_distinct = unique_unseeded.len();
+        let stuck_greedy = unseeded_distinct == 1 && unseeded[0] == greedy[0];
+
+        // 3. Seeded stochastic (temperature = 1.0, top_p = 0.95, seed = 42): 2 sequential calls.
+        let mut seeded: Vec<String> = Vec::with_capacity(2);
+        let mut seed_supported = true;
+        let mut seed_note = String::new();
+        for i in 0..2 {
+            let extra = opts(&[
+                ("max_tokens", json!(max_tokens)),
+                ("temperature", json!(1.0)),
+                ("top_p", json!(0.95)),
+                ("seed", json!(42)),
+            ]);
+            match c.client.chat(prompt.clone(), extra).await {
+                Ok(r) => {
+                    c.note_reasoning(&r);
+                    if let Some(err) = check_reply(&format!("seeded[{i}]"), &r) {
+                        return Ok(Probe::new(Status::Fail, err, r.metrics()));
+                    }
+                    seeded.push(r.message.content.trim().to_string());
+                }
+                Err(e) if i == 0 && matches!(e.status(), Some(400 | 422)) => {
+                    seed_supported = false;
+                    seed_note = format!("seed=42 refused (HTTP {})", e.status().unwrap_or(400));
+                    break;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let seeded_match = (seed_supported && seeded.len() == 2).then(|| seeded[0] == seeded[1]);
+        if seed_supported {
+            seed_note = match seeded_match {
+                Some(true) => "seed=42 matched".into(),
+                Some(false) => "seed=42 differed".into(),
+                None => "seed=42 incomplete".into(),
+            };
+        }
+
+        let advisory = c.profile.bench.determinism_advisory.as_deref();
+        let metrics = json!({
+            "greedy_match": greedy_match,
+            "unseeded_distinct": unseeded_distinct,
+            "stuck_greedy": stuck_greedy,
+            "seed_supported": seed_supported,
+            "seeded_match": seeded_match,
+            "greedy_sample": greedy[0].chars().take(60).collect::<String>(),
+            "unseeded_samples": unseeded.iter().map(|s| s.chars().take(60).collect::<String>()).collect::<Vec<_>>(),
+        });
+
+        let mut parts = vec![
+            format!("T=0 {}", if greedy_match { "matched" } else { "differed" }),
+            format!("T=1.0 {unseeded_distinct}/3 distinct"),
+            seed_note,
+        ];
+        let mut status = Status::Pass;
+        if stuck_greedy {
+            status = c.soft();
+            parts.push("T=1.0 stayed identical to T=0 across all 3 draws (stuck greedy)".into());
+        } else {
+            if !greedy_match {
+                match advisory {
+                    Some(reason) => {
+                        parts.push(format!("T=0 drift advisory ({reason})"));
+                    }
+                    None => {
+                        status = Status::Warn;
+                    }
+                }
+            }
+            if seeded_match == Some(false) {
+                match advisory {
+                    Some(reason) => {
+                        if greedy_match {
+                            parts.push(format!("seed drift advisory ({reason})"));
+                        }
+                    }
+                    None => {
+                        status = Status::Warn;
+                    }
+                }
+            }
+        }
+
+        Ok(Probe::new(status, parts.join("; "), metrics))
+    });
+    run_probe(f, &ctx.client, SAMPLING_ID, "N12", SAMPLING_FIX, fut).await;
+}
+
 /// Run the completed function on 0, 1, 2, 7 in the sandboxed judge. A body cut by max_tokens is judged on one
 /// 256-token retry that stops at the next top-level statement.
 async fn fib_behaves(c: &Ctx, prompt: &str, mut r: Completion) -> Result<Probe, ApiError> {

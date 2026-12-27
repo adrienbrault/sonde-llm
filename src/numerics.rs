@@ -163,6 +163,22 @@ pub struct CaptureOpts {
     pub top_logprobs: u32,
     pub seed: String,
     pub budget_s: f64,
+    /// POST `/reset_prefix_cache` on the server root before priming.
+    pub reset_prefix_cache: bool,
+}
+
+/// KL and top-1 summary over a subset of positions (`pos 0` prefill parity vs `pos 1..N` decode rollout).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PositionSlice {
+    pub positions: usize,
+    pub mean_kl: f64,
+    pub p95_kl: f64,
+    pub max_kl: f64,
+    pub top1: f64,
+    pub top1_pct: f64,
+    pub top1_matches: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_abs_dlogprob: Option<f64>,
 }
 
 /// Pairwise comparison metrics between a reference capture and a candidate capture.
@@ -184,6 +200,12 @@ pub struct PairComparison {
     pub median_fork: Option<f64>,
     pub effective_fork: f64,
     pub forks: Vec<Option<usize>>,
+    /// Position 0 only (pure prefill logit parity across streams before any decode step).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_pos0: Option<PositionSlice>,
+    /// Positions 1..N up to and including each stream's first fork (autoregressive decode rollout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_pos1_plus: Option<PositionSlice>,
 }
 
 /// Floor thresholds applied to candidate pairs.
@@ -345,6 +367,27 @@ fn argmax_token(top: &[TopEntry]) -> Option<&Token> {
     top.iter().max_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal)).map(|e| &e.0)
 }
 
+fn build_slice(kls: &[f64], top1_matches: usize, dlps: &[f64]) -> Option<PositionSlice> {
+    if kls.is_empty() {
+        return None;
+    }
+    let positions = kls.len();
+    let mean_kl = crate::stats::mean(kls).unwrap_or(0.0);
+    let p95_kl = crate::stats::percentile(kls, 0.95).unwrap_or(0.0);
+    let max_kl = kls.iter().copied().fold(0.0_f64, f64::max);
+    let top1 = top1_matches as f64 / positions as f64;
+    Some(PositionSlice {
+        positions,
+        mean_kl,
+        p95_kl,
+        max_kl,
+        top1,
+        top1_pct: top1 * 100.0,
+        top1_matches,
+        mean_abs_dlogprob: crate::stats::mean(dlps),
+    })
+}
+
 /// Compare two capture records stream by stream along their common prefix (up to and including each stream's first fork).
 pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<PairComparison, String> {
     if ref_rec.streams.len() != cand_rec.streams.len() {
@@ -363,6 +406,12 @@ pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<Pair
     let mut kls = Vec::new();
     let mut top1_matches = 0usize;
     let mut dlps = Vec::new();
+    let mut pos0_kls = Vec::with_capacity(ref_rec.streams.len());
+    let mut pos0_top1 = 0usize;
+    let mut pos0_dlps = Vec::with_capacity(ref_rec.streams.len());
+    let mut pos1_kls = Vec::new();
+    let mut pos1_top1 = 0usize;
+    let mut pos1_dlps = Vec::new();
     let mut forks = Vec::with_capacity(ref_rec.streams.len());
 
     for (rs, cs) in ref_rec.streams.iter().zip(cand_rec.streams.iter()) {
@@ -377,16 +426,40 @@ pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<Pair
         for j in 0..len {
             let r_top = &rs.top[j];
             let c_top = &cs.top[j];
-            kls.push(position_kl(r_top, c_top));
-            if argmax_token(r_top) == argmax_token(c_top) {
+            let kl = position_kl(r_top, c_top);
+            let matched = argmax_token(r_top) == argmax_token(c_top);
+            let chosen = &rs.ids[j];
+            let dlp = match (r_top.iter().find(|e| &e.0 == chosen), c_top.iter().find(|e| &e.0 == chosen)) {
+                (Some(r_entry), Some(c_entry)) => Some((r_entry.1 - c_entry.1).abs()),
+                _ => None,
+            };
+
+            kls.push(kl);
+            if matched {
                 top1_matches += 1;
             }
-            let chosen = &rs.ids[j];
-            if let (Some(r_entry), Some(c_entry)) =
-                (r_top.iter().find(|e| &e.0 == chosen), c_top.iter().find(|e| &e.0 == chosen))
-            {
-                dlps.push((r_entry.1 - c_entry.1).abs());
+            if let Some(d) = dlp {
+                dlps.push(d);
             }
+
+            if j == 0 {
+                pos0_kls.push(kl);
+                if matched {
+                    pos0_top1 += 1;
+                }
+                if let Some(d) = dlp {
+                    pos0_dlps.push(d);
+                }
+            } else {
+                pos1_kls.push(kl);
+                if matched {
+                    pos1_top1 += 1;
+                }
+                if let Some(d) = dlp {
+                    pos1_dlps.push(d);
+                }
+            }
+
             if rs.ids[j] != cs.ids[j] {
                 fork = Some(j);
                 break;
@@ -427,6 +500,8 @@ pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<Pair
         median_fork,
         effective_fork,
         forks,
+        prefill_pos0: build_slice(&pos0_kls, pos0_top1, &pos0_dlps),
+        decode_pos1_plus: build_slice(&pos1_kls, pos1_top1, &pos1_dlps),
     })
 }
 
@@ -521,6 +596,22 @@ impl PairComparison {
             fork
         )
     }
+    pub fn format_pos_split(&self) -> Option<String> {
+        let mut parts = Vec::new();
+        if let Some(p0) = &self.prefill_pos0 {
+            parts.push(format!(
+                "pos0 (prefill): mean KL {:.6}, max {:.4}, top-1 {}/{} ({:.2} %)",
+                p0.mean_kl, p0.max_kl, p0.top1_matches, p0.positions, p0.top1_pct
+            ));
+        }
+        if let Some(d1) = &self.decode_pos1_plus {
+            parts.push(format!(
+                "pos1+ (decode): {} pos, mean KL {:.6}, max {:.4}, top-1 {}/{} ({:.2} %)",
+                d1.positions, d1.mean_kl, d1.max_kl, d1.top1_matches, d1.positions, d1.top1_pct
+            ));
+        }
+        (!parts.is_empty()).then(|| parts.join("; "))
+    }
 }
 
 impl VerdictReport {
@@ -528,9 +619,15 @@ impl VerdictReport {
         let mut lines = Vec::new();
         for p in &self.floor_pairs {
             lines.push(format!("[floor] {}", p.format_line()));
+            if let Some(split) = p.format_pos_split() {
+                lines.push(format!("        {split}"));
+            }
         }
         for p in &self.candidate_pairs {
             lines.push(format!("[cand]  {}", p.format_line()));
+            if let Some(split) = p.format_pos_split() {
+                lines.push(format!("        {split}"));
+            }
         }
         let cand_brief: Vec<String> = self
             .candidate_pairs
@@ -672,6 +769,14 @@ pub async fn capture(opts: &CaptureOpts) -> Result<CaptureRecord, String> {
     let prompts = Arc::new(build_prompts(opts.streams, opts.depth_tokens, &opts.seed));
     let salts: Arc<Vec<String>> =
         Arc::new((0..opts.streams).map(|i| cache_salt(&opts.seed, opts.depth_tokens, i)).collect());
+
+    if opts.reset_prefix_cache {
+        client
+            .post_root_text("/reset_prefix_cache", &json!({}), &[], Some(std::time::Duration::from_secs(30)))
+            .await
+            .map_err(|e| format!("--reset-prefix-cache POST /reset_prefix_cache failed: {e}"))?;
+        eprintln!("NUMERICS {} reset prefix cache via POST /reset_prefix_cache", opts.label);
+    }
 
     // 1. Prime all stream prefixes (max_tokens = 1, prime_conc in flight).
     let prime_t0 = Instant::now();
@@ -872,6 +977,18 @@ mod tests {
         assert_eq!(cmp.median_fork, Some(2.0));
         assert_eq!(cmp.identical_streams, 0);
         assert!((cmp.top1 - 2.0 / 3.0).abs() < 1e-12);
+        // pos 0 is pure prefill (exact match here), while pos 1..=2 carries the decode fork.
+        let p0 = cmp.prefill_pos0.as_ref().unwrap();
+        assert_eq!((p0.positions, p0.top1_matches), (1, 1));
+        assert!(p0.mean_kl.abs() < 1e-12);
+        let d1 = cmp.decode_pos1_plus.as_ref().unwrap();
+        assert_eq!((d1.positions, d1.top1_matches), (2, 1));
+        assert!(d1.mean_kl > 0.0);
+        let split = cmp.format_pos_split().unwrap();
+        assert!(
+            split.contains("pos0 (prefill): mean KL 0.000000") && split.contains("pos1+ (decode): 2 pos"),
+            "{split}"
+        );
     }
 
     #[test]

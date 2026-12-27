@@ -15,6 +15,8 @@ struct MockConfig {
     fork_at: Option<usize>,
     /// Probability perturbation applied to the top-1 token.
     shift_p: f64,
+    /// Count of `POST /reset_prefix_cache` calls received.
+    resets: usize,
 }
 
 async fn start_mock(cfg: MockConfig) -> (String, Arc<Mutex<MockConfig>>) {
@@ -23,6 +25,13 @@ async fn start_mock(cfg: MockConfig) -> (String, Arc<Mutex<MockConfig>>) {
         .route(
             "/v1/models",
             get(|| async { Json(json!({"object": "list", "data": [{"id": "mock-model", "object": "model"}]})) }),
+        )
+        .route(
+            "/reset_prefix_cache",
+            post(|State(st): State<Arc<Mutex<MockConfig>>>| async move {
+                st.lock().unwrap().resets += 1;
+                Json(json!({"ok": true}))
+            }),
         )
         .route("/v1/chat/completions", post(handle_chat))
         .with_state(Arc::clone(&state));
@@ -96,14 +105,14 @@ fn sonde_bin() -> &'static str {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn numerics_save_ref_and_verdict_end_to_end() {
-    let (base_url, state) = start_mock(MockConfig { fork_at: None, shift_p: 0.0 }).await;
+    let (base_url, state) = start_mock(MockConfig { fork_at: None, shift_p: 0.0, resets: 0 }).await;
     let tmp = tempfile::tempdir().unwrap();
     let a1 = tmp.path().join("A1.json");
     let a2 = tmp.path().join("A2.json");
     let good_json = tmp.path().join("good-verdict.json");
     let shift_json = tmp.path().join("shift-verdict.json");
 
-    // 1. Capture baseline reference A1.
+    // 1. Capture baseline reference A1 (with --reset-prefix-cache).
     let out = Command::new(sonde_bin())
         .args([
             "numerics",
@@ -121,12 +130,14 @@ async fn numerics_save_ref_and_verdict_end_to_end() {
             "24",
             "--top-logprobs",
             "3",
+            "--reset-prefix-cache",
             "--save-ref",
             a1.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(out.status.success(), "A1 failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(state.lock().unwrap().resets, 1, "expected POST /reset_prefix_cache once");
     assert!(a1.is_file());
     let a1_text = std::fs::read_to_string(&a1).unwrap();
     assert!(!a1_text.contains("base_url") && !a1_text.contains("127.0.0.1"), "saved ref leaked endpoint: {a1_text}");
@@ -201,9 +212,13 @@ async fn numerics_save_ref_and_verdict_end_to_end() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(stdout.contains("NUMERICS_VERDICT WITHIN_FLOOR"), "stdout: {stdout}");
+    assert!(stdout.contains("pos0 (prefill):") && stdout.contains("pos1+ (decode):"), "stdout: {stdout}");
     let rep: Value = serde_json::from_str(&std::fs::read_to_string(&good_json).unwrap()).unwrap();
     assert_eq!(rep["verdict"], "WITHIN_FLOOR");
     assert_eq!(rep["bounds"]["source"], "empirical_floor");
+    assert_eq!(rep["candidate_pairs"][0]["prefill_pos0"]["positions"], 4);
+    assert_eq!(rep["candidate_pairs"][0]["prefill_pos0"]["top1_matches"], 4);
+    assert!(rep["candidate_pairs"][0]["decode_pos1_plus"]["positions"].as_u64().unwrap() > 0);
 
     // 4. Compare shifted candidate live -> SHIFT (exit 1).
     {

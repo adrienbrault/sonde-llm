@@ -33,6 +33,7 @@ async fn healthy_server_passes_every_live_check() {
         "raw-fib",
         "chat-mult",
         "stop-sequence",
+        "sampling-sanity",
         "image-read",
         "image-history",
         "image-ingest",
@@ -174,6 +175,40 @@ async fn a_stop_sequence_ends_the_answer_where_it_starts() {
     // A profile that declares the raw route: missing, it fails.
     let fs = fs_nocomp;
     assert_eq!(status_of(&fs, "stop-sequence").unwrap().status, Status::Fail, "{}", show(&fs));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sampling_sanity_checks_greedy_unseeded_and_seeded_regimes() {
+    let (fs_ok, fs_stuck_prof, fs_stuck_auto, fs_degen, fs_greedy_drift, fs_seed_ign) = tokio::join!(
+        live(mode(&[]), false, healthy_profile()),
+        live(mode(&["sampling_stuck_greedy"]), false, healthy_profile()),
+        live(mode(&["sampling_stuck_greedy"]), true, json!({})),
+        live(mode(&["sampling_degenerate"]), false, healthy_profile()),
+        live(mode(&["sampling_greedy_drift"]), false, healthy_profile()),
+        live(mode(&["sampling_seed_ignored"]), false, healthy_profile()),
+    );
+    let ok = status_of(&fs_ok, "sampling-sanity").unwrap();
+    assert_eq!(ok.status, Status::Pass, "{}", ok.detail);
+    assert!(ok.detail.contains("T=0 matched") && ok.detail.contains("seed=42 matched"), "{}", ok.detail);
+
+    let stuck_p = status_of(&fs_stuck_prof, "sampling-sanity").unwrap();
+    assert_eq!(stuck_p.status, Status::Fail, "{}", stuck_p.detail);
+    assert!(stuck_p.detail.contains("stuck greedy"), "{}", stuck_p.detail);
+
+    let stuck_a = status_of(&fs_stuck_auto, "sampling-sanity").unwrap();
+    assert_eq!(stuck_a.status, Status::Warn, "{}", stuck_a.detail);
+
+    let degen = status_of(&fs_degen, "sampling-sanity").unwrap();
+    assert_eq!(degen.status, Status::Fail, "{}", degen.detail);
+    assert!(degen.detail.contains("degenerate repetition"), "{}", degen.detail);
+
+    let gdrift = status_of(&fs_greedy_drift, "sampling-sanity").unwrap();
+    assert_eq!(gdrift.status, Status::Warn, "{}", gdrift.detail);
+    assert!(gdrift.detail.contains("T=0 differed"), "{}", gdrift.detail);
+
+    let sign = status_of(&fs_seed_ign, "sampling-sanity").unwrap();
+    assert_eq!(sign.status, Status::Warn, "{}", sign.detail);
+    assert!(sign.detail.contains("seed=42 differed"), "{}", sign.detail);
 }
 
 async fn n13_with_budget(m: Mode, p: serde_json::Value, budget_s: f64) -> sonde_llm::schema::Finding {

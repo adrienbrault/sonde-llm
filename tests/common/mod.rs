@@ -324,6 +324,8 @@ pub struct St {
     asked: AtomicUsize,
     /// Load model: chat requests received per prompt (`short_sights`).
     sights: Mutex<std::collections::HashMap<u64, usize>>,
+    /// Counter for unseeded/drifting sampling-sanity draws.
+    sampling_draws: std::sync::atomic::AtomicU64,
 }
 
 pub struct Mock {
@@ -366,6 +368,7 @@ pub async fn start(mode: Mode) -> Mock {
         streamed: AtomicUsize::new(0),
         asked: AtomicUsize::new(0),
         sights: Mutex::new(Default::default()),
+        sampling_draws: std::sync::atomic::AtomicU64::new(0),
     });
     let routes = Router::new()
         .route("/v1/models", get(models))
@@ -745,6 +748,34 @@ fn generate(st: &St, req: &Value, chat: bool) -> Gen {
         "Canberra".into()
     } else if prompt.contains("ELEPHANT") {
         "TNAHPELE".into()
+    } else if prompt.contains("fictional planet name") {
+        let temp = req.get("temperature").and_then(Value::as_f64).unwrap_or(0.0);
+        let seed = req.get("seed").and_then(Value::as_u64);
+        if temp > 0.0 && mode.has("sampling_degenerate") {
+            "!!!! ".repeat(40)
+        } else if temp == 0.0 {
+            if mode.has("sampling_greedy_drift") {
+                let n = st.sampling_draws.fetch_add(1, Ordering::Relaxed);
+                if n.is_multiple_of(2) { "Aethelgard".into() } else { "Borealis".into() }
+            } else {
+                "Aethelgard".into()
+            }
+        } else if mode.has("sampling_stuck_greedy") {
+            "Aethelgard".into()
+        } else if let Some(s) = seed {
+            if mode.has("sampling_seed_ignored") {
+                const POOL: [&str; 4] = ["Vespera", "Thalassa", "Korvax", "Solara"];
+                let n = st.sampling_draws.fetch_add(1, Ordering::Relaxed) as usize;
+                POOL[n % POOL.len()].into()
+            } else {
+                const SEEDED: [&str; 4] = ["Vespera", "Caldris", "Ophion", "Zephyria"];
+                SEEDED[(s as usize) % SEEDED.len()].into()
+            }
+        } else {
+            const POOL: [&str; 4] = ["Thalassa", "Korvax", "Solara", "Nereid"];
+            let n = st.sampling_draws.fetch_add(1, Ordering::Relaxed) as usize;
+            POOL[n % POOL.len()].into()
+        }
     } else if prompt.contains("screenshots") {
         "Red".into()
     } else if prompt.contains("word") {

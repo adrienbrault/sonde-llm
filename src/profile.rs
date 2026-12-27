@@ -262,6 +262,14 @@ pub struct BucketRow {
     pub top_kernels: Vec<BucketKernel>,
 }
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_f64(v: &f64) -> bool {
+    *v == 0.0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TraceSummary {
     pub trace: String,
@@ -273,6 +281,16 @@ pub struct TraceSummary {
     /// Percentage slower than the fastest trace in the set (0.0 for the fastest rank/trace).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skew_vs_min_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_span_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_gpu_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_gap_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_util_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dtoh_syncs: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -284,6 +302,26 @@ pub struct ProfileReport {
     pub total_gpu_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step_ms: Option<f64>,
+    /// Total GPU timeline wall span (`max(end) - min(start)`, summed per trace) in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wall_span_ms: Option<f64>,
+    /// Interval-union GPU active wall time (overlapping streams merged, summed per trace) in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_gpu_ms: Option<f64>,
+    /// Unoccupied GPU idle gap (`wall_span_ms - active_gpu_ms`, e.g. host launch/DtoH sync bubbles) in ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_gap_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_gap_per_step_ms: Option<f64>,
+    /// `active_gpu_ms / wall_span_ms * 100`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_util_pct: Option<f64>,
+    /// Number of GPU DtoH memcpy events (host-sync / `.item()` stalls).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dtoh_syncs: u64,
+    /// Total duration of GPU DtoH memcpy events in ms.
+    #[serde(default, skip_serializing_if = "is_zero_f64")]
+    pub dtoh_ms: f64,
     /// Bucket -> per-step ms when `steps` is known, else total ms (compatible with `ProfileSummary`).
     pub buckets: BTreeMap<String, f64>,
     pub bucket_rows: Vec<BucketRow>,
@@ -306,6 +344,19 @@ impl ProfileReport {
             _ => format!("### GPU Profile ({} trace(s), {:.3} ms total)\n\n", self.traces, self.total_gpu_ms),
         };
         out.push_str(&header);
+        if let (Some(wall), Some(active), Some(idle), Some(util)) =
+            (self.wall_span_ms, self.active_gpu_ms, self.idle_gap_ms, self.gpu_util_pct)
+        {
+            let idle_step = self.idle_gap_per_step_ms.map_or_else(String::new, |v| format!(" ({v:.3} ms/step)"));
+            let dtoh = if self.dtoh_syncs > 0 {
+                format!(", DtoH syncs: {} ({:.3} ms)", self.dtoh_syncs, self.dtoh_ms)
+            } else {
+                ", DtoH syncs: 0".to_string()
+            };
+            out.push_str(&format!(
+                "GPU timeline: wall {wall:.3} ms, active {active:.3} ms ({util:.1}% util), idle gap {idle:.3} ms{idle_step}{dtoh}\n\n"
+            ));
+        }
         out.push_str("| Bucket | Calls | us | Total ms | ms/step | Share |\n");
         out.push_str("|---|---:|---:|---:|---:|---:|\n");
         for b in &self.bucket_rows {
@@ -340,14 +391,19 @@ impl ProfileReport {
         }
         if self.per_trace.len() > 1 {
             out.push_str("\n### Per-Trace / Rank Skew\n\n");
-            out.push_str("| Trace | Steps | Total ms | ms/step | Skew vs min |\n");
-            out.push_str("|---|---:|---:|---:|---:|\n");
+            out.push_str("| Trace | Steps | Total ms | ms/step | Skew vs min | GPU util | Idle ms | DtoH |\n");
+            out.push_str("|---|---:|---:|---:|---:|---:|---:|---:|\n");
             for t in &self.per_trace {
                 let st = t.steps.map_or_else(|| "—".to_string(), |v| v.to_string());
                 let ps = t.step_ms.map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
                 let sk = t.skew_vs_min_pct.map_or_else(|| "—".to_string(), |v| format!("{v:+.1}%"));
+                let ut = t.gpu_util_pct.map_or_else(|| "—".to_string(), |v| format!("{v:.1}%"));
+                let id = t.idle_gap_ms.map_or_else(|| "—".to_string(), |v| format!("{v:.3}"));
                 let name = t.trace.replace('|', "\\|");
-                out.push_str(&format!("| `{name}` | {st} | {:.3} | {ps} | {sk} |\n", t.total_gpu_ms));
+                out.push_str(&format!(
+                    "| `{name}` | {st} | {:.3} | {ps} | {sk} | {ut} | {id} | {} |\n",
+                    t.total_gpu_ms, t.dtoh_syncs
+                ));
             }
         }
         out.push_str("\n### Top Kernels\n\n");
@@ -406,12 +462,80 @@ fn is_gpu_kernel(ev: &Value) -> bool {
         return false;
     }
     let cat = ev.get("cat").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
-    if cat.contains("kernel") || cat.contains("gpu_op") || cat.contains("nccl") || cat == "gpu" {
+    if cat.contains("kernel")
+        || cat.contains("gpu_op")
+        || cat.contains("gpu_memcpy")
+        || cat.contains("gpu_memset")
+        || cat.contains("nccl")
+        || cat == "gpu"
+    {
         return true;
     }
     // Fallback: events carrying a GPU device arg outside CPU/Python/annotation categories.
     let cpu = cat.contains("cpu") || cat.contains("python") || cat.contains("annotation") || cat.contains("runtime");
     !cpu && ev.pointer("/args/device").is_some()
+}
+
+fn is_dtoh_memcpy(ev: &Value, name: &str) -> bool {
+    let cat = ev.get("cat").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    let lower = name.to_ascii_lowercase();
+    let is_memcpy = cat.contains("memcpy") || lower.contains("memcpy");
+    is_memcpy
+        && (lower.contains("dtoh")
+            || lower.contains("d2h")
+            || lower.contains("device -> pinned")
+            || lower.contains("device -> pageable")
+            || lower.contains("device to host"))
+}
+
+/// Merge overlapping GPU intervals `[start, end]` into `(wall_span_us, active_us, idle_gap_us)`.
+fn timeline_stats(intervals: &mut [(f64, f64)]) -> Option<(f64, f64, f64)> {
+    if intervals.is_empty() {
+        return None;
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    let min_start = intervals[0].0;
+    let mut max_end = intervals[0].1;
+    let mut cur_s = intervals[0].0;
+    let mut cur_e = intervals[0].1;
+    let mut active = 0.0;
+    for &(s, e) in &intervals[1..] {
+        if e > max_end {
+            max_end = e;
+        }
+        if s <= cur_e {
+            if e > cur_e {
+                cur_e = e;
+            }
+        } else {
+            active += cur_e - cur_s;
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    active += cur_e - cur_s;
+    let wall_span = (max_end - min_start).max(0.0);
+    let idle_gap = (wall_span - active).max(0.0);
+    Some((wall_span, active, idle_gap))
+}
+
+/// Expand positional trace arguments: pass `-` (stdin) and files through; recursively collect `.json`/`.json.gz` from directories.
+pub fn expand_trace_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::with_capacity(inputs.len());
+    for p in inputs {
+        if p == Path::new("-") {
+            out.push(p.clone());
+        } else if p.is_dir() {
+            let found = collect_trace_files(p, None)?;
+            if found.is_empty() {
+                return Err(format!("{}: no .json or .json.gz trace files found", p.display()));
+            }
+            out.extend(found);
+        } else {
+            out.push(p.clone());
+        }
+    }
+    Ok(out)
 }
 
 fn is_step_marker(ev: &Value) -> bool {
@@ -440,13 +564,14 @@ fn classify<'a>(rules: &'a [CompiledRule], name: &str, unmatched: &'a str) -> &'
     rules.iter().find(|r| r.re.is_match(name)).map(|r| r.bucket.as_str()).unwrap_or(unmatched)
 }
 
-/// Reduce one or more Kineto / Chrome trace files (`.json` or `.json.gz`) into bucket and top-kernel summaries.
+/// Reduce one or more Kineto / Chrome trace files (or directories of `.json`/`.json.gz`) into bucket, timeline, and top-kernel summaries.
 pub fn reduce_files(
     paths: &[std::path::PathBuf],
     rules: &[RuleSpec],
     steps_override: Option<u64>,
 ) -> Result<ProfileReport, String> {
-    if paths.is_empty() {
+    let expanded = expand_trace_inputs(paths)?;
+    if expanded.is_empty() {
         return Err("profile reduce needs at least one trace file".into());
     }
     let compiled = compile_rules(rules)?;
@@ -454,9 +579,22 @@ pub fn reduce_files(
     // (name, bucket) -> (count, microseconds). Chrome-trace `dur` is already microseconds.
     let mut kernels: BTreeMap<(String, String), (u64, f64)> = BTreeMap::new();
     let mut detected_steps: u64 = 0;
-    let mut raw_traces: Vec<(String, u64, f64)> = Vec::with_capacity(paths.len());
+    struct RawTrace {
+        label: String,
+        steps: u64,
+        gpu_us: f64,
+        timeline: Option<(f64, f64, f64)>,
+        dtoh_syncs: u64,
+    }
+    let mut raw_traces: Vec<RawTrace> = Vec::with_capacity(expanded.len());
+    let mut total_wall_span_us = 0.0_f64;
+    let mut total_active_us = 0.0_f64;
+    let mut total_idle_gap_us = 0.0_f64;
+    let mut any_timeline = false;
+    let mut total_dtoh_syncs: u64 = 0;
+    let mut total_dtoh_us = 0.0_f64;
 
-    for path in paths {
+    for path in &expanded {
         let v = read_trace_json(path)?;
         let events = v
             .get("traceEvents")
@@ -465,6 +603,8 @@ pub fn reduce_files(
             .ok_or_else(|| format!("{}: expected Chrome trace object with traceEvents array", path.display()))?;
         let mut trace_steps: u64 = 0;
         let mut trace_us: f64 = 0.0;
+        let mut trace_dtoh_syncs: u64 = 0;
+        let mut intervals: Vec<(f64, f64)> = Vec::new();
         for ev in events {
             if is_step_marker(ev) {
                 detected_steps += 1;
@@ -479,25 +619,46 @@ pub fn reduce_files(
             };
             let dur_us = ev.get("dur").and_then(Value::as_f64).unwrap_or(0.0);
             trace_us += dur_us;
+            if let Some(ts) = ev.get("ts").and_then(Value::as_f64).filter(|t| t.is_finite()) {
+                intervals.push((ts, ts + dur_us));
+            }
+            if is_dtoh_memcpy(ev, name) {
+                trace_dtoh_syncs += 1;
+                total_dtoh_syncs += 1;
+                total_dtoh_us += dur_us;
+            }
             let bucket = classify(&compiled, name, unmatched).to_string();
             let e = kernels.entry((name.to_string(), bucket)).or_insert((0, 0.0));
             e.0 += 1;
             e.1 += dur_us;
+        }
+        let timeline = timeline_stats(&mut intervals);
+        if let Some((w, a, g)) = timeline {
+            any_timeline = true;
+            total_wall_span_us += w;
+            total_active_us += a;
+            total_idle_gap_us += g;
         }
         let label = if path == Path::new("-") {
             "<stdin>".to_string()
         } else {
             path.file_name().and_then(|s| s.to_str()).unwrap_or_else(|| path.to_str().unwrap_or("")).to_string()
         };
-        raw_traces.push((label, trace_steps, trace_us));
+        raw_traces.push(RawTrace {
+            label,
+            steps: trace_steps,
+            gpu_us: trace_us,
+            timeline,
+            dtoh_syncs: trace_dtoh_syncs,
+        });
     }
 
     let per_trace: Vec<TraceSummary> = if raw_traces.len() > 1 {
         let basis_ms: Vec<f64> = raw_traces
             .iter()
-            .map(|(_, st, us)| {
-                let total_ms = us / 1000.0;
-                let s = steps_override.or_else(|| (*st > 0).then_some(*st));
+            .map(|rt| {
+                let total_ms = rt.gpu_us / 1000.0;
+                let s = steps_override.or_else(|| (rt.steps > 0).then_some(rt.steps));
                 s.filter(|&n| n > 0).map_or(total_ms, |n| total_ms / n as f64)
             })
             .collect();
@@ -505,13 +666,33 @@ pub fn reduce_files(
         raw_traces
             .into_iter()
             .zip(basis_ms)
-            .map(|((trace, st, us), basis)| {
-                let total_gpu_ms = round3(us / 1000.0);
-                let st_opt = steps_override.or_else(|| (st > 0).then_some(st));
-                let step_ms = st_opt.filter(|&n| n > 0).map(|n| round3(us / 1000.0 / n as f64));
+            .map(|(rt, basis)| {
+                let total_gpu_ms = round3(rt.gpu_us / 1000.0);
+                let st_opt = steps_override.or_else(|| (rt.steps > 0).then_some(rt.steps));
+                let step_ms = st_opt.filter(|&n| n > 0).map(|n| round3(rt.gpu_us / 1000.0 / n as f64));
                 let skew = (min_basis.is_finite() && min_basis > 0.0 && basis > 0.0)
                     .then(|| round3((basis - min_basis) * 100.0 / min_basis));
-                TraceSummary { trace, steps: st_opt, total_gpu_ms, step_ms, skew_vs_min_pct: skew }
+                let (wall_span_ms, active_gpu_ms, idle_gap_ms, gpu_util_pct) = match rt.timeline {
+                    Some((w, a, g)) => (
+                        Some(round3(w / 1000.0)),
+                        Some(round3(a / 1000.0)),
+                        Some(round3(g / 1000.0)),
+                        (w > 0.0).then(|| round3(a * 100.0 / w)),
+                    ),
+                    None => (None, None, None, None),
+                };
+                TraceSummary {
+                    trace: rt.label,
+                    steps: st_opt,
+                    total_gpu_ms,
+                    step_ms,
+                    skew_vs_min_pct: skew,
+                    wall_span_ms,
+                    active_gpu_ms,
+                    idle_gap_ms,
+                    gpu_util_pct,
+                    dtoh_syncs: rt.dtoh_syncs,
+                }
             })
             .collect()
     } else {
@@ -523,6 +704,17 @@ pub fn reduce_files(
     let total_gpu_ms = total_us / 1000.0;
     let step_ms = steps.filter(|&s| s > 0).map(|s| round3(total_gpu_ms / s as f64));
     let per_step = |us: f64| steps.filter(|&s| s > 0).map(|s| round3(us / 1000.0 / s as f64));
+    let (wall_span_ms, active_gpu_ms, idle_gap_ms, idle_gap_per_step_ms, gpu_util_pct) = if any_timeline {
+        (
+            Some(round3(total_wall_span_us / 1000.0)),
+            Some(round3(total_active_us / 1000.0)),
+            Some(round3(total_idle_gap_us / 1000.0)),
+            per_step(total_idle_gap_us),
+            (total_wall_span_us > 0.0).then(|| round3(total_active_us * 100.0 / total_wall_span_us)),
+        )
+    } else {
+        (None, None, None, None, None)
+    };
 
     let mut grouped: BTreeMap<String, KernelAcc> = BTreeMap::new();
     for ((name, bucket), (count, us)) in kernels {
@@ -584,10 +776,17 @@ pub fn reduce_files(
 
     Ok(ProfileReport {
         schema: PROFILE_SCHEMA.into(),
-        traces: paths.len(),
+        traces: expanded.len(),
         steps,
         total_gpu_ms: round3(total_gpu_ms),
         step_ms,
+        wall_span_ms,
+        active_gpu_ms,
+        idle_gap_ms,
+        idle_gap_per_step_ms,
+        gpu_util_pct,
+        dtoh_syncs: total_dtoh_syncs,
+        dtoh_ms: round3(total_dtoh_us / 1000.0),
         buckets,
         bucket_rows,
         top_kernels,
@@ -638,6 +837,20 @@ pub struct ProfileDiff {
     pub delta_ms: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_gpu_util_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_gpu_util_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_idle_gap_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_idle_gap_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_idle_gap_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_dtoh_syncs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_dtoh_syncs: Option<u64>,
     pub buckets: Vec<BucketDelta>,
     pub top_kernel_deltas: Vec<KernelDelta>,
 }
@@ -700,6 +913,18 @@ pub fn diff_reports(base: &ProfileReport, cand: &ProfileReport, base_label: &str
     top_kernel_deltas.sort_by(|a, b| b.delta_ms.abs().total_cmp(&a.delta_ms.abs()).then_with(|| a.name.cmp(&b.name)));
     top_kernel_deltas.truncate(TOP_KERNELS);
 
+    let base_idle_gap_ms = if per_step { base.idle_gap_per_step_ms } else { base.idle_gap_ms };
+    let candidate_idle_gap_ms = if per_step { cand.idle_gap_per_step_ms } else { cand.idle_gap_ms };
+    let delta_idle_gap_ms = match (base_idle_gap_ms, candidate_idle_gap_ms) {
+        (Some(b), Some(c)) => Some(round3(c - b)),
+        _ => None,
+    };
+    let (base_dtoh_syncs, candidate_dtoh_syncs) = if base.wall_span_ms.is_some() || cand.wall_span_ms.is_some() {
+        (Some(base.dtoh_syncs), Some(cand.dtoh_syncs))
+    } else {
+        (None, None)
+    };
+
     ProfileDiff {
         schema: PROFILE_DIFF_SCHEMA.into(),
         base: base_label.into(),
@@ -709,6 +934,13 @@ pub fn diff_reports(base: &ProfileReport, cand: &ProfileReport, base_label: &str
         candidate_total_ms: round3(cand_total),
         delta_ms: round3(cand_total - base_total),
         delta_pct: delta_pct(base_total, cand_total),
+        base_gpu_util_pct: base.gpu_util_pct,
+        candidate_gpu_util_pct: cand.gpu_util_pct,
+        base_idle_gap_ms,
+        candidate_idle_gap_ms,
+        delta_idle_gap_ms,
+        base_dtoh_syncs,
+        candidate_dtoh_syncs,
         buckets,
         top_kernel_deltas,
     }
@@ -722,6 +954,22 @@ impl ProfileDiff {
             "### GPU Profile Diff: `{}` vs `{}` ({}: {:.3} -> {:.3}, {:+.3} / {})\n\n",
             self.base, self.candidate, self.unit, self.base_total_ms, self.candidate_total_ms, self.delta_ms, pct_str
         ));
+        if let (Some(bu), Some(cu), Some(bi), Some(ci), Some(di)) = (
+            self.base_gpu_util_pct,
+            self.candidate_gpu_util_pct,
+            self.base_idle_gap_ms,
+            self.candidate_idle_gap_ms,
+            self.delta_idle_gap_ms,
+        ) {
+            let dtoh = match (self.base_dtoh_syncs, self.candidate_dtoh_syncs) {
+                (Some(bd), Some(cd)) => format!(", DtoH syncs {bd} -> {cd}"),
+                _ => String::new(),
+            };
+            out.push_str(&format!(
+                "GPU timeline: util {bu:.1}% -> {cu:.1}%, idle gap {bi:.3} -> {ci:.3} {} ({di:+.3}){dtoh}\n\n",
+                self.unit
+            ));
+        }
         out.push_str(&format!("| Bucket | Base ({}) | Cand ({}) | Delta | Delta % |\n", self.unit, self.unit));
         out.push_str("|---|---:|---:|---:|---:|\n");
         for b in &self.buckets {
@@ -1119,5 +1367,42 @@ mod tests {
         let dmd = diff.markdown();
         assert!(dmd.contains("### GPU Profile Diff: `w16` vs `w17`"), "{dmd}");
         assert!(dmd.contains("moe_gemm") && dmd.contains("fused_moe_kernel_fp8"), "{dmd}");
+    }
+
+    #[test]
+    fn gpu_timeline_interval_union_idle_gap_dtoh_and_directory_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("traces");
+        std::fs::create_dir_all(&sub).unwrap();
+        // Two overlapping kernels [1000, 3000] and [2000, 4000] -> active union 3000 us,
+        // then a 2000 us host-sync idle gap [4000, 6000], then a 500 us DtoH memcpy [6000, 6500],
+        // then a 1500 us kernel [6500, 8000].
+        // Total wall span = 8000 - 1000 = 7000 us (7.0 ms).
+        // Active union = 3000 + 500 + 1500 = 5000 us (5.0 ms).
+        // Idle gap = 2000 us (2.0 ms). GPU util = 5000/7000 = 71.429%.
+        let trace = json!({
+            "traceEvents": [
+                {"name": "ProfilerStep#1", "cat": "user_annotation", "ph": "X", "ts": 1000, "dur": 7000},
+                {"name": "nvfp4_grouped_gemm", "cat": "kernel", "ph": "X", "ts": 1000, "dur": 2000},
+                {"name": "flash_mla_fwd_kernel", "cat": "kernel", "ph": "X", "ts": 2000, "dur": 2000},
+                {"name": "Memcpy DtoH (Device -> Pinned)", "cat": "gpu_memcpy", "ph": "X", "ts": 6000, "dur": 500},
+                {"name": "rms_norm_kernel", "cat": "kernel", "ph": "X", "ts": 6500, "dur": 1500}
+            ]
+        });
+        std::fs::write(sub.join("rank0.json"), serde_json::to_vec(&trace).unwrap()).unwrap();
+
+        // Directory passed directly as input expands recursively.
+        let report = reduce_files(&[sub], &preset_rules("moe-sm120").unwrap(), None).unwrap();
+        assert_eq!(report.traces, 1);
+        assert_eq!(report.wall_span_ms, Some(7.0));
+        assert_eq!(report.active_gpu_ms, Some(5.0));
+        assert_eq!(report.idle_gap_ms, Some(2.0));
+        assert_eq!(report.idle_gap_per_step_ms, Some(2.0));
+        assert_eq!(report.gpu_util_pct, Some(71.429));
+        assert_eq!(report.dtoh_syncs, 1);
+        assert_eq!(report.dtoh_ms, 0.5);
+        let md = report.markdown();
+        assert!(md.contains("GPU timeline: wall 7.000 ms, active 5.000 ms (71.4% util), idle gap 2.000 ms"), "{md}");
+        assert!(md.contains("DtoH syncs: 1 (0.500 ms)"), "{md}");
     }
 }

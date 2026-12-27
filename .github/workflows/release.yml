@@ -20,17 +20,17 @@ env:
 
 jobs:
   build:
-    name: Build ${{ matrix.target }}
+    name: Build ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           # Static musl binaries, built in the same Alpine toolchain as the Docker image, on native runners.
-          - { os: ubuntu-24.04, target: x86_64-unknown-linux-musl }
-          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { os: macos-15, target: aarch64-apple-darwin }
-          - { os: macos-15, target: x86_64-apple-darwin }
+          - { name: x86_64-unknown-linux-musl, os: ubuntu-24.04, kind: musl, targets: x86_64-unknown-linux-musl }
+          - { name: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, kind: musl, targets: aarch64-unknown-linux-musl }
+          # Build both macOS architectures on a single arm64 runner to avoid competing for two macOS runners in parallel.
+          - { name: apple-darwin, os: macos-15, kind: macos, targets: "aarch64-apple-darwin x86_64-apple-darwin", rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
     steps:
       - uses: actions/checkout@v4
 
@@ -51,7 +51,7 @@ jobs:
         run: echo "SONDE_LLM_BUILD=$(git describe --always --dirty --abbrev=7 --exclude='*')" >> "$GITHUB_ENV"
 
       - name: Probe Alpine Rust toolchain
-        if: contains(matrix.target, 'musl')
+        if: matrix.kind == 'musl'
         id: alpine_rustc
         run: |
           docker pull -q rust:1-alpine
@@ -59,20 +59,20 @@ jobs:
           echo "key=$ver" >> "$GITHUB_OUTPUT"
 
       - name: Cache Cargo & musl target
-        if: contains(matrix.target, 'musl')
+        if: matrix.kind == 'musl'
         uses: actions/cache@v4
         with:
           path: |
             ${{ runner.temp }}/cargo-registry/index
             ${{ runner.temp }}/cargo-registry/cache
             ${{ runner.temp }}/cargo-git/db
-            target/${{ matrix.target }}
-          key: musl-v1-${{ matrix.target }}-${{ steps.alpine_rustc.outputs.key }}-${{ hashFiles('Cargo.lock') }}
+            target/${{ matrix.name }}
+          key: musl-v1-${{ matrix.name }}-${{ steps.alpine_rustc.outputs.key }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            musl-v1-${{ matrix.target }}-${{ steps.alpine_rustc.outputs.key }}-
+            musl-v1-${{ matrix.name }}-${{ steps.alpine_rustc.outputs.key }}-
 
       - name: Build (musl, Alpine)
-        if: contains(matrix.target, 'musl')
+        if: matrix.kind == 'musl'
         run: |
           mkdir -p "${{ runner.temp }}/cargo-registry" "${{ runner.temp }}/cargo-git" target
           docker run --rm \
@@ -85,29 +85,37 @@ jobs:
             rust:1-alpine sh -euc '
               trap "chown -R '"$(id -u):$(id -g)"' /usr/local/cargo/registry /usr/local/cargo/git target" EXIT
               apk add --no-cache musl-dev >/dev/null
-              cargo build --release --locked --target ${{ matrix.target }}'
+              cargo build --release --locked --target ${{ matrix.name }}'
 
       - uses: dtolnay/rust-toolchain@stable
-        if: contains(matrix.target, 'apple')
+        if: matrix.kind == 'macos'
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.rust_targets }}
       - uses: Swatinem/rust-cache@v2
-        if: contains(matrix.target, 'apple')
+        if: matrix.kind == 'macos'
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.name }}
       - name: Build (macOS)
-        if: contains(matrix.target, 'apple')
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        if: matrix.kind == 'macos'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for target in ${{ matrix.targets }}; do
+            cargo build --release --locked --target "$target"
+          done
 
       - name: Check the binary
         shell: bash
         run: |
-          bin=target/${{ matrix.target }}/release/sonde-llm
-          file "$bin"
-          case "${{ matrix.target }}" in
-            x86_64-apple-darwin) [[ "$(lipo -archs "$bin")" == x86_64 ]] ;;
-            *) "$bin" --version | tee /dev/stderr | grep -q "($SONDE_LLM_BUILD)" ;;
-          esac
+          set -euo pipefail
+          for target in ${{ matrix.targets }}; do
+            bin="target/${target}/release/sonde-llm"
+            file "$bin"
+            case "$target" in
+              x86_64-apple-darwin) [[ "$(lipo -archs "$bin")" == x86_64 ]] ;;
+              *) "$bin" --version | tee /dev/stderr | grep -q "($SONDE_LLM_BUILD)" ;;
+            esac
+          done
           # A published binary names its commit: receipts record it as the build that measured them.
           if [[ "$GITHUB_REF" == refs/tags/v* && "$SONDE_LLM_BUILD" == *-dirty ]]; then
             echo "::error::release build from a dirty tree ($SONDE_LLM_BUILD)"
@@ -117,16 +125,19 @@ jobs:
       - name: Package
         shell: bash
         run: |
-          name=sonde-llm-${{ matrix.target }}
-          mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/sonde-llm" README.md LICENSE "dist/$name/"
-          tar -C dist -czf "dist/$name.tar.gz" "$name"
-          (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          set -euo pipefail
+          for target in ${{ matrix.targets }}; do
+            name="sonde-llm-${target}"
+            mkdir -p "dist/$name"
+            cp "target/${target}/release/sonde-llm" README.md LICENSE "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+            (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sonde-llm-${{ matrix.target }}
-          path: dist/sonde-llm-${{ matrix.target }}.tar.gz*
+          name: sonde-llm-${{ matrix.name }}
+          path: dist/sonde-llm-*.tar.gz*
           if-no-files-found: error
           retention-days: 14
 

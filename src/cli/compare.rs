@@ -424,13 +424,15 @@ pub(crate) struct ScoreArgs {
 
 #[derive(Subcommand)]
 pub(crate) enum ProfileCmd {
-    /// Reduce one or more Kineto / Chrome-trace JSON (or `.json.gz`) files into GPU kernel bucket and top-kernel tables.
+    /// Reduce one or more Kineto / Chrome-trace `.json` / `.json.gz` files (or directories of them) into GPU kernel
+    /// bucket, timeline (active union, idle gap, DtoH syncs), and top-kernel tables.
     ///
     /// `--preset` selects `default`, `moe-sm80`, `moe-sm120`, or `dense-cuda`. `--buckets` reads a custom JSON array.
     /// Without either, the legacy generic rules are used. `--json-out` includes per-bucket `us`, `pct`, `count`, and
     /// `top_kernels` (the three longest kernels in that bucket).
     Reduce {
-        /// Chrome-trace `.json` or `.json.gz` files to aggregate (pass `-` to stream plain or gzip JSON from stdin).
+        /// Chrome-trace `.json` / `.json.gz` files or directories to aggregate (pass `-` to stream plain or gzip JSON
+        /// from stdin).
         #[arg(required = true)]
         traces: Vec<PathBuf>,
         /// Built-in architecture map: `default`, `moe-sm80`, `moe-sm120`, or `dense-cuda`.
@@ -450,25 +452,31 @@ pub(crate) enum ProfileCmd {
         /// Override step count for ms/step normalization (default: auto-detected from ProfilerStep events).
         #[arg(long)]
         steps: Option<u64>,
-        /// Also write the structured profile summary (`sonde-llm/profile-reduce/v1`) as JSON.
-        #[arg(long, value_name = "FILE")]
+        /// Also write the structured profile summary (`sonde-llm/profile-reduce/v1`) as JSON (`--out` is the same flag).
+        #[arg(long, alias = "out", value_name = "FILE")]
         json_out: Option<PathBuf>,
+        /// Also write the Markdown summary here (`--markdown` is the same flag).
+        #[arg(long, alias = "markdown", value_name = "FILE")]
+        markdown_out: Option<PathBuf>,
     },
-    /// Compare two `profile reduce --json-out` reports side by side (step time, bucket deltas, top kernel movers).
+    /// Compare two `profile reduce --json-out` reports side by side (step time, GPU timeline, bucket deltas, top kernel movers).
     Diff {
         /// Baseline `profile-reduce/v1` JSON report.
         base: PathBuf,
         /// Candidate `profile-reduce/v1` JSON report.
         candidate: PathBuf,
-        /// Also write the structured diff (`sonde-llm/profile-diff/v1`) as JSON.
-        #[arg(long, value_name = "FILE")]
+        /// Also write the structured diff (`sonde-llm/profile-diff/v1`) as JSON (`--out` is the same flag).
+        #[arg(long, alias = "out", value_name = "FILE")]
         json_out: Option<PathBuf>,
+        /// Also write the Markdown diff here (`--markdown` is the same flag).
+        #[arg(long, alias = "markdown", value_name = "FILE")]
+        markdown_out: Option<PathBuf>,
     },
 }
 
 pub(super) fn run_profile(cmd: ProfileCmd) -> anyhow::Result<i32> {
     match cmd {
-        ProfileCmd::Reduce { traces, preset, buckets, rules, steps, json_out } => {
+        ProfileCmd::Reduce { traces, preset, buckets, rules, steps, json_out, markdown_out } => {
             let specs = if let Some(path) = buckets {
                 sonde_llm::profile::read_buckets(&path).map_err(sonde_llm::schema::config_err)?
             } else if let Some(name) = preset {
@@ -480,19 +488,33 @@ pub(super) fn run_profile(cmd: ProfileCmd) -> anyhow::Result<i32> {
             };
             let report =
                 sonde_llm::profile::reduce_files(&traces, &specs, steps).map_err(sonde_llm::schema::config_err)?;
-            print!("{}", report.markdown());
+            let md = report.markdown();
+            print!("{md}");
+            if let Some(out) = markdown_out {
+                if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(&out, &md)?;
+            }
             if let Some(out) = json_out {
                 write_json(&out, &report)?;
             }
             Ok(0)
         }
-        ProfileCmd::Diff { base, candidate, json_out } => {
+        ProfileCmd::Diff { base, candidate, json_out, markdown_out } => {
             let b = sonde_llm::profile::read_report(&base).map_err(sonde_llm::schema::config_err)?;
             let c = sonde_llm::profile::read_report(&candidate).map_err(sonde_llm::schema::config_err)?;
             let bl = base.file_stem().and_then(|s| s.to_str()).unwrap_or("base");
             let cl = candidate.file_stem().and_then(|s| s.to_str()).unwrap_or("candidate");
             let diff = sonde_llm::profile::diff_reports(&b, &c, bl, cl);
-            print!("{}", diff.markdown());
+            let md = diff.markdown();
+            print!("{md}");
+            if let Some(out) = markdown_out {
+                if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(&out, &md)?;
+            }
             if let Some(out) = json_out {
                 write_json(&out, &diff)?;
             }

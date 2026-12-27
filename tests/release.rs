@@ -95,6 +95,7 @@ async fn promote_with(
         manifest: None,
         manifest_pin: None,
         waivers: Vec::new(),
+        no_rollback: false,
     };
     edit(&mut o);
     let verified = AtomicUsize::new(0);
@@ -143,6 +144,28 @@ async fn a_failing_check_rolls_back() {
     assert_eq!(r.pin, Some(digest('0')));
     assert_eq!(r.mode, Some(0o640), "the restored pin keeps its mode");
     assert_eq!(host.restarts(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn no_rollback_restores_pins_without_restarting() {
+    let server = mock(&["wrong_image"]).await;
+    let host = Host::default();
+    let dir = tempfile::tempdir().unwrap();
+    let mpin = dir.path().join("manifest.pin");
+    std::fs::write(&mpin, "old-manifest\n").unwrap();
+    let m = manifest("rev-new");
+    let r = promote_with(&server, &host, &common::client(&server, 60.0), Some(&digest('0')), |o| {
+        o.no_rollback = true;
+        o.manifest = Some(m.clone());
+        o.manifest_pin = Some(mpin.clone());
+    })
+    .await;
+    assert_eq!(r.rec.outcome, "rolled-back-no-restart", "{}", r.rec.detail);
+    assert!(r.rec.detail.contains("--no-rollback"), "{}", r.rec.detail);
+    assert_eq!(r.pin, Some(digest('0')));
+    assert_eq!(r.mode, Some(0o640), "the restored pin keeps its mode");
+    assert_eq!(std::fs::read_to_string(&mpin).unwrap(), "old-manifest\n", "manifest pin restored byte for byte");
+    assert_eq!(host.restarts(), 1, "rollback restart skipped");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -265,6 +288,7 @@ async fn a_tag_is_refused_before_anything_changes() {
         manifest: None,
         manifest_pin: None,
         waivers: Vec::new(),
+        no_rollback: false,
     };
     let host = Host::default();
     let docker = Docker { runner: &host, target: vec![], ssh_host: None };
@@ -292,6 +316,7 @@ async fn a_verify_that_only_warns_rolls_back() {
         manifest: None,
         manifest_pin: None,
         waivers: Vec::new(),
+        no_rollback: false,
     };
     let verify = async || -> anyhow::Result<GateReport> {
         let timed_out =

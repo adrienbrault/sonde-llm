@@ -247,6 +247,10 @@ pub(crate) enum Release {
         restart_timeout_s: f64,
         #[arg(long, default_value_t = 900.0)]
         health_timeout_s: f64,
+        /// On failure, restore the previous pin file(s) without restarting the serving unit (useful during maintenance
+        /// or sprint windows when the old image should not boot back up).
+        #[arg(long)]
+        no_rollback: bool,
         #[command(flatten)]
         qualified: Box<Qualified>,
         #[command(flatten)]
@@ -771,6 +775,7 @@ pub(super) async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             manifest_pin,
             restart_timeout_s,
             health_timeout_s,
+            no_rollback,
             qualified,
             target,
             docker,
@@ -807,6 +812,7 @@ pub(super) async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 manifest: cleared.manifest.clone(),
                 manifest_pin,
                 waivers: cleared.waivers.clone(),
+                no_rollback,
             };
             let verify = async || -> anyhow::Result<GateReport> {
                 let started = Instant::now();

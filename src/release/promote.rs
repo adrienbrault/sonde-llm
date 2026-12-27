@@ -38,6 +38,8 @@ pub struct PromoteOptions {
     pub manifest_pin: Option<PathBuf>,
     /// The waivers the qualification used, listed in the record.
     pub waivers: Vec<Waiver>,
+    /// On failure, restore the previous pin file(s) without restarting the serving unit.
+    pub no_rollback: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,7 +48,7 @@ pub struct PromoteRecord {
     pub image: String,
     /// The pin before the cutover; None when there was no pin file.
     pub previous: Option<String>,
-    /// `promoted`, `rolled-back` or `rollback-failed`.
+    /// `promoted`, `rolled-back`, `rolled-back-no-restart` or `rollback-failed`.
     pub outcome: String,
     pub verify_status: Option<Status>,
     pub detail: String,
@@ -250,6 +252,9 @@ where
             let kept = if restored.is_empty() { String::new() } else { format!("; {restored}") };
             return Err(format!("{}{kept}; not restarted", failed.join("; ")));
         }
+        if o.no_rollback {
+            return Ok((restored, true));
+        }
         match restart(docker, client, o).await {
             Ok(()) => {
                 if let (Some(container), Some(prev)) = (&o.container, &previous)
@@ -269,13 +274,18 @@ where
                         }
                     }
                 }
-                Ok(restored)
+                Ok((restored, false))
             }
             Err(e) => Err(format!("{restored}, but the restart that followed failed: {e:#}")),
         }
     };
     Ok(match rollback.await {
-        Ok(restored) => record("rolled-back", failure.0, format!("{}; {restored}", failure.1)),
+        Ok((restored, true)) => record(
+            "rolled-back-no-restart",
+            failure.0,
+            format!("{}; {restored}; rollback restart skipped (--no-rollback)", failure.1),
+        ),
+        Ok((restored, false)) => record("rolled-back", failure.0, format!("{}; {restored}", failure.1)),
         Err(why) => record("rollback-failed", failure.0, format!("{}; {why}", failure.1)),
     })
 }
@@ -348,6 +358,7 @@ mod tests {
             manifest: None,
             manifest_pin: None,
             waivers: Vec::new(),
+            no_rollback: false,
         };
         let verify = async || -> anyhow::Result<GateReport> { unreachable!() };
         assert!(promote(&docker, &client, &o, verify).await.is_err());
@@ -376,6 +387,7 @@ mod tests {
             // Its directory does not exist: the write fails after the image pin was swapped.
             manifest_pin: Some(dir.path().join("missing/manifest.pin")),
             waivers: Vec::new(),
+            no_rollback: false,
         };
         let verify = async || -> anyhow::Result<GateReport> { unreachable!() };
         let err = promote(&docker, &client, &o, verify).await.unwrap_err();

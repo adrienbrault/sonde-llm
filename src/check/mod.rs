@@ -198,6 +198,7 @@ pub async fn run_live(ctx: &Ctx) -> Vec<Finding> {
     let mut f = Findings::new("live");
     quality::run(ctx, &mut f).await;
     quality::run_stop(ctx, &mut f).await;
+    quality::run_sampling(ctx, &mut f).await;
     vision::run(ctx, &mut f).await;
     cache_usage::run_prefix_cache(ctx, &mut f).await;
     cache_usage::run_prefix_append(ctx, &mut f).await;

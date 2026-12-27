@@ -180,7 +180,7 @@
       "motivating_incident": "A kernel defect produced garbage while speed probes scored fast.",
       "layers": ["live", "replay", "cliff", "bench", "identity", "kl"],
       "checks": {
-        "live": ["raw-paris", "raw-apollo", "raw-fib", "chat-mult", "chat-canberra", "chat-reverse", "stop-sequence"],
+        "live": ["raw-paris", "raw-apollo", "raw-fib", "chat-mult", "chat-canberra", "chat-reverse", "stop-sequence", "sampling-sanity"],
         "replay": ["deep-context", "agent*.turn*"],
         "cliff": ["deep-needle"],
         "bench": ["determinism"],
