@@ -117,7 +117,7 @@ async fn promote_with(
 
 /// A cold prefill slow enough for the prefix-cache check to see the warm request win.
 async fn mock(faults: &[&'static str]) -> Mock {
-    start(Mode { faults: faults.to_vec(), prefill_us_per_token: 2, ..Default::default() }).await
+    start(Mode { faults: faults.to_vec(), prefill_us_per_token: 80, ..Default::default() }).await
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -176,7 +176,7 @@ async fn a_panicking_cliff_probe_is_a_row_never_a_pass() {
     // An infinite long_timeout_s (validation refuses it; set on the loaded profile) makes N14 and N15 panic at
     // their first use of it, inside the probe task. Every row is still there, and the run is not a PASS.
     sonde_llm::cliff::set_time_scale_for_tests(0.1);
-    let server = start(Mode { token_delay_ms: 1, prefill_us_per_token: 2, ..Default::default() }).await;
+    let server = start(Mode { token_delay_ms: 1, prefill_us_per_token: 80, ..Default::default() }).await;
     let mut p = profile(cliff_profile());
     p.cliff.long_timeout_s = f64::INFINITY;
     let ctx = Ctx::new(common::client(&server, 300.0), p, false, Some(server.state.mode.max_model_len));
