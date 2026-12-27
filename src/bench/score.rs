@@ -982,6 +982,7 @@ fn num(v: Option<f64>) -> String {
 fn cell_kind_str(kind: CellKind) -> &'static str {
     match kind {
         CellKind::Floor => "floor",
+        CellKind::FloorDeep => "floor-deep",
         CellKind::FloorLong => "floor-long",
         CellKind::Ceiling => "ceiling",
         CellKind::Prefill => "prefill",

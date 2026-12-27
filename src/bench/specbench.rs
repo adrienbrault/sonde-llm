@@ -9,9 +9,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use super::receipt::{Cell, CellKind, PromptSet};
-use super::{Plan, bench_request, patient, runner};
+use super::{Plan, patient, qualify_request, runner};
 use crate::check::Ctx;
 use crate::cliff::{self, long_concurrency::long_tokens};
+use crate::http::round3;
 use crate::schema::config_err;
 use crate::stats::median;
 use crate::workload::filler;
@@ -78,6 +79,15 @@ const BUILTIN_PROMPTS: &str = include_str!("../../assets/prompts/builtin-v1.json
 /// The built-in set: eight categories in the spirit of Spec-Bench, written for sonde-llm.
 pub fn builtin() -> Vec<BenchPrompt> {
     parse_dataset(BUILTIN_PROMPTS).expect("the built-in prompt asset is valid JSONL")
+}
+
+/// Long-horizon reasoning prompts for `floor-deep@c1`: multi-step systems/algorithms/debugging tasks that sustain
+/// genuine high-entropy thinking past `floor_max_tokens` without post-EOS padding.
+pub const THINKING_PROMPT_SET_ID: &str = "thinking/v1";
+const THINKING_PROMPTS: &str = include_str!("../../assets/prompts/thinking-v1.jsonl");
+
+pub fn thinking_builtin() -> Vec<BenchPrompt> {
+    parse_dataset(THINKING_PROMPTS).expect("the built-in thinking prompt asset is valid JSONL")
 }
 
 /// The kept prompts' digest as every mode consumes them (grouped by category, dataset order within one): a reorder
@@ -201,6 +211,90 @@ pub(crate) async fn sampled_floor_cell(ctx: &Ctx, plan: &Plan, c: u32, notes: &m
     Cell { pressure, ..runner::finish(&id, CellKind::Floor, c, &run, notes) }
 }
 
+/// The floor-deep stream's cached context tokens (default 128K, capped inside the served window), or why the cell
+/// is skipped.
+pub(crate) fn deep_context(ctx: &Ctx) -> Result<u64, String> {
+    let cfg = &ctx.profile.bench;
+    if cfg.floor_deep_tokens == 0 {
+        return Err("floor-deep: disabled (bench.floor_deep_tokens = 0)".into());
+    }
+    let target = match cliff::window(ctx) {
+        Some(win) => cfg.floor_deep_tokens.min(win.saturating_sub(cfg.floor_max_tokens + 1024 + win / 50)),
+        None => cfg.floor_deep_tokens,
+    };
+    if target <= cfg.floor_prefix_tokens * 4 {
+        return Err(format!(
+            "floor-deep: skipped, target {target} leaves no deep context distinct from the {}-token floor prefix",
+            cfg.floor_prefix_tokens
+        ));
+    }
+    Ok(target)
+}
+
+/// Deep-context single-stream thinking floor (`floor-deep@c1`): caches a 128K prefix once (or reuses the prefill
+/// ramp's already-warmed prefix for zero extra prefill cost) and runs distinct long-horizon reasoning prompts at
+/// sampled settings, measuring realistic agent-thinking decode at depth.
+pub(crate) async fn floor_deep_cell(
+    ctx: &Ctx,
+    plan: &Plan,
+    cached_prefix: Option<&super::prefill::CachedRampPrefix>,
+    notes: &mut Vec<String>,
+) -> Option<Cell> {
+    let cfg = &ctx.profile.bench;
+    if cfg.floor_deep_tokens == 0 {
+        return None;
+    }
+    let target = match deep_context(ctx) {
+        Ok(target) => target,
+        Err(skipped) => {
+            notes.push(skipped);
+            return None;
+        }
+    };
+    let id = "floor-deep@c1";
+    let deep_words = cliff::words_for(target, plan.tokens_per_word);
+    let reused = cached_prefix.filter(|cp| cp.max_tokens >= target && cp.max_words >= deep_words);
+    let (prefix_seed, warm) = if let Some(cp) = reused {
+        (cp.seed.clone(), None)
+    } else {
+        let seed = format!("{}-{id}-prefix", plan.seed);
+        // Cold prefill once, outside the timed window, so every timed prompt decodes from the cached 128K prefix.
+        let warm_prompt = super::prefill::ramp_prompt(deep_words, &seed);
+        let warm = ctx.client.chat_opts(warm_prompt, qualify_request(ctx, 1), patient(ctx)).await;
+        (seed, Some(warm))
+    };
+    let thinking_owned;
+    let deep_prompts: &[BenchPrompt] = if ctx.profile.bench.dataset.is_some() {
+        &plan.prompts
+    } else {
+        thinking_owned = thinking_builtin();
+        &thinking_owned
+    };
+    let n = cfg.floor_deep_requests.max(1);
+    let jobs: Vec<Value> = stratified(deep_prompts, n)
+        .into_iter()
+        .map(|p| super::prefill::ramp_task_prompt(deep_words, &prefix_seed, &p.text))
+        .collect();
+    let watch = plan.pressure.start(ctx, notes).await;
+    let run = runner::closed_loop(ctx, 1, jobs, cfg.floor_max_tokens, None).await;
+    let pressure = watch.stop(ctx, id, notes).await;
+    let mut cell = Cell { pressure, ..runner::finish(id, CellKind::FloorDeep, 1, &run, notes) };
+    cell.target_tokens = Some(target);
+    let cached: Vec<f64> = run
+        .done
+        .iter()
+        .filter(|c| c.terminal_ok())
+        .filter_map(|c| c.cached_tokens().filter(|&ct| ct > 0))
+        .map(|ct| ct as f64)
+        .collect();
+    cell.cached_tokens_p50 = median(&cached);
+    runner::note_cache_misses(id, "deep request(s)", &run.done, notes);
+    if let Some(warm) = warm {
+        runner::count_warmup(&mut cell, warm, notes);
+    }
+    Some(cell)
+}
+
 /// The floor-long stream's prompt tokens at top level `c`, or why the cell is skipped.
 pub(crate) fn long_context(ctx: &Ctx, c: u32) -> Result<u64, String> {
     let cfg = &ctx.profile.bench;
@@ -249,7 +343,7 @@ pub(crate) async fn floor_long_cell(
     } else {
         let prompt = cliff::prompt(long_words, &format!("{}-{id}-long", plan.seed));
         // Cold prefill once, outside the timed window, so the long stream decodes from cache like a resumed session.
-        let warm = ctx.client.chat_opts(prompt.clone(), bench_request(ctx, 1), patient(ctx)).await;
+        let warm = ctx.client.chat_opts(prompt.clone(), qualify_request(ctx, 1), patient(ctx)).await;
         (prompt, Some(warm))
     };
     let jobs = floor_jobs(ctx, plan, cfg.floor_requests.max(c as usize), &id);
@@ -257,7 +351,7 @@ pub(crate) async fn floor_long_cell(
     let run = runner::closed_loop(ctx, c as usize - 1, jobs, cfg.floor_max_tokens, Some(long_prompt)).await;
     let pressure = watch.stop(ctx, &id, notes).await;
     let mut cell = Cell { pressure, ..runner::finish(&id, CellKind::FloorLong, c, &run, notes) };
-    // The long stream's own usage says how deep its prompt really was; a server that reports none claims nothing.
+    // The long stream's own usage and decode rate stay visible apart from the shorter concurrent streams.
     let long_prompts: Vec<f64> = run.done[run.background_from..]
         .iter()
         .filter(|c| c.terminal_ok())
@@ -265,6 +359,12 @@ pub(crate) async fn floor_long_cell(
         .map(|n| n as f64)
         .collect();
     cell.long_prompt_tokens = median(&long_prompts);
+    let long_rates: Vec<f64> = run.done[run.background_from..]
+        .iter()
+        .filter(|c| c.terminal_ok())
+        .filter_map(|c| runner::stream(c).map(|s| s.rate))
+        .collect();
+    cell.long_decode_tok_s_p50 = median(&long_rates).map(round3);
     runner::note_cache_misses(&id, "long request(s)", &run.done[run.background_from..], notes);
     if let Some(warm) = warm {
         runner::count_warmup(&mut cell, warm, notes);
@@ -326,5 +426,34 @@ mod tests {
         let kept = filter_floor(builtin(), None).unwrap();
         assert_eq!(kept.len(), 16);
         assert_eq!(consumed_sha256(&kept), "sha256:4b13b568788487428ae952b2da137dd6f69a9b3b6b0e9ba9335e20b6f9fa990b");
+    }
+
+    #[test]
+    fn thinking_builtin_loads_twelve_distinct_prompts() {
+        let prompts = thinking_builtin();
+        assert_eq!(prompts.len(), 12);
+        assert!(prompts.iter().all(|p| p.category == "thinking" && p.text.len() > 150));
+    }
+
+    #[test]
+    fn deep_context_targets_128k_and_caps_cleanly_to_window() {
+        use crate::http::{Client, Deadline};
+        use crate::schema::TargetProfile;
+        let mk = |window: Option<u64>, deep_tokens: u64| {
+            let mut profile = TargetProfile::default();
+            profile.bench.floor_deep_tokens = deep_tokens;
+            let client = Client::new("http://127.0.0.1:9/v1", "m", None, 1.0, Deadline::after(1.0)).unwrap();
+            Ctx::new(client, profile, false, window)
+        };
+        // 256K+ window hits exact 128K (131,072).
+        assert_eq!(deep_context(&mk(Some(262_144), 131_072)), Ok(131_072));
+        // Unknown window keeps configured 128K.
+        assert_eq!(deep_context(&mk(None, 131_072)), Ok(131_072));
+        // 128K window leaves room for answer + margin without overflowing max_model_len.
+        let capped = deep_context(&mk(Some(131_072), 131_072)).unwrap();
+        assert!(capped > 120_000 && capped < 130_000, "{capped}");
+        // Disabled with 0, or skipped when window is too small to distinguish from the 2K floor prefix.
+        assert!(deep_context(&mk(Some(262_144), 0)).is_err());
+        assert!(deep_context(&mk(Some(8192), 131_072)).is_err());
     }
 }

@@ -10,7 +10,11 @@ use std::path::Path;
 use serde::de::{DeserializeOwned, IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
-use super::{COMPARE_SCHEMA, Comparison, LEGACY_COMPARE_SCHEMA, LEGACY_SCHEMA, RECORD_FIELDS, Record, SCHEMA};
+use super::{
+    COMPARE_SCHEMA, Comparison, KlSummary, LEGACY_COMPARE_SCHEMA, LEGACY_SCHEMA, RECORD_FIELDS, Record, SCHEMA,
+    Thresholds,
+};
+use crate::schema::Status;
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
@@ -92,6 +96,161 @@ pub fn read_record(path: &Path) -> Result<Record, String> {
 /// A `kl compare` / `kl score` report (`--json-out`), plain or gzip, of a schema this build reads.
 pub fn read_comparison(path: &Path) -> Result<Comparison, String> {
     comparison_from(&read_bytes(path)?).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Reads either a full `sonde-llm/kl-compare/v1` report OR a compact external exact-KL summary JSON
+/// (e.g. `{"mean_kl_nats": 0.008, "p95_kl_nats": 0.025, "hiconf_flips": 0, "hiconf_total": 400,
+/// "top1_agree_pct": 98.5, "delta_nll": 0.001}`, flat or nested under a summary object), plain or gzip.
+pub fn read_summary_or_comparison(path: &Path) -> Result<KlSummary, String> {
+    let bytes = read_bytes(path)?;
+    if let Ok(c) = comparison_from(&bytes) {
+        return Ok(KlSummary::from(&c));
+    }
+    let val: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| format!("{}: not a valid KL report or JSON object ({e})", path.display()))?;
+    summary_from_external(&val).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn norm_key(k: &str) -> String {
+    k.chars().filter(|c| c.is_ascii_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn pick_f64(value: &serde_json::Value, keys: &[(&str, u8, bool)]) -> Option<f64> {
+    struct Hit {
+        rank: u8,
+        depth: u16,
+        order: u32,
+        value: f64,
+    }
+    fn walk(v: &serde_json::Value, depth: u16, order: &mut u32, keys: &[(&str, u8, bool)], hits: &mut Vec<Hit>) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, child) in map {
+                    let nk = norm_key(k);
+                    if let Some((_, rank, pct)) = keys.iter().find(|(c, _, _)| *c == nk)
+                        && let Some(n) = child.as_f64().or_else(|| child.as_str().and_then(|s| s.trim().parse().ok()))
+                        && n.is_finite()
+                    {
+                        let value = if *pct && n > 1.0 && n <= 100.0 { n / 100.0 } else { n };
+                        hits.push(Hit { rank: *rank, depth, order: *order, value });
+                        *order += 1;
+                    }
+                    walk(child, depth.saturating_add(1), order, keys, hits);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for it in items {
+                    walk(it, depth.saturating_add(1), order, keys, hits);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut hits = Vec::new();
+    walk(value, 0, &mut 0, keys, &mut hits);
+    hits.sort_by(|a, b| a.rank.cmp(&b.rank).then(a.depth.cmp(&b.depth)).then(a.order.cmp(&b.order)));
+    hits.first().map(|h| h.value)
+}
+
+fn pick_str(value: &serde_json::Value, keys: &[&str]) -> Option<String> {
+    let map = value.as_object()?;
+    for (k, v) in map {
+        let nk = norm_key(k);
+        if keys.contains(&nk.as_str())
+            && let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+        {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+/// Parses an external exact-KL summary JSON (flat or nested) into a [`KlSummary`].
+pub fn summary_from_external(value: &serde_json::Value) -> Result<KlSummary, String> {
+    if !value.is_object() {
+        return Err("expected a KL comparison report or JSON object with mean_kl / mean_kl_nats".into());
+    }
+    // Reject known unrelated sonde-llm schemas explicitly (e.g. a raw KL record) so mistakes are diagnosed clearly.
+    if let Some(schema) = value.get("schema").and_then(serde_json::Value::as_str)
+        && RECORD_SCHEMAS.contains(&schema)
+    {
+        return Err(format!("schema {schema:?} is a KL record, not a KL comparison report or exact-KL summary"));
+    }
+    let mean_kl =
+        pick_f64(value, &[("meanklnats", 0, false), ("meankl", 1, false), ("klmean", 2, false), ("kl", 3, false)])
+            .filter(|v| *v >= 0.0)
+            .ok_or_else(|| {
+                format!(
+                    "not a KL comparison report ({}) and carries no mean_kl / mean_kl_nats",
+                    COMPARE_SCHEMAS.join(", ")
+                )
+            })?;
+    let p95_kl =
+        pick_f64(value, &[("p95klnats", 0, false), ("p95kl", 1, false), ("klp95nats", 2, false), ("klp95", 3, false)])
+            .filter(|v| *v >= 0.0)
+            .unwrap_or(0.0);
+    let top1_agreement = pick_f64(
+        value,
+        &[("top1agreement", 0, true), ("top1agreepct", 1, true), ("top1agree", 2, true), ("top1", 3, true)],
+    )
+    .map(|v| v.clamp(0.0, 1.0))
+    .unwrap_or(0.0);
+    let top5_agreement = pick_f64(
+        value,
+        &[("top5agreement", 0, true), ("top5agreepct", 1, true), ("top5agree", 2, true), ("top5", 3, true)],
+    )
+    .map(|v| v.clamp(0.0, 1.0))
+    .unwrap_or(0.0);
+    let high_conf_flips = pick_f64(value, &[("hiconfflips", 0, false), ("highconfflips", 1, false)])
+        .filter(|v| *v >= 0.0)
+        .map(|v| v.round() as usize);
+    let high_conf_positions =
+        pick_f64(value, &[("hiconftotal", 0, false), ("highconfpositions", 1, false), ("highconftotal", 2, false)])
+            .filter(|v| *v >= 0.0)
+            .map(|v| v.round() as usize);
+    let delta_nll = pick_f64(value, &[("deltanll", 0, false), ("deltanllnats", 1, false), ("meandeltanll", 2, false)]);
+    let mean_abs_delta_logprob = pick_f64(value, &[("meanabsdeltalogprob", 0, false), ("meandeltalogprob", 1, false)]);
+    let positions = pick_f64(
+        value,
+        &[("positions", 0, false), ("totalpositions", 1, false), ("ntokens", 2, false), ("tokens", 3, false)],
+    )
+    .filter(|v| *v >= 0.0)
+    .map(|v| v.round() as usize)
+    .unwrap_or(0);
+    let top_logprobs =
+        pick_f64(value, &[("toplogprobs", 0, false)]).filter(|v| *v >= 0.0).map(|v| v.round() as u32).unwrap_or(0);
+    let exact_vocab =
+        value.get("exact_vocab").and_then(serde_json::Value::as_bool).or_else(|| (top_logprobs == 0).then_some(true));
+    let reference_model =
+        pick_str(value, &["referencemodel", "refmodel", "reference"]).unwrap_or_else(|| "external-ref".into());
+    let candidate_model = pick_str(value, &["candidatemodel", "model", "candidate"]).unwrap_or_default();
+    let reference_label = pick_str(value, &["referencelabel", "reflabel"]);
+    let candidate_label = pick_str(value, &["candidatelabel", "label"]);
+    let candidate_image_digest = pick_str(value, &["candidateimagedigest", "imagedigest"]);
+    let corpus_sha256 = pick_str(value, &["corpussha256", "corpus"]).unwrap_or_else(|| "external".into());
+    Ok(KlSummary {
+        status: Status::Pass,
+        reference_model,
+        reference_label,
+        candidate_model,
+        candidate_label,
+        candidate_image_digest,
+        corpus_sha256,
+        top_logprobs,
+        thresholds: Thresholds::default(),
+        positions,
+        uncovered: 0,
+        mean_kl,
+        p95_kl,
+        top1_agreement,
+        top5_agreement,
+        mean_abs_delta_logprob,
+        high_conf_positions,
+        high_conf_flips,
+        delta_nll,
+        exact_vocab,
+        text_tier: None,
+    })
 }
 
 /// A comparison report from a file's (gunzipped) bytes; an error when they hold another kind of file.
@@ -271,5 +430,49 @@ mod tests {
         // The same engine named on one side only is no evidence of another.
         let unnamed = Record { producer: None, ..served.clone() };
         assert!(!compare(&unnamed, &served, Thresholds::default()).unwrap().terminal().contains("differs"));
+    }
+
+    #[test]
+    fn read_summary_or_comparison_imports_external_exact_kl_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("exact_kl.json");
+        std::fs::write(
+            &p,
+            r#"{
+              "reference_model": "ref-bf16",
+              "summary": {
+                "mean_kl_nats": 0.0085,
+                "p95_kl_nats": 0.0294,
+                "hiconf_flips": 1,
+                "hiconf_total": 412,
+                "top1_agree_pct": 98.7,
+                "delta_nll": 0.0012,
+                "positions": 512
+              }
+            }"#,
+        )
+        .unwrap();
+        let s = read_summary_or_comparison(&p).unwrap();
+        assert!((s.mean_kl - 0.0085).abs() < 1e-9);
+        assert!((s.p95_kl - 0.0294).abs() < 1e-9);
+        assert_eq!(s.high_conf_flips, Some(1));
+        assert_eq!(s.high_conf_positions, Some(412));
+        assert!((s.top1_agreement - 0.987).abs() < 1e-6);
+        assert!((s.delta_nll.unwrap() - 0.0012).abs() < 1e-9);
+        assert_eq!(s.exact_vocab, Some(true));
+        assert_eq!(s.reference_model, "ref-bf16");
+
+        // Standard sonde-llm comparison reports still read cleanly through the same helper.
+        let cmp = compare(&record(SCHEMA), &record(SCHEMA), Thresholds::default()).unwrap();
+        let cp = dir.path().join("cmp.json.gz");
+        write(&cp, &cmp).unwrap();
+        let s2 = read_summary_or_comparison(&cp).unwrap();
+        assert_eq!(s2.reference_model, "m");
+        assert_eq!(s2.exact_vocab, None);
+
+        // Raw KL records are rejected explicitly.
+        let rp = dir.path().join("rec.json");
+        write(&rp, &record(SCHEMA)).unwrap();
+        assert!(read_summary_or_comparison(&rp).unwrap_err().contains("KL record"));
     }
 }

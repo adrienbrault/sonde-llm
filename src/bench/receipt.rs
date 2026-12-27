@@ -72,6 +72,82 @@ pub struct Receipt {
     /// name is visible without moving the workload hash. Absent in receipts written before it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_set: Option<PromptSet>,
+    /// Opt-in diverse real-world single-stream workloads (`bench --workloads` / `bench.workloads`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workloads: Vec<WorkloadResult>,
+    /// Optional speculative-decoding & optimization stats parsed from a server log (`bench --server-log` /
+    /// `--boot-audit`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative: Option<SpeculativeStats>,
+}
+
+/// Measured throughput and outcome of one diverse single-stream workload (`bench --workloads`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkloadResult {
+    pub id: String,
+    pub kind: String,
+    pub temperature: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    pub max_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gen_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttft_s: Option<f64>,
+    pub wall_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decode_tok_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub tool_calls: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+/// Speculative-decoding cycle statistics parsed from engine logs (e.g. oMLX Lightning MTP).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SpeculativeStats {
+    pub requests: usize,
+    pub total_tokens: u64,
+    pub total_cycles: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_tok_per_cycle: Option<f64>,
+    #[serde(default)]
+    pub accepted_drafts: u64,
+    #[serde(default)]
+    pub proposed_drafts: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_rate_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backbone_ms_per_cycle: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtp_ms_per_cycle: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_ms_per_cycle: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_ms_per_cycle: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optimizations: Vec<String>,
+}
+
+/// Memory-bandwidth roofline derivation for single-stream decode.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RooflineSummary {
+    pub c1_decode_tok_s: f64,
+    pub dram_bandwidth_gbs: f64,
+    pub active_bytes_gb: f64,
+    pub effective_bw_gbs: f64,
+    /// Theoretical single-token/step decode ceiling (`dram_bandwidth_gbs / active_bytes_gb`).
+    pub single_tok_ceiling_tok_s: f64,
+    /// `effective_bw_gbs / dram_bandwidth_gbs * 100` (exceeds 100 % when speculative decoding amortizes weight reads).
+    pub roofline_pct: f64,
 }
 
 /// A run's workload ([`super::fingerprint`]): named components, and the sha256 of their canonical JSON. Two receipts
@@ -784,6 +860,85 @@ impl std::fmt::Display for StopReason {
     }
 }
 
+/// Attribution for an adapted or inspired kernel, patch, quant format, calibration set, or serving trick.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Credit {
+    /// Author, handle, or project name (e.g. `@wrldsuksgo2mars`, `Morrowmake`).
+    pub author: String,
+    /// Upstream repository URL or reference, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
+    /// Upstream commit, PR, or release tag, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// Relationship: `adapted`, `inspired`, `ported`, `upstream`, `calibration`, `checkpoint`, etc.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// Short summary of what was leveraged (e.g. "FITQ2 4-code warp shuffle trick").
+    pub what: String,
+}
+
+impl Credit {
+    /// Parse `--credit` strings of the form:
+    /// - `"Author (https://github.com/org/repo): what was adapted"`
+    /// - `"Author: what was adapted"`
+    pub fn parse_cli(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let mut depth = 0usize;
+        let sep = trimmed.char_indices().find_map(|(i, c)| match c {
+            '(' => {
+                depth += 1;
+                None
+            }
+            ')' => {
+                depth = depth.saturating_sub(1);
+                None
+            }
+            ':' if depth == 0 => Some(i),
+            _ => None,
+        });
+        let Some(sep) = sep else {
+            return Err(format!("invalid --credit {raw:?}: expected \"Author [(repo)]: what\" (missing `:`)"));
+        };
+        let (head, what) = (&trimmed[..sep], &trimmed[sep + 1..]);
+        let what = what.trim();
+        if what.is_empty() || what.contains(['\n', '\r']) {
+            return Err(format!("invalid --credit {raw:?}: description after `:` must be one non-empty line"));
+        }
+        let head = head.trim();
+        let (author, repo) = if let Some(open) = head.rfind('(')
+            && head.ends_with(')')
+        {
+            let a = head[..open].trim();
+            let r = head[open + 1..head.len() - 1].trim();
+            (a, (!r.is_empty()).then(|| r.to_string()))
+        } else {
+            (head, None)
+        };
+        if author.is_empty() || author.contains(['\n', '\r']) {
+            return Err(format!("invalid --credit {raw:?}: author before `:` must be non-empty"));
+        }
+        Ok(Credit { author: author.to_string(), repo, commit: None, kind: None, what: what.to_string() })
+    }
+
+    /// Compact one-line attribution for cards and summaries: `Author (what)`.
+    pub fn short_label(&self) -> String {
+        format!("{} ({})", self.author, self.what)
+    }
+
+    /// Markdown bullet line with link and commit when present.
+    pub fn markdown_line(&self) -> String {
+        let who = match &self.repo {
+            Some(r) if r.starts_with("http://") || r.starts_with("https://") => format!("[{}]({r})", self.author),
+            Some(r) => format!("{} (`{r}`)", self.author),
+            None => self.author.clone(),
+        };
+        let kind = self.kind.as_deref().map(|k| format!(" [{k}]")).unwrap_or_default();
+        let commit = self.commit.as_deref().map(|c| format!(" @ `{}`", &c[..c.len().min(12)])).unwrap_or_default();
+        format!("- {who}{kind}{commit}: {}", self.what)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Recipe {
     /// Human name of the recipe (e.g. the README title).
@@ -814,6 +969,9 @@ pub struct Recipe {
     /// What the release changed: one line of Markdown (`bench --description`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// Attributions for adapted kernels, patches, quant formats, or tricks carried with the receipt and card.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credits: Vec<Credit>,
 }
 
 impl Recipe {
@@ -850,6 +1008,39 @@ pub struct Hardware {
     /// Free-text facts the profile declares (CPU, interconnect, power policy).
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Optional memory watermark sampled around the run (Apple Silicon unified memory or NVIDIA VRAM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<MemoryTelemetry>,
+    /// Optional measured DRAM / unified memory bandwidth (GB/s) for decode roofline annotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dram_bandwidth_gbs: Option<f64>,
+    /// Optional active weight bytes streamed per decode step (GB) for decode roofline annotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_bytes_gb: Option<f64>,
+}
+
+/// Peak memory / VRAM telemetry captured during a `bench --sample-vram` run.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MemoryTelemetry {
+    /// True on Apple Silicon unified-memory systems, false on discrete GPUs.
+    #[serde(default)]
+    pub unified: bool,
+    pub total_mib: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_before_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_after_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_used_mib: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_mib: Option<u64>,
+    /// Minimum Apple Silicon `memory_pressure -Q` free percentage observed during the run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_free_pressure_pct: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_cores: Option<u32>,
+    #[serde(default)]
+    pub samples: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -941,6 +1132,8 @@ impl From<&GateReport> for GateSummary {
 pub enum CellKind {
     /// Worst realistic case: fresh prefixes plus reasoning decode at the target concurrency.
     Floor,
+    /// Deep-context single-stream floor: cached 128K prefix plus hard reasoning prompts at sampled settings.
+    FloorDeep,
     /// The floor with one high-context stream in the mix.
     FloorLong,
     /// Best case: decode on a cached code prompt, no prefill interference.
@@ -957,10 +1150,10 @@ pub fn fmt_depth(tokens: u64) -> String {
 }
 
 impl Cell {
-    /// The token depth a cell measures: a prefill rung's target, else the target its ID records (`prefill@501k`), else
-    /// the legacy single-length cell's measured prompt. None for a cell without a depth.
+    /// The token depth a cell measures: a prefill or deep-floor cell's target, else the target a prefill ID records
+    /// (`prefill@501k`), else the legacy single-length cell's measured prompt. None for a cell without a depth.
     pub fn depth_tokens(&self) -> Option<u64> {
-        if self.kind != CellKind::Prefill {
+        if !matches!(self.kind, CellKind::Prefill | CellKind::FloorDeep) {
             return None;
         }
         self.target_tokens
@@ -1031,8 +1224,12 @@ pub struct Cell {
     /// the mixed cell's high-context request really was that deep.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub long_prompt_tokens: Option<f64>,
-    /// Cached prefix tokens (`usage.prompt_tokens_details.cached_tokens`), median, when a prefill ramp rung reused a
-    /// prior prefix.
+    /// On `floor-long@cN`, the long stream's own per-stream decode rate (tok/s, median over its requests), kept
+    /// separate from the shorter concurrent streams' rates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_decode_tok_s_p50: Option<f64>,
+    /// Cached prefix tokens (`usage.prompt_tokens_details.cached_tokens`), median, when a prefill ramp rung or deep
+    /// floor cell reused a prior prefix.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_tokens_p50: Option<f64>,
     /// Per-stream decode rate, (n − 1) / (t_last − t_first) over a request's first and last output frames (first
@@ -1041,6 +1238,12 @@ pub struct Cell {
     pub decode_tok_s_p50: Option<f64>,
     #[serde(default)]
     pub decode_tok_s_p10: Option<f64>,
+    /// Per-stream decode rate (tok/s) measured over the thinking phase only (median and p10 across requests that
+    /// carried exact thinking-token evidence).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_decode_tok_s_p50: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_decode_tok_s_p10: Option<f64>,
     /// Sum of the per-stream decode rates of the streams decoding together, averaged over the time `concurrency`
     /// streams decoded at once (prefill, queueing and ramps left out).
     #[serde(default)]
@@ -1116,11 +1319,61 @@ pub struct Determinism {
     /// reported, never a reason to withhold the receipt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisory: Option<String>,
+    /// Divergence diagnostics when `repeat_identical` is false: first-diff index, normalized edit distance,
+    /// similarity, and snippets around the fork so tie-flips are immediately distinguishable from broken state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub divergence: Option<DeterminismDivergence>,
+}
+
+/// Quantified difference between two greedy outputs that failed to match identically (N12).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeterminismDivergence {
+    /// 0-based index of the first differing token (when `evidence == "token_ids"`) or word/char (`evidence == "text"`).
+    pub first_diff_index: usize,
+    /// Unit of `first_diff_index` (`"token"`, `"word"`, or `"char"`).
+    pub unit: String,
+    pub len_a: usize,
+    pub len_b: usize,
+    /// Levenshtein edit distance divided by `max(len_a, len_b)` in `[0.0, 1.0]`.
+    pub normalized_edit_distance: f64,
+    /// `(1.0 - normalized_edit_distance) * 100.0`, rounded to 2 decimals.
+    pub similarity_pct: f64,
+    /// Heuristic classification: `"late_tie_flip"` vs `"early_divergence"`.
+    pub classification: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_a: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snippet_b: Option<String>,
 }
 
 impl Receipt {
     pub fn cell(&self, id: &str) -> Option<&Cell> {
         self.cells.iter().find(|c| c.id == id)
+    }
+
+    /// Derive the single-stream decode memory-bandwidth roofline when both `hardware.dram_bandwidth_gbs` and
+    /// `hardware.active_bytes_gb` are recorded alongside a `c1` decode cell.
+    pub fn decode_roofline(&self) -> Option<RooflineSummary> {
+        let bw = self.hardware.dram_bandwidth_gbs.filter(|v| v.is_finite() && *v > 0.0)?;
+        let active = self.hardware.active_bytes_gb.filter(|v| v.is_finite() && *v > 0.0)?;
+        let c1 = self
+            .cells
+            .iter()
+            .find(|c| c.kind == CellKind::Floor && c.concurrency == 1 && !c.id.starts_with("sampled@"))
+            .or_else(|| self.cells.iter().find(|c| c.kind == CellKind::Ceiling && c.concurrency == 1))
+            .and_then(|c| c.decode_tok_s_p50)
+            .filter(|v| v.is_finite() && *v > 0.0)?;
+        let effective_bw_gbs = (c1 * active * 10.0).round() / 10.0;
+        let single_tok_ceiling_tok_s = ((bw / active) * 10.0).round() / 10.0;
+        let roofline_pct = ((c1 * active / bw * 100.0) * 10.0).round() / 10.0;
+        Some(RooflineSummary {
+            c1_decode_tok_s: c1,
+            dram_bandwidth_gbs: bw,
+            active_bytes_gb: active,
+            effective_bw_gbs,
+            single_tok_ceiling_tok_s,
+            roofline_pct,
+        })
     }
 
     /// Why these numbers may not be published or promoted; empty when they may. Structural validity is
@@ -1193,8 +1446,8 @@ impl Receipt {
         if !is_receipt_schema(&self.schema) {
             return Err(format!("receipt schema {:?}, expected {RECEIPT_SCHEMA:?}", self.schema));
         }
-        if !matches!(self.mode.as_str(), "screen" | "qualify" | "sweep" | "measure") {
-            return Err(format!("receipt mode {:?} is none of qualify, sweep, measure or screen", self.mode));
+        if !matches!(self.mode.as_str(), "screen" | "quick" | "qualify" | "sweep" | "measure") {
+            return Err(format!("receipt mode {:?} is none of qualify, quick, sweep, measure or screen", self.mode));
         }
         if let Some(v) = self.recipe.variant.as_deref().filter(|v| !valid_variant(v)) {
             return Err(format!("recipe variant {v:?} must be letters, digits, `.`, `_`, `+` or `-`"));
@@ -1249,9 +1502,12 @@ impl Receipt {
                 c.gen_tokens_p50,
                 c.prompt_tokens_p50,
                 c.long_prompt_tokens,
+                c.long_decode_tok_s_p50,
                 c.cached_tokens_p50,
                 c.decode_tok_s_p50,
                 c.decode_tok_s_p10,
+                c.thinking_decode_tok_s_p50,
+                c.thinking_decode_tok_s_p10,
                 c.decode_aggregate_tok_s,
                 c.burst_tok_s,
                 c.ttft_s_p50,
@@ -1267,6 +1523,21 @@ impl Receipt {
             }
             if c.pressure.as_ref().and_then(|p| p.kv_peak_pct).is_some_and(|k| k > 100.0) {
                 return Err(format!("cell {} has a KV-cache peak above 100 %", c.id));
+            }
+        }
+        if self.hardware.dram_bandwidth_gbs.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            return Err("hardware.dram_bandwidth_gbs must be positive and finite".into());
+        }
+        if self.hardware.active_bytes_gb.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            return Err("hardware.active_bytes_gb must be positive and finite".into());
+        }
+        let mut wl_ids = std::collections::BTreeSet::new();
+        for w in &self.workloads {
+            if w.id.trim().is_empty() || !wl_ids.insert(w.id.as_str()) {
+                return Err(format!("duplicate or empty workload id {:?}", w.id));
+            }
+            if [Some(w.wall_s), w.ttft_s, w.decode_tok_s].into_iter().flatten().any(|x| !x.is_finite() || x < 0.0) {
+                return Err(format!("workload {} has a negative or non-finite value", w.id));
             }
         }
         Ok(())
@@ -1717,5 +1988,24 @@ mod tests {
         assert!(is_receipt_schema(LEGACY_RECEIPT_SCHEMA));
         assert!(is_receipt_schema(RECEIPT_SCHEMA));
         assert!(!is_receipt_schema("other/receipt/v1"));
+    }
+
+    #[test]
+    fn credit_parse_cli_and_formatting() {
+        let c1 = Credit::parse_cli("@dev (https://example.invalid/org/repo): warp shuffle dequant").unwrap();
+        assert_eq!(c1.author, "@dev");
+        assert_eq!(c1.repo.as_deref(), Some("https://example.invalid/org/repo"));
+        assert_eq!(c1.what, "warp shuffle dequant");
+        assert_eq!(c1.short_label(), "@dev (warp shuffle dequant)");
+        assert_eq!(c1.markdown_line(), "- [@dev](https://example.invalid/org/repo): warp shuffle dequant");
+
+        let c2 = Credit::parse_cli("Morrowmake: FITQ2 calibration").unwrap();
+        assert_eq!(c2.author, "Morrowmake");
+        assert_eq!(c2.repo, None);
+        assert_eq!(c2.markdown_line(), "- Morrowmake: FITQ2 calibration");
+
+        assert!(Credit::parse_cli("missing colon").is_err());
+        assert!(Credit::parse_cli(": empty author").is_err());
+        assert!(Credit::parse_cli("author:   ").is_err());
     }
 }

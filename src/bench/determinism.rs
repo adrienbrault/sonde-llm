@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use super::receipt::Determinism;
+use super::receipt::{Determinism, DeterminismDivergence};
 use super::{bench_request, patient};
 use crate::check::{Ctx, Probe, run_probe};
 use crate::http::{ApiError, Completion};
@@ -62,6 +62,10 @@ pub(crate) fn greedy_request(ctx: &Ctx) -> Map<String, Value> {
     let mut r = bench_request(ctx, MAX_TOKENS);
     r.insert("stream".into(), json!(false));
     r.insert("temperature".into(), json!(0));
+    // Strip sampling controls that bench.request may carry for sampled qualify runs.
+    for k in ["top_p", "top_k", "min_p"] {
+        r.remove(k);
+    }
     r
 }
 
@@ -117,6 +121,7 @@ fn evaluate_pair(ctx: &Ctx, a: &Completion, b: &Completion) -> (Option<Determini
         (Some(x), Some(y)) => (digest_ids(x), digest_ids(y), "token_ids"),
         _ => (digest_text(a), digest_text(b), "text"),
     };
+    let divergence = (da != db).then(|| compute_divergence(a, b, evidence));
     let reference = ctx.profile.bench.reference_digest.clone();
     let det = Determinism {
         repeat_identical: da == db,
@@ -125,10 +130,21 @@ fn evaluate_pair(ctx: &Ctx, a: &Completion, b: &Completion) -> (Option<Determini
         evidence: evidence.into(),
         reference,
         advisory: ctx.profile.bench.determinism_advisory.clone(),
+        divergence,
     };
     let mut failed = Vec::new();
     if !det.repeat_identical {
-        failed.push(format!("two identical greedy requests differ ({db} after {})", det.digest));
+        let diag = det.divergence.as_ref().map_or_else(String::new, |d| {
+            format!(
+                "; first diff at {} {}/{} (similarity {:.1}%, {})",
+                d.unit,
+                d.first_diff_index,
+                d.len_a.max(d.len_b),
+                d.similarity_pct,
+                d.classification
+            )
+        });
+        failed.push(format!("two identical greedy requests differ ({db} after {}){diag}", det.digest));
     }
     if det.matches_reference == Some(false) {
         failed.push(format!("{} differs from the reference {}", det.digest, det.reference.as_deref().unwrap_or("")));
@@ -171,6 +187,135 @@ fn evaluate_pair(ctx: &Ctx, a: &Completion, b: &Completion) -> (Option<Determini
     (Some(det), probe)
 }
 
+/// Quantify where and how strongly two greedy completions diverged so late tie-flips are distinguished from early
+/// state corruption.
+pub fn compute_divergence(a: &Completion, b: &Completion, evidence: &str) -> DeterminismDivergence {
+    let text_a = combined_text(a);
+    let text_b = combined_text(b);
+    let (first_diff_index, unit, len_a, len_b, edit_dist, snippet_a, snippet_b) = if evidence == "token_ids"
+        && let (Some(xa), Some(xb)) = (ids(a), ids(b))
+    {
+        let first = first_diff(xa, xb);
+        let dist = bounded_levenshtein(xa, xb, 512);
+        let (sa, sb) = if text_a != text_b {
+            text_snippets(&text_a, &text_b)
+        } else {
+            (token_snippet(xa, first), token_snippet(xb, first))
+        };
+        (first, "token".to_string(), xa.len(), xb.len(), dist, sa, sb)
+    } else {
+        let wa: Vec<&str> = text_a.split_whitespace().collect();
+        let wb: Vec<&str> = text_b.split_whitespace().collect();
+        let (sa, sb) = text_snippets(&text_a, &text_b);
+        if wa.len() >= 4 && wb.len() >= 4 && wa != wb {
+            let first = first_diff(&wa, &wb);
+            let dist = bounded_levenshtein(&wa, &wb, 512);
+            (first, "word".to_string(), wa.len(), wb.len(), dist, sa, sb)
+        } else {
+            let ca: Vec<char> = text_a.chars().collect();
+            let cb: Vec<char> = text_b.chars().collect();
+            let first = first_diff(&ca, &cb);
+            let dist = bounded_levenshtein(&ca, &cb, 512);
+            (first, "char".to_string(), ca.len(), cb.len(), dist, sa, sb)
+        }
+    };
+    let denom = len_a.max(len_b).max(1) as f64;
+    let raw_ned = (edit_dist as f64 / denom).clamp(0.0, 1.0);
+    let normalized_edit_distance = (raw_ned * 10_000.0).round() / 10_000.0;
+    let similarity_pct = ((1.0 - raw_ned) * 10_000.0).round() / 100.0;
+    let late = (first_diff_index >= 8 && similarity_pct >= 50.0) || first_diff_index >= 16 || similarity_pct >= 85.0;
+    let classification = if late { "late_tie_flip" } else { "early_divergence" }.to_string();
+    DeterminismDivergence {
+        first_diff_index,
+        unit,
+        len_a,
+        len_b,
+        normalized_edit_distance,
+        similarity_pct,
+        classification,
+        snippet_a,
+        snippet_b,
+    }
+}
+
+fn combined_text(c: &Completion) -> String {
+    if c.message.reasoning.is_empty() {
+        c.message.content.clone()
+    } else if c.message.content.is_empty() {
+        c.message.reasoning.clone()
+    } else {
+        format!("{}\n{}", c.message.reasoning, c.message.content)
+    }
+}
+
+fn first_diff<T: PartialEq>(a: &[T], b: &[T]) -> usize {
+    a.iter().zip(b.iter()).position(|(x, y)| x != y).unwrap_or_else(|| a.len().min(b.len()))
+}
+
+/// Levenshtein edit distance after stripping identical prefix and suffix; caps the DP matrix at `cap` items per side
+/// so pathological completions stay O(1) fast.
+fn bounded_levenshtein<T: PartialEq>(a: &[T], b: &[T], cap: usize) -> usize {
+    let prefix = first_diff(a, b);
+    let mut a = &a[prefix..];
+    let mut b = &b[prefix..];
+    let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    a = &a[..a.len() - suffix];
+    b = &b[..b.len() - suffix];
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
+    let overflow = a.len().saturating_sub(cap).max(b.len().saturating_sub(cap));
+    let a = &a[..a.len().min(cap)];
+    let b = &b[..b.len().min(cap)];
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0usize; b.len() + 1];
+    for (i, x) in a.iter().enumerate() {
+        curr[0] = i + 1;
+        for (j, y) in b.iter().enumerate() {
+            let cost = usize::from(x != y);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()] + overflow
+}
+
+fn text_snippets(a: &str, b: &str) -> (Option<String>, Option<String>) {
+    let ca: Vec<char> = a.chars().collect();
+    let cb: Vec<char> = b.chars().collect();
+    let diff = first_diff(&ca, &cb);
+    let extract = |cs: &[char]| -> Option<String> {
+        if cs.is_empty() {
+            return None;
+        }
+        let start = diff.saturating_sub(16);
+        let end = (diff + 48).min(cs.len());
+        let mut s = String::new();
+        if start > 0 {
+            s.push('…');
+        }
+        s.extend(&cs[start..end]);
+        if end < cs.len() {
+            s.push('…');
+        }
+        Some(s.replace('\n', " "))
+    };
+    (extract(&ca), extract(&cb))
+}
+
+fn token_snippet(ids: &[u64], diff: usize) -> Option<String> {
+    if ids.is_empty() {
+        return None;
+    }
+    let start = diff.saturating_sub(2);
+    let end = (diff + 6).min(ids.len());
+    let joined = ids[start..end].iter().map(u64::to_string).collect::<Vec<_>>().join(",");
+    Some(format!("[{joined}]"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -189,5 +334,44 @@ mod tests {
         b.message.reasoning = "a".into();
         b.message.content = "b".into();
         assert_ne!(digest_text(&a), digest_text(&b));
+    }
+
+    #[test]
+    fn divergence_distinguishes_late_tie_flip_from_early_divergence() {
+        let mut a = Completion::default();
+        let mut b = Completion::default();
+        // Late single-token flip at position 24 of 30 -> late_tie_flip with high similarity.
+        let mut ids_a: Vec<u64> = (100..130).collect();
+        let mut ids_b = ids_a.clone();
+        ids_b[24] = 999;
+        a.token_ids = Some(ids_a.clone());
+        b.token_ids = Some(ids_b);
+        let late = compute_divergence(&a, &b, "token_ids");
+        assert_eq!(
+            (late.first_diff_index, late.unit.as_str(), late.classification.as_str()),
+            (24, "token", "late_tie_flip")
+        );
+        assert!(late.similarity_pct > 95.0 && late.normalized_edit_distance < 0.05, "{late:?}");
+        assert!(late.snippet_a.is_some() && late.snippet_b.is_some());
+
+        // Early total divergence at token 1 -> early_divergence with low similarity.
+        ids_a = (1..25).collect();
+        let ids_c: Vec<u64> = std::iter::once(1).chain(500..523).collect();
+        a.token_ids = Some(ids_a);
+        b.token_ids = Some(ids_c);
+        let early = compute_divergence(&a, &b, "token_ids");
+        assert_eq!((early.first_diff_index, early.classification.as_str()), (1, "early_divergence"));
+        assert!(early.similarity_pct < 15.0, "{early:?}");
+
+        // Text-only mode compares words and captures snippets around the fork.
+        let mut ta = Completion::default();
+        let mut tb = Completion::default();
+        ta.message.content = "The first twelve prime numbers are 2 3 5 7 11 13 17 19 23 29 31 37 and done.".into();
+        tb.message.content = "The first twelve prime numbers are 2 3 5 7 11 13 17 19 23 29 31 37 plus more.".into();
+        let td = compute_divergence(&ta, &tb, "text");
+        assert_eq!((td.unit.as_str(), td.classification.as_str()), ("word", "late_tie_flip"));
+        assert!(td.first_diff_index >= 16, "{td:?}");
+        assert!(td.snippet_a.as_deref().unwrap().contains("and done."));
+        assert!(td.snippet_b.as_deref().unwrap().contains("plus more."));
     }
 }

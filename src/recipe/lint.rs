@@ -785,6 +785,9 @@ fn number_candidates(receipt: &crate::bench::receipt::Receipt) -> Vec<Candidate>
     for c in &receipt.cells {
         push_candidate(&mut out, c.decode_aggregate_tok_s, Unit::Rate);
         push_candidate(&mut out, c.decode_tok_s_p50, Unit::Rate);
+        push_candidate(&mut out, c.decode_tok_s_p10, Unit::Rate);
+        push_candidate(&mut out, c.thinking_decode_tok_s_p50, Unit::Rate);
+        push_candidate(&mut out, c.long_decode_tok_s_p50, Unit::Rate);
         push_candidate(&mut out, c.prefill_tok_s, Unit::Rate);
         push_candidate(&mut out, c.ttft_s_p50, Unit::Seconds);
         push_candidate(&mut out, c.request_time_s_p50(), Unit::Seconds);
@@ -792,6 +795,11 @@ fn number_candidates(receipt: &crate::bench::receipt::Receipt) -> Vec<Candidate>
             && let Some(tokens) = depth_target(&c.id)
         {
             out.push(Candidate { value: tokens, unit: Unit::Depth, label: candidate_label(tokens, Unit::Depth) });
+        } else if c.kind == crate::bench::receipt::CellKind::FloorDeep
+            && let Some(tokens) = c.depth_tokens()
+        {
+            let t = tokens as f64;
+            out.push(Candidate { value: t, unit: Unit::Depth, label: candidate_label(t, Unit::Depth) });
         }
     }
     if let Some(sweep) = &receipt.sweep {

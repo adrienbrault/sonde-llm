@@ -1485,3 +1485,214 @@ async fn check_behaviour_adds_the_behaviour_layer_and_the_smoke_refuses_it() {
     let r = run_async(&["gate", "--smoke", "--behaviour", "--base-url", &server.base, "--profile", &profile]).await;
     assert_eq!(r.code, 2, "{r}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kl_extended_preset_scores_eight_domains_and_renders_dark_card() {
+    let reference = start(Mode::default()).await;
+    let candidate = start(Mode::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ref_rec = dir.path().join("ref-ext.json");
+    let report = dir.path().join("cmp-ext.json");
+    let r = run_async(&[
+        "kl",
+        "record",
+        "--corpus-preset",
+        "extended",
+        "--base-url",
+        &reference.base,
+        "--label",
+        "BF16",
+        "--out",
+        ref_rec.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(r.code, 0, "{r}");
+
+    #[cfg(feature = "render")]
+    let card = dir.path().join("kl.png");
+    #[allow(unused_mut)]
+    let mut args = vec![
+        "kl".to_string(),
+        "score".into(),
+        "--ref".into(),
+        ref_rec.display().to_string(),
+        "--base-url".into(),
+        candidate.base.clone(),
+        "--label".into(),
+        "Q4".into(),
+        "--json-out".into(),
+        report.display().to_string(),
+        "--credit".into(),
+        "@alice (https://example.invalid/quant): calibration trick".into(),
+    ];
+    #[cfg(feature = "render")]
+    {
+        args.push("--card-out".into());
+        args.push(card.display().to_string());
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = run_async(&refs).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("perplexity:") && r.out.contains("agentic") && r.out.contains("multilingual"), "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(saved["categories"].as_array().unwrap().len(), 8);
+    assert!(saved["reference_ppl"].as_f64().is_some());
+    assert!(saved["candidate_ppl"].as_f64().is_some());
+    #[cfg(feature = "render")]
+    assert!(std::fs::read(&card).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_quick_with_recipe_credit_runs_zero_profile_and_writes_dark_card() {
+    let server = start(Mode::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let r = run_async(&[
+        "recipe",
+        "credit",
+        dir.path().to_str().unwrap(),
+        "--author",
+        "@bob",
+        "--repo",
+        "https://example.invalid/bob/kernel",
+        "--kind",
+        "adapted",
+        "--what",
+        "warp shuffle dequant",
+    ])
+    .await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(dir.path().join("SOURCE-INVENTORY.json").is_file());
+
+    let receipt = dir.path().join("quick.json");
+    #[cfg(feature = "render")]
+    let card = dir.path().join("quick.png");
+    #[allow(unused_mut)]
+    let mut args = vec![
+        "bench".to_string(),
+        "--quick".into(),
+        "--base-url".into(),
+        server.base.clone(),
+        "--no-telemetry".into(),
+        "--prefill-ramp".into(),
+        "512".into(),
+        "--credits-from".into(),
+        dir.path().display().to_string(),
+        "--credit".into(),
+        "@carol: calibration set".into(),
+        "--out".into(),
+        receipt.display().to_string(),
+    ];
+    #[cfg(feature = "render")]
+    {
+        args.push("--card-out".into());
+        args.push(card.display().to_string());
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = run_async(&refs).await;
+    assert_eq!(r.code, 0, "{r}");
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+    assert_eq!(saved["mode"], "quick");
+    let credits = saved["recipe"]["credits"].as_array().unwrap();
+    assert_eq!(credits.len(), 2, "{credits:?}");
+    assert_eq!(credits[0]["author"], "@bob");
+    assert_eq!(credits[1]["author"], "@carol");
+    #[cfg(feature = "render")]
+    assert!(std::fs::read(&card).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cli_aliases_workloads_exact_kl_server_log_and_roofline_end_to_end() {
+    let server = start(Mode::default()).await;
+    let dir = tempfile::tempdir().unwrap();
+    let check_out = dir.path().join("check.json");
+    let r = run_async(&["check", "--url", &server.base, "--no-profile", "--out", check_out.to_str().unwrap()]).await;
+    assert!(r.code == 0 || r.code == 1, "{r}");
+    assert!(check_out.is_file());
+
+    let kl_path = dir.path().join("exact_kl.json");
+    std::fs::write(
+        &kl_path,
+        r#"{"mean_kl_nats": 0.0085, "p95_kl_nats": 0.025, "hiconf_flips": 0, "hiconf_total": 350, "top1_agree_pct": 98.9, "delta_nll": 0.001}"#,
+    )
+    .unwrap();
+    let srv_log = dir.path().join("omlx.log");
+    std::fs::write(
+        &srv_log,
+        "2026-12-27 10:00:00 INFO oMLX v0.4.1 starting\n\
+         2026-12-27 10:00:05 INFO MTP[req=1] tokens=330 cycles=100 tok/cycle=3.30 accept=76.7% (230/300) backbone=4.2ms/cyc mtp=1.1ms/cyc\n",
+    )
+    .unwrap();
+
+    let receipt = dir.path().join("quick.json");
+    #[cfg(feature = "render")]
+    let card = dir.path().join("quick.png");
+    let kl_arg = format!("exact={}", kl_path.display());
+    #[allow(unused_mut)]
+    let mut args = vec![
+        "bench".to_string(),
+        "--quick".into(),
+        "--url".into(),
+        server.base.clone(),
+        "--no-profile".into(),
+        "--no-telemetry".into(),
+        "--prefill-ramp".into(),
+        "512".into(),
+        "--workloads".into(),
+        "--dram-bw-gbs".into(),
+        "600".into(),
+        "--active-bytes-gb".into(),
+        "3.6".into(),
+        "--kl-report".into(),
+        kl_arg,
+        "--server-log".into(),
+        srv_log.display().to_string(),
+        "--out".into(),
+        receipt.display().to_string(),
+    ];
+    #[cfg(feature = "render")]
+    {
+        args.push("--card".into());
+        args.push(card.display().to_string());
+    }
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = run_async(&refs).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(
+        r.out.contains("python_code_greedy") && r.out.contains("roofline:") && r.out.contains("speculative:"),
+        "{r}"
+    );
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(&receipt).unwrap()).unwrap();
+    assert_eq!(saved["workloads"].as_array().unwrap().len(), 4);
+    assert_eq!(saved["hardware"]["dram_bandwidth_gbs"], 600.0);
+    assert_eq!(saved["hardware"]["active_bytes_gb"], 3.6);
+    assert_eq!(saved["speculative"]["mean_tok_per_cycle"], 3.3);
+    assert_eq!(saved["kl_reports"][0]["high_conf_flips"], 0);
+    #[cfg(feature = "render")]
+    {
+        assert!(std::fs::read(&card).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        let cmp_card = dir.path().join("compare.png");
+        let cmp_json = dir.path().join("compare.json");
+        let base_arg = format!("base={}", receipt.display());
+        let cand_arg = format!("cand={}", receipt.display());
+        let rc = run_async(&[
+            "compare",
+            "--arm",
+            &base_arg,
+            "--arm",
+            &cand_arg,
+            "--card",
+            cmp_card.to_str().unwrap(),
+            "--json-out",
+            cmp_json.to_str().unwrap(),
+        ])
+        .await;
+        assert_eq!(rc.code, 0, "{rc}");
+        assert!(std::fs::read(&cmp_card).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        let cj: Value = serde_json::from_str(&std::fs::read_to_string(&cmp_json).unwrap()).unwrap();
+        assert!(!cj["fidelity"].as_array().unwrap().is_empty());
+        let row_ids: Vec<&str> = cj["rows"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
+        assert!(row_ids.contains(&"workload.python_code_greedy"), "{row_ids:?}");
+        assert!(row_ids.contains(&"kl.mean") && row_ids.contains(&"kl.hiconf_flips"), "{row_ids:?}");
+        assert!(row_ids.contains(&"spec.tok_per_cycle") && row_ids.contains(&"hardware.roofline_pct"), "{row_ids:?}");
+    }
+}

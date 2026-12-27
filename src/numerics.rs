@@ -757,7 +757,8 @@ pub async fn capture(opts: &CaptureOpts) -> Result<CaptureRecord, String> {
     Ok(CaptureRecord {
         schema: NUMERICS_SCHEMA.into(),
         label: opts.label.clone(),
-        base_url: Some(opts.base_url.clone()),
+        // Never write endpoint URLs/IPs into saved reference artifacts; the field remains readable on legacy files.
+        base_url: None,
         model,
         depth_tokens: opts.depth_tokens,
         max_tokens: opts.gen_tokens,

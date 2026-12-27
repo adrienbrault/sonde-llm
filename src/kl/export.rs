@@ -7,7 +7,9 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::corpus::{CORPUS, frozen_sha256};
+#[cfg(test)]
+use super::corpus::CORPUS;
+use super::corpus::{CorpusPreset, frozen_sha256, preset_for_sha256, preset_items, preset_sha256};
 use super::sampled::{SAMPLED_CORPUS_SCHEMA, SampledCorpus, canonical_json, prompt_sha256, sha256_hex};
 use super::{Position, Record, SCHEMA, io, same_tier};
 use crate::schema::ToolInfo;
@@ -86,9 +88,16 @@ pub fn export(r: &Record, corpus: Option<&SampledCorpus>) -> Result<Bundle, Stri
         return Err(format!("the reference is not a {SCHEMA} record (schema {:?})", r.schema));
     }
     let text_tier = same_tier(r.text_tier, corpus.and_then(|c| c.text_tier), "the reference and its corpus")?;
-    let expected = corpus.map_or_else(super::corpus_sha256, |c| c.corpus_sha256.clone());
+    let preset = match corpus {
+        None => preset_for_sha256(&r.corpus_sha256),
+        Some(_) => None,
+    };
+    let expected = match corpus {
+        Some(c) => c.corpus_sha256.clone(),
+        None => preset.map_or_else(|| preset_sha256(CorpusPreset::Standard), preset_sha256),
+    };
     if r.corpus_sha256 != expected {
-        let what = if corpus.is_some() { "the --corpus file" } else { "the built-in corpus (pass its --corpus)" };
+        let what = if corpus.is_some() { "the --corpus file" } else { "a built-in corpus (pass its --corpus)" };
         if crate::session::is_raw(text_tier) {
             return Err(format!("the reference scored another corpus than {what}"));
         }
@@ -98,7 +107,7 @@ pub fn export(r: &Record, corpus: Option<&SampledCorpus>) -> Result<Bundle, Stri
     let mut items = Vec::new();
     let corpus_hash = match corpus {
         None => {
-            for (id, category, text) in CORPUS {
+            for &(id, category, text) in preset_items(preset.unwrap_or(CorpusPreset::Standard)) {
                 let it = find(id)?;
                 let token_ids = it
                     .positions

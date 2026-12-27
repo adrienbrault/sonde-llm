@@ -513,6 +513,7 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
     if let Some(r) = input.receipt {
         for (id, label) in [
             ("floor@c1", "Floor c1"),
+            ("floor-deep@c1", "Floor deep"),
             ("floor@c4", "Floor c4"),
             ("floor@c8", "Floor c8"),
             ("floor@c16", "Floor c16"),
@@ -520,13 +521,19 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
         ] {
             if let Some(c) = find_cell(Some(r), id) {
                 let base_c = find_cell(input.baseline, id);
+                let title = if c.kind == CellKind::FloorDeep {
+                    c.depth_label().map_or_else(|| label.to_string(), |d| format!("{label} ({d})"))
+                } else {
+                    label.to_string()
+                };
                 let (val_str, sub_str, d) = if c.concurrency <= 1 {
                     let rate = c.decode_tok_s_p50.or(c.decode_aggregate_tok_s);
                     let base_rate = base_c.and_then(|b| b.decode_tok_s_p50.or(b.decode_aggregate_tok_s));
+                    let p10 = c.decode_tok_s_p10.map(|v| format!("p10 {} · ", fmt_rate(v))).unwrap_or_default();
                     let rt = c.request_time_s_p50().map(|v| format!(" · req {v:.2}s")).unwrap_or_default();
                     (
                         rate.map(fmt_rate).unwrap_or_else(|| "—".into()),
-                        format!("TTFT {}{rt}", fmt_opt_s(c.ttft_s_p50)),
+                        format!("{p10}TTFT {}{rt}", fmt_opt_s(c.ttft_s_p50)),
                         delta_span(rate, base_rate, true),
                     )
                 } else {
@@ -542,7 +549,7 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
                 };
                 let _ = writeln!(
                     html,
-                    "<div class=\"kpi\"><div class=\"label\">{label}</div><div class=\"val\">{val_str} <span class=\"muted\" style=\"font-size:12px\">tok/s</span>{d}</div><div class=\"sub\">{sub_str}</div></div>"
+                    "<div class=\"kpi\"><div class=\"label\">{title}</div><div class=\"val\">{val_str} <span class=\"muted\" style=\"font-size:12px\">tok/s</span>{d}</div><div class=\"sub\">{sub_str}</div></div>"
                 );
             }
         }
@@ -669,16 +676,20 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
 
         // Benchmark cells table
         if !r.cells.is_empty() {
-            let show_thinking = r.cells.iter().any(|c| c.ttfa_s_p50.is_some() || c.thinking_truncated > 0);
+            let show_thinking = r
+                .cells
+                .iter()
+                .any(|c| c.ttfa_s_p50.is_some() || c.thinking_truncated > 0 || c.thinking_decode_tok_s_p50.is_some());
             let mut any_thin = false;
-            html.push_str("<h2>Benchmark Cells</h2>\n<table><thead><tr><th>Cell</th><th class=\"num\">Req</th><th class=\"num\">Err</th><th class=\"num\">Early</th><th class=\"num\">Decode p50</th><th class=\"num\">Decode agg</th><th class=\"num\">Burst</th><th class=\"num\">Prefill</th><th class=\"num\">TTFT p50</th><th class=\"num\">TTFT p99</th>");
+            html.push_str("<h2>Benchmark Cells</h2>\n<table><thead><tr><th>Cell</th><th class=\"num\">Req</th><th class=\"num\">Err</th><th class=\"num\">Early</th><th class=\"num\">Decode p50</th><th class=\"num\">Decode p10</th><th class=\"num\">Decode agg</th><th class=\"num\">Burst</th><th class=\"num\">Prefill</th><th class=\"num\">TTFT p50</th><th class=\"num\">TTFT p99</th>");
             if show_thinking {
-                html.push_str("<th class=\"num\">TTFA p50</th><th class=\"num\">Mid-thought trunc</th>");
+                html.push_str("<th class=\"num\">Think tok/s</th><th class=\"num\">TTFA p50</th><th class=\"num\">Mid-thought trunc</th>");
             }
             html.push_str("<th class=\"num\">Req time p50</th><th class=\"num\">Step p50 (ms)</th><th class=\"num\">Tok/step</th></tr></thead><tbody>\n");
             for c in &r.cells {
                 let base_c = find_cell(input.baseline, &c.id);
                 let d_p50 = delta_span(c.decode_tok_s_p50, base_c.and_then(|b| b.decode_tok_s_p50), true);
+                let d_p10 = delta_span(c.decode_tok_s_p10, base_c.and_then(|b| b.decode_tok_s_p10), true);
                 let d_agg = delta_span(c.decode_aggregate_tok_s, base_c.and_then(|b| b.decode_aggregate_tok_s), true);
                 let d_pref = delta_span(c.prefill_tok_s, base_c.and_then(|b| b.prefill_tok_s), true);
                 let rt = c.request_time_s_p50();
@@ -693,6 +704,7 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
                     String::new()
                 };
                 let thinking_cols = if show_thinking {
+                    let think_rate = fmt_opt_f1(c.thinking_decode_tok_s_p50);
                     let ttfa_cell = match c.ttfa_s_p50 {
                         Some(v) => format!("{v:.2}s <span class=\"muted\">({}/{})</span>", c.ttfa_samples, c.requests),
                         None => "—".into(),
@@ -702,18 +714,21 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
                     } else {
                         "0".into()
                     };
-                    format!("<td class=\"num\">{ttfa_cell}</td><td class=\"num\">{trunc_cell}</td>")
+                    format!(
+                        "<td class=\"num\">{think_rate}</td><td class=\"num\">{ttfa_cell}</td><td class=\"num\">{trunc_cell}</td>"
+                    )
                 } else {
                     String::new()
                 };
                 let _ = writeln!(
                     html,
-                    "<tr><td class=\"mono\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}{d_p50}</td><td class=\"num\">{}{d_agg}</td><td class=\"num\">{}</td><td class=\"num\">{}{d_pref}</td><td class=\"num\">{}</td><td class=\"num\">{}{ttft99_badge}</td>{thinking_cols}<td class=\"num\">{}{d_rt}</td><td class=\"num\">{}{d_step}</td><td class=\"num\">{tps_str}{d_tps}</td></tr>",
+                    "<tr><td class=\"mono\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}</td><td class=\"num\">{}{d_p50}</td><td class=\"num\">{}{d_p10}</td><td class=\"num\">{}{d_agg}</td><td class=\"num\">{}</td><td class=\"num\">{}{d_pref}</td><td class=\"num\">{}</td><td class=\"num\">{}{ttft99_badge}</td>{thinking_cols}<td class=\"num\">{}{d_rt}</td><td class=\"num\">{}{d_step}</td><td class=\"num\">{tps_str}{d_tps}</td></tr>",
                     esc(&c.id),
                     c.requests,
                     c.errors,
                     c.early_stops,
                     fmt_opt_f1(c.decode_tok_s_p50),
+                    fmt_opt_f1(c.decode_tok_s_p10),
                     fmt_opt_f1(c.decode_aggregate_tok_s),
                     fmt_opt_f1(c.burst_tok_s),
                     fmt_opt_f1(c.prefill_tok_s),
@@ -890,9 +905,12 @@ mod tests {
             prompt_tokens_p50: Some(256.0),
             target_tokens: None,
             long_prompt_tokens: None,
+            long_decode_tok_s_p50: None,
             cached_tokens_p50: None,
             decode_tok_s_p50: Some(102.0),
             decode_tok_s_p10: Some(96.0),
+            thinking_decode_tok_s_p50: None,
+            thinking_decode_tok_s_p10: None,
             decode_aggregate_tok_s: Some(408.0),
             burst_tok_s: Some(390.0),
             ttft_s_p50: Some(0.12),
@@ -926,6 +944,8 @@ mod tests {
             vision: None,
             workload: None,
             prompt_set: None,
+            workloads: Vec::new(),
+            speculative: None,
         };
         let html = render(&Input { receipt: Some(&receipt), tool_build: "test", ..Default::default() });
         assert!(html.contains("†"), "p99 on n=20 must carry thin-tail dagger");

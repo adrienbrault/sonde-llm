@@ -2,36 +2,27 @@
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>sonde-llm — deterministic LLM serving loop</title>
+<title>sonde-llm — verify any /v1 LLM server</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&family=JetBrains+Mono:wght@500;600;700&display=swap" rel="stylesheet">
 <style>
   :root {
-    --bg: #0d1117;
-    --panel: #141b26;
-    --card: #1a2333;
-    --card2: #1e293b;
-    --border: #263247;
-    --border-hi: #334663;
-    --ink: #f1f5f9;
+    --bg: #080c13;
+    --panel: #101723;
+    --panel-hi: #141d2c;
+    --inset: #0b1019;
+    --border: rgba(148, 163, 184, 0.16);
+    --border-hi: rgba(148, 163, 184, 0.28);
+    --ink: #f3f7fc;
     --ink2: #cbd5e1;
-    --mut: #8b9ab2;
-    --orange: #f97316;
-    --orange-bg: rgba(249, 115, 22, 0.14);
-    --orange-bd: rgba(249, 115, 22, 0.35);
+    --mut: #8696ae;
+    --orange: #fb923c;
+    --orange-s: #f97316;
     --cyan: #38bdf8;
-    --cyan-bg: rgba(56, 189, 248, 0.13);
-    --cyan-bd: rgba(56, 189, 248, 0.35);
     --green: #34d399;
-    --green-bg: rgba(52, 211, 153, 0.13);
-    --green-bd: rgba(52, 211, 153, 0.35);
-    --purple: #a78bfa;
-    --purple-bg: rgba(167, 139, 250, 0.13);
-    --purple-bd: rgba(167, 139, 250, 0.35);
+    --amber: #fbbf24;
     --red: #fb7185;
-    --red-bg: rgba(251, 113, 133, 0.14);
-    --red-bd: rgba(251, 113, 133, 0.38);
   }
 
   * { margin: 0; padding: 0; box-sizing: border-box; }
@@ -41,26 +32,30 @@
     height: 900px;
     overflow: hidden;
     background:
-      radial-gradient(900px 420px at 18% 0%, rgba(249, 115, 22, 0.08), transparent 65%),
-      radial-gradient(820px 420px at 88% 10%, rgba(56, 189, 248, 0.08), transparent 65%),
+      radial-gradient(760px 420px at 14% 0%, rgba(251, 113, 133, 0.08), transparent 65%),
+      radial-gradient(760px 440px at 50% 0%, rgba(249, 115, 22, 0.09), transparent 65%),
+      radial-gradient(760px 420px at 88% 4%, rgba(56, 189, 248, 0.10), transparent 65%),
       var(--bg);
     color: var(--ink);
     font-family: 'Inter', system-ui, -apple-system, sans-serif;
-    padding: 28px 34px 24px;
+    padding: 30px 36px 24px;
     display: flex;
     flex-direction: column;
-    gap: 18px;
+    gap: 20px;
     -webkit-font-smoothing: antialiased;
+    font-variant-numeric: tabular-nums;
   }
 
-  /* Subtle dot grid backdrop */
+  /* Subtle precision grid */
   body::before {
     content: '';
     position: absolute;
     inset: 0;
-    background-image: radial-gradient(rgba(148, 163, 184, 0.11) 1px, transparent 1px);
-    background-size: 24px 24px;
-    mask-image: radial-gradient(ellipse 85% 75% at 50% 45%, #000 35%, transparent 100%);
+    background-image:
+      linear-gradient(rgba(148, 163, 184, 0.045) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148, 163, 184, 0.045) 1px, transparent 1px);
+    background-size: 32px 32px;
+    mask-image: radial-gradient(ellipse 90% 80% at 50% 42%, #000 35%, transparent 100%);
     pointer-events: none;
     z-index: 0;
   }
@@ -72,7 +67,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 20px;
+    gap: 24px;
   }
 
   .brand {
@@ -82,18 +77,18 @@
   }
 
   .logo {
-    width: 58px;
-    height: 58px;
+    width: 56px;
+    height: 56px;
     border-radius: 14px;
-    background: linear-gradient(145deg, #1d283a, #121824);
+    background: linear-gradient(145deg, #1b273b, #0e1522);
     border: 1px solid var(--border-hi);
     display: grid;
     place-items: center;
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
     flex: none;
   }
 
-  .title-row {
+  .title-line {
     display: flex;
     align-items: center;
     gap: 12px;
@@ -102,42 +97,52 @@
   h1 {
     font-size: 40px;
     font-weight: 800;
-    letter-spacing: -0.035em;
+    letter-spacing: -0.04em;
     line-height: 1;
     color: var(--ink);
   }
 
-  .pill-tag {
-    font: 700 11.5px 'JetBrains Mono', monospace;
+  .tag {
+    font: 700 11px 'JetBrains Mono', monospace;
     letter-spacing: 0.08em;
     text-transform: uppercase;
-    padding: 5px 11px;
+    padding: 5px 10px;
     border-radius: 99px;
-    background: var(--orange-bg);
-    color: #fdba74;
-    border: 1px solid var(--orange-bd);
+    border: 1px solid;
   }
-
-  .pill-tag.cyan {
-    background: var(--cyan-bg);
+  .tag.orange {
+    background: rgba(249, 115, 22, 0.14);
+    border-color: rgba(249, 115, 22, 0.36);
+    color: #fdba74;
+  }
+  .tag.cyan {
+    background: rgba(56, 189, 248, 0.12);
+    border-color: rgba(56, 189, 248, 0.34);
     color: #7dd3fc;
-    border-color: var(--cyan-bd);
   }
 
   .subtitle {
-    margin-top: 6px;
-    font-size: 16px;
+    margin-top: 7px;
+    font-size: 17px;
     font-weight: 500;
     color: var(--mut);
+    letter-spacing: -0.01em;
   }
-  .subtitle b { color: var(--ink2); font-weight: 600; }
+  .subtitle b { color: var(--ink); font-weight: 600; }
+
+  .header-right {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 7px;
+  }
 
   .repo-pill {
     font: 600 13.5px 'JetBrains Mono', monospace;
     color: var(--ink2);
-    background: var(--panel);
-    border: 1px solid var(--border);
-    padding: 9px 16px;
+    background: rgba(16, 23, 35, 0.92);
+    border: 1px solid var(--border-hi);
+    padding: 8px 15px;
     border-radius: 99px;
     display: flex;
     align-items: center;
@@ -148,726 +153,837 @@
     height: 8px;
     border-radius: 50%;
     background: var(--green);
-    box-shadow: 0 0 10px var(--green);
+    box-shadow: 0 0 10px rgba(52, 211, 153, 0.8);
+  }
+  .install-hint {
+    font: 500 12px 'JetBrains Mono', monospace;
+    color: var(--mut);
+  }
+  .install-hint span { color: #7dd3fc; }
+
+  /* MAIN 3-PANEL GRID */
+  .grid {
+    display: grid;
+    grid-template-columns: 1.03fr 1.04fr 1.03fr;
+    gap: 20px;
+    flex: 1;
+    min-height: 0;
   }
 
-  /* STAGE 1: THE 6-STEP DETERMINISTIC LOOP */
-  .pipeline-panel {
-    background: var(--panel);
+  .card {
+    background: linear-gradient(180deg, var(--panel-hi) 0%, var(--panel) 100%);
     border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 18px 20px 20px;
+    border-radius: 18px;
+    padding: 20px 22px 18px;
     display: flex;
     flex-direction: column;
     gap: 14px;
+    box-shadow: 0 18px 42px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    position: relative;
+    overflow: hidden;
   }
 
-  .panel-hd {
+  .card::before {
+    content: '';
+    position: absolute;
+    top: 0; left: 22px; right: 22px;
+    height: 2px;
+    border-radius: 2px;
+    opacity: 0.9;
+  }
+  .card.c-contract::before { background: linear-gradient(90deg, var(--green), var(--red)); }
+  .card.c-speed::before { background: linear-gradient(90deg, var(--orange), var(--cyan)); }
+  .card.c-kl::before { background: linear-gradient(90deg, var(--cyan), var(--amber), var(--red)); }
+
+  .card-head {
     display: flex;
     align-items: center;
     justify-content: space-between;
+    gap: 10px;
   }
 
-  .panel-title {
-    font-size: 13px;
-    font-weight: 700;
-    font-family: 'JetBrains Mono', monospace;
-    text-transform: uppercase;
+  .kicker {
+    font: 700 12px 'JetBrains Mono', monospace;
     letter-spacing: 0.1em;
+    text-transform: uppercase;
     color: var(--mut);
     display: flex;
     align-items: center;
     gap: 8px;
   }
-  .panel-title i {
-    width: 8px;
-    height: 8px;
-    border-radius: 2px;
-    background: var(--orange);
-    display: inline-block;
+  .kicker b {
+    color: var(--ink);
+    font-weight: 700;
   }
 
-  .panel-sub {
-    font: 500 13px 'JetBrains Mono', monospace;
-    color: var(--mut);
+  .status-pill {
+    font: 700 11.5px 'JetBrains Mono', monospace;
+    letter-spacing: 0.05em;
+    padding: 4px 10px;
+    border-radius: 99px;
+    border: 1px solid;
+    white-space: nowrap;
+  }
+  .status-pill.red {
+    background: rgba(251, 113, 133, 0.14);
+    border-color: rgba(251, 113, 133, 0.42);
+    color: #fda4af;
+  }
+  .status-pill.green {
+    background: rgba(52, 211, 153, 0.14);
+    border-color: rgba(52, 211, 153, 0.42);
+    color: #6ee7b7;
+  }
+  .status-pill.amber {
+    background: rgba(251, 191, 36, 0.14);
+    border-color: rgba(251, 191, 36, 0.42);
+    color: #fcd34d;
   }
 
-  .stages {
-    display: grid;
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 14px;
-    position: relative;
+  .card-title {
+    font-size: 21px;
+    font-weight: 700;
+    letter-spacing: -0.025em;
+    color: var(--ink);
+    line-height: 1.2;
   }
 
-  /* Connecting rail behind cards */
-  .stages::before {
-    content: '';
-    position: absolute;
-    left: 40px;
-    right: 40px;
-    top: 38px;
-    height: 2px;
-    background: linear-gradient(90deg, var(--green), var(--cyan), var(--orange), var(--purple), var(--green));
-    opacity: 0.45;
-    z-index: 0;
+  .cmd-bar {
+    background: var(--inset);
+    border: 1px solid rgba(148, 163, 184, 0.15);
+    border-radius: 10px;
+    padding: 9px 12px;
+    font: 600 12.5px 'JetBrains Mono', monospace;
+    color: var(--ink2);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
+  .cmd-bar .prompt { color: var(--orange); margin-right: 6px; }
+  .cmd-bar .bin { color: var(--cyan); }
+  .cmd-bar .flag { color: var(--mut); }
 
-  .stage {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 14px 14px 13px;
+  /* PANEL 1: CONTRACT ROWS + STALL TIMELINE */
+  .probe-list {
     display: flex;
     flex-direction: column;
+    gap: 9px;
+    flex: 1;
+  }
+
+  .probe {
+    display: grid;
+    grid-template-columns: 56px 1fr auto;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 12px;
+    border-radius: 11px;
+    background: rgba(11, 16, 25, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.11);
+  }
+  .probe.warn {
+    background: rgba(251, 191, 36, 0.06);
+    border-color: rgba(251, 191, 36, 0.28);
+  }
+  .probe.fail {
+    grid-template-columns: 1fr;
+    gap: 10px;
+    padding: 12px 13px 11px;
+    background: linear-gradient(180deg, rgba(251, 113, 133, 0.12), rgba(251, 113, 133, 0.05));
+    border-color: rgba(251, 113, 133, 0.42);
+    box-shadow: 0 0 24px rgba(251, 113, 133, 0.09);
+  }
+  .probe-fail-top {
+    display: grid;
+    grid-template-columns: 56px 1fr auto;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .badge {
+    font: 700 11px 'JetBrains Mono', monospace;
+    text-align: center;
+    padding: 4px 0;
+    border-radius: 6px;
+    letter-spacing: 0.05em;
+  }
+  .badge.pass { background: rgba(52, 211, 153, 0.16); color: #6ee7b7; border: 1px solid rgba(52, 211, 153, 0.35); }
+  .badge.warn { background: rgba(251, 191, 36, 0.16); color: #fcd34d; border: 1px solid rgba(251, 191, 36, 0.38); }
+  .badge.fail { background: rgba(251, 113, 133, 0.22); color: #fda4af; border: 1px solid rgba(251, 113, 133, 0.5); }
+
+  .probe-name {
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--ink);
+  }
+  .probe-sub {
+    font-size: 12px;
+    color: var(--mut);
+    margin-top: 2px;
+  }
+  .probe-val {
+    font: 600 13px 'JetBrains Mono', monospace;
+    color: var(--ink2);
+    text-align: right;
+  }
+  .probe-val.good { color: #6ee7b7; }
+  .probe-val.warn { color: #fcd34d; }
+  .probe-val.bad { color: #fda4af; font-weight: 700; }
+
+  .stall-box {
+    background: rgba(8, 12, 19, 0.78);
+    border: 1px solid rgba(251, 113, 133, 0.25);
+    border-radius: 8px;
+    padding: 8px 10px 6px;
+  }
+  .stall-cap {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
     gap: 8px;
+    white-space: nowrap;
+    font: 600 10.5px 'JetBrains Mono', monospace;
+    color: var(--mut);
+    margin-bottom: 5px;
+  }
+  .stall-cap b { color: #fda4af; }
+
+  /* KPI ROW (PANELS 2 & 3) */
+  .kpi-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 10px;
+  }
+  .kpi {
+    background: rgba(11, 16, 25, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.12);
+    border-radius: 11px;
+    padding: 10px 12px;
+  }
+  .kpi-lbl {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--mut);
+  }
+  .kpi-val {
+    margin-top: 4px;
+    font: 700 22px 'JetBrains Mono', monospace;
+    letter-spacing: -0.03em;
+    color: var(--ink);
+    line-height: 1.1;
+  }
+  .kpi-val .unit {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--mut);
+    margin-left: 2px;
+  }
+  .kpi-sub {
+    margin-top: 3px;
+    font: 600 11.5px 'JetBrains Mono', monospace;
+    color: var(--mut);
+  }
+  .kpi-sub.up { color: #6ee7b7; }
+  .kpi-sub.amber { color: #fcd34d; }
+
+  /* CHART CONTAINER */
+  .viz-box {
+    flex: 1;
+    background: rgba(11, 16, 25, 0.78);
+    border: 1px solid rgba(148, 163, 184, 0.12);
+    border-radius: 12px;
+    padding: 12px 14px 10px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 0;
+  }
+  .viz-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 8px;
+    white-space: nowrap;
+  }
+  .viz-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--ink2);
+  }
+  .legend {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    font: 600 11px 'JetBrains Mono', monospace;
+    color: var(--mut);
+  }
+  .leg-item { display: flex; align-items: center; gap: 5px; }
+  .leg-dot { width: 9px; height: 9px; border-radius: 50%; }
+  .leg-dash { width: 14px; height: 0; border-top: 2px dashed #64748b; }
+
+  /* PANEL 3: 8-DOMAIN KL BARS */
+  .domain-bars {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    flex: 1;
+    justify-content: center;
+    position: relative;
+    padding: 4px 0 6px;
+  }
+  .mean-line {
+    position: absolute;
+    top: 2px;
+    bottom: 2px;
+    left: calc(106px + (100% - 174px) * 0.23);
+    border-left: 1.5px dashed rgba(148, 163, 184, 0.42);
+    pointer-events: none;
+    z-index: 2;
+  }
+  .mean-tag {
+    position: absolute;
+    top: -16px;
+    left: 4px;
+    font: 600 10px 'JetBrains Mono', monospace;
+    color: #94a3b8;
+    white-space: nowrap;
+  }
+  .d-row {
+    display: grid;
+    grid-template-columns: 96px 1fr 56px;
+    align-items: center;
+    gap: 10px;
     position: relative;
     z-index: 1;
   }
-
-  /* Arrow chevron on right edge */
-  .stage:not(:last-child)::after {
-    content: '›';
-    position: absolute;
-    right: -12px;
-    top: 24px;
-    width: 14px;
-    height: 24px;
-    display: grid;
-    place-items: center;
-    font-size: 20px;
-    font-weight: 700;
+  .d-name {
+    font: 600 12.5px 'JetBrains Mono', monospace;
+    color: var(--ink2);
+    text-align: right;
+  }
+  .d-row.spike .d-name { color: #fda4af; font-weight: 700; }
+  .d-track {
+    height: 18px;
+    border-radius: 5px;
+    background: rgba(30, 41, 59, 0.85);
+    position: relative;
+    overflow: visible;
+  }
+  .d-fill {
+    height: 100%;
+    border-radius: 5px;
+  }
+  .d-fill.ok { background: linear-gradient(90deg, #0ea5e9, #38bdf8); }
+  .d-fill.mid { background: linear-gradient(90deg, #d97706, #fbbf24); }
+  .d-fill.bad {
+    background: linear-gradient(90deg, #f97316, #fb7185);
+    box-shadow: 0 0 18px rgba(251, 113, 133, 0.48);
+  }
+  .d-num {
+    font: 600 12.5px 'JetBrains Mono', monospace;
     color: var(--mut);
-    z-index: 2;
+    text-align: right;
+  }
+  .d-row.spike .d-num { color: #fda4af; font-weight: 700; }
+
+  .spike-callout {
+    position: absolute;
+    right: 6px;
+    top: 1px;
+    font: 700 10px 'JetBrains Mono', monospace;
+    color: #fff1f2;
+    background: rgba(159, 18, 57, 0.9);
+    border: 1px solid rgba(253, 164, 175, 0.55);
+    padding: 1px 7px;
+    border-radius: 4px;
+    letter-spacing: 0.02em;
   }
 
-  .stage-top {
+  .http-pill {
+    display: inline-block;
+    font: 700 16px 'JetBrains Mono', monospace;
+    color: #6ee7b7;
+    background: rgba(52, 211, 153, 0.12);
+    border: 1px solid rgba(52, 211, 153, 0.34);
+    border-radius: 7px;
+    padding: 1px 8px;
+    vertical-align: 1px;
+  }
+
+  .card-foot {
     display: flex;
     align-items: center;
     justify-content: space-between;
-  }
-
-  .step-num {
-    font: 700 11px 'JetBrains Mono', monospace;
+    font: 500 12px 'JetBrains Mono', monospace;
     color: var(--mut);
-    letter-spacing: 0.06em;
+    padding-top: 2px;
   }
+  .card-foot b { color: var(--ink2); font-weight: 600; }
 
-  .step-time {
-    font: 600 11px 'JetBrains Mono', monospace;
-    color: var(--mut);
-    background: rgba(148, 163, 184, 0.1);
-    padding: 2px 7px;
-    border-radius: 99px;
-  }
-
-  .cmd {
-    font: 700 16.5px 'JetBrains Mono', monospace;
-    color: var(--ink);
-    letter-spacing: -0.02em;
-    line-height: 1.2;
-  }
-  .cmd .plus { color: var(--mut); font-weight: 500; }
-
-  .stage-desc {
-    font-size: 12.5px;
-    line-height: 1.4;
-    color: var(--ink2);
-    flex: 1;
-  }
-
-  .stage-badge {
-    margin-top: 2px;
-    font: 700 11.5px 'JetBrains Mono', monospace;
-    padding: 5px 8px;
-    border-radius: 7px;
-    display: inline-flex;
+  /* BOTTOM RIBBON */
+  .ribbon {
+    background: rgba(16, 23, 35, 0.9);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 13px 20px;
+    display: flex;
     align-items: center;
-    gap: 6px;
-    width: fit-content;
-    border: 1px solid transparent;
-  }
-  .stage-badge.green { background: var(--green-bg); color: var(--green); border-color: var(--green-bd); }
-  .stage-badge.cyan { background: var(--cyan-bg); color: var(--cyan); border-color: var(--cyan-bd); }
-  .stage-badge.orange { background: var(--orange-bg); color: #fdba74; border-color: var(--orange-bd); }
-  .stage-badge.purple { background: var(--purple-bg); color: var(--purple); border-color: var(--purple-bd); }
-
-  /* LOWER SPLIT: LEFT = MULTI-HOST AGENT SCENE, RIGHT = LIVE CONTRACT & EVIDENCE FEED */
-  .lower {
-    flex: 1;
-    min-height: 0;
-    display: grid;
-    grid-template-columns: 1.12fr 1fr;
+    justify-content: space-between;
     gap: 18px;
   }
-
-  .panel {
-    background: var(--panel);
-    border: 1px solid var(--border);
-    border-radius: 16px;
-    padding: 18px 20px;
+  .ribbon-group {
     display: flex;
-    flex-direction: column;
-    gap: 14px;
-    min-height: 0;
-  }
-
-  /* LEFT SCENE: AGENT -> SONDE-LLM HUB -> 5 TOOLING LEAVES */
-  .scene {
-    flex: 1;
-    display: grid;
-    grid-template-columns: 186px 26px 104px 36px 1fr;
-    align-items: center;
-    gap: 0;
-    min-height: 0;
-  }
-
-  .agent-box {
-    background: linear-gradient(160deg, #1d283b 0%, #151e2d 100%);
-    border: 1px solid var(--orange-bd);
-    border-radius: 14px;
-    padding: 13px;
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-    height: 100%;
-    justify-content: space-between;
-  }
-
-  .agent-hd {
-    display: flex;
-    align-items: center;
-    gap: 9px;
-  }
-
-  .agent-icon {
-    width: 32px;
-    height: 32px;
-    border-radius: 8px;
-    background: var(--orange-bg);
-    border: 1px solid var(--orange-bd);
-    display: grid;
-    place-items: center;
-    color: var(--orange);
-    font: 800 14px 'JetBrains Mono', monospace;
-    flex: none;
-  }
-
-  .agent-title {
-    font-size: 14.5px;
-    font-weight: 800;
-    color: var(--ink);
-    line-height: 1.15;
-  }
-  .agent-sub {
-    font-size: 11px;
-    color: var(--mut);
-    font-weight: 500;
-  }
-
-  .skill-list {
-    display: flex;
-    flex-direction: column;
-    gap: 5px;
-  }
-  .skill-chip {
-    font: 600 11px 'JetBrains Mono', monospace;
-    color: var(--ink2);
-    background: rgba(13, 17, 23, 0.65);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 5px 7px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-  }
-  .skill-chip span { color: var(--orange); font-size: 10px; }
-
-  .exit-strip {
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 4px;
-    padding-top: 7px;
-    border-top: 1px solid var(--border);
-    font: 600 10.5px 'JetBrains Mono', monospace;
-  }
-  .ex {
-    padding: 3px 5px;
-    border-radius: 5px;
-    background: rgba(13, 17, 23, 0.55);
-    color: var(--mut);
-  }
-  .ex b { margin-right: 3px; }
-  .ex.g b { color: var(--green); }
-  .ex.r b { color: var(--red); }
-  .ex.y b { color: #fbbf24; }
-  .ex.c b { color: var(--cyan); }
-
-  /* Center sonde-llm hub node */
-  .hub {
-    background: linear-gradient(160deg, #1b2a40 0%, #111927 100%);
-    border: 1.5px solid var(--cyan-bd);
-    box-shadow: 0 0 24px rgba(56, 189, 248, 0.16), inset 0 1px 0 rgba(255,255,255,0.06);
-    border-radius: 13px;
-    padding: 12px 8px;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    text-align: center;
-  }
-  .hub-name {
-    font: 800 13.5px 'JetBrains Mono', monospace;
-    color: var(--ink);
-    letter-spacing: -0.02em;
-  }
-  .hub-sub {
-    font: 600 10px 'JetBrains Mono', monospace;
-    color: #7dd3fc;
-    text-transform: uppercase;
-    letter-spacing: 0.06em;
-  }
-
-  /* Connector SVGs */
-  .wire-in {
-    width: 26px;
-    height: 100%;
-    display: block;
-  }
-  .connectors {
-    width: 36px;
-    height: 100%;
-    display: block;
-  }
-
-  /* 5 compact tooling leaves */
-  .hosts {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-    height: 100%;
-    justify-content: space-between;
-  }
-
-  .host {
-    background: var(--card);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 8px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 3px;
-  }
-
-  .host-top {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-
-  .host-name {
-    font-size: 13px;
-    font-weight: 700;
-    color: var(--ink);
-    display: flex;
-    align-items: center;
-    gap: 7px;
-    white-space: nowrap;
-  }
-
-  .host-dot {
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--cyan);
-    flex: none;
-  }
-  .host-dot.o { background: var(--orange); }
-  .host-dot.g { background: var(--green); }
-  .host-dot.p { background: var(--purple); }
-  .host-dot.y { background: #fbbf24; }
-
-  .engine-tag {
-    font: 600 10.5px 'JetBrains Mono', monospace;
-    color: var(--ink2);
-    background: #101622;
-    border: 1px solid var(--border);
-    padding: 2px 7px;
-    border-radius: 5px;
-    white-space: nowrap;
-  }
-
-  .host-meta {
-    font: 500 11px 'JetBrains Mono', monospace;
-    color: var(--mut);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-
-  /* RIGHT PANEL: REAL CATCHES / EVIDENCE FEED */
-  .terminal {
-    flex: 1;
-    background: #0b0f16;
-    border: 1px solid var(--border);
-    border-radius: 12px;
-    padding: 14px 16px;
-    display: flex;
-    flex-direction: column;
-    gap: 9px;
-    font-family: 'JetBrains Mono', monospace;
-    min-height: 0;
-  }
-
-  .term-bar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding-bottom: 10px;
-    border-bottom: 1px solid #1c2536;
-    font-size: 12px;
-    color: var(--mut);
-  }
-  .term-dots { display: flex; gap: 6px; align-items: center; }
-  .term-dots i { width: 9px; height: 9px; border-radius: 50%; background: #2c384f; display: block; }
-  .term-cmd { color: var(--ink2); font-weight: 600; }
-  .term-cmd em { font-style: normal; color: var(--cyan); }
-
-  .rows {
-    display: flex;
-    flex-direction: column;
-    gap: 7px;
-    flex: 1;
-    justify-content: space-between;
-  }
-
-  .row {
-    display: grid;
-    grid-template-columns: 54px 158px 1fr;
     align-items: center;
     gap: 10px;
-    padding: 7px 10px;
+  }
+  .ribbon-lbl {
+    font: 700 11px 'JetBrains Mono', monospace;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--mut);
+    margin-right: 4px;
+  }
+  .chip {
+    font: 600 12px 'JetBrains Mono', monospace;
+    color: var(--ink2);
+    background: rgba(11, 16, 25, 0.9);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    padding: 5px 10px;
     border-radius: 8px;
-    background: rgba(26, 35, 51, 0.55);
-    border: 1px solid rgba(38, 50, 71, 0.65);
-    font-size: 12px;
+  }
+  .chip.hi {
+    border-color: rgba(56, 189, 248, 0.35);
+    color: #bae6fd;
+  }
+  .chip.warm {
+    border-color: rgba(251, 146, 60, 0.35);
+    color: #fed7aa;
+  }
+  .arrow {
+    color: #475569;
+    font: 700 13px 'JetBrains Mono', monospace;
   }
 
-  .row.fail {
-    background: rgba(251, 113, 133, 0.08);
-    border-color: var(--red-bd);
-  }
-
-  .st {
-    font-weight: 700;
-    font-size: 11px;
-    text-align: center;
-    padding: 3px 6px;
-    border-radius: 5px;
-    letter-spacing: 0.05em;
-  }
-  .st.pass { background: var(--green-bg); color: var(--green); }
-  .st.fail { background: var(--red-bg); color: var(--red); }
-
-  .probe {
-    color: var(--ink);
-    font-weight: 600;
-    white-space: nowrap;
-  }
-
-  .detail {
-    color: var(--mut);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-  }
-  .detail b { color: var(--ink2); font-weight: 600; }
-  .row.fail .detail b { color: #fda4af; }
-
-  .term-foot {
-    padding-top: 8px;
-    border-top: 1px solid #1c2536;
-    display: flex;
-    justify-content: space-between;
-    gap: 12px;
-    font-size: 11px;
-    color: var(--mut);
-    white-space: nowrap;
-  }
-  .term-foot b { color: var(--green); }
-
-  /* FOOTER */
-  .footer {
+  /* FOOTER META */
+  .meta-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    font-size: 13px;
+    font: 500 12px 'JetBrains Mono', monospace;
     color: var(--mut);
-    padding: 0 2px;
+    padding: 0 4px;
   }
-  .footer b { color: var(--ink2); font-weight: 600; }
-  .foot-badges {
-    display: flex;
-    gap: 14px;
-    font: 600 12px 'JetBrains Mono', monospace;
-  }
-  .foot-badges span { color: var(--mut); }
-  .foot-badges b { color: var(--ink2); }
+  .meta-bar b { color: var(--ink2); font-weight: 600; }
 </style>
 </head>
 <body>
 
-  <!-- HEADER -->
-  <header class="header">
-    <div class="brand">
-      <div class="logo">
-        <svg width="34" height="34" viewBox="0 0 34 34" fill="none">
-          <rect x="3" y="3" width="28" height="28" rx="8" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.45"/>
-          <path d="M8 21L13.5 14.5L18.5 18.5L25.5 10.5" stroke="#f97316" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-          <circle cx="25.5" cy="10.5" r="3" fill="#34d399"/>
-          <circle cx="8" cy="21" r="2.2" fill="#38bdf8"/>
-        </svg>
-      </div>
-      <div>
-        <div class="title-row">
-          <h1>sonde-llm</h1>
-          <span class="pill-tag">Agent-Driven · Receipt-First</span>
-          <span class="pill-tag cyan">Zero-Hallucination Evidence</span>
-        </div>
-        <div class="subtitle">
-          One deterministic CLI for <b>humans and coding agents</b> qualifying, benchmarking, and shipping self-hosted LLM servers
-        </div>
-      </div>
+<!-- HEADER -->
+<header class="header">
+  <div class="brand">
+    <div class="logo">
+      <svg width="32" height="32" viewBox="0 0 32 32" fill="none">
+        <defs>
+          <linearGradient id="pulse" x1="2" y1="24" x2="30" y2="8" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#fb923c" />
+            <stop offset="55%" stop-color="#38bdf8" />
+            <stop offset="100%" stop-color="#34d399" />
+          </linearGradient>
+        </defs>
+        <path d="M3 22 L9 22 L12.5 11 L17 24 L21.5 9 L25 16 L29 16" stroke="url(#pulse)" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" />
+        <circle cx="21.5" cy="9" r="2.6" fill="#34d399" />
+      </svg>
     </div>
+    <div>
+      <div class="title-line">
+        <h1>sonde-llm</h1>
+        <span class="tag orange">Single Rust Binary</span>
+        <span class="tag cyan">Zero-Config /v1</span>
+      </div>
+      <p class="subtitle">Point at <b>any OpenAI-compatible server</b>. Catch silent agent breaks, measure real curves, and gate quant/kernel logits.</p>
+    </div>
+  </div>
+  <div class="header-right">
     <div class="repo-pill">
-      <i class="repo-dot"></i>
-      github.com/adrienbrault/sonde-llm
+      <span class="repo-dot"></span>
+      <span>github.com/adrienbrault/sonde-llm</span>
     </div>
-  </header>
+    <div class="install-hint"><span>brew install</span> adrienbrault/tap/sonde-llm</div>
+  </div>
+</header>
 
-  <!-- 6-STAGE PIPELINE -->
-  <section class="pipeline-panel">
-    <div class="panel-hd">
-      <div class="panel-title"><i></i> The verified serving loop</div>
-      <div class="panel-sub">Same prompts · Same math · Same receipts on every model &amp; server</div>
+<!-- 3 HERO PROOF PANELS -->
+<section class="grid">
+
+  <!-- PANEL 1: AGENT CONTRACT -->
+  <article class="card c-contract">
+    <div class="card-head">
+      <div class="kicker"><span>01</span> · <b>AGENT CONTRACT</b></div>
+      <span class="status-pill red">1 CLIFF CAUGHT</span>
     </div>
+    <div class="card-title">Catches what <span class="http-pill">200 OK</span> hides</div>
+    <div class="cmd-bar"><span class="prompt">$</span><span class="bin">sonde-llm check</span> <span class="flag">--base-url</span> http://localhost:8000/v1</div>
 
-    <div class="stages">
-      <div class="stage">
-        <div class="stage-top"><span class="step-num">01</span><span class="step-time">&lt;1 s</span></div>
-        <div class="cmd">preflight</div>
-        <div class="stage-desc">Static AST parse of <code style="color:#cbd5e1">serve.sh</code> flags, parsers &amp; context margin. Never executes.</div>
-        <div class="stage-badge green">● PREFLIGHT_OK</div>
-      </div>
-
-      <div class="stage">
-        <div class="stage-top"><span class="step-num">02</span><span class="step-time">1–3 min</span></div>
-        <div class="cmd">gate</div>
-        <div class="stage-desc">Live <code style="color:#cbd5e1">N01–N19</code> probes: prefix cache, tools, reasoning, 32+ images &amp; load cliffs.</div>
-        <div class="stage-badge green">● 88/88 PASS</div>
-      </div>
-
-      <div class="stage">
-        <div class="stage-top"><span class="step-num">03</span><span class="step-time">~2 min/blk</span></div>
-        <div class="cmd">verdict <span class="plus">+</span> kl</div>
-        <div class="stage-desc">Paired A/B blocks (<code style="color:#cbd5e1;white-space:nowrap">--guard</code>) + teacher-forced KL vs reference.</div>
-        <div class="stage-badge cyan">● PASS · 0.015 KL</div>
-      </div>
-
-      <div class="stage">
-        <div class="stage-top"><span class="step-num">04</span><span class="step-time">~5 min</span></div>
-        <div class="cmd">bench</div>
-        <div class="stage-desc">Fixed-work floor/ceiling cells, depth curves (4K→512K), peak KV &amp; sweeps.</div>
-        <div class="stage-badge orange">● receipt.json</div>
-      </div>
-
-      <div class="stage">
-        <div class="stage-top"><span class="step-num">05</span><span class="step-time">atomic</span></div>
-        <div class="cmd">release</div>
-        <div class="stage-desc">Digest-pinned <code style="color:#cbd5e1">bake</code>, manifest binding &amp; <code style="color:#cbd5e1">promote</code> with automatic rollback.</div>
-        <div class="stage-badge purple">● sha256:a2a0…</div>
-      </div>
-
-      <div class="stage">
-        <div class="stage-top"><span class="step-num">06</span><span class="step-time">seconds</span></div>
-        <div class="cmd">render <span class="plus">+</span> lint</div>
-        <div class="stage-desc">Deterministic SVGs, PNG cards, README blocks &amp; private-pattern hygiene.</div>
-        <div class="stage-badge green">● RECIPE_LINT_OK</div>
-      </div>
-    </div>
-  </section>
-
-  <!-- LOWER SPLIT -->
-  <section class="lower">
-    <!-- LEFT: AGENT + RECEIPTS & TOOLING STACK -->
-    <div class="panel">
-      <div class="panel-hd">
-        <div class="panel-title"><i style="background:var(--cyan)"></i> Receipts &amp; tooling enabled by the loop</div>
-        <div class="panel-sub">One schema · Offline diffs · Safe deploys</div>
-      </div>
-
-      <div class="scene">
-        <div class="agent-box">
-          <div class="agent-hd">
-            <div class="agent-icon">&gt;_</div>
-            <div>
-              <div class="agent-title">Coding Agent</div>
-              <div class="agent-sub">Claude Code · CLI</div>
-            </div>
-          </div>
-
-          <div class="skill-list">
-            <div class="skill-chip">serve-optimize <span>SKILL</span></div>
-            <div class="skill-chip">serve-qualify <span>SKILL</span></div>
-            <div class="skill-chip">serve-release <span>SKILL</span></div>
-          </div>
-
-          <div class="exit-strip">
-            <div class="ex g"><b>0</b>PASS</div>
-            <div class="ex r"><b>1</b>FAIL</div>
-            <div class="ex y"><b>2</b>BAD CFG</div>
-            <div class="ex c"><b>3</b>MORE</div>
-          </div>
+    <div class="probe-list">
+      <div class="probe">
+        <span class="badge pass">PASS</span>
+        <div>
+          <div class="probe-name">Prefix cache reuse <span style="color:var(--mut);font-weight:500;">· N04</span></div>
+          <div class="probe-sub">Turn-2 hit verified by token IDs</div>
         </div>
+        <div class="probe-val good">99.4% hit</div>
+      </div>
 
-        <!-- Wire: Agent -> sonde-llm hub -->
-        <svg class="wire-in" viewBox="0 0 26 310" fill="none" preserveAspectRatio="none">
-          <line x1="0" y1="155" x2="26" y2="155" stroke="#f97316" stroke-width="2.2" stroke-opacity="0.8"/>
-          <circle cx="23" cy="155" r="3" fill="#f97316"/>
-        </svg>
+      <div class="probe">
+        <span class="badge pass">PASS</span>
+        <div>
+          <div class="probe-name">Tools &amp; thinking <span style="color:var(--mut);font-weight:500;">· N07</span></div>
+          <div class="probe-sub">Clean reasoning split, 0 delimiter leaks</div>
+        </div>
+        <div class="probe-val good">clean</div>
+      </div>
 
-        <!-- Center hub: sonde-llm -->
-        <div class="hub">
-          <svg width="28" height="28" viewBox="0 0 34 34" fill="none">
-            <rect x="3" y="3" width="28" height="28" rx="8" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.5"/>
-            <path d="M8 21L13.5 14.5L18.5 18.5L25.5 10.5" stroke="#f97316" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
-            <circle cx="25.5" cy="10.5" r="3" fill="#34d399"/>
+      <div class="probe">
+        <span class="badge pass">PASS</span>
+        <div>
+          <div class="probe-name">Vision history <span style="color:var(--mut);font-weight:500;">· N02</span></div>
+          <div class="probe-sub">32 screenshots cold + warm resend</div>
+        </div>
+        <div class="probe-val good">0.08 s warm</div>
+      </div>
+
+      <div class="probe warn">
+        <span class="badge warn">WARN</span>
+        <div>
+          <div class="probe-name">Batched greedy <span style="color:var(--mut);font-weight:500;">· N23</span></div>
+          <div class="probe-sub">Non-deterministic under c=4 batching</div>
+        </div>
+        <div class="probe-val warn">fork @ #142</div>
+      </div>
+
+      <div class="probe fail">
+        <div class="probe-fail-top">
+          <span class="badge fail">FAIL</span>
+          <div>
+            <div class="probe-name">Prefill-during-decode <span style="color:#fda4af;font-weight:500;">· N15</span></div>
+            <div class="probe-sub">32K cold prefill froze active coding streams</div>
+          </div>
+          <div class="probe-val bad">412 ms</div>
+        </div>
+        <div class="stall-box">
+          <div class="stall-cap">
+            <span>ACTIVE DECODE ITL</span>
+            <span>budget 200 ms · <b>stall 412 ms</b></span>
+          </div>
+          <svg width="100%" height="62" viewBox="0 0 420 62" preserveAspectRatio="none">
+            <!-- Budget dashed line at y=28 (~200ms) -->
+            <line x1="0" y1="28" x2="420" y2="28" stroke="#fb7185" stroke-opacity="0.48" stroke-width="1" stroke-dasharray="4 4" />
+            <text x="6" y="23" fill="#fda4af" fill-opacity="0.75" font-family="JetBrains Mono, monospace" font-size="9.5" font-weight="600">200 ms budget</text>
+            <!-- Steady normal decode ticks (~18ms -> height ~8px) -->
+            <g fill="#34d399" opacity="0.88">
+              <rect x="4" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="14" y="52" width="6" height="8" rx="1.5"/>
+              <rect x="24" y="50" width="6" height="10" rx="1.5"/>
+              <rect x="34" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="44" y="52" width="6" height="8" rx="1.5"/>
+              <rect x="54" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="64" y="50" width="6" height="10" rx="1.5"/>
+              <rect x="74" y="52" width="6" height="8" rx="1.5"/>
+              <rect x="84" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="94" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="104" y="50" width="6" height="10" rx="1.5"/>
+              <rect x="114" y="52" width="6" height="8" rx="1.5"/>
+              <rect x="124" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="134" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="144" y="50" width="6" height="10" rx="1.5"/>
+              <rect x="154" y="52" width="6" height="8" rx="1.5"/>
+              <rect x="164" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="174" y="51" width="6" height="9" rx="1.5"/>
+            </g>
+            <!-- 32K cold prefill stall spike -->
+            <rect x="184" y="36" width="6" height="24" rx="1.5" fill="#fbbf24"/>
+            <rect x="194" y="4" width="12" height="56" rx="2.5" fill="#fb7185"/>
+            <rect x="210" y="13" width="10" height="47" rx="2" fill="#f43f5e" opacity="0.88"/>
+            <rect x="224" y="34" width="6" height="26" rx="1.5" fill="#fbbf24"/>
+            <!-- Label -->
+            <text x="237" y="17" fill="#fda4af" font-family="JetBrains Mono, monospace" font-size="10.5" font-weight="700">← 32K cold prefill</text>
+            <!-- Recovery ticks -->
+            <g fill="#34d399" opacity="0.88">
+              <rect x="234" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="244" y="50" width="6" height="10" rx="1.5"/>
+              <rect x="254" y="52" width="6" height="8" rx="1.5"/>
+              <rect x="264" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="274" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="284" y="50" width="6" height="10" rx="1.5"/>
+              <rect x="294" y="52" width="6" height="8" rx="1.5"/>
+              <rect x="304" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="314" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="324" y="50" width="6" height="10" rx="1.5"/>
+              <rect x="334" y="52" width="6" height="8" rx="1.5"/>
+              <rect x="344" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="354" y="50" width="6" height="10" rx="1.5"/>
+              <rect x="364" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="374" y="52" width="6" height="8" rx="1.5"/>
+              <rect x="384" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="394" y="51" width="6" height="9" rx="1.5"/>
+              <rect x="404" y="50" width="6" height="10" rx="1.5"/>
+            </g>
           </svg>
-          <div class="hub-name">sonde-llm</div>
-          <div class="hub-sub">1 CLI · 1 schema</div>
-        </div>
-
-        <!-- 5-way fan-out wires -->
-        <svg class="connectors" viewBox="0 0 36 310" fill="none" preserveAspectRatio="none">
-          <path d="M0 155 C18 155, 16 28, 36 28" stroke="#f97316" stroke-width="1.8" stroke-opacity="0.8"/>
-          <path d="M0 155 C18 155, 16 91, 36 91" stroke="#38bdf8" stroke-width="1.8" stroke-opacity="0.8"/>
-          <path d="M0 155 L36 155" stroke="#fbbf24" stroke-width="1.8" stroke-opacity="0.8"/>
-          <path d="M0 155 C18 155, 16 219, 36 219" stroke="#a78bfa" stroke-width="1.8" stroke-opacity="0.8"/>
-          <path d="M0 155 C18 155, 16 282, 36 282" stroke="#34d399" stroke-width="1.8" stroke-opacity="0.8"/>
-          <circle cx="33" cy="28" r="2.6" fill="#f97316"/>
-          <circle cx="33" cy="91" r="2.6" fill="#38bdf8"/>
-          <circle cx="33" cy="155" r="2.6" fill="#fbbf24"/>
-          <circle cx="33" cy="219" r="2.6" fill="#a78bfa"/>
-          <circle cx="33" cy="282" r="2.6" fill="#34d399"/>
-        </svg>
-
-        <div class="hosts">
-          <div class="host">
-            <div class="host-top">
-              <div class="host-name"><i class="host-dot o"></i> Receipts &amp; Provenance</div>
-              <span class="engine-tag">receipt.json · kl.json.gz</span>
-            </div>
-            <div class="host-meta">Build SHA · workload hash · peak KV · manifest pins</div>
-          </div>
-
-          <div class="host">
-            <div class="host-top">
-              <div class="host-name"><i class="host-dot"></i> Paired A/B &amp; KL Quality</div>
-              <span class="engine-tag">verdict · kl table</span>
-            </div>
-            <div class="host-meta">Sequential --guard tests · cross-run KL · greedy diff</div>
-          </div>
-
-          <div class="host">
-            <div class="host-top">
-              <div class="host-name"><i class="host-dot y"></i> History &amp; Progression</div>
-              <span class="engine-tag">history · diff</span>
-            </div>
-            <div class="host-meta">Auto progression tables · workload-boundary flags</div>
-          </div>
-
-          <div class="host">
-            <div class="host-top">
-              <div class="host-name"><i class="host-dot p"></i> Digest-Pinned Releases</div>
-              <span class="engine-tag">bake · promote · --waive</span>
-            </div>
-            <div class="host-meta">Manifest binding · atomic rollback · scoped waivers</div>
-          </div>
-
-          <div class="host">
-            <div class="host-top">
-              <div class="host-name"><i class="host-dot g"></i> Charts, Cards &amp; Hygiene</div>
-              <span class="engine-tag">render · recipe lint</span>
-            </div>
-            <div class="host-meta">Deterministic SVGs/PNG · editorial lint · leak scan</div>
-          </div>
         </div>
       </div>
     </div>
 
-    <!-- RIGHT: WHAT IT CATCHES BEFORE YOU SHIP -->
-    <div class="panel">
-      <div class="panel-hd">
-        <div class="panel-title"><i style="background:var(--green)"></i> What it catches before promotion</div>
-        <div class="panel-sub">Real agent failure modes (N01–N19)</div>
+    <div class="card-foot">
+      <span><b>N01–N24</b> documented failure modes</span>
+      <span>Auto or strict profile</span>
+    </div>
+  </article>
+
+  <!-- PANEL 2: SPEED, CURVES & PAIRED A/B -->
+  <article class="card c-speed">
+    <div class="card-head">
+      <div class="kicker"><span>02</span> · <b>SPEED &amp; PAIRED A/B</b></div>
+      <span class="status-pill green">VERDICT PASS · +14.2%</span>
+    </div>
+    <div class="card-title">Real concurrency &amp; depth curves</div>
+    <div class="cmd-bar"><span class="prompt">$</span><span class="bin">sonde-llm bench</span> <span class="flag">--quick --card-out</span> bench.png</div>
+
+    <div class="kpi-row">
+      <div class="kpi">
+        <div class="kpi-lbl">Decode · c=1</div>
+        <div class="kpi-val">148<span class="unit">tok/s</span></div>
+        <div class="kpi-sub up">+14.2% vs base</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">Aggregate · c=8</div>
+        <div class="kpi-val">796<span class="unit">tok/s</span></div>
+        <div class="kpi-sub up">99.5 / stream</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">Prefill · 32K</div>
+        <div class="kpi-val">5.4K<span class="unit">tok/s</span></div>
+        <div class="kpi-sub">TTFT 0.14 s</div>
+      </div>
+    </div>
+
+    <div class="viz-box">
+      <div class="viz-head">
+        <span class="viz-title">Decode aggregate (tok/s) · paired A/B blocks</span>
+        <div class="legend">
+          <span class="leg-item"><span class="leg-dash"></span>base</span>
+          <span class="leg-item"><span class="leg-dot" style="background:var(--orange);"></span>candidate</span>
+        </div>
       </div>
 
-      <div class="terminal">
-        <div class="term-bar">
-          <div class="term-dots"><i></i><i></i><i></i></div>
-          <div class="term-cmd">$ <em>sonde-llm</em> gate --replay --strict --profile profile.yaml</div>
-        </div>
+      <svg width="100%" height="260" viewBox="0 0 436 254">
+        <defs>
+          <linearGradient id="candArea" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#f97316" stop-opacity="0.28" />
+            <stop offset="100%" stop-color="#f97316" stop-opacity="0.01" />
+          </linearGradient>
+          <linearGradient id="candStroke" x1="0" y1="0" x2="1" y2="0">
+            <stop offset="0%" stop-color="#fb923c" />
+            <stop offset="100%" stop-color="#38bdf8" />
+          </linearGradient>
+        </defs>
 
-        <div class="rows">
-          <div class="row">
-            <span class="st pass">PASS</span>
-            <span class="probe">N04 prefix-cache</span>
-            <span class="detail">turn-2 hit <b>64,512 / 64,900</b> cached_tokens (99.4%)</span>
-          </div>
-          <div class="row">
-            <span class="st pass">PASS</span>
-            <span class="probe">N07 reasoning-wire</span>
-            <span class="detail">effort=high · <b>reasoning_content</b> clean, no &lt;/think&gt;</span>
-          </div>
-          <div class="row">
-            <span class="st pass">PASS</span>
-            <span class="probe">N02 vision-ingest</span>
-            <span class="detail"><b>64 screenshots</b> · cold 1.5 s · warm resend 0.08 s</span>
-          </div>
-          <div class="row">
-            <span class="st pass">PASS</span>
-            <span class="probe">N19 kl-vs-bf16</span>
-            <span class="detail">frozen <b>0.0158</b> · 64K <b>0.0231</b> nats (96% top-1)</span>
-          </div>
-          <div class="row">
-            <span class="st pass">PASS</span>
-            <span class="probe">verdict --guard</span>
-            <span class="detail">c4 <b>+3.1%</b> · c16 <b>+4.7%</b> · 0 regressions (6 pairs)</span>
-          </div>
-          <div class="row fail">
-            <span class="st fail">FAIL</span>
-            <span class="probe">N15 prefill-cliff</span>
-            <span class="detail">33K prefill stalled active decode <b>412 ms &gt; 200 ms</b></span>
-          </div>
-        </div>
+        <!-- Horizontal gridlines -->
+        <g stroke="#1e293b" stroke-width="1">
+          <line x1="44" y1="24" x2="424" y2="24" />
+          <line x1="44" y1="74" x2="424" y2="74" />
+          <line x1="44" y1="124" x2="424" y2="124" />
+          <line x1="44" y1="174" x2="424" y2="174" />
+          <line x1="44" y1="222" x2="424" y2="222" stroke="#334155" />
+        </g>
 
-        <div class="term-foot">
-          <span>Receipts pin <b>build SHA + workload hash</b></span>
-          <span>No raw keys · No redirects · Static preflight</span>
+        <!-- Y-axis ticks -->
+        <g fill="#64748b" font-family="JetBrains Mono, monospace" font-size="11.5" text-anchor="end">
+          <text x="38" y="28">1000</text>
+          <text x="38" y="78">750</text>
+          <text x="38" y="128">500</text>
+          <text x="38" y="178">250</text>
+          <text x="38" y="226">0</text>
+        </g>
+
+        <!-- X-axis labels -->
+        <g fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="12" text-anchor="middle" font-weight="600">
+          <text x="64" y="244">c1</text>
+          <text x="152" y="244">c2</text>
+          <text x="240" y="244">c4</text>
+          <text x="328" y="244">c8</text>
+          <text x="408" y="244">c16</text>
+        </g>
+
+        <!-- Knee vertical marker at c8 -->
+        <line x1="328" y1="24" x2="328" y2="222" stroke="#38bdf8" stroke-opacity="0.34" stroke-width="1.2" stroke-dasharray="3 4" />
+        <rect x="288" y="20" width="80" height="22" rx="6" fill="rgba(56,189,248,0.16)" stroke="rgba(56,189,248,0.42)" />
+        <text x="328" y="35" fill="#7dd3fc" font-family="JetBrains Mono, monospace" font-size="11" font-weight="700" text-anchor="middle">KNEE · c8</text>
+
+        <!-- Baseline curve (dashed slate) -->
+        <path d="M64 196 L152 170 L240 134 L328 86 L408 63"
+              fill="none" stroke="#64748b" stroke-width="2.3" stroke-dasharray="6 5" stroke-linecap="round" />
+        <g fill="#64748b">
+          <circle cx="64" cy="196" r="3.5" />
+          <circle cx="152" cy="170" r="3.5" />
+          <circle cx="240" cy="134" r="3.5" />
+          <circle cx="328" cy="86" r="3.5" />
+          <circle cx="408" cy="63" r="3.5" />
+        </g>
+
+        <!-- Candidate area fill -->
+        <path d="M64 192 L152 160 L240 119 L328 64 L408 39 L408 222 L64 222 Z" fill="url(#candArea)" />
+
+        <!-- Candidate curve (glowing orange->cyan) -->
+        <path d="M64 192 L152 160 L240 119 L328 64 L408 39"
+              fill="none" stroke="url(#candStroke)" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" />
+        <g stroke="#080c13" stroke-width="2">
+          <circle cx="64" cy="192" r="5" fill="#fb923c" />
+          <circle cx="152" cy="160" r="5" fill="#fb923c" />
+          <circle cx="240" cy="119" r="5" fill="#f59e0b" />
+          <circle cx="328" cy="64" r="6" fill="#38bdf8" />
+          <circle cx="408" cy="39" r="5" fill="#38bdf8" />
+        </g>
+
+        <!-- Delta callout pill between curves at c4 -->
+        <rect x="192" y="80" width="76" height="23" rx="6" fill="rgba(52,211,153,0.16)" stroke="rgba(52,211,153,0.48)" />
+        <text x="230" y="96" fill="#6ee7b7" font-family="JetBrains Mono, monospace" font-size="11.5" font-weight="700" text-anchor="middle">+14.2%</text>
+
+        <!-- Telemetry strip inside plot -->
+        <rect x="52" y="20" width="204" height="23" rx="6" fill="rgba(8,12,19,0.86)" stroke="rgba(148,163,184,0.2)" />
+        <text x="62" y="35" fill="#94a3b8" font-family="JetBrains Mono, monospace" font-size="11" font-weight="600">0 preemptions · KV peak 68%</text>
+      </svg>
+
+      <!-- Prefill depth mini bar -->
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;padding-top:8px;border-top:1px solid rgba(148,163,184,0.12);font:600 11.5px 'JetBrains Mono',monospace;color:var(--mut);white-space:nowrap;">
+        <span>Depth ramp <b style="color:var(--ink2);">4K → 256K</b></span>
+        <span style="color:#7dd3fc;">in-boot &amp; cross-boot A/B</span>
+      </div>
+    </div>
+
+    <div class="card-foot">
+      <span>Auto-detects <b>NVIDIA · AMD · Apple Silicon</b></span>
+      <span>1600×900 dark PNG</span>
+    </div>
+  </article>
+
+  <!-- PANEL 3: LOGIT FIDELITY -->
+  <article class="card c-kl">
+    <div class="card-head">
+      <div class="kicker"><span>03</span> · <b>LOGIT FIDELITY</b></div>
+      <span class="status-pill amber">AGENTIC SPIKE</span>
+    </div>
+    <div class="card-title">Did your quant or kernel break logits?</div>
+    <div class="cmd-bar"><span class="prompt">$</span><span class="bin">sonde-llm kl score</span> <span class="flag">--ref</span> bf16.json <span class="flag">--card-out</span> kl.png</div>
+
+    <div class="kpi-row">
+      <div class="kpi">
+        <div class="kpi-lbl">Mean forward KL</div>
+        <div class="kpi-val">0.0114</div>
+        <div class="kpi-sub">nats · p95 0.041</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">Flips (p ≥ 0.90)</div>
+        <div class="kpi-val" style="color:#fcd34d;">0.24%</div>
+        <div class="kpi-sub amber">18 / 7.5K pos</div>
+      </div>
+      <div class="kpi">
+        <div class="kpi-lbl">Perplexity ΔPPL</div>
+        <div class="kpi-val">+0.42%</div>
+        <div class="kpi-sub">hides tail cliff</div>
+      </div>
+    </div>
+
+    <div class="viz-box">
+      <div class="viz-head">
+        <span class="viz-title">Per-domain KL (nats)</span>
+        <span style="font:600 11px 'JetBrains Mono',monospace;color:var(--mut);">--corpus-preset extended</span>
+      </div>
+
+      <div class="domain-bars" style="margin-top:14px;">
+        <div class="mean-line"><span class="mean-tag">mean 0.0114</span></div>
+        <div class="d-row">
+          <span class="d-name">chat</span>
+          <div class="d-track"><div class="d-fill ok" style="width:9%;"></div></div>
+          <span class="d-num">0.0041</span>
+        </div>
+        <div class="d-row">
+          <span class="d-name">code</span>
+          <div class="d-track"><div class="d-fill ok" style="width:16%;"></div></div>
+          <span class="d-num">0.0078</span>
+        </div>
+        <div class="d-row">
+          <span class="d-name">stem</span>
+          <div class="d-track"><div class="d-fill ok" style="width:21%;"></div></div>
+          <span class="d-num">0.0102</span>
+        </div>
+        <div class="d-row">
+          <span class="d-name">structured</span>
+          <div class="d-track"><div class="d-fill ok" style="width:26%;"></div></div>
+          <span class="d-num">0.0126</span>
+        </div>
+        <div class="d-row">
+          <span class="d-name">multilingual</span>
+          <div class="d-track"><div class="d-fill ok" style="width:31%;"></div></div>
+          <span class="d-num">0.0149</span>
+        </div>
+        <div class="d-row">
+          <span class="d-name">raw_anchor</span>
+          <div class="d-track"><div class="d-fill mid" style="width:34%;"></div></div>
+          <span class="d-num">0.0161</span>
+        </div>
+        <div class="d-row">
+          <span class="d-name">long_context</span>
+          <div class="d-track"><div class="d-fill mid" style="width:46%;"></div></div>
+          <span class="d-num">0.0218</span>
+        </div>
+        <div class="d-row spike">
+          <span class="d-name">agentic</span>
+          <div class="d-track">
+            <div class="d-fill bad" style="width:98%;"></div>
+            <span class="spike-callout">4.2× mean · tool JSON</span>
+          </div>
+          <span class="d-num">0.0486</span>
         </div>
       </div>
     </div>
-  </section>
 
-  <!-- FOOTER -->
-  <footer class="footer">
-    <span><b>Single Rust binary</b> · Zero-hallucination evidence for self-hosted coding-agent inference</span>
-    <div class="foot-badges">
-      <span>ENGINES <b>vLLM · SGLang · TabbyAPI · llama.cpp</b></span>
-      <span>LICENSE <b>MIT</b></span>
+    <div class="card-foot">
+      <span><b>Top-1 97.8%</b> · Top-5 99.6%</span>
+      <span>+ greedy token identity</span>
     </div>
-  </footer>
+  </article>
+
+</section>
+
+<!-- BOTTOM SCALE-UP RIBBON -->
+<section class="ribbon">
+  <div class="ribbon-group">
+    <span class="ribbon-lbl">Artifacts</span>
+    <span class="chip warm">receipt.json</span>
+    <span class="chip hi">dark PNG cards</span>
+    <span class="chip">compare.html</span>
+    <span class="chip">recipe credit</span>
+  </div>
+  <div class="ribbon-group">
+    <span class="ribbon-lbl">Scales to lab ops</span>
+    <span class="chip">preflight</span>
+    <span class="arrow">→</span>
+    <span class="chip">measure / verdict</span>
+    <span class="arrow">→</span>
+    <span class="chip">qualify</span>
+    <span class="arrow">→</span>
+    <span class="chip">release ship</span>
+    <span class="arrow">→</span>
+    <span class="chip hi">agent skills</span>
+  </div>
+</section>
+
+<!-- FOOTER -->
+<footer class="meta-bar">
+  <span>Works with <b>vLLM · SGLang · llama.cpp · MLX · TabbyAPI · custom CUDA/ROCm/Metal /v1</b></span>
+  <span>No raw API keys · No redirects · Static AST preflight · <b>MIT License</b></span>
+</footer>
 
 </body>
 </html>

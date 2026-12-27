@@ -25,7 +25,7 @@ use crate::check::Ctx;
 use crate::http::ApiError;
 use crate::schema::{Status, ToolInfo};
 use crate::session::Tier;
-pub use corpus::{CORPUS, corpus_sha256};
+pub use corpus::{CORPUS, CorpusPreset, EXTENDED, corpus_sha256, preset_for_sha256, preset_items, preset_sha256};
 
 pub const SCHEMA: &str = "sonde-llm/kl/v1";
 const LEGACY_SCHEMA: &str = "serve-kit/kl/v1";
@@ -44,6 +44,8 @@ const WORST: usize = 5;
 const CONTEXT_TOKENS: usize = 12;
 /// The least probability a term may use, so a token one side never ranked keeps the divergence finite.
 const FLOOR: f64 = 1e-10;
+/// Reference top-1 probability cutoff for counting high-confidence argmax flips (`p_ref >= 0.90`).
+pub const HIGH_CONF_THRESHOLD: f64 = 0.90;
 
 /// One candidate next token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -327,9 +329,7 @@ async fn score(ctx: &Ctx, text: &str, method: &str, k: u32) -> Result<Result<Vec
     Ok(Ok(ps))
 }
 
-/// Scores the corpus, one item at a time. The first item decides the method: `prefer` first (a reference's, so a
-/// candidate scores the same way), then [`PROMPT_LOGPROBS`], then [`ECHO`]. `Ok(Err(reason))` when the server offers
-/// no teacher-forced prompt logprobs; transport and server errors are `Err`.
+/// Scores the default frozen corpus (`CorpusPreset::Standard`), one item at a time.
 pub async fn record(
     ctx: &Ctx,
     k: u32,
@@ -337,11 +337,27 @@ pub async fn record(
     image_digest: Option<String>,
     prefer: Option<&str>,
 ) -> Result<Result<Record, String>, ApiError> {
+    record_preset(ctx, CorpusPreset::Standard, k, label, image_digest, prefer).await
+}
+
+/// Scores a built-in frozen corpus preset (`standard` or `extended`), one item at a time. The first item decides the
+/// method: `prefer` first (a reference's, so a candidate scores the same way), then [`PROMPT_LOGPROBS`], then
+/// [`ECHO`]. `Ok(Err(reason))` when the server offers no teacher-forced prompt logprobs; transport and server errors
+/// are `Err`.
+pub async fn record_preset(
+    ctx: &Ctx,
+    preset: CorpusPreset,
+    k: u32,
+    label: Option<String>,
+    image_digest: Option<String>,
+    prefer: Option<&str>,
+) -> Result<Result<Record, String>, ApiError> {
+    let corpus = preset_items(preset);
     let mut methods = vec![PROMPT_LOGPROBS, ECHO];
     if let Some(p) = prefer.filter(|p| *p == ECHO) {
         methods = vec![p, PROMPT_LOGPROBS];
     }
-    let (first_id, first_category, first_text) = CORPUS[0];
+    let (first_id, first_category, first_text) = corpus[0];
     let mut tried = Vec::new();
     let mut chosen = None;
     for m in methods {
@@ -370,7 +386,7 @@ pub async fn record(
         )));
     };
     let mut items = vec![Item { id: first_id.into(), category: first_category.into(), positions: first }];
-    for (id, category, text) in &CORPUS[1..] {
+    for (id, category, text) in &corpus[1..] {
         match score(ctx, text, method, k).await? {
             Ok(positions) => items.push(Item { id: (*id).into(), category: (*category).into(), positions }),
             Err(reason) => return Ok(Err(format!("{id}: {reason}"))),
@@ -384,7 +400,7 @@ pub async fn record(
         label,
         image_digest,
         method: method.into(),
-        corpus_sha256: corpus_sha256(),
+        corpus_sha256: preset_sha256(preset),
         top_logprobs: k,
         items,
         producer: Some(producer(ctx, method).await),
@@ -534,6 +550,12 @@ pub struct CategoryStats {
     pub positions: usize,
     pub mean_kl: f64,
     pub top1_agreement: f64,
+    /// Positions in this category where the reference's top-1 probability was >= [`HIGH_CONF_THRESHOLD`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_conf_positions: Option<usize>,
+    /// High-confidence positions where the candidate's top-1 token disagreed with the reference's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_conf_flips: Option<usize>,
 }
 
 /// KL grouped by prompt token length (`short (<128)` vs `long (>=128)`), catching thresholded prefill bugs.
@@ -587,6 +609,24 @@ pub struct Comparison {
     pub top1_agreement: f64,
     /// Mean share of the reference's top 5 tokens also in the candidate's top 5.
     pub top5_agreement: f64,
+    /// Positions where the reference's top-1 probability was >= [`HIGH_CONF_THRESHOLD`] (0.90).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_conf_positions: Option<usize>,
+    /// High-confidence positions where the candidate's top-1 token disagreed with the reference's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_conf_flips: Option<usize>,
+    /// Share of high-confidence positions that flipped (`high_conf_flips / high_conf_positions`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_conf_flip_rate: Option<f64>,
+    /// Reference perplexity `exp(-mean(logprob))` over corpus tokens scored on both sides.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_ppl: Option<f64>,
+    /// Candidate perplexity `exp(-mean(logprob))` over the same corpus tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_ppl: Option<f64>,
+    /// Relative perplexity change `(candidate_ppl - reference_ppl) / reference_ppl * 100`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_ppl_pct: Option<f64>,
     /// Mean |logprob_ref - logprob_cand| of each corpus token, over the positions where both gave it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_abs_delta_logprob: Option<f64>,
@@ -723,7 +763,7 @@ pub async fn canary(
         if scored_total >= max_positions {
             break;
         }
-        let Some(&(_, _, text)) = CORPUS.iter().find(|(id, _, _)| *id == ri.id.as_str()) else {
+        let Some(&(_, _, text)) = CORPUS.iter().chain(EXTENDED.iter()).find(|(id, _, _)| *id == ri.id.as_str()) else {
             return Ok(Err(format!(
                 "reference item {:?} is not in the built-in KL corpus (fast canary requires a built-in corpus ref)",
                 ri.id
@@ -817,7 +857,9 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         }
     }
     let (mut kls, mut top1, mut top5, mut deltas) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let mut cats: BTreeMap<String, (Vec<f64>, Vec<f64>)> = BTreeMap::new();
+    let (mut ref_nll_sum, mut cand_nll_sum, mut ppl_positions) = (0.0f64, 0.0f64, 0usize);
+    let (mut high_conf_positions, mut high_conf_flips) = (0usize, 0usize);
+    let mut cats: BTreeMap<String, (Vec<f64>, Vec<f64>, usize, usize)> = BTreeMap::new();
     let mut short_bucket: (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     let mut long_bucket: (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     let mut ranked: Vec<(f64, usize, usize)> = Vec::new();
@@ -846,8 +888,16 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
                 None => unverified += 1,
                 Some(true) => {}
             }
-            if let (Some(x), Some(y)) = (a.logprob, b.logprob) {
+            if let (Some(x), Some(y)) = (a.logprob, b.logprob)
+                && x.is_finite()
+                && y.is_finite()
+            {
                 deltas.push((x - y).abs());
+                if x <= 1e-6 && y <= 1e-6 {
+                    ref_nll_sum += (-x).max(0.0);
+                    cand_nll_sum += (-y).max(0.0);
+                    ppl_positions += 1;
+                }
             }
             // Only the first token has no context; any other position without logprobs is a gap.
             if a.top.is_empty() || b.top.is_empty() {
@@ -860,6 +910,14 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
             };
             let d = kl_divergence(&p, &q);
             let same1 = p.first().map(|x| &x.0) == q.first().map(|x| &x.0);
+            let high_conf = p.first().is_some_and(|x| x.1 >= HIGH_CONF_THRESHOLD);
+            let flipped_hc = high_conf && !same1;
+            if high_conf {
+                high_conf_positions += 1;
+                if flipped_hc {
+                    high_conf_flips += 1;
+                }
+            }
             let n5 = p.len().min(q.len()).clamp(1, 5);
             let shared5 = p.iter().take(5).filter(|(key, _)| q.iter().take(5).any(|(o, _)| o == key)).count();
             kls.push(d);
@@ -868,6 +926,12 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
             let e = cats.entry(ri.category.clone()).or_default();
             e.0.push(d);
             e.1.push(f64::from(u8::from(same1)));
+            if high_conf {
+                e.2 += 1;
+                if flipped_hc {
+                    e.3 += 1;
+                }
+            }
             let bucket = if ri.positions.len() >= LENGTH_BUCKET_CUTOFF { &mut long_bucket } else { &mut short_bucket };
             bucket.0.push(d);
             bucket.1.push(f64::from(u8::from(same1)));
@@ -940,6 +1004,23 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
     } else {
         Status::Pass
     };
+    let (reference_ppl, candidate_ppl, delta_ppl_pct) = if ppl_positions > 0 {
+        let rp = (ref_nll_sum / ppl_positions as f64).exp();
+        let cp = (cand_nll_sum / ppl_positions as f64).exp();
+        if rp.is_finite() && cp.is_finite() && rp > 0.0 {
+            (Some(rp), Some(cp), Some(((cp - rp) / rp) * 100.0))
+        } else {
+            (None, None, None)
+        }
+    } else {
+        (None, None, None)
+    };
+    let (hc_pos_opt, hc_flips_opt, hc_rate_opt) = if !kls.is_empty() {
+        let rate = (high_conf_positions > 0).then(|| high_conf_flips as f64 / high_conf_positions as f64);
+        (Some(high_conf_positions), Some(high_conf_flips), rate)
+    } else {
+        (None, None, None)
+    };
     Ok(Comparison {
         schema: COMPARE_SCHEMA.into(),
         need: NEED.into(),
@@ -963,15 +1044,23 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         max_kl: kls.iter().copied().fold(0.0, f64::max),
         top1_agreement,
         top5_agreement: mean(&top5),
+        high_conf_positions: hc_pos_opt,
+        high_conf_flips: hc_flips_opt,
+        high_conf_flip_rate: hc_rate_opt,
+        reference_ppl,
+        candidate_ppl,
+        delta_ppl_pct,
         mean_abs_delta_logprob: crate::stats::mean(&deltas),
         delta_positions: deltas.len(),
         categories: cats
             .into_iter()
-            .map(|(category, (d, t1))| CategoryStats {
+            .map(|(category, (d, t1, hcp, hcf))| CategoryStats {
                 category,
                 positions: d.len(),
                 mean_kl: mean(&d),
                 top1_agreement: mean(&t1),
+                high_conf_positions: Some(hcp),
+                high_conf_flips: Some(hcf),
             })
             .collect(),
         length_buckets: if !short_bucket.0.is_empty() && !long_bucket.0.is_empty() {
@@ -1027,9 +1116,25 @@ impl Comparison {
             s += &format!("; mean |Δ logprob| {d:.4} over {} corpus tokens", self.delta_positions);
         }
         s += "\n";
+        if let (Some(hcp), Some(hcf)) = (self.high_conf_positions, self.high_conf_flips)
+            && hcp > 0
+        {
+            let rate = self.high_conf_flip_rate.unwrap_or(hcf as f64 / hcp as f64) * 100.0;
+            s += &format!("high-conf flips (p >= {:.2}): {rate:.4} % ({hcf}/{hcp})", HIGH_CONF_THRESHOLD);
+            if let (Some(cp), Some(rp), Some(dp)) = (self.candidate_ppl, self.reference_ppl, self.delta_ppl_pct) {
+                s += &format!("; perplexity {cp:.3} vs {rp:.3} ({dp:+.2} %)");
+            }
+            s += "\n";
+        } else if let (Some(cp), Some(rp), Some(dp)) = (self.candidate_ppl, self.reference_ppl, self.delta_ppl_pct) {
+            s += &format!("perplexity: {cp:.3} vs {rp:.3} ({dp:+.2} %)\n");
+        }
         for c in &self.categories {
+            let flips = match (c.high_conf_positions, c.high_conf_flips) {
+                (Some(p), Some(f)) if p > 0 => format!("  hc-flips {f}/{p}"),
+                _ => String::new(),
+            };
             s += &format!(
-                "  {:<11} {:>5} positions  mean KL {:.4}  top-1 {:.2} %\n",
+                "  {:<12} {:>5} positions  mean KL {:.4}  top-1 {:.2} %{flips}\n",
                 c.category,
                 c.positions,
                 c.mean_kl,
@@ -1101,6 +1206,16 @@ pub struct KlSummary {
     pub top5_agreement: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_abs_delta_logprob: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_conf_positions: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_conf_flips: Option<usize>,
+    /// Mean candidate-minus-reference negative log-likelihood in nats (`ln(candidate_ppl / reference_ppl)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_nll: Option<f64>,
+    /// True when computed over full-vocabulary exact logits (e.g. external exact-KL scorer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_vocab: Option<bool>,
     /// The report's text tier; absent: public. On the raw tier `corpus_sha256` is keyed (`hmac-sha256:`), the salt
     /// kept beside the report in its marked directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1120,6 +1235,13 @@ pub struct NamedKl {
 
 impl From<&Comparison> for KlSummary {
     fn from(c: &Comparison) -> Self {
+        let delta_nll = match (c.candidate_ppl, c.reference_ppl) {
+            (Some(cp), Some(rp)) if cp > 0.0 && rp > 0.0 && cp.is_finite() && rp.is_finite() => {
+                let d = (cp / rp).ln();
+                d.is_finite().then_some(d)
+            }
+            _ => None,
+        };
         KlSummary {
             status: c.status,
             reference_model: c.reference_model.clone(),
@@ -1137,6 +1259,10 @@ impl From<&Comparison> for KlSummary {
             top1_agreement: c.top1_agreement,
             top5_agreement: c.top5_agreement,
             mean_abs_delta_logprob: c.mean_abs_delta_logprob,
+            high_conf_positions: c.high_conf_positions,
+            high_conf_flips: c.high_conf_flips,
+            delta_nll,
+            exact_vocab: None,
             text_tier: c.text_tier,
         }
     }
@@ -1307,6 +1433,78 @@ mod tests {
         let kinds: std::collections::BTreeSet<&str> = CORPUS.iter().map(|c| c.1).collect();
         assert_eq!(kinds.into_iter().collect::<Vec<_>>(), ["code", "math", "prose", "structured"]);
         assert!(corpus_sha256().starts_with("sha256:"));
+    }
+
+    #[test]
+    fn extended_corpus_covers_eight_domains_and_round_trips_preset() {
+        let ids: std::collections::BTreeSet<&str> = EXTENDED.iter().map(|c| c.0).collect();
+        assert_eq!(ids.len(), EXTENDED.len());
+        let kinds: std::collections::BTreeSet<&str> = EXTENDED.iter().map(|c| c.1).collect();
+        assert_eq!(
+            kinds.into_iter().collect::<Vec<_>>(),
+            ["agentic", "chat", "code", "long_context", "multilingual", "raw_anchor", "stem", "structured"]
+        );
+        let std_sha = preset_sha256(CorpusPreset::Standard);
+        let ext_sha = preset_sha256(CorpusPreset::Extended);
+        assert_eq!(std_sha, corpus_sha256());
+        assert_ne!(std_sha, ext_sha);
+        assert_eq!(preset_for_sha256(&std_sha), Some(CorpusPreset::Standard));
+        assert_eq!(preset_for_sha256(&ext_sha), Some(CorpusPreset::Extended));
+        assert_eq!(preset_for_sha256("sha256:0000"), None);
+    }
+
+    #[test]
+    fn compare_computes_high_confidence_flips_and_perplexity_delta() {
+        let pos = |id: u64, lp: f64, p1: f64, top_id: u64, alt_id: u64| Position {
+            id: Some(id),
+            text: Some(format!("t{id}")),
+            logprob: Some(lp),
+            top: vec![
+                Alt { id: Some(top_id), text: Some(format!("t{top_id}")), logprob: p1.ln() },
+                Alt { id: Some(alt_id), text: Some(format!("t{alt_id}")), logprob: (1.0 - p1).ln() },
+            ],
+        };
+        let make_rec = |items: Vec<Item>| Record {
+            schema: SCHEMA.into(),
+            tool: ToolInfo::default(),
+            created_utc: "2026-12-27T00:00:00Z".into(),
+            model: "m".into(),
+            label: None,
+            image_digest: None,
+            method: PROMPT_LOGPROBS.into(),
+            corpus_sha256: "sha256:test".into(),
+            top_logprobs: 5,
+            items,
+            producer: None,
+            text_tier: None,
+            unknown_fields: Vec::new(),
+        };
+        // Position 0: high-conf (0.95) matches; Position 1: high-conf (0.95) flips; Position 2: low-conf (0.60) flips.
+        let r = make_rec(vec![Item {
+            id: "a".into(),
+            category: "code".into(),
+            positions: vec![pos(1, -0.5, 0.95, 1, 2), pos(2, -0.5, 0.95, 2, 3), pos(3, -0.5, 0.60, 3, 4)],
+        }]);
+        let c = make_rec(vec![Item {
+            id: "a".into(),
+            category: "code".into(),
+            positions: vec![pos(1, -0.6, 0.95, 1, 2), pos(2, -0.6, 0.55, 3, 2), pos(3, -0.6, 0.55, 4, 3)],
+        }]);
+        let cmp = compare(&r, &c, Thresholds::default()).unwrap();
+        assert_eq!(cmp.high_conf_positions, Some(2));
+        assert_eq!(cmp.high_conf_flips, Some(1));
+        assert!((cmp.high_conf_flip_rate.unwrap() - 0.5).abs() < 1e-12);
+        assert_eq!(cmp.categories[0].high_conf_positions, Some(2));
+        assert_eq!(cmp.categories[0].high_conf_flips, Some(1));
+        let exp_rp = 0.5_f64.exp();
+        let exp_cp = 0.6_f64.exp();
+        assert!((cmp.reference_ppl.unwrap() - exp_rp).abs() < 1e-9);
+        assert!((cmp.candidate_ppl.unwrap() - exp_cp).abs() < 1e-9);
+        assert!((cmp.delta_ppl_pct.unwrap() - ((exp_cp - exp_rp) / exp_rp * 100.0)).abs() < 1e-6);
+        let term = cmp.terminal();
+        assert!(term.contains("high-conf flips (p >= 0.90): 50.0000 % (1/2)"), "{term}");
+        assert!(term.contains("perplexity "), "{term}");
+        assert!(term.contains("hc-flips 1/2"), "{term}");
     }
 
     #[test]

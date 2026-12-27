@@ -225,6 +225,10 @@ pub struct Completion {
     /// `reasoning_content`/`reasoning` switching to `content`/`tool_calls`, or inline `</think>` followed by answer
     /// text). `None` for non-thinking replies and for thinking replies truncated before answering.
     pub ttfa_s: Option<f64>,
+    /// Process-relative seconds of the last output step inside the thinking phase before answering began.
+    pub last_thinking_time: Option<f64>,
+    /// Cumulative `usage.completion_tokens` at [`Completion::last_thinking_time`], when continuous usage arrived.
+    pub thinking_step_tokens: Option<u64>,
     /// Process-relative seconds of every frame that carried generated content.
     pub frame_times: Vec<f64>,
     /// Process-relative seconds of every frame with an output delta, empty text included (a special token, a
@@ -278,6 +282,39 @@ impl Completion {
             && self.message.tool_calls.is_empty();
         let inline_unclosed = self.message.content.contains("<think>") && !self.message.content.contains("</think>");
         structured_thinking || inline_unclosed
+    }
+    /// Decode rate (tok/s) during the thinking phase only, when exact thinking-token evidence is available:
+    /// - Pure-thinking replies (no answer emitted): `(completion_tokens - 1) / (t_last - t_first)`.
+    /// - Mixed thinking + answer replies: `(reasoning_tokens - 1) / (t_last_thinking - t_first)` using
+    ///   `usage.completion_tokens_details.reasoning_tokens` or per-frame continuous usage.
+    ///
+    /// Returns `None` for non-thinking replies or mixed replies without an exact reasoning token count.
+    pub fn thinking_decode_tok_s(&self) -> Option<f64> {
+        let &t0 = self.step_times.first()?;
+        let has_thinking = !self.message.reasoning.is_empty() || self.message.content.contains("<think>");
+        if !has_thinking {
+            return None;
+        }
+        let generated = self.gen_tokens()?;
+        if self.ttfa_s.is_none() {
+            let pure_thinking = (!self.message.reasoning.is_empty()
+                && self.message.content.trim().is_empty()
+                && self.message.tool_calls.is_empty())
+                || (self.message.content.contains("<think>") && !self.message.content.contains("</think>"));
+            if !pure_thinking {
+                return None;
+            }
+            let &t1 = self.step_times.last()?;
+            return (generated > 1 && t1 > t0).then(|| (generated - 1) as f64 / (t1 - t0));
+        }
+        let t1 = self.last_thinking_time?;
+        let n = self
+            .usage
+            .as_ref()
+            .and_then(|u| u.reasoning_tokens)
+            .or(self.thinking_step_tokens)
+            .filter(|&n| n > 1 && n <= generated)?;
+        (t1 > t0).then(|| (n - 1) as f64 / (t1 - t0))
     }
     pub fn metrics(&self) -> Value {
         json!({
@@ -862,6 +899,8 @@ impl Client {
             out.wall_s = end - start;
             out.ttft_s = first.map(|f| f - start);
             out.ttfa_s = answer.first_answer.map(|f| f - start);
+            out.last_thinking_time = answer.last_thinking_time;
+            out.thinking_step_tokens = answer.thinking_step_tokens;
         }
         self.remember(out.excerpt());
         Ok(out)
@@ -1218,6 +1257,8 @@ struct AnswerTrack {
     saw_structured_reasoning: bool,
     inline_answer_start: Option<usize>,
     first_answer: Option<f64>,
+    last_thinking_time: Option<f64>,
+    thinking_step_tokens: Option<u64>,
 }
 
 fn consume(
@@ -1374,6 +1415,14 @@ fn consume(
                         && !out.message.content[start_idx..].trim().is_empty()
                     {
                         answer.first_answer = Some(t);
+                    }
+                }
+                if answer.first_answer.is_none()
+                    && (answer.saw_structured_reasoning || out.message.content.contains("<think>"))
+                {
+                    answer.last_thinking_time = Some(t);
+                    if let Some(n) = frame_tokens {
+                        answer.thinking_step_tokens = Some(n);
                     }
                 }
             }
@@ -1557,6 +1606,66 @@ mod tests {
             (&json!("m"), &json!([7, 8]), &json!(true), &json!(4))
         );
         assert_eq!(b["stream_options"], json!({"continuous_usage_stats": true, "include_usage": true}));
+    }
+
+    #[test]
+    fn thinking_decode_tok_s_uses_exact_evidence_only() {
+        // Pure thinking (no answer emitted): all completion tokens count.
+        let pure = Completion {
+            message: Message { reasoning: "step one step two".into(), ..Default::default() },
+            finish: Some("length".into()),
+            usage: Some(Usage { completion_tokens: Some(101), ..Default::default() }),
+            step_times: vec![1.0, 2.0],
+            ..Default::default()
+        };
+        assert_eq!(pure.thinking_decode_tok_s(), Some(100.0));
+
+        // Mixed thinking + answer with usage.reasoning_tokens: uses reasoning_tokens over thinking window.
+        let mixed_usage = Completion {
+            message: Message { reasoning: "think".into(), content: "ans".into(), ..Default::default() },
+            finish: Some("stop".into()),
+            usage: Some(Usage { completion_tokens: Some(120), reasoning_tokens: Some(81), ..Default::default() }),
+            ttfa_s: Some(0.8),
+            last_thinking_time: Some(1.5),
+            step_times: vec![1.0, 1.5, 2.0],
+            ..Default::default()
+        };
+        assert_eq!(mixed_usage.thinking_decode_tok_s(), Some(160.0));
+
+        // Mixed thinking + answer with continuous per-frame step tokens fallback.
+        let mixed_step = Completion {
+            message: Message { reasoning: "think".into(), content: "ans".into(), ..Default::default() },
+            finish: Some("stop".into()),
+            usage: Some(Usage { completion_tokens: Some(100), ..Default::default() }),
+            ttfa_s: Some(0.6),
+            last_thinking_time: Some(1.5),
+            thinking_step_tokens: Some(51),
+            step_times: vec![1.0, 1.5, 2.0],
+            ..Default::default()
+        };
+        assert_eq!(mixed_step.thinking_decode_tok_s(), Some(100.0));
+
+        // Mixed thinking + answer with neither reasoning_tokens nor step_tokens: refuses to guess.
+        let mixed_unproven = Completion {
+            message: Message { reasoning: "think".into(), content: "ans".into(), ..Default::default() },
+            finish: Some("stop".into()),
+            usage: Some(Usage { completion_tokens: Some(100), ..Default::default() }),
+            ttfa_s: Some(0.6),
+            last_thinking_time: Some(1.4),
+            step_times: vec![1.0, 1.4, 2.0],
+            ..Default::default()
+        };
+        assert_eq!(mixed_unproven.thinking_decode_tok_s(), None);
+
+        // Non-thinking reply returns None.
+        let plain = Completion {
+            message: Message { content: "plain answer".into(), ..Default::default() },
+            finish: Some("stop".into()),
+            usage: Some(Usage { completion_tokens: Some(50), ..Default::default() }),
+            step_times: vec![1.0, 2.0],
+            ..Default::default()
+        };
+        assert_eq!(plain.thinking_decode_tok_s(), None);
     }
 
     #[test]

@@ -16,7 +16,7 @@ Measured 2026-12-03 with sonde-llm 0.1.0 in qualify mode.
 | 8 agents · request time | 24.2 s |
 | Cold prefill · 64K | 9,090.2 tok/s |
 
-One-agent rates are per-stream decode p50 at one stream; the summed rate is the decode aggregate of the floor cell with the most streams, and each is its per-stream p50. First token is TTFT p50; request time is TTFT p50 plus median generated tokens over decode p50. These are the numbers of card-data.json, rounded the same way.
+One-agent rates are per-stream decode p50 at one stream; the summed rate is the decode aggregate of the floor cell with the most streams, and each is its per-stream p50. First token is TTFT p50; request time is TTFT p50 plus median generated tokens over decode p50.
 
 ### Numbers
 

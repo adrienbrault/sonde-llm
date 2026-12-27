@@ -25,7 +25,8 @@ use super::receipt::{StopReason, Sweep, SweepLevel};
 use super::runner::{Stream, causes, decode_aggregate};
 use super::specbench::{self, BenchPrompt, Strata, floor_message};
 use super::{
-    BenchOptions, BenchRun, EARLY_STOP_FIX, bench_request, hardware, now_utc, patient, prompt_set_id, prompts, receipt,
+    BenchOptions, BenchRun, EARLY_STOP_FIX, hardware, now_utc, patient, prompt_set_id, prompts, qualify_request,
+    receipt,
 };
 use crate::check::Ctx;
 use crate::cliff::{self, telemetry};
@@ -526,7 +527,7 @@ async fn stream(
     retire: Arc<AtomicBool>,
 ) {
     let strata = Strata::new(&job.prompts);
-    let extra = bench_request(&ctx, job.max_tokens);
+    let extra = qualify_request(&ctx, job.max_tokens);
     while !stop.is_cancelled() && !retire.load(Ordering::Relaxed) {
         let k = job.next.fetch_add(1, Ordering::Relaxed);
         let prompt = strata.nth(k).map_or("", |p| p.text.as_str());
@@ -760,7 +761,7 @@ pub(crate) async fn run(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchR
     let cfg = &bench.sweep;
     let created_utc = now_utc();
     let mut notes = Vec::new();
-    let hardware = hardware(ctx, &opts.hardware_notes, &mut notes).await;
+    let hardware = hardware(ctx, opts.mode, &opts.hardware_notes, &mut notes).await;
     let seed = nonce();
     let (tokens_per_word, _) = cliff::tokens_per_word(ctx, &seed).await?;
     let job = Arc::new(Job {

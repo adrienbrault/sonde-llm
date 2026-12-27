@@ -10,7 +10,7 @@ use serde_json::{Map, Value, json};
 
 use super::receipt::{ChangeClass, Workload};
 use super::specbench::{self, BenchPrompt};
-use super::{PREFILL_REPS, bench_request, code_ctx, measure, prefill};
+use super::{PREFILL_REPS, bench_request, code_ctx, measure, prefill, qualify_request};
 use crate::check::Ctx;
 use crate::cliff;
 use crate::schema::ContentKind;
@@ -27,10 +27,10 @@ fn generator(samples: Value) -> String {
     measure::sha256_json(&samples)
 }
 
-/// The settings every request of the run shares: the bench request with its per-request length left out (the keys
+/// The settings every request of the run shares: the request builder with its per-request length left out (the keys
 /// that differ between two lengths: `max_tokens` and `bench.length_field`), so an extra that pins a length stays.
-fn request(ctx: &Ctx) -> Value {
-    let (a, b) = (bench_request(ctx, 1), bench_request(ctx, 2));
+fn request_with(build: fn(&Ctx, u64) -> Map<String, Value>, ctx: &Ctx) -> Value {
+    let (a, b) = (build(ctx, 1), build(ctx, 2));
     Value::Object(a.into_iter().filter(|(k, v)| b.get(k) == Some(v)).collect())
 }
 
@@ -42,12 +42,18 @@ fn prompts(prompts: &[BenchPrompt]) -> Value {
     json!({"categories": categories, "count": prompts.len(), "sha256": specbench::consumed_sha256(prompts)})
 }
 
-fn common(ctx: &Ctx, mode: &str, generator: String, kept: &[BenchPrompt]) -> Map<String, Value> {
+fn common(
+    ctx: &Ctx,
+    mode: &str,
+    build: fn(&Ctx, u64) -> Map<String, Value>,
+    generator: String,
+    kept: &[BenchPrompt],
+) -> Map<String, Value> {
     let mut c = Map::new();
     c.insert("mode".into(), json!(mode));
     c.insert("generator".into(), json!(generator));
     c.insert("api".into(), json!("chat"));
-    c.insert("request".into(), request(ctx));
+    c.insert("request".into(), request_with(build, ctx));
     c.insert("length_field".into(), json!(ctx.profile.bench.length_field));
     c.insert("prompts".into(), prompts(kept));
     c
@@ -62,8 +68,9 @@ pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Worklo
         "long": cliff::prompt(SAMPLE_WORDS, SAMPLE),
         "code": code_ctx::code_prompt(SAMPLE_LINES, SAMPLE),
         "ramp": prefill::ramp_prompt(SAMPLE_WORDS, SAMPLE),
+        "ramp_task": prefill::ramp_task_prompt(SAMPLE_WORDS, SAMPLE, "task"),
     });
-    let mut c = common(ctx, "qualify", generator(samples), kept);
+    let mut c = common(ctx, "qualify", qualify_request, generator(samples), kept);
     c.insert(
         "floor".into(),
         json!({
@@ -71,6 +78,27 @@ pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Worklo
             "max_tokens": cfg.floor_max_tokens, "prefix_tokens": cfg.floor_prefix_tokens,
         }),
     );
+    let deep = specbench::deep_context(ctx).ok().map(|tokens| {
+        if cfg.dataset.is_some() {
+            // Uses the top-level `prompts` component already recorded above.
+            json!({
+                "context_tokens": tokens,
+                "requests": cfg.floor_deep_requests.max(1),
+                "max_tokens": cfg.floor_max_tokens,
+                "prompt_set": "dataset",
+            })
+        } else {
+            let thinking = specbench::thinking_builtin();
+            json!({
+                "context_tokens": tokens,
+                "requests": cfg.floor_deep_requests.max(1),
+                "max_tokens": cfg.floor_max_tokens,
+                "prompt_set": specbench::THINKING_PROMPT_SET_ID,
+                "prompts_sha256": specbench::consumed_sha256(&thinking),
+            })
+        }
+    });
+    c.insert("floor_deep".into(), deep.unwrap_or(Value::Null));
     let long = specbench::long_context(ctx, top).ok().map(|tokens| {
         json!({"concurrency": top, "context_tokens": tokens, "requests": cfg.floor_requests.max(top as usize)})
     });
@@ -96,6 +124,10 @@ pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Worklo
         json!({"images": images, "width": INGEST_WIDTH, "height": INGEST_HEIGHT})
     });
     c.insert("vision".into(), vision.unwrap_or(Value::Null));
+    if cfg.run_workloads || !cfg.workloads.is_empty() {
+        let cases = if cfg.workloads.is_empty() { super::workloads::builtin() } else { cfg.workloads.clone() };
+        c.insert("workloads".into(), json!(cases));
+    }
     Workload::new(c)
 }
 
@@ -103,7 +135,7 @@ pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Worklo
 pub(crate) fn sweep(ctx: &Ctx, kept: &[BenchPrompt]) -> Workload {
     let bench = &ctx.profile.bench;
     let samples = json!({"floor": specbench::floor_message(SAMPLE_WORDS, SAMPLE, "task")});
-    let mut c = common(ctx, "sweep", generator(samples), kept);
+    let mut c = common(ctx, "sweep", qualify_request, generator(samples), kept);
     c.insert("prefix_tokens".into(), json!(bench.floor_prefix_tokens));
     c.insert("sweep".into(), json!(bench.sweep));
     Workload::new(c)
@@ -118,7 +150,7 @@ pub(crate) fn measure(ctx: &Ctx, kept: &[BenchPrompt], class: ChangeClass) -> Wo
         "prose": measure::prompt(ContentKind::Prose, SAMPLE_WORDS, SAMPLE, &question),
         "code": measure::prompt(ContentKind::Code, SAMPLE_LINES, SAMPLE, &question),
     });
-    let mut c = common(ctx, "measure", generator(samples), kept);
+    let mut c = common(ctx, "measure", bench_request, generator(samples), kept);
     c.insert("shapes".into(), json!(bench.shapes));
     c.insert("skip_steps".into(), json!(bench.skip_steps));
     c.insert("continuous_usage".into(), json!(bench.continuous_usage));
@@ -179,9 +211,16 @@ mod tests {
     #[test]
     fn the_length_field_leaves_the_shared_request_and_a_pinned_length_stays() {
         let c = ctx(json!({"model": "m", "bench": {"length_field": "min_tokens", "request": {"seed": 1}}}), None);
-        assert_eq!(request(&c), json!({"stream": true, "temperature": 0, "seed": 1}));
+        assert_eq!(request_with(bench_request, &c), json!({"stream": true, "temperature": 0, "seed": 1}));
+        assert_eq!(
+            request_with(qualify_request, &c),
+            json!({"stream": true, "temperature": 1.0, "top_p": 0.95, "seed": 1})
+        );
+        let greedy = ctx(json!({"model": "m", "bench": {"request": {"temperature": 0}}}), None);
+        assert_eq!(request_with(qualify_request, &greedy), json!({"stream": true, "temperature": 0}));
         let pinned = ctx(json!({"model": "m", "cliff": {"request": {"max_tokens": 64}}}), None);
-        assert_eq!(request(&pinned)["max_tokens"], json!(64));
+        assert_eq!(request_with(bench_request, &pinned)["max_tokens"], json!(64));
+        assert_eq!(request_with(qualify_request, &pinned)["max_tokens"], json!(64));
     }
 
     #[test]

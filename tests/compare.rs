@@ -106,3 +106,26 @@ fn one_arm_is_invalid_input() {
     assert_eq!(code, Some(2), "{err}");
     assert!(err.contains("at least two"), "{err}");
 }
+
+#[test]
+fn card_out_writes_dark_png_without_requiring_html() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join("base.json");
+    let cand = dir.path().join("cand.json");
+    let png = dir.path().join("compare.png");
+    std::fs::write(&base, serde_json::to_vec_pretty(&with_floor(100.0)).unwrap()).unwrap();
+    std::fs::write(&cand, serde_json::to_vec_pretty(&with_floor(125.0)).unwrap()).unwrap();
+
+    let (code, out, err) = sonde_llm(&[
+        "compare",
+        "--arm",
+        &format!("base={}", s(&base)),
+        "--arm",
+        &format!("cand={}", s(&cand)),
+        "--card-out",
+        s(&png),
+    ]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    let bytes = std::fs::read(&png).unwrap();
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+}

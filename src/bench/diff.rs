@@ -40,6 +40,9 @@ const METRICS: &[Metric] = &[
     Metric { name: "errors", get: |c| Some(c.errors as f64), rule: Rule::Rise },
     Metric { name: "decode_tok_s_p50", get: |c| c.decode_tok_s_p50, rule: Rule::Drop },
     Metric { name: "decode_tok_s_p10", get: |c| c.decode_tok_s_p10, rule: Rule::Info },
+    Metric { name: "thinking_decode_tok_s_p50", get: |c| c.thinking_decode_tok_s_p50, rule: Rule::Info },
+    Metric { name: "thinking_decode_tok_s_p10", get: |c| c.thinking_decode_tok_s_p10, rule: Rule::Info },
+    Metric { name: "long_decode_tok_s_p50", get: |c| c.long_decode_tok_s_p50, rule: Rule::Info },
     Metric { name: "decode_aggregate_tok_s", get: |c| c.decode_aggregate_tok_s, rule: Rule::Drop },
     Metric { name: "burst_tok_s", get: |c| c.burst_tok_s, rule: Rule::Info },
     Metric { name: "ttft_s_p50", get: |c| c.ttft_s_p50, rule: Rule::Grow },
@@ -823,9 +826,12 @@ mod tests {
             prompt_tokens_p50: Some(2400.0),
             target_tokens: None,
             long_prompt_tokens: None,
+            long_decode_tok_s_p50: None,
             cached_tokens_p50: None,
             decode_tok_s_p50: Some(decode),
             decode_tok_s_p10: Some(decode * 0.9),
+            thinking_decode_tok_s_p50: None,
+            thinking_decode_tok_s_p10: None,
             decode_aggregate_tok_s: Some(aggregate),
             burst_tok_s: Some(aggregate * 0.8),
             ttft_s_p50: Some(0.8),
@@ -862,6 +868,8 @@ mod tests {
             vision: None,
             workload: None,
             prompt_set: None,
+            workloads: Vec::new(),
+            speculative: None,
         }
     }
 
@@ -873,6 +881,7 @@ mod tests {
             reference: None,
             matches_reference: None,
             advisory: None,
+            divergence: None,
         }
     }
 

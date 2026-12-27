@@ -170,7 +170,7 @@ fn receipt_row(r: &Receipt, e: &history::Entry) -> Result<Row> {
             );
         }
         match c.kind {
-            CellKind::Floor => {
+            CellKind::Floor if !c.id.starts_with("sampled@") => {
                 let values = if eligible {
                     Values {
                         decode: c.decode_tok_s_p50,

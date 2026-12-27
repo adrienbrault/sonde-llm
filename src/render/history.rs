@@ -327,7 +327,9 @@ pub fn scan(dir: &Path) -> Result<History, String> {
     }
     let floor_concurrency: Vec<u32> = found
         .iter()
-        .flat_map(|(_, _, _, r, _)| r.cells.iter().filter(|c| c.kind == CellKind::Floor).map(|c| c.concurrency))
+        .flat_map(|(_, _, _, r, _)| {
+            r.cells.iter().filter(|c| c.kind == CellKind::Floor && !c.id.starts_with("sampled@")).map(|c| c.concurrency)
+        })
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
@@ -497,7 +499,11 @@ fn at(r: &Receipt, concurrency: u32) -> AtConcurrency {
         if let Some(l) = s.level(concurrency) {
             (a.throughput_tok_s, a.ttft_s_p50) = (l.throughput_tok_s, l.ttft_s_p50);
         }
-    } else if let Some(c) = r.cells.iter().find(|c| c.kind == CellKind::Floor && c.concurrency == concurrency) {
+    } else if let Some(c) = r
+        .cells
+        .iter()
+        .find(|c| c.kind == CellKind::Floor && !c.id.starts_with("sampled@") && c.concurrency == concurrency)
+    {
         (a.decode_aggregate_tok_s, a.decode_tok_s_p50, a.ttft_s_p50) =
             (c.decode_aggregate_tok_s, c.decode_tok_s_p50, c.ttft_s_p50);
     }

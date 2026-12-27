@@ -287,7 +287,11 @@ const PAIR_PLOT_BOTTOM: f64 = PAIR_H - (DECODE_H - PLOT_BOTTOM);
 
 /// The mixed cell's high-context request, for a tooltip; empty for every other cell.
 fn long_prompt(c: &Cell) -> String {
-    c.long_prompt_tokens.map(|t| format!(" · long prompt {} tokens", fmt_num(t, 0))).unwrap_or_default()
+    let mut s = c.long_prompt_tokens.map(|t| format!(" · long prompt {} tokens", fmt_num(t, 0))).unwrap_or_default();
+    if let Some(rate) = c.long_decode_tok_s_p50 {
+        s.push_str(&format!(" ({} tok/s long stream)", fmt_rate(rate)));
+    }
+    s
 }
 
 /// Decode aggregate (sum of concurrent streams' rates) by concurrency: one full-width panel comparing Floor, Ceiling
@@ -877,11 +881,8 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64
             }
         }
         if let Some(bc) = band_coords.filter(|b| b.len() >= 2) {
-            let outline: Vec<(f64, f64)> = bc
-                .iter()
-                .map(|&(bx, _, hi)| (bx, hi))
-                .chain(bc.iter().rev().map(|&(bx, lo, _)| (bx, lo)))
-                .collect();
+            let outline: Vec<(f64, f64)> =
+                bc.iter().map(|&(bx, _, hi)| (bx, hi)).chain(bc.iter().rev().map(|&(bx, lo, _)| (bx, lo))).collect();
             let hi_pts: Vec<(f64, f64)> = bc.iter().map(|&(bx, _, hi)| (bx, hi)).collect();
             let lo_pts: Vec<(f64, f64)> = bc.iter().map(|&(bx, lo, _)| (bx, lo)).collect();
             d = d.add(Path::new().set("d", path(&outline).close()).set("fill", color).set("fill-opacity", 0.24));
@@ -931,10 +932,8 @@ fn prefill_curve_svg(r: &Receipt, t: &Theme, stamp: &Stamp, cells: &[(&Cell, f64
                 _ => x - est_w / 2.0,
             };
             let lx_right = lx_left + est_w;
-            let (top_edge, bot_edge) = band_coords
-                .and_then(|b| b.get(i))
-                .map(|&(_, lo, hi)| (hi.min(y), lo.max(y)))
-                .unwrap_or((y, y));
+            let (top_edge, bot_edge) =
+                band_coords.and_then(|b| b.get(i)).map(|&(_, lo, hi)| (hi.min(y), lo.max(y))).unwrap_or((y, y));
             let mut ly = (top_edge - 8.0).max(panel_top + 10.0);
             if lx_left < prev_right + 4.0 && (ly - prev_ly).abs() < 14.0 {
                 let below = bot_edge + 15.0;

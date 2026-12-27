@@ -213,6 +213,13 @@ pub fn svg_with_theme(r: &Receipt, waivers: &[Waiver], theme: ThemeChoice) -> St
     for (i, line) in lines.iter().enumerate() {
         doc = doc.add(text(LEFT, 706.0 + 34.0 * i as f64, 24.0, t.ink, ellipsize(line, 24.0, RIGHT - LEFT)));
     }
+    if !r.recipe.credits.is_empty() {
+        let credit_line = format!(
+            "Credits: {}",
+            r.recipe.credits.iter().map(crate::bench::receipt::Credit::short_label).collect::<Vec<_>>().join(" · ")
+        );
+        doc = doc.add(text(LEFT, 768.0, 19.0, t.ink2, ellipsize(&credit_line, 19.0, RIGHT - LEFT)));
+    }
     doc = doc.add(text(LEFT, 800.0, 26.0, t.ink2, format!("Measured {}", measured_on(r)))).add(
         text(RIGHT, 800.0, 26.0, t.ink2, ellipsize(&format!("{} · {} run", r.tool, r.mode), 26.0, 640.0))
             .set("text-anchor", "end"),
@@ -306,5 +313,10 @@ mod tests {
         assert!(dark_png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert_ne!(dark_png, light_png);
         assert_ne!(file_name(&dark_png), file_name(&light_png));
+
+        let mut credited = sample();
+        credited.recipe.credits.push(crate::bench::receipt::Credit::parse_cli("Morrowmake: FITQ2 kernel").unwrap());
+        let credited_svg = svg_with_theme(&credited, &[], ThemeChoice::Dark);
+        assert!(credited_svg.contains("Credits: Morrowmake (FITQ2 kernel)"), "{credited_svg}");
     }
 }

@@ -38,6 +38,32 @@ pub struct Options<'a> {
     pub waivers: &'a [crate::release::waiver::Waiver],
     /// Re-render only these managed blocks (`blocks::NAMES`); an empty slice re-renders every block it finds.
     pub only: &'a [String],
+    /// In-memory files planned to be written into the repository (used by `release ship --stage-dir` so `receipt=`
+    /// can be verified before anything is written to disk).
+    pub staged: &'a [(PathBuf, Vec<u8>)],
+}
+
+fn clean_lexical(path: &Path) -> PathBuf {
+    path.components().filter(|c| !matches!(c, std::path::Component::CurDir)).collect()
+}
+
+fn staged_receipt_bytes<'a>(dir: &Path, rel: &str, staged: &'a [(PathBuf, Vec<u8>)]) -> Option<&'a [u8]> {
+    if staged.is_empty() {
+        return None;
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_)
+            )
+        })
+    {
+        return None;
+    }
+    let want = clean_lexical(&dir.join(rel_path));
+    staged.iter().find(|(p, _)| clean_lexical(p) == want).map(|(_, b)| b.as_slice())
 }
 
 /// What an update writes, removes and reports, computed before anything is touched.
@@ -129,8 +155,11 @@ pub fn plan(path: &Path, current: &str, o: &Options) -> Result<Plan, String> {
                     path.display()
                 ));
             }
-            let declared =
-                crate::recipe::lint::in_repo(dir, dir, rel).and_then(|p| std::fs::read(p).map_err(|e| e.to_string()));
+            let declared = match staged_receipt_bytes(dir, rel, o.staged) {
+                Some(bytes) => Ok(bytes.to_vec()),
+                None => crate::recipe::lint::in_repo(dir, dir, rel)
+                    .and_then(|p| std::fs::read(p).map_err(|e| e.to_string())),
+            };
             if declared.as_deref().ok() != Some(o.receipt_bytes) {
                 return Err(format!(
                     "{}: the numbers block declares receipt={rel}, which is not the receipt given ({}): copy the \

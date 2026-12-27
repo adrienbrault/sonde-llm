@@ -96,6 +96,74 @@ pub fn parse_meminfo(text: &str) -> Result<HostMemory, String> {
     })
 }
 
+/// Parses macOS `vm_stat` output together with total physical RAM (`sysctl -n hw.memsize`, in bytes) into
+/// `(total_mib, free_mib)` where `free_mib` sums free + inactive + speculative + purgeable pages (reclaimable memory).
+pub fn parse_vm_stat(text: &str, total_bytes: u64) -> Result<(u64, u64), String> {
+    if total_bytes == 0 {
+        return Err("hw.memsize reported 0 bytes".into());
+    }
+    let page_size = text
+        .lines()
+        .next()
+        .and_then(|l| l.split("page size of ").nth(1))
+        .and_then(|s| s.split_whitespace().next())
+        .and_then(|n| n.parse::<u64>().ok())
+        .unwrap_or(16384);
+    let pages = |label: &str| -> u64 {
+        text.lines().find_map(|l| l.strip_prefix(label)?.trim().trim_end_matches('.').parse::<u64>().ok()).unwrap_or(0)
+    };
+    let free = pages("Pages free:");
+    let inactive = pages("Pages inactive:");
+    let speculative = pages("Pages speculative:");
+    let purgeable = pages("Pages purgeable:");
+    let active = pages("Pages active:");
+    let wired = pages("Pages wired down:");
+    let avail_pages = free.saturating_add(inactive).saturating_add(speculative).saturating_add(purgeable);
+    if avail_pages == 0 && active == 0 && wired == 0 {
+        return Err("vm_stat output held no recognised page counters".into());
+    }
+    let total_mib = total_bytes / (1024 * 1024);
+    let free_mib = (avail_pages.saturating_mul(page_size) / (1024 * 1024)).min(total_mib);
+    Ok((total_mib, free_mib))
+}
+
+/// Parses `memory_pressure -Q` output (`System-wide memory free percentage: 82%`).
+pub fn parse_memory_pressure_pct(text: &str) -> Option<u32> {
+    text.lines().find_map(|l| {
+        let rest = l.split("free percentage:").nth(1)?;
+        rest.trim().trim_end_matches('%').trim().parse::<u32>().ok().filter(|p| *p <= 100)
+    })
+}
+
+/// Parses `"gpu-core-count" = 40` from `ioreg -r -c AGXAccelerator -d 1`.
+pub fn parse_ioreg_gpu_cores(text: &str) -> Option<u32> {
+    let idx = text.find("\"gpu-core-count\"")?;
+    let after = &text[idx + "\"gpu-core-count\"".len()..];
+    let after_eq = after.split_once('=')?.1.trim_start();
+    let digits: String = after_eq.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<u32>().ok().filter(|n| *n > 0)
+}
+
+/// Parses `sysctl vm.swapusage` (`total = 2048.00M  used = 935.38M  free = 1112.62M`) into `(total_mib, free_mib)`.
+pub fn parse_macos_swapusage(text: &str) -> Option<(u64, u64)> {
+    let parse_sz = |key: &str| -> Option<u64> {
+        let after = text.split(key).nth(1)?;
+        let tok = after.trim_start().strip_prefix('=')?.split_whitespace().next()?;
+        let (num_str, scale) = if let Some(n) = tok.strip_suffix('G') {
+            (n, 1024.0)
+        } else if let Some(n) = tok.strip_suffix('M') {
+            (n, 1.0)
+        } else if let Some(n) = tok.strip_suffix('K') {
+            (n, 1.0 / 1024.0)
+        } else {
+            (tok, 1.0)
+        };
+        let v = num_str.parse::<f64>().ok()?;
+        (v.is_finite() && v >= 0.0).then_some((v * scale).round() as u64)
+    };
+    Some((parse_sz("total")?, parse_sz("free")?))
+}
+
 /// Per-metric sums (the KV-cache usage gauge: the highest value) over the label sets that belong to `model`. A
 /// gateway can answer `/metrics` for another backend, so samples labelled with another `model_name` never count, and
 /// an exposition whose labelled samples all name other models is an error rather than an empty (healthy-looking)
@@ -202,9 +270,75 @@ pub(crate) fn metrics_url(ctx: &Ctx) -> String {
     ctx.profile.telemetry.metrics_url.clone().unwrap_or_else(|| format!("{}/metrics", ctx.client.root))
 }
 
+async fn apple_silicon_gpu(ctx: &Ctx) -> Result<(Gpu, Option<u32>, Option<u32>), String> {
+    let mem_str = command(ctx, &["sysctl", "-n", "hw.memsize"]).await?;
+    let total_bytes: u64 = mem_str.trim().parse().map_err(|_| format!("unexpected hw.memsize: {mem_str:?}"))?;
+    let vm = command(ctx, &["vm_stat"]).await?;
+    let (total_mib, free_mib) = parse_vm_stat(&vm, total_bytes)?;
+    let brand = command(ctx, &["sysctl", "-n", "machdep.cpu.brand_string"])
+        .await
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Apple Silicon Unified Memory".into());
+    let pressure_pct = command(ctx, &["memory_pressure", "-Q"]).await.ok().and_then(|t| parse_memory_pressure_pct(&t));
+    let gpu_cores = command(ctx, &["ioreg", "-r", "-c", "AGXAccelerator", "-d", "1"])
+        .await
+        .ok()
+        .and_then(|t| parse_ioreg_gpu_cores(&t));
+    let name = match gpu_cores {
+        Some(c) => format!("{brand} ({c}-core GPU, unified)"),
+        None => format!("{brand} (unified)"),
+    };
+    Ok((Gpu { index: 0, name, total_mib, free_mib, ecc_uncorrected: None }, pressure_pct, gpu_cores))
+}
+
+async fn apple_silicon_host_memory(ctx: &Ctx) -> Result<HostMemory, String> {
+    let mem_str = command(ctx, &["sysctl", "-n", "hw.memsize"]).await?;
+    let total_bytes: u64 = mem_str.trim().parse().map_err(|_| format!("unexpected hw.memsize: {mem_str:?}"))?;
+    let vm = command(ctx, &["vm_stat"]).await?;
+    let (_, available_mib) = parse_vm_stat(&vm, total_bytes)?;
+    let (swap_total_mib, swap_free_mib) =
+        command(ctx, &["sysctl", "vm.swapusage"]).await.ok().and_then(|t| parse_macos_swapusage(&t)).unwrap_or((0, 0));
+    Ok(HostMemory { available_mib, swap_total_mib, swap_free_mib })
+}
+
 async fn gpus(ctx: &Ctx) -> Result<Vec<Gpu>, String> {
     let q = format!("--query-gpu={NVIDIA_QUERY}");
-    command(ctx, &["nvidia-smi", &q, "--format=csv,noheader,nounits"]).await.and_then(|o| parse_nvidia_smi(&o))
+    match command(ctx, &["nvidia-smi", &q, "--format=csv,noheader,nounits"]).await.and_then(|o| parse_nvidia_smi(&o)) {
+        Ok(g) if !g.is_empty() => Ok(g),
+        Err(e) if cfg!(target_os = "macos") && ctx.profile.telemetry.command_prefix.is_empty() => {
+            apple_silicon_gpu(ctx).await.map(|(g, _, _)| vec![g]).map_err(|mac_e| format!("{e}; macOS: {mac_e}"))
+        }
+        other => other,
+    }
+}
+
+type GpuReading = (Vec<Gpu>, bool, Option<u32>, Option<u32>);
+
+async fn sample_gpu_reading(ctx: &Ctx) -> Result<GpuReading, String> {
+    let q = format!("--query-gpu={NVIDIA_QUERY}");
+    match command(ctx, &["nvidia-smi", &q, "--format=csv,noheader,nounits"]).await.and_then(|o| parse_nvidia_smi(&o)) {
+        Ok(g) if !g.is_empty() => Ok((g, false, None, None)),
+        Err(e) if cfg!(target_os = "macos") && ctx.profile.telemetry.command_prefix.is_empty() => {
+            apple_silicon_gpu(ctx)
+                .await
+                .map(|(g, p, cores)| (vec![g], true, p, cores))
+                .map_err(|me| format!("{e}; macOS: {me}"))
+        }
+        Ok(_) => Err("nvidia-smi listed no GPUs".into()),
+        Err(e) => Err(e),
+    }
+}
+
+async fn host_memory(ctx: &Ctx) -> Result<HostMemory, String> {
+    match command(ctx, &["cat", "/proc/meminfo"]).await.and_then(|t| parse_meminfo(&t)) {
+        Ok(h) => Ok(h),
+        Err(e) if cfg!(target_os = "macos") && ctx.profile.telemetry.command_prefix.is_empty() => {
+            apple_silicon_host_memory(ctx).await.map_err(|me| format!("{e}; macOS: {me}"))
+        }
+        Err(e) => Err(e),
+    }
 }
 
 pub async fn snapshot(ctx: &Ctx) -> Snapshot {
@@ -216,12 +350,20 @@ pub async fn snapshot(ctx: &Ctx) -> Snapshot {
         Err(e) => Err(e.to_string()),
     };
     let gpus = if ctx.profile.telemetry.nvidia_smi { Some(gpus(ctx).await) } else { None };
-    let host = if ctx.profile.telemetry.host_memory {
-        Some(command(ctx, &["cat", "/proc/meminfo"]).await.and_then(|t| parse_meminfo(&t)))
-    } else {
-        None
-    };
+    let host = if ctx.profile.telemetry.host_memory { Some(host_memory(ctx).await) } else { None };
     Snapshot { epoch_s, metrics, gpus, host }
+}
+
+/// Snapshot for `bench --sample-vram`: always probes GPUs (NVIDIA or Apple Silicon unified memory) and host memory
+/// regardless of whether the profile declared `telemetry.nvidia_smi`.
+pub async fn snapshot_vram(ctx: &Ctx) -> Snapshot {
+    let epoch_s = chrono::Utc::now().timestamp();
+    Snapshot {
+        epoch_s,
+        metrics: Err("not read".into()),
+        gpus: Some(gpus(ctx).await),
+        host: Some(host_memory(ctx).await),
+    }
 }
 
 /// Time between the starts of two VRAM samples.
@@ -232,18 +374,30 @@ const SAMPLE_EVERY: Duration = Duration::from_secs(1);
 pub struct Sampled {
     pub samples: usize,
     pub min_free_mib: BTreeMap<u32, u64>,
+    pub total_mib: BTreeMap<u32, u64>,
+    pub unified: bool,
+    pub min_free_pressure_pct: Option<u32>,
+    pub gpu_cores: Option<u32>,
     pub errors: usize,
     pub last_error: Option<String>,
 }
 
 impl Sampled {
-    fn record(&mut self, read: Result<Vec<Gpu>, String>) {
+    fn record_reading(&mut self, read: Result<GpuReading, String>) {
         match read {
-            Ok(gpus) if !gpus.is_empty() => {
+            Ok((gpus, unified, pressure, cores)) if !gpus.is_empty() => {
                 self.samples += 1;
+                self.unified |= unified;
+                if let Some(p) = pressure {
+                    self.min_free_pressure_pct = Some(self.min_free_pressure_pct.map_or(p, |cur| cur.min(p)));
+                }
+                if self.gpu_cores.is_none() {
+                    self.gpu_cores = cores;
+                }
                 for g in gpus {
                     let m = self.min_free_mib.entry(g.index).or_insert(g.free_mib);
                     *m = (*m).min(g.free_mib);
+                    self.total_mib.entry(g.index).or_insert(g.total_mib);
                 }
             }
             Ok(_) => (self.errors, self.last_error) = (self.errors + 1, Some("nvidia-smi listed no GPUs".into())),
@@ -252,20 +406,28 @@ impl Sampled {
     }
 }
 
-/// Reads nvidia-smi about once a second on a task of its own while the deep prefill runs: a slow command (a remote
-/// shell) only yields fewer samples, and stopping abandons a read in flight, so sampling never delays a probe.
+/// Reads nvidia-smi (or Apple Silicon unified memory on macOS) about once a second on a task of its own while the
+/// deep prefill runs: a slow command only yields fewer samples, and stopping abandons a read in flight, so sampling
+/// never delays a probe.
 #[derive(Debug, Clone, Default)]
 pub struct Sampler {
     stop: CancellationToken,
     task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     sampled: Arc<Mutex<Sampled>>,
+    force: bool,
 }
 
 impl Sampler {
-    /// Starts sampling when the profile asks for nvidia-smi; a second start, or one after `stop`, does nothing.
+    /// A sampler that runs even when `profile.telemetry.nvidia_smi` is false (used by `bench --sample-vram`).
+    pub fn forced() -> Self {
+        Sampler { force: true, ..Default::default() }
+    }
+
+    /// Starts sampling when the profile asks for nvidia-smi (or when forced); a second start, or one after `stop`,
+    /// does nothing.
     pub fn start(&self, ctx: &Ctx) {
         let Ok(mut task) = self.task.lock() else { return };
-        if !ctx.profile.telemetry.nvidia_smi || task.is_some() || self.stop.is_cancelled() {
+        if (!self.force && !ctx.profile.telemetry.nvidia_smi) || task.is_some() || self.stop.is_cancelled() {
             return;
         }
         let (ctx, stop, sampled) = (ctx.clone(), self.stop.clone(), self.sampled.clone());
@@ -275,10 +437,10 @@ impl Sampler {
                 let read = tokio::select! {
                     biased;
                     _ = stop.cancelled() => break,
-                    read = gpus(&ctx) => read,
+                    read = sample_gpu_reading(&ctx) => read,
                 };
                 if let Ok(mut s) = sampled.lock() {
-                    s.record(read);
+                    s.record_reading(read);
                 }
                 let every = SAMPLE_EVERY.mul_f64(super::time_scale());
                 tokio::select! {
@@ -302,6 +464,54 @@ impl Sampler {
     pub fn sampled(&self) -> Sampled {
         self.sampled.lock().map(|s| s.clone()).unwrap_or_default()
     }
+}
+
+/// Builds a [`crate::bench::receipt::MemoryTelemetry`] summary from before/after GPU readings and the active sampler.
+pub async fn memory_telemetry(
+    ctx: &Ctx,
+    before: &Snapshot,
+    sampler: &Sampler,
+) -> Option<crate::bench::receipt::MemoryTelemetry> {
+    let sampled = sampler.sampled();
+    let after_read = sample_gpu_reading(ctx).await.ok();
+    let before_gpus = before.gpus.as_ref().and_then(|r| r.as_ref().ok());
+    let after_gpus = after_read.as_ref().map(|(g, _, _, _)| g.as_slice());
+    let unified = sampled.unified
+        || after_read.as_ref().is_some_and(|(_, u, _, _)| *u)
+        || before_gpus.is_some_and(|gs| gs.iter().any(|g| g.name.contains("unified")));
+    let total_mib: u64 = if !sampled.total_mib.is_empty() {
+        sampled.total_mib.values().sum()
+    } else if let Some(gs) = after_gpus {
+        gs.iter().map(|g| g.total_mib).sum()
+    } else if let Some(gs) = before_gpus {
+        gs.iter().map(|g| g.total_mib).sum()
+    } else {
+        0
+    };
+    if total_mib == 0 {
+        return None;
+    }
+    let used_before_mib = before_gpus.map(|gs| gs.iter().map(|g| g.total_mib.saturating_sub(g.free_mib)).sum());
+    let used_after_mib = after_gpus.map(|gs| gs.iter().map(|g| g.total_mib.saturating_sub(g.free_mib)).sum());
+    let min_free_sampled = (!sampled.min_free_mib.is_empty()).then(|| sampled.min_free_mib.values().sum::<u64>());
+    let free_before = before_gpus.map(|gs| gs.iter().map(|g| g.free_mib).sum::<u64>());
+    let free_after = after_gpus.map(|gs| gs.iter().map(|g| g.free_mib).sum::<u64>());
+    let min_free_mib = [min_free_sampled, free_before, free_after].into_iter().flatten().min();
+    let peak_used_mib = min_free_mib.map(|f| total_mib.saturating_sub(f));
+    let min_free_pressure_pct =
+        [sampled.min_free_pressure_pct, after_read.as_ref().and_then(|(_, _, p, _)| *p)].into_iter().flatten().min();
+    let gpu_cores = sampled.gpu_cores.or_else(|| after_read.as_ref().and_then(|(_, _, _, c)| *c));
+    Some(crate::bench::receipt::MemoryTelemetry {
+        unified,
+        total_mib,
+        used_before_mib,
+        used_after_mib,
+        peak_used_mib,
+        min_free_mib,
+        min_free_pressure_pct,
+        gpu_cores,
+        samples: sampled.samples,
+    })
 }
 
 pub async fn run(ctx: &Ctx, before: Snapshot, vram: &Sampler, f: &mut Findings) {
@@ -911,5 +1121,35 @@ process_start_time_seconds 1000
         assert_eq!(t2.step_ms, None);
         assert_eq!(t2.preemptions, None);
         assert_eq!(t2.kv_cache_usage, Some(0.3));
+    }
+
+    #[test]
+    fn apple_silicon_telemetry_parsers_handle_macos_outputs() {
+        let vm = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                  3000000.
+Pages active:                                1500000.
+Pages inactive:                              1500000.
+Pages speculative:                             10000.
+Pages wired down:                             400000.
+Pages purgeable:                               10000.
+";
+        // 128 GiB = 131072 MiB; avail pages = 4,520,000 * 16384 / 1048576 = 70625 MiB
+        let (total_mib, free_mib) = parse_vm_stat(vm, 128u64 * 1024 * 1024 * 1024).unwrap();
+        assert_eq!(total_mib, 131_072);
+        assert_eq!(free_mib, 70_625);
+        assert!(parse_vm_stat("unrelated output", 1024 * 1024).is_err());
+
+        let pressure = "The system has 137438953472 (8388608 pages with a page size of 16384).\n\
+                        System-wide memory free percentage: 82%\n";
+        assert_eq!(parse_memory_pressure_pct(pressure), Some(82));
+        assert_eq!(parse_memory_pressure_pct("no match"), None);
+
+        let ioreg = r#"  |   "gpu-core-count" = 40"#;
+        assert_eq!(parse_ioreg_gpu_cores(ioreg), Some(40));
+        assert_eq!(parse_ioreg_gpu_cores("no cores"), None);
+
+        let swap = "vm.swapusage: total = 2048.00M  used = 935.38M  free = 1112.62M  (encrypted)\n";
+        assert_eq!(parse_macos_swapusage(swap), Some((2048, 1113)));
     }
 }

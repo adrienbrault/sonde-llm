@@ -13,9 +13,10 @@ use std::path::Path;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::lint::Finding;
+use crate::bench::receipt::Credit;
 
 const IDS: &str = include_str!("../../assets/recipe/spdx-ids.txt");
 pub const INVENTORY: &str = "SOURCE-INVENTORY.json";
@@ -184,20 +185,79 @@ pub fn is_header_line(line: &str) -> bool {
     })
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 struct Inventory {
     schema: String,
+    #[serde(default)]
     files: Vec<Entry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    credits: Vec<Credit>,
 }
 
 /// Missing fields read as empty, so each one is reported by name instead of failing the whole file.
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Serialize, Default)]
 #[serde(default)]
 struct Entry {
     path: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     upstream: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
     commit: String,
     spdx: String,
+}
+
+/// Read the `credits` entries recorded in `<root>/SOURCE-INVENTORY.json` (empty when absent).
+pub fn read_credits(root: &Path) -> Result<Vec<Credit>, String> {
+    let path = if root.is_file() { root.to_path_buf() } else { root.join(INVENTORY) };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let inv: Inventory = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if inv.schema != INVENTORY_SCHEMA {
+        return Err(format!("{}: schema {:?}, expected {INVENTORY_SCHEMA:?}", path.display(), inv.schema));
+    }
+    Ok(inv.credits)
+}
+
+/// Read `credits` from an explicit file or directory containing `SOURCE-INVENTORY.json`; missing path is an error.
+pub fn read_credits_required(path: &Path) -> Result<Vec<Credit>, String> {
+    let target = if path.is_dir() { path.join(INVENTORY) } else { path.to_path_buf() };
+    let text = std::fs::read_to_string(&target).map_err(|e| format!("{}: {e}", target.display()))?;
+    let inv: Inventory = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", target.display()))?;
+    if inv.schema != INVENTORY_SCHEMA {
+        return Err(format!("{}: schema {:?}, expected {INVENTORY_SCHEMA:?}", target.display(), inv.schema));
+    }
+    Ok(inv.credits)
+}
+
+/// Append (or deduplicate) a [`Credit`] entry in `<root>/SOURCE-INVENTORY.json`, creating the file if missing.
+pub fn append_credit(root: &Path, credit: Credit) -> Result<std::path::PathBuf, String> {
+    if credit.author.trim().is_empty() || credit.what.trim().is_empty() {
+        return Err("credit requires non-empty --author and --what".into());
+    }
+    let path = root.join(INVENTORY);
+    let mut inv = match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let parsed: Inventory = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+            if parsed.schema != INVENTORY_SCHEMA {
+                return Err(format!("{}: schema {:?}, expected {INVENTORY_SCHEMA:?}", path.display(), parsed.schema));
+            }
+            parsed
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Inventory { schema: INVENTORY_SCHEMA.into(), files: Vec::new(), credits: Vec::new() }
+        }
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    if !inv.credits.contains(&credit) {
+        inv.credits.push(credit);
+    }
+    let mut bytes = serde_json::to_vec_pretty(&inv).map_err(|e| format!("serializing {INVENTORY}: {e}"))?;
+    bytes.push(b'\n');
+    std::fs::write(&path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(path)
 }
 
 fn full_commit(s: &str) -> bool {
@@ -437,6 +497,17 @@ fn inventory(root: &Path, out: &mut Vec<Finding>) -> Vec<String> {
         }
         paths.push(name);
     }
+    for (idx, c) in inv.credits.iter().enumerate() {
+        if c.author.trim().is_empty() || c.what.trim().is_empty() {
+            out.push(finding(
+                INVENTORY,
+                0,
+                "inventory",
+                format!("credits[{idx}] must name a non-empty `author` and `what`"),
+                "",
+            ));
+        }
+    }
     paths
 }
 
@@ -618,5 +689,35 @@ mod tests {
         }
         assert!(!is_header_line("Each file has an SPDX-License-Identifier: line."));
         assert!(!is_header_line("+# SPDX-License-Identifier: MIT"));
+    }
+
+    #[test]
+    fn append_and_read_credits_round_trip_and_deduplicate() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(read_credits(dir.path()).unwrap().is_empty());
+        let c1 = Credit {
+            author: "@alice".into(),
+            repo: Some("https://example.invalid/alice/fast-fp4".into()),
+            commit: Some("0123456789abcdef".into()),
+            kind: Some("adapted".into()),
+            what: "4-code warp shuffle dequant trick".into(),
+        };
+        let path = append_credit(dir.path(), c1.clone()).unwrap();
+        assert!(path.ends_with(INVENTORY));
+        // Appending an identical credit deduplicates cleanly.
+        append_credit(dir.path(), c1.clone()).unwrap();
+        assert_eq!(read_credits(dir.path()).unwrap(), vec![c1.clone()]);
+        assert_eq!(read_credits_required(&path).unwrap(), vec![c1]);
+        assert!(findings(dir.path()).is_empty(), "valid credit entry passes spdx lint");
+
+        // An empty author/what in SOURCE-INVENTORY.json is caught by lint.
+        let bad = serde_json::json!({
+            "schema": INVENTORY_SCHEMA,
+            "files": [],
+            "credits": [{"author": "", "what": "something"}]
+        });
+        std::fs::write(&path, serde_json::to_vec_pretty(&bad).unwrap()).unwrap();
+        let fs = findings(dir.path());
+        assert!(fs.iter().any(|f| f.rule == "inventory" && f.detail.contains("credits[0]")), "{fs:?}");
     }
 }

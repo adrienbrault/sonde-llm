@@ -142,6 +142,8 @@ fn qualify_profile(telemetry_dir: &Path, telemetry_script: &Path) -> Value {
         "floor_requests": 4,
         "floor_max_tokens": 16,
         "floor_prefix_tokens": 200,
+        "floor_deep_tokens": 4000,
+        "floor_deep_requests": 2,
         "code_ctx_tokens": 1000,
         "code_gen_tokens": 24,
         "ceiling_rounds": 2,
@@ -175,16 +177,65 @@ async fn determinism_reuses_ceiling_c1_and_preserves_token_ids_evidence() {
         "bench": {
             "dataset": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bench/prompts.jsonl"),
             "floor_requests_c1": 2, "floor_requests": 4, "floor_max_tokens": 16, "floor_prefix_tokens": 200,
+            "floor_deep_tokens": 4000, "floor_deep_requests": 2,
             "code_ctx_tokens": 1000, "code_gen_tokens": 24, "ceiling_rounds": 2,
             "prefill_tokens": 4096, "prefill_ramp": [2048, 4096, 8192], "prefill_decode_tokens": 8,
             "long_ctx_tokens": 4000, "concurrency": [1, 2], "request": {"ignore_eos": true}
         }
     });
 
-    // Default (reuse_determinism = true) with gen_token_ids: zero standalone determinism requests, token_ids PASS!
+    // Default sampled qualify (temperature=1.0, top_p=0.95): floor/ceiling/prefill send sampled defaults, while
+    // N12 determinism runs its own two greedy (temperature=0) requests so determinism stays genuinely greedy.
+    let sampled_server = start(Mock { faults: vec!["gen_token_ids"], token_delay_ms: 1, ..Default::default() }).await;
+    let sampled_ctx = Ctx::new(
+        common::client(&sampled_server, 120.0),
+        profile(p.clone()),
+        false,
+        Some(sampled_server.state.mode.max_model_len),
+    );
+    let sampled_run =
+        run_bench(&sampled_ctx, &BenchOptions { mode: Mode::Qualify, ..Default::default() }).await.unwrap();
+    sampled_run.receipt.validate().unwrap();
+    assert_eq!(sampled_run.findings[0].status, Status::Pass, "{}", sampled_run.findings[0].detail);
+    let sampled_reqs = sampled_server.state.requests.lock().unwrap().clone();
+    assert_eq!(
+        sent_determinism_prompts(&sampled_reqs),
+        2,
+        "sampled qualify must run standalone greedy determinism instead of reusing sampled ceiling@c1"
+    );
+    assert!(
+        sampled_reqs
+            .iter()
+            .filter(|r| r["max_tokens"].as_u64() == Some(16))
+            .all(|r| r["temperature"] == json!(1.0) && r["top_p"] == json!(0.95)),
+        "default qualify floor cells must send temperature=1.0 and top_p=0.95"
+    );
+    assert!(
+        sampled_reqs
+            .iter()
+            .filter(|r| r["messages"]
+                .as_array()
+                .and_then(|m| m.first())
+                .and_then(|m| m["content"].as_str())
+                .is_some_and(|s| s.contains("sieve of Eratosthenes")))
+            .all(|r| r["temperature"] == json!(0) && r.get("top_p").is_none()),
+        "N12 determinism must send greedy temperature=0 without top_p"
+    );
+    // floor-deep@c1 reused the 8192-token prefill ramp prefix: zero errors, zero cache-miss notes, deep cached prompt!
+    let deep = sampled_run.receipt.cell("floor-deep@c1").unwrap();
+    assert_eq!((deep.errors, deep.target_tokens), (0, Some(4000)), "{deep:?}");
+    assert!(deep.cached_tokens_p50.unwrap_or(0.0) >= 3600.0, "{deep:?}");
+
+    // Explicit greedy profile (temperature=0) with reuse_determinism=true: reuses ceiling@c1 with zero standalone N12 requests.
+    let mut p_greedy = p.clone();
+    p_greedy["bench"]["request"] = json!({"ignore_eos": true, "temperature": 0});
     let server = start(Mock { faults: vec!["gen_token_ids"], token_delay_ms: 1, ..Default::default() }).await;
-    let ctx =
-        Ctx::new(common::client(&server, 120.0), profile(p.clone()), false, Some(server.state.mode.max_model_len));
+    let ctx = Ctx::new(
+        common::client(&server, 120.0),
+        profile(p_greedy.clone()),
+        false,
+        Some(server.state.mode.max_model_len),
+    );
     let run = run_bench(&ctx, &BenchOptions { mode: Mode::Qualify, ..Default::default() }).await.unwrap();
     run.receipt.validate().unwrap();
     let det = run.receipt.determinism.as_ref().unwrap();
@@ -192,18 +243,27 @@ async fn determinism_reuses_ceiling_c1_and_preserves_token_ids_evidence() {
     assert_eq!(run.findings.len(), 1);
     assert_eq!(run.findings[0].status, Status::Pass, "{}", run.findings[0].detail);
     let reqs = server.state.requests.lock().unwrap().clone();
-    assert_eq!(sent_determinism_prompts(&reqs), 0, "should reuse ceiling@c1 without extra determinism requests");
+    assert_eq!(
+        sent_determinism_prompts(&reqs),
+        0,
+        "greedy profile should reuse ceiling@c1 without extra determinism requests"
+    );
 
     // floor-long@c2 reused the 8192-token prefill ramp prefix: zero errors, zero cache-miss notes, deep prompt!
     let long = run.receipt.cell("floor-long@c2").unwrap();
     assert_eq!(long.errors, 0, "{long:?}");
     assert!(long.long_prompt_tokens.unwrap_or(0.0) >= 3500.0, "{long:?}");
+    assert!(long.long_decode_tok_s_p50.is_some_and(|v| v > 0.0), "{long:?}");
     assert!(run.notes.is_empty(), "{:?}", run.notes);
 
     // Explicit opt-out (reuse_determinism = false): sends the two dedicated determinism requests.
     let server2 = start(Mock::with(&["gen_token_ids"])).await;
-    let ctx2 =
-        Ctx::new(common::client(&server2, 120.0), profile(p.clone()), false, Some(server2.state.mode.max_model_len));
+    let ctx2 = Ctx::new(
+        common::client(&server2, 120.0),
+        profile(p_greedy.clone()),
+        false,
+        Some(server2.state.mode.max_model_len),
+    );
     let opts = BenchOptions { mode: Mode::Qualify, reuse_determinism: false, ..Default::default() };
     let run2 = run_bench(&ctx2, &opts).await.unwrap();
     assert_eq!(run2.findings[0].status, Status::Pass);
@@ -211,7 +271,7 @@ async fn determinism_reuses_ceiling_c1_and_preserves_token_ids_evidence() {
     assert_eq!(sent_determinism_prompts(&reqs2), 2, "opt-out must send 2 dedicated determinism requests");
 
     // Reference digest set: always runs dedicated determinism prompt against the reference.
-    let mut p_ref = p;
+    let mut p_ref = p_greedy;
     p_ref["bench"]["reference_digest"] = json!(run2.receipt.determinism.as_ref().unwrap().digest);
     let server3 = start(Mock::with(&["gen_token_ids"])).await;
     let ctx3 = Ctx::new(common::client(&server3, 120.0), profile(p_ref), false, Some(server3.state.mode.max_model_len));
@@ -612,11 +672,32 @@ async fn qualify_screen_first_passes_reuses_cells_and_writes_publishable_receipt
     let cell_ids: Vec<&str> = receipt.cells.iter().map(|c| c.id.as_str()).collect();
     assert_eq!(
         cell_ids,
-        vec!["floor@c1", "floor@c2", "floor-long@c2", "ceiling@c1", "ceiling@c2", "prefill@4k", "prefill@8k"]
+        vec![
+            "floor@c1",
+            "floor@c2",
+            "floor-deep@c1",
+            "floor-long@c2",
+            "ceiling@c1",
+            "ceiling@c2",
+            "prefill@4k",
+            "prefill@8k"
+        ]
     );
 
-    // Screened floor@c2 must not be re-measured: floor-sized requests (max_tokens=16) must match baseline count.
-    let count_floor = |reqs: &[Value]| reqs.iter().filter(|r| r["max_tokens"].as_u64() == Some(16)).count();
+    // Screened floor@c2 must not be re-measured: short floor-sized requests (max_tokens=16, excluding floor-long's
+    // background loop whose resend count varies with wall-clock timing) must match baseline count.
+    let count_floor = |reqs: &[Value]| {
+        reqs.iter()
+            .filter(|r| {
+                r["max_tokens"].as_u64() == Some(16)
+                    && r["messages"]
+                        .as_array()
+                        .and_then(|m| m.first())
+                        .and_then(|m| m["content"].as_str())
+                        .is_some_and(|s| s.len() < 4000)
+            })
+            .count()
+    };
     let cand_reqs = cand_server.state.requests.lock().unwrap().clone();
     let base_reqs = base_server.state.requests.lock().unwrap().clone();
     assert_eq!(

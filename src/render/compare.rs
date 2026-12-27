@@ -18,7 +18,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::{DARK, fmt_rate, kind_label};
-use crate::bench::receipt::{Cell, CellKind, Receipt, fmt_depth};
+use crate::bench::receipt::{Cell, CellKind, Credit, Receipt, fmt_depth};
 
 pub const SCHEMA: &str = "sonde-llm/compare/v1";
 
@@ -35,17 +35,92 @@ pub struct Arm {
     pub eval: BTreeMap<String, f64>,
 }
 
-/// Mean KL, top-1 agreement and decode agreement pulled out of a KL report of any nearby shape.
+/// Mean KL, p95 KL, top-1/decode agreement, high-confidence flips, and ΔNLL pulled out of a KL report of any nearby shape.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct KlMetrics {
     pub mean_kl: Option<f64>,
+    pub p95_kl: Option<f64>,
     pub top1_agreement: Option<f64>,
     pub decode_agreement: Option<f64>,
+    pub hiconf_flips: Option<u64>,
+    pub hiconf_total: Option<u64>,
+    pub delta_nll: Option<f64>,
 }
 
 impl KlMetrics {
     fn is_empty(&self) -> bool {
-        self.mean_kl.is_none() && self.top1_agreement.is_none() && self.decode_agreement.is_none()
+        self.mean_kl.is_none()
+            && self.p95_kl.is_none()
+            && self.top1_agreement.is_none()
+            && self.decode_agreement.is_none()
+            && self.hiconf_flips.is_none()
+            && self.delta_nll.is_none()
+    }
+
+    fn from_summary(s: &crate::kl::KlSummary) -> Self {
+        KlMetrics {
+            mean_kl: s.mean_kl.is_finite().then_some(s.mean_kl),
+            p95_kl: (s.p95_kl.is_finite() && s.p95_kl > 0.0).then_some(s.p95_kl),
+            top1_agreement: (s.top1_agreement.is_finite() && s.top1_agreement > 0.0).then_some(s.top1_agreement),
+            decode_agreement: None,
+            hiconf_flips: s.high_conf_flips.map(|v| v as u64),
+            hiconf_total: s.high_conf_positions.map(|v| v as u64),
+            delta_nll: s.delta_nll.filter(|v| v.is_finite()),
+        }
+    }
+}
+
+/// Compact per-arm fidelity summary displayed in the Fidelity badge/strip on compare cards and HTML.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FidelitySummary {
+    pub arm: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mean_kl: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub p95_kl: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top1_agreement: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hiconf_flips: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hiconf_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delta_nll: Option<f64>,
+}
+
+impl FidelitySummary {
+    fn badge_text(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(kl) = self.mean_kl {
+            if let Some(p95) = self.p95_kl {
+                parts.push(format!("KL {kl:.4} (p95 {p95:.4})"));
+            } else {
+                parts.push(format!("KL {kl:.4} nats"));
+            }
+        }
+        if let Some(t1) = self.top1_agreement {
+            parts.push(format!("top-1 {:.2}%", t1 * 100.0));
+        }
+        if let Some(flips) = self.hiconf_flips {
+            if let Some(tot) = self.hiconf_total {
+                parts.push(format!("hc-flips {flips}/{tot}"));
+            } else {
+                parts.push(format!("hc-flips {flips}"));
+            }
+        }
+        if let Some(dnll) = self.delta_nll {
+            parts.push(format!("ΔNLL {dnll:+.4}"));
+        }
+        format!("{}: {}", self.arm, parts.join(" · "))
+    }
+
+    fn dot_colour(&self) -> &'static str {
+        match self.mean_kl {
+            Some(kl) if kl <= 0.02 => "#4ade80",
+            Some(kl) if kl <= 0.05 => "#facc15",
+            Some(_) => "#fb7185",
+            None => "#3d9bff",
+        }
     }
 }
 
@@ -93,6 +168,8 @@ pub struct Report {
     pub baseline: String,
     pub arms: Vec<String>,
     pub rows: Vec<Row>,
+    pub fidelity: Vec<FidelitySummary>,
+    pub credits: Vec<Credit>,
     pub html: String,
     pub markdown: String,
 }
@@ -104,6 +181,10 @@ struct JsonOut<'a> {
     baseline: &'a str,
     arms: &'a [String],
     rows: &'a [Row],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    fidelity: &'a [FidelitySummary],
+    #[serde(skip_serializing_if = "<[_]>::is_empty")]
+    credits: &'a [Credit],
 }
 
 impl Report {
@@ -114,8 +195,200 @@ impl Report {
             baseline: &self.baseline,
             arms: &self.arms,
             rows: &self.rows,
+            fidelity: &self.fidelity,
+            credits: &self.credits,
         })
         .expect("compare report is json")
+    }
+
+    /// Render a deterministic 1600×900 dark-mode PNG comparison card summarizing wins and trade-offs vs baseline.
+    pub fn png(&self) -> anyhow::Result<Vec<u8>> {
+        super::card::rasterize(&self.svg())
+    }
+
+    /// Render the comparison as a 1600×900 dark-mode SVG card.
+    pub fn svg(&self) -> String {
+        use super::{FONT_FAMILY, Set, ellipsize, fit_size, text};
+        use crate::schema::{TOOL_NAME, TOOL_VERSION};
+        use svg::Document;
+        use svg::node::element::{Circle, Line, Rectangle};
+
+        let t = &DARK;
+        let (w, h) = (1600.0_f64, 900.0_f64);
+        let (left, right) = (96.0_f64, 1504.0_f64);
+        let mut doc = Document::new()
+            .set("width", 1600)
+            .set("height", 900)
+            .set("viewBox", (0, 0, 1600, 900))
+            .set("font-family", FONT_FAMILY)
+            .add(Rectangle::new().set("width", w).set("height", h).set("fill", t.page))
+            .add(
+                Rectangle::new()
+                    .set("x", 36)
+                    .set("y", 36)
+                    .set("width", w - 72.0)
+                    .set("height", h - 72.0)
+                    .set("rx", 20)
+                    .set("ry", 20)
+                    .set("fill", t.surface)
+                    .set("stroke", t.border)
+                    .set("stroke-opacity", t.border_opacity)
+                    .set("stroke-width", 2),
+            );
+
+        let title_size = fit_size(&self.title, 44.0, 26.0, right - left);
+        doc = doc.add(text(left, 114.0, title_size, t.ink, ellipsize(&self.title, title_size, right - left)));
+        let sub =
+            format!("Baseline: {}  ·  Comparing {} arm(s): {}", self.baseline, self.arms.len(), self.arms.join(" vs "));
+        doc = doc.add(text(left, 154.0, 21.0, t.ink2, ellipsize(&sub, 21.0, right - left))).add(
+            Line::new()
+                .set("x1", left)
+                .set("y1", 178.0)
+                .set("x2", right)
+                .set("y2", 178.0)
+                .set("stroke", t.grid)
+                .set("stroke-width", 2),
+        );
+
+        // Prominent fidelity strip so exact-KL / top-1 / high-conf flip quality is never hidden below row truncation.
+        let has_fidelity = !self.fidelity.is_empty();
+        let (y_head, y_rows_start, max_rows) = if has_fidelity {
+            let lead = self.fidelity.last().expect("non-empty fidelity");
+            let dot = lead.dot_colour();
+            let strip_txt = format!(
+                "Fidelity  ·  {}",
+                self.fidelity.iter().map(FidelitySummary::badge_text).collect::<Vec<_>>().join("   |   ")
+            );
+            doc = doc
+                .add(
+                    Rectangle::new()
+                        .set("x", left - 12.0)
+                        .set("y", 190.0)
+                        .set("width", right - left + 24.0)
+                        .set("height", 42.0)
+                        .set("rx", 10)
+                        .set("fill", dot)
+                        .set("fill-opacity", 0.12)
+                        .set("stroke", dot)
+                        .set("stroke-opacity", 0.45)
+                        .set("stroke-width", 1.5),
+                )
+                .add(Circle::new().set("cx", left + 8.0).set("cy", 211.0).set("r", 6.0).set("fill", dot))
+                .add(text(left + 26.0, 218.0, 18.0, t.ink, ellipsize(&strip_txt, 18.0, right - left - 24.0)));
+            (268.0, 314.0, 10usize)
+        } else {
+            (226.0, 276.0, 11usize)
+        };
+
+        // Show up to 4 arms side by side and up to max_rows metric rows.
+        let shown_arms = self.arms.len().min(4);
+        let metric_w = 480.0_f64;
+        let col_w = (right - left - metric_w) / shown_arms.max(1) as f64;
+        doc = doc.add(text(left, y_head, 20.0, t.ink2, "Metric"));
+        for (j, arm) in self.arms.iter().take(shown_arms).enumerate() {
+            let x = left + metric_w + (j as f64 + 1.0) * col_w;
+            let hdr = if j == 0 { format!("{arm} (base)") } else { arm.clone() };
+            doc = doc.add(
+                text(x, y_head, 20.0, COLOURS[j % COLOURS.len()], ellipsize(&hdr, 20.0, col_w - 16.0))
+                    .set("text-anchor", "end"),
+            );
+        }
+
+        let (mut wins, mut regressions) = (0usize, 0usize);
+        let row_h = 46.0;
+        let shown_rows = self.rows.len().min(max_rows);
+        for (i, row) in self.rows.iter().take(shown_rows).enumerate() {
+            let y = y_rows_start + i as f64 * row_h;
+            if i % 2 == 1 {
+                doc = doc.add(
+                    Rectangle::new()
+                        .set("x", left - 12.0)
+                        .set("y", y - 30.0)
+                        .set("width", right - left + 24.0)
+                        .set("height", row_h)
+                        .set("rx", 6)
+                        .set("fill", t.grid)
+                        .set("fill-opacity", 0.25),
+                );
+            }
+            let unit_lbl = unit_label(&row.unit);
+            let lbl = if unit_lbl.is_empty() { row.label.clone() } else { format!("{} ({unit_lbl})", row.label) };
+            doc = doc.add(text(left, y, 20.0, t.ink, ellipsize(&lbl, 20.0, metric_w - 20.0)));
+            for (j, cell) in row.cells.iter().take(shown_arms).enumerate() {
+                let x = left + metric_w + (j as f64 + 1.0) * col_w;
+                let (cell_txt, fill) = match (cell.value, cell.delta_pct) {
+                    (None, _) => ("—".to_string(), t.ink2),
+                    (Some(v), None) => (fmt_card_val(v, &row.unit), t.ink),
+                    (Some(v), Some(d)) => {
+                        let improved = if row.higher_better { d > 0.5 } else { d < -0.5 };
+                        let regressed = if row.higher_better { d < -0.5 } else { d > 0.5 };
+                        if j == 1 {
+                            if improved {
+                                wins += 1;
+                            } else if regressed {
+                                regressions += 1;
+                            }
+                        }
+                        let col = if improved {
+                            "#4ade80"
+                        } else if regressed {
+                            "#fb7185"
+                        } else {
+                            t.ink
+                        };
+                        (format!("{} ({d:+.1}%)", fmt_card_val(v, &row.unit)), col)
+                    }
+                };
+                doc =
+                    doc.add(text(x, y, 20.0, fill, ellipsize(&cell_txt, 20.0, col_w - 16.0)).set("text-anchor", "end"));
+            }
+        }
+
+        let summary = format!(
+            "Honest trade-off summary ({} vs {}): {wins} improved · {regressions} regressed across {shown_rows} shown row(s)",
+            self.arms.get(1).map_or("candidate", String::as_str),
+            self.baseline,
+        );
+        let footer_y = if self.credits.is_empty() { 826.0 } else { 816.0 };
+        doc = doc
+            .add(
+                Line::new()
+                    .set("x1", left)
+                    .set("y1", 792.0)
+                    .set("x2", right)
+                    .set("y2", 792.0)
+                    .set("stroke", t.grid)
+                    .set("stroke-width", 2),
+            )
+            .add(text(left, footer_y, 19.0, t.ink2, ellipsize(&summary, 19.0, 1020.0)))
+            .add(
+                text(right, footer_y, 19.0, t.ink2, format!("{TOOL_NAME} {TOOL_VERSION} · compare"))
+                    .set("text-anchor", "end"),
+            );
+        if !self.credits.is_empty() {
+            let credit_line =
+                format!("Credits: {}", self.credits.iter().map(Credit::short_label).collect::<Vec<_>>().join(" · "));
+            doc = doc.add(text(left, 846.0, 18.0, t.ink2, ellipsize(&credit_line, 18.0, right - left)));
+        }
+        doc.to_string()
+    }
+}
+
+fn fmt_card_val(v: f64, unit: &str) -> String {
+    if unit == "nats" {
+        format!("{v:.4}")
+    } else if unit == "agreement" {
+        format!("{:.2}%", v * 100.0)
+    } else if unit == "%" {
+        format!("{v:.1}%")
+    } else if unit == "count" {
+        format!("{}", v.round() as u64)
+    } else if matches!(unit, "GB" | "ms/cyc" | "tok/cyc" | "s") {
+        format!("{v:.2}")
+    } else if v >= 1000.0 {
+        super::fmt_num(v, 0)
+    } else {
+        fmt_rate(v)
     }
 }
 
@@ -160,21 +433,62 @@ pub fn build(input: &Input) -> Result<Report, String> {
         }
     }
     let title = title_of(input)?;
-    let arms: Vec<String> = input.arms.iter().map(|a| a.label.clone()).collect();
-    let rows = metric_rows(&input.arms);
-    let charts = charts_echarts(&input.arms, &rows);
-    let html = page(&title, &arms, &rows, &charts);
-    let markdown = markdown(&title, &arms[0], &arms, &rows);
-    Ok(Report { schema: SCHEMA, title, baseline: arms[0].clone(), arms, rows, html, markdown })
+    let arms_resolved: Vec<Arm> = input
+        .arms
+        .iter()
+        .map(|a| {
+            let mut copy = a.clone();
+            if copy.kl.is_none()
+                && let Some((_, summary)) = copy.receipt.named_kl().first()
+            {
+                let m = KlMetrics::from_summary(summary);
+                if !m.is_empty() {
+                    copy.kl = Some(m);
+                }
+            }
+            copy
+        })
+        .collect();
+    let arms: Vec<String> = arms_resolved.iter().map(|a| a.label.clone()).collect();
+    let mut credits: Vec<Credit> = Vec::new();
+    for c in arms_resolved.iter().flat_map(|a| &a.receipt.recipe.credits) {
+        if !credits.contains(c) {
+            credits.push(c.clone());
+        }
+    }
+    let fidelity: Vec<FidelitySummary> = arms_resolved
+        .iter()
+        .filter_map(|a| {
+            let k = a.kl.as_ref()?;
+            (!k.is_empty()).then(|| FidelitySummary {
+                arm: a.label.clone(),
+                mean_kl: k.mean_kl,
+                p95_kl: k.p95_kl,
+                top1_agreement: k.top1_agreement,
+                hiconf_flips: k.hiconf_flips,
+                hiconf_total: k.hiconf_total,
+                delta_nll: k.delta_nll,
+            })
+        })
+        .collect();
+    let rows = metric_rows(&arms_resolved);
+    let charts = charts_echarts(&arms_resolved, &rows);
+    let html = page(&title, &arms, &rows, &charts, &fidelity, &credits);
+    let markdown = markdown(&title, &arms[0], &arms, &rows, &credits);
+    Ok(Report { schema: SCHEMA, title, baseline: arms[0].clone(), arms, rows, fidelity, credits, html, markdown })
 }
 
-/// Mean KL, top-1 agreement and decode agreement, from the first matching number in key-priority then shallowest
-/// order. Agreement numbers in `(1, 100]` are read as percents.
+/// Mean KL, p95 KL, top-1/decode agreement, high-confidence flips and ΔNLL from the first matching number in
+/// key-priority then shallowest order. Agreement numbers in `(1, 100]` are read as percents.
 pub fn extract_kl(value: &Value) -> KlMetrics {
     KlMetrics {
         mean_kl: pick(value, MEAN_KEYS),
+        p95_kl: pick(value, P95_KEYS),
         top1_agreement: pick(value, TOP1_KEYS),
         decode_agreement: pick(value, DECODE_KEYS),
+        hiconf_flips: pick(value, HICONF_FLIPS_KEYS).filter(|v| *v >= 0.0).map(|v| v.round() as u64),
+        hiconf_total: pick(value, HICONF_TOTAL_KEYS).filter(|v| *v >= 0.0).map(|v| v.round() as u64),
+        delta_nll: pick(value, DELTA_NLL_KEYS),
     }
 }
 
@@ -190,8 +504,16 @@ pub fn extract_eval(value: &Value) -> BTreeMap<String, f64> {
 
 const MEAN_KEYS: &[(&str, u8, bool)] =
     &[("meankl", 0, false), ("klmean", 1, false), ("meanklnats", 2, false), ("kl", 3, false)];
-const TOP1_KEYS: &[(&str, u8, bool)] = &[("top1agreement", 0, true), ("top1", 1, true)];
+const P95_KEYS: &[(&str, u8, bool)] =
+    &[("p95kl", 0, false), ("p95klnats", 1, false), ("klp95nats", 2, false), ("klp95", 3, false)];
+const TOP1_KEYS: &[(&str, u8, bool)] =
+    &[("top1agreement", 0, true), ("top1agreepct", 1, true), ("top1agree", 2, true), ("top1", 3, true)];
 const DECODE_KEYS: &[(&str, u8, bool)] = &[("decodeagreement", 0, true), ("greedyagreement", 1, true)];
+const HICONF_FLIPS_KEYS: &[(&str, u8, bool)] = &[("hiconfflips", 0, false), ("highconfflips", 1, false)];
+const HICONF_TOTAL_KEYS: &[(&str, u8, bool)] =
+    &[("hiconftotal", 0, false), ("highconfpositions", 1, false), ("highconftotal", 2, false)];
+const DELTA_NLL_KEYS: &[(&str, u8, bool)] =
+    &[("deltanll", 0, false), ("deltanllnats", 1, false), ("meandeltanll", 2, false)];
 
 fn attach_kl(arms: &mut [Arm], files: &[(String, std::path::PathBuf)]) -> Result<(), String> {
     for (label, path) in files {
@@ -257,7 +579,7 @@ fn title_of(input: &Input) -> Result<String, String> {
 
 fn metric_rows(arms: &[Arm]) -> Vec<Row> {
     let mut rows = Vec::new();
-    for kind in [CellKind::Floor, CellKind::Ceiling, CellKind::FloorLong] {
+    for kind in [CellKind::Floor, CellKind::FloorDeep, CellKind::Ceiling, CellKind::FloorLong] {
         for n in concurrencies(arms, kind) {
             let values = arms.iter().map(|a| decode_at(a, kind, n)).collect();
             push_row(
@@ -275,7 +597,25 @@ fn metric_rows(arms: &[Arm]) -> Vec<Row> {
         let values = arms.iter().map(|a| prefill_at(a, &id)).collect();
         push_row(&mut rows, id, label, "tok/s", true, arms, values);
     }
+    let mut workload_ids: Vec<String> = Vec::new();
+    for arm in arms {
+        for w in &arm.receipt.workloads {
+            if !workload_ids.contains(&w.id) {
+                workload_ids.push(w.id.clone());
+            }
+        }
+    }
+    for wid in &workload_ids {
+        let values = arms
+            .iter()
+            .map(|a| {
+                a.receipt.workloads.iter().find(|w| &w.id == wid).and_then(|w| w.decode_tok_s.filter(|v| v.is_finite()))
+            })
+            .collect();
+        push_row(&mut rows, format!("workload.{wid}"), format!("Workload · {wid}"), "tok/s", true, arms, values);
+    }
     push_row(&mut rows, "kl.mean".into(), "Mean KL".into(), "nats", false, arms, kl_values(arms, |k| k.mean_kl));
+    push_row(&mut rows, "kl.p95".into(), "p95 KL".into(), "nats", false, arms, kl_values(arms, |k| k.p95_kl));
     push_row(
         &mut rows,
         "kl.top1".into(),
@@ -293,6 +633,80 @@ fn metric_rows(arms: &[Arm]) -> Vec<Row> {
         true,
         arms,
         kl_values(arms, |k| k.decode_agreement),
+    );
+    push_row(
+        &mut rows,
+        "kl.hiconf_flips".into(),
+        "High-conf flips (p ≥ 0.9)".into(),
+        "count",
+        false,
+        arms,
+        kl_values(arms, |k| k.hiconf_flips.map(|v| v as f64)),
+    );
+    push_row(
+        &mut rows,
+        "kl.delta_nll".into(),
+        "ΔNLL vs ref".into(),
+        "nats",
+        false,
+        arms,
+        kl_values(arms, |k| k.delta_nll),
+    );
+    push_row(
+        &mut rows,
+        "spec.tok_per_cycle".into(),
+        "Speculative tok/cycle".into(),
+        "tok/cyc",
+        true,
+        arms,
+        arms.iter().map(|a| a.receipt.speculative.as_ref().and_then(|s| s.mean_tok_per_cycle)).collect(),
+    );
+    push_row(
+        &mut rows,
+        "spec.accept_pct".into(),
+        "Speculative accept rate".into(),
+        "%",
+        true,
+        arms,
+        arms.iter().map(|a| a.receipt.speculative.as_ref().and_then(|s| s.accept_rate_pct)).collect(),
+    );
+    push_row(
+        &mut rows,
+        "spec.backbone_ms".into(),
+        "Speculative backbone".into(),
+        "ms/cyc",
+        false,
+        arms,
+        arms.iter().map(|a| a.receipt.speculative.as_ref().and_then(|s| s.backbone_ms_per_cycle)).collect(),
+    );
+    push_row(
+        &mut rows,
+        "spec.mtp_ms".into(),
+        "Speculative MTP draft".into(),
+        "ms/cyc",
+        false,
+        arms,
+        arms.iter().map(|a| a.receipt.speculative.as_ref().and_then(|s| s.mtp_ms_per_cycle)).collect(),
+    );
+    push_row(
+        &mut rows,
+        "hardware.peak_memory_gb".into(),
+        "Peak memory".into(),
+        "GB",
+        false,
+        arms,
+        arms.iter()
+            .map(|a| a.receipt.hardware.memory.as_ref().and_then(|m| m.peak_used_mib).map(|mib| mib as f64 / 1024.0))
+            .collect(),
+    );
+    push_row(
+        &mut rows,
+        "hardware.roofline_pct".into(),
+        "DRAM roofline (c1)".into(),
+        "%",
+        true,
+        arms,
+        arms.iter().map(|a| a.receipt.decode_roofline().map(|r| r.roofline_pct)).collect(),
     );
     let mut eval_names: BTreeSet<&str> = BTreeSet::new();
     for arm in arms {
@@ -346,6 +760,7 @@ fn best_flags(values: &[Option<f64>], higher_better: bool) -> Vec<bool> {
 fn kind_id(kind: CellKind) -> &'static str {
     match kind {
         CellKind::Floor => "floor",
+        CellKind::FloorDeep => "floor-deep",
         CellKind::Ceiling => "ceiling",
         CellKind::FloorLong => "floor-long",
         CellKind::Prefill => "prefill",
@@ -527,7 +942,7 @@ fn quality_title(quality: &Quality) -> String {
 
 /// Widest floor decode aggregate, else ceiling, else floor-plus-long-context. The Pareto's x is this speed.
 fn decode_speed(arm: &Arm) -> Option<(String, f64)> {
-    for kind in [CellKind::Floor, CellKind::Ceiling, CellKind::FloorLong] {
+    for kind in [CellKind::Floor, CellKind::FloorDeep, CellKind::Ceiling, CellKind::FloorLong] {
         let mut best: Option<(u32, f64)> = None;
         for c in &arm.receipt.cells {
             if c.kind != kind {
@@ -630,6 +1045,7 @@ fn serialize_chart(id: &'static str, title: &'static str, chart: &Chart) -> Char
 fn decode_chart(arms: &[Arm], rows: &[Row]) -> Option<ChartSpec> {
     let (prefix, subtitle) = [
         ("decode.floor.", "Floor decode aggregate, tok/s"),
+        ("decode.floor-deep.", "Deep floor decode, tok/s"),
         ("decode.ceiling.", "Ceiling decode aggregate, tok/s"),
         ("decode.floor-long.", "Floor + long context decode aggregate, tok/s"),
     ]
@@ -729,7 +1145,14 @@ fn quality_unit(quality: &Quality) -> &'static str {
     }
 }
 
-fn page(title: &str, arms: &[String], rows: &[Row], charts: &[ChartSpec]) -> String {
+fn page(
+    title: &str,
+    arms: &[String],
+    rows: &[Row],
+    charts: &[ChartSpec],
+    fidelity: &[FidelitySummary],
+    credits: &[Credit],
+) -> String {
     let mut out = String::new();
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"color-scheme\" content=\"dark\">\n<title>");
@@ -741,6 +1164,17 @@ fn page(title: &str, arms: &[String], rows: &[Row], charts: &[ChartSpec]) -> Str
     out.push_str("</h1>\n<p class=\"meta\">Baseline ");
     out.push_str(&esc(&arms[0]));
     out.push_str(". Deltas are versus the baseline. Highlighted cells are the best value on that row.</p>\n");
+    if !fidelity.is_empty() {
+        out.push_str("<div class=\"fidelity-strip\">");
+        for f in fidelity {
+            out.push_str("<span class=\"fidelity-pill\"><span class=\"dot\" style=\"background:");
+            out.push_str(f.dot_colour());
+            out.push_str("\"></span>");
+            out.push_str(&esc(&f.badge_text()));
+            out.push_str("</span>");
+        }
+        out.push_str("</div>\n");
+    }
     out.push_str("<section class=\"charts\">\n");
     if charts.is_empty() {
         out.push_str("<p class=\"meta\">No chartable measurements.</p>\n");
@@ -774,7 +1208,13 @@ fn page(title: &str, arms: &[String], rows: &[Row], charts: &[ChartSpec]) -> Str
         }
         out.push_str("</tr>\n");
     }
-    out.push_str("</tbody>\n</table>\n</main>\n");
+    out.push_str("</tbody>\n</table>\n");
+    if !credits.is_empty() {
+        out.push_str("<p class=\"meta\" style=\"margin-top:24px\">Credits: ");
+        out.push_str(&esc(&credits.iter().map(Credit::short_label).collect::<Vec<_>>().join(" · ")));
+        out.push_str("</p>\n");
+    }
+    out.push_str("</main>\n");
     if !charts.is_empty() {
         out.push_str("<script src=\"");
         out.push_str(ECHARTS_CDN);
@@ -813,6 +1253,9 @@ fn css() -> String {
          main{{max-width:1100px;margin:0 auto;padding:32px 24px 64px}}\
          h1{{font-size:28px;font-weight:600;margin:0 0 8px}}\
          .meta{{color:{ink2};margin:0 0 24px}}\
+         .fidelity-strip{{display:flex;flex-wrap:wrap;gap:10px;margin:0 0 20px}}\
+         .fidelity-pill{{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border-radius:999px;background:{surface};border:1px solid {grid};font-size:13px;font-variant-numeric:tabular-nums}}\
+         .fidelity-pill .dot{{width:8px;height:8px;border-radius:50%;display:inline-block}}\
          .charts{{display:flex;flex-direction:column;gap:16px;margin:0 0 28px}}\
          .chart-card{{background:{surface};border:1px solid {grid};border-radius:8px;overflow:hidden}}\
          .chart-canvas{{width:100%;height:360px}}\
@@ -856,7 +1299,7 @@ fn html_cell(cell: &CellValue, unit: &str) -> String {
     format!("<td{class}{attrs}>{body}</td>")
 }
 
-fn markdown(title: &str, baseline: &str, arms: &[String], rows: &[Row]) -> String {
+fn markdown(title: &str, baseline: &str, arms: &[String], rows: &[Row], credits: &[Credit]) -> String {
     let mut lines = vec![
         format!("# {title}"),
         String::new(),
@@ -875,6 +1318,14 @@ fn markdown(title: &str, baseline: &str, arms: &[String], rows: &[Row]) -> Strin
             cells.push(md_cell(cell, &row.unit));
         }
         lines.push(md_row(&cells));
+    }
+    if !credits.is_empty() {
+        lines.push(String::new());
+        lines.push("## Credits".into());
+        lines.push(String::new());
+        for c in credits {
+            lines.push(c.markdown_line());
+        }
     }
     lines.push(String::new());
     lines.join("\n")
@@ -905,6 +1356,9 @@ fn fmt_metric(value: f64, unit: &str) -> String {
         "tok/s" => fmt_rate(value),
         "nats" => format!("{value:.4}"),
         "agreement" => format!("{:.2}%", value * 100.0),
+        "%" => format!("{value:.1}%"),
+        "count" => format!("{}", value.round() as u64),
+        "GB" | "tok/cyc" | "ms/cyc" => format!("{value:.2}"),
         _ => fmt_score(value),
     }
 }
@@ -990,12 +1444,22 @@ mod tests {
         let nested = json!({"summary": {"mean_kl": 0.02, "top1_agreement": 0.97}, "decode_agreement": 0.99});
         assert_eq!(
             extract_kl(&nested),
-            KlMetrics { mean_kl: Some(0.02), top1_agreement: Some(0.97), decode_agreement: Some(0.99) }
+            KlMetrics {
+                mean_kl: Some(0.02),
+                top1_agreement: Some(0.97),
+                decode_agreement: Some(0.99),
+                ..Default::default()
+            }
         );
         let flexible = json!({"meanKl": 0.03, "top1": 97.5, "greedy_agreement": 99});
         assert_eq!(
             extract_kl(&flexible),
-            KlMetrics { mean_kl: Some(0.03), top1_agreement: Some(0.975), decode_agreement: Some(0.99) }
+            KlMetrics {
+                mean_kl: Some(0.03),
+                top1_agreement: Some(0.975),
+                decode_agreement: Some(0.99),
+                ..Default::default()
+            }
         );
         // A specific key beats a shallower generic one.
         let ranked = json!({"kl": 0.5, "runs": [{"mean_kl": 0.02}]});
@@ -1016,11 +1480,15 @@ mod tests {
     fn table_deltas_best_values_and_dark_echarts_report() {
         let mut faster = arm("cand", 150.0);
         // Dyadic rates so the percent is exact in f64, not a rounded decimal.
-        faster.kl =
-            Some(KlMetrics { mean_kl: Some(0.0625), top1_agreement: Some(0.75), decode_agreement: Some(0.875) });
+        faster.kl = Some(KlMetrics {
+            mean_kl: Some(0.0625),
+            top1_agreement: Some(0.75),
+            decode_agreement: Some(0.875),
+            ..Default::default()
+        });
         faster.eval.insert("mmlu".into(), 1.0);
         let mut base = arm("base", 100.0);
-        base.kl = Some(KlMetrics { mean_kl: Some(0.125), top1_agreement: Some(0.5), decode_agreement: None });
+        base.kl = Some(KlMetrics { mean_kl: Some(0.125), top1_agreement: Some(0.5), ..Default::default() });
         base.eval.insert("mmlu".into(), 0.5);
         let mut base_receipt = base.receipt.clone();
         let extra = base_receipt.cells.iter().find(|c| c.kind == CellKind::Prefill).unwrap().clone();
@@ -1184,5 +1652,122 @@ mod tests {
         assert!(cell(&report, "kl.mean", "base").value.is_none());
         assert_eq!(cell(&report, "eval.benchmark_name", "base").value, Some(0.85));
         assert!(report.html.contains("id=\"compare-pareto\""));
+    }
+
+    #[test]
+    fn compare_png_card_is_deterministic_and_shows_credits() {
+        let mut base = arm("base", 100.0);
+        let mut cand = arm("cand", 130.0);
+        cand.receipt.recipe.credits.push(Credit {
+            author: "@kernel-dev".into(),
+            repo: Some("https://example.invalid/kernel".into()),
+            commit: None,
+            kind: Some("adapted".into()),
+            what: "fused dequant epilogue".into(),
+        });
+        base.kl = Some(KlMetrics { mean_kl: Some(0.01), top1_agreement: Some(0.99), ..Default::default() });
+        cand.kl = Some(KlMetrics { mean_kl: Some(0.012), top1_agreement: Some(0.985), ..Default::default() });
+        let r = build(&Input { title: Some("Base vs Cand".into()), arms: vec![base, cand] }).unwrap();
+        let s = r.svg();
+        assert!(s.contains("Base vs Cand") && s.contains("+30.0%"), "{s}");
+        assert!(s.contains("98.50%") && s.contains("Credits: @kernel-dev (fused dequant epilogue)"), "{s}");
+        assert!(r.markdown.contains("## Credits") && r.html.contains("Credits: @kernel-dev"), "{}", r.markdown);
+        let p1 = r.png().unwrap();
+        let p2 = r.png().unwrap();
+        assert!(p1.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(p1, p2);
+    }
+
+    #[test]
+    fn compare_surfaces_fidelity_strip_workloads_memory_speculative_and_roofline() {
+        let mut base = arm("base", 100.0);
+        let mut cand = arm("cand", 145.0);
+        base.receipt.hardware.dram_bandwidth_gbs = Some(600.0);
+        base.receipt.hardware.active_bytes_gb = Some(3.6);
+        cand.receipt.hardware.dram_bandwidth_gbs = Some(600.0);
+        cand.receipt.hardware.active_bytes_gb = Some(3.6);
+        base.receipt.hardware.memory = Some(crate::bench::receipt::MemoryTelemetry {
+            unified: true,
+            total_mib: 131_072,
+            peak_used_mib: Some(49_152),
+            min_free_mib: Some(81_920),
+            samples: 10,
+            ..Default::default()
+        });
+        cand.receipt.hardware.memory = Some(crate::bench::receipt::MemoryTelemetry {
+            unified: true,
+            total_mib: 131_072,
+            peak_used_mib: Some(40_960),
+            min_free_mib: Some(90_112),
+            samples: 10,
+            ..Default::default()
+        });
+        cand.receipt.speculative = Some(crate::bench::receipt::SpeculativeStats {
+            requests: 4,
+            total_tokens: 1024,
+            total_cycles: 320,
+            mean_tok_per_cycle: Some(3.2),
+            accepted_drafts: 704,
+            proposed_drafts: 960,
+            accept_rate_pct: Some(73.3),
+            backbone_ms_per_cycle: Some(4.5),
+            mtp_ms_per_cycle: Some(1.1),
+            ..Default::default()
+        });
+        cand.receipt.workloads.push(crate::bench::receipt::WorkloadResult {
+            id: "prose_stochastic".into(),
+            kind: "prose".into(),
+            temperature: 0.7,
+            top_p: Some(0.95),
+            max_tokens: 512,
+            prompt_tokens: Some(48),
+            gen_tokens: Some(400),
+            ttft_s: Some(0.12),
+            wall_s: 2.5,
+            decode_tok_s: Some(168.0),
+            finish: Some("stop".into()),
+            tool_calls: 0,
+            error: None,
+        });
+        // Attach KL directly onto candidate receipt (auto-read without --kl).
+        cand.receipt.kl_reports.push(crate::kl::NamedKl {
+            name: "exact".into(),
+            summary: crate::kl::KlSummary {
+                status: crate::schema::Status::Pass,
+                reference_model: "ref".into(),
+                reference_label: None,
+                candidate_model: "cand".into(),
+                candidate_label: None,
+                candidate_image_digest: None,
+                corpus_sha256: "external".into(),
+                top_logprobs: 0,
+                thresholds: crate::kl::Thresholds::default(),
+                positions: 512,
+                uncovered: 0,
+                mean_kl: 0.0085,
+                p95_kl: 0.0294,
+                top1_agreement: 0.987,
+                top5_agreement: 0.0,
+                mean_abs_delta_logprob: None,
+                high_conf_positions: Some(412),
+                high_conf_flips: Some(0),
+                delta_nll: Some(0.0012),
+                exact_vocab: Some(true),
+                text_tier: None,
+            },
+        });
+        let r = build(&Input { title: Some("Base vs Cand".into()), arms: vec![base, cand] }).unwrap();
+        assert_eq!(cell(&r, "kl.mean", "cand").value, Some(0.0085));
+        assert_eq!(cell(&r, "kl.p95", "cand").value, Some(0.0294));
+        assert_eq!(cell(&r, "kl.hiconf_flips", "cand").value, Some(0.0));
+        assert_eq!(cell(&r, "kl.delta_nll", "cand").value, Some(0.0012));
+        assert_eq!(cell(&r, "workload.prose_stochastic", "cand").value, Some(168.0));
+        assert_eq!(cell(&r, "spec.tok_per_cycle", "cand").value, Some(3.2));
+        assert_eq!(cell(&r, "hardware.peak_memory_gb", "cand").value, Some(40.0));
+        assert!(cell(&r, "hardware.roofline_pct", "cand").value.is_some());
+        let svg = r.svg();
+        assert!(svg.contains("Fidelity"), "{svg}");
+        assert!(svg.contains("0.0085") && svg.contains("hc-flips 0/412"), "{svg}");
+        assert!(r.html.contains("fidelity-strip") && r.html.contains("hc-flips 0/412"));
     }
 }

@@ -1,6 +1,12 @@
 # Target Profiles
 
-A target profile (JSON or YAML) declares what a serving recipe promises. Without a profile, `sonde-llm check` runs in **discovery mode**: absent capabilities report `SKIP` and surprising behavior reports `WARN`. With a profile, every declared requirement is enforced and any miss is `FAIL`.
+A target profile (JSON or YAML) declares what a serving recipe promises and lets you customize checks, thresholds, concurrency shapes, and telemetry for your target model and hardware. Without a profile, `sonde-llm check` runs in **discovery mode**: absent capabilities report `SKIP` and surprising behavior reports `WARN`. With a profile, every declared requirement is enforced and any miss is `FAIL`.
+
+**Discovery & starter:** pass `--profile <path>`, set `SONDE_PROFILE=<path>`, or place a `sonde-llm.yaml` (`sonde-llm.yml` / `sonde-llm.json`) in your working directory (auto-discovered by every command; pass `--no-profile` to force zero-config mode). To scaffold an annotated starter for any bare-metal or custom `/v1` server (no Docker required), run:
+
+```sh
+sonde-llm init --profile-only
+```
 
 Unknown keys are rejected so a typo can never silently disable a check. Host-specific details (paths, ports, launcher branch inputs, degraded-mode patterns) belong in the profile, never in `sonde-llm` itself.
 
@@ -56,6 +62,10 @@ You can also pass `--client-config <path> --provider <name>` to read client-side
 | `fallback_patterns` | Log or flag patterns indicating a degraded fallback mode (N01). |
 
 Benchmark prompts are the built-in `builtin/v1` set unless `bench.dataset` names a JSONL prompt set; `bench.dataset_id` names that set in receipts (`prompt_set.id`) and defaults to its path. Every receipt records the set's id, sha256 and kept count at the top level, outside the workload hash, so a prompt set that changes under one id is visible without moving the workload boundary.
+
+Optional `bench` fields also support diverse real-world workloads and decode roofline annotation:
+- `bench.run_workloads: true` (or `bench.workloads: [{id, kind, prompt, max_tokens, temperature, top_p, tools, request}]`) runs single-stream code, stochastic prose, and tool-calling workloads during `bench` / `qualify` (equivalent to `--workloads`).
+- `bench.dram_bandwidth_gbs` and `bench.active_bytes_gb` record memory bandwidth and active decode weights (GB) to annotate single-stream decode roofline efficiency on receipts, cards, and `compare` tables.
 
 ## Prefix cache and cache identity (N04, N19)
 

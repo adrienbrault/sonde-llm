@@ -407,6 +407,12 @@ mod tests {
             max_kl: 1.5,
             top1_agreement: 0.955,
             top5_agreement: 0.90,
+            high_conf_positions: None,
+            high_conf_flips: None,
+            high_conf_flip_rate: None,
+            reference_ppl: None,
+            candidate_ppl: None,
+            delta_ppl_pct: None,
             mean_abs_delta_logprob: Some(0.11),
             delta_positions: 1648,
             categories: vec![CategoryStats {
@@ -414,6 +420,8 @@ mod tests {
                 positions: 551,
                 mean_kl: code_kl,
                 top1_agreement: 0.98,
+                high_conf_positions: None,
+                high_conf_flips: None,
             }],
             length_buckets: vec![
                 LengthBucketStats { bucket: "<128 tok".into(), positions: 400, mean_kl: 0.020, top1_agreement: 0.96 },

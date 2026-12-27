@@ -249,3 +249,81 @@ fn invalid_options_write_nothing() {
     assert_eq!(r.code, 2, "{r}");
     assert!(!dir.exists(), "an invalid init wrote {}", dir.display());
 }
+
+#[test]
+fn profile_only_writes_annotated_yaml_and_auto_discovers_with_no_profile_escape() {
+    let tmp = tempfile::tempdir().unwrap();
+    let run_in = |cwd: &Path, env: Option<(&str, &str)>, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_sonde-llm"));
+        cmd.current_dir(cwd).args(args).env_remove("SONDE_PROFILE");
+        if let Some((k, v)) = env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().unwrap();
+        Run {
+            code: out.status.code().unwrap_or(-1),
+            out: String::from_utf8_lossy(&out.stdout).into_owned(),
+            err: String::from_utf8_lossy(&out.stderr).into_owned(),
+        }
+    };
+
+    // Zero-argument `--profile-only` writes ./sonde-llm.yaml without any serve.sh.
+    let r = run_in(tmp.path(), None, &["init", "--profile-only"]);
+    assert_eq!(r.code, 0, "{r}");
+    let yaml_path = tmp.path().join("sonde-llm.yaml");
+    assert!(yaml_path.is_file() && !tmp.path().join("serve.sh").exists());
+    // Refuses overwrite without --force.
+    let r = run_in(tmp.path(), None, &["init", "--profile-only", "--model", "my-custom-model"]);
+    assert_eq!(r.code, 2, "{r}");
+    // Overwrites cleanly with --force and custom fields.
+    let r = run_in(
+        tmp.path(),
+        None,
+        &[
+            "init",
+            "--profile-only",
+            "--model",
+            "my-custom-model",
+            "--max-model-len",
+            "65536",
+            "--max-num-seqs",
+            "4",
+            "--vision",
+            "--force",
+        ],
+    );
+    assert_eq!(r.code, 0, "{r}");
+    let yaml = std::fs::read_to_string(&yaml_path).unwrap();
+    assert!(
+        yaml.contains("model: my-custom-model") && yaml.contains("vision: true") && yaml.contains("concurrency: 4")
+    );
+
+    // Auto-discovery picks up ./sonde-llm.yaml automatically.
+    let report = tmp.path().join("preflight.json");
+    let r = run_in(tmp.path(), None, &["preflight", "--json-out", report.to_str().unwrap()]);
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.err.contains("using profile: sonde-llm.yaml"), "{r}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(v["model"], "my-custom-model");
+
+    // --no-profile forces zero-config discovery mode even when ./sonde-llm.yaml exists.
+    let report_no = tmp.path().join("preflight-no.json");
+    let r = run_in(tmp.path(), None, &["preflight", "--no-profile", "--json-out", report_no.to_str().unwrap()]);
+    assert_eq!(r.code, 0, "{r}");
+    assert!(!r.err.contains("using profile:"), "{r}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&report_no).unwrap()).unwrap();
+    assert!(v["model"].is_null(), "{v}");
+
+    // $SONDE_PROFILE works from another working directory.
+    let other = tempfile::tempdir().unwrap();
+    let report_env = other.path().join("preflight-env.json");
+    let r = run_in(
+        other.path(),
+        Some(("SONDE_PROFILE", yaml_path.to_str().unwrap())),
+        &["preflight", "--json-out", report_env.to_str().unwrap()],
+    );
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.err.contains("using profile:"), "{r}");
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&report_env).unwrap()).unwrap();
+    assert_eq!(v["model"], "my-custom-model");
+}

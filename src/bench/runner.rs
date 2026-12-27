@@ -8,7 +8,7 @@ use serde_json::{Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use super::receipt::{Cell, CellKind};
-use super::{EARLY_STOP_FIX, bench_request, patient};
+use super::{EARLY_STOP_FIX, patient, qualify_request};
 use crate::check::Ctx;
 use crate::http::{ApiResult, Completion, SendOpts, now_s, round3};
 use crate::stats::{median, percentile};
@@ -57,7 +57,7 @@ pub(crate) async fn closed_loop_with_extra(
 ) -> Run {
     let mut planned = jobs.len();
     let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
-    let mut extra = bench_request(ctx, max_tokens);
+    let mut extra = qualify_request(ctx, max_tokens);
     if let Some(ov) = extra_override {
         for (k, v) in ov {
             extra.insert(k.clone(), v.clone());
@@ -261,9 +261,12 @@ pub(crate) fn finish(id: &str, kind: CellKind, concurrency: u32, run: &Run, note
         prompt_tokens_p50: median(&prompt),
         target_tokens: None,
         long_prompt_tokens: None,
+        long_decode_tok_s_p50: None,
         cached_tokens_p50: None,
         decode_tok_s_p50: None,
         decode_tok_s_p10: None,
+        thinking_decode_tok_s_p50: None,
+        thinking_decode_tok_s_p10: None,
         decode_aggregate_tok_s: None,
         burst_tok_s: None,
         ttft_s_p50: median(&ttft).map(round3),
@@ -286,6 +289,7 @@ pub(crate) fn finish(id: &str, kind: CellKind, concurrency: u32, run: &Run, note
     }
     let streams: Vec<Stream> = ok.iter().filter_map(|c| stream(c)).collect();
     let rates: Vec<f64> = streams.iter().map(|s| s.rate).collect();
+    let thinking_rates: Vec<f64> = ok.iter().filter_map(|c| c.thinking_decode_tok_s()).collect();
     let gaps: Vec<f64> = ok.iter().flat_map(|c| c.step_times.windows(2).map(|w| (w[1] - w[0]) * 1000.0)).collect();
     let total: f64 = generated.iter().sum();
     let frames: usize = ok.iter().map(|c| c.step_times.len()).sum();
@@ -295,6 +299,8 @@ pub(crate) fn finish(id: &str, kind: CellKind, concurrency: u32, run: &Run, note
     }
     cell.decode_tok_s_p50 = median(&rates).map(round3);
     cell.decode_tok_s_p10 = percentile(&rates, 0.10).map(round3);
+    cell.thinking_decode_tok_s_p50 = median(&thinking_rates).map(round3);
+    cell.thinking_decode_tok_s_p10 = percentile(&thinking_rates, 0.10).map(round3);
     cell.decode_tok_s_samples = rates.iter().map(|r| (r * 10.0).round() / 10.0).collect();
     cell.decode_aggregate_tok_s = aggregate.map(round3);
     cell.burst_tok_s = (!ok.is_empty() && run.wall_s > 0.0).then(|| round3(total / run.wall_s));

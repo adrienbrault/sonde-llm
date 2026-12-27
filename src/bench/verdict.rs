@@ -1359,6 +1359,50 @@ fn floor_missing(shape: &str, boots: &Boots, e: String) -> String {
     )
 }
 
+/// When a cross-boot `BootFloor` declares a `calibration` binding, verify its five binding keys against this shape's
+/// actual deciding statistic, class, shape definition hash and base build (`model`, `image_digest`). Legacy
+/// shape-only floors (`calibration: None`) remain accepted for backwards compatibility.
+fn floor_calibration_mismatch(
+    id: &str,
+    cfg: &VerdictConfig,
+    statistic: Statistic,
+    block: &Block,
+    base: &Block,
+) -> Option<String> {
+    let cal = cfg.boot_floors.get(id).and_then(|f| f.calibration.as_ref())?;
+    let shape_cfg = &measured(block, id).shape;
+    let shapes: Vec<&crate::schema::ShapeConfig> = block.shapes.iter().map(|m| &m.shape).collect();
+    let continuous_usage = [true, false].into_iter().find(|&cu| {
+        sha256_json(&json!({"shapes": shapes, "skip_steps": block.skip_steps, "continuous_usage": cu}))
+            == block.key.shapes_sha256
+    });
+    let shape_sha = continuous_usage
+        .map(|cu| sha256_json(&json!({"shape": shape_cfg, "skip_steps": block.skip_steps, "continuous_usage": cu})));
+    let mut mismatched = Vec::new();
+    if cal.statistic != statistic {
+        mismatched.push(format!("statistic (calibrated {:?}, deciding {:?})", cal.statistic, statistic));
+    }
+    if cal.class != block.class {
+        mismatched.push(format!("class (calibrated {}, block {})", cal.class.as_str(), block.class.as_str()));
+    }
+    if shape_sha.as_deref() != Some(cal.shape_sha256.as_str()) {
+        mismatched.push("shape_sha256".to_string());
+    }
+    if cal.model != base.key.model {
+        mismatched.push(format!("model (calibrated {:?}, base {:?})", cal.model, base.key.model));
+    }
+    if base.key.image_digest.as_deref() != Some(cal.image_digest.as_str()) {
+        mismatched.push("image_digest".to_string());
+    }
+    (!mismatched.is_empty()).then(|| {
+        format!(
+            "{id}: boot floor calibration does not match this run in {}: recalibrate the boot floor for this \
+             statistic, class, shape and base build, or compare inside one boot",
+            mismatched.join(", ")
+        )
+    })
+}
+
 fn measured<'a>(b: &'a Block, id: &str) -> &'a MeasuredShape {
     b.shape(id).expect("comparable() checked every block measures every shape")
 }
@@ -1635,6 +1679,11 @@ fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms, shadows: &[ShapeVerdic
                 pct(all.mean),
                 all.half_width * 100.0
             ));
+        }
+        if v.design == Design::OneBootPerArm
+            && let Some(reason) = floor_calibration_mismatch(&s.id, cfg, s.statistic, a.base[0], a.base[0])
+        {
+            void.push(reason);
         }
         // A cell whose every timed request prefilled against one that read its prefix is no speed difference: the
         // shape decides neither a gain nor a loss.
@@ -4521,5 +4570,91 @@ mod tests {
         let j = serde_json::to_value(&v).unwrap();
         assert_eq!((j["outcome"].as_str(), j["design"].as_str()), (Some("fail"), Some("same_boot")));
         assert_eq!(j["shapes"][0]["decision"]["decision"], "regression");
+    }
+
+    #[test]
+    fn bound_boot_floor_calibration_is_enforced_across_boots() {
+        let base_digest = "sha256:1111111111111111111111111111111111111111111111111111111111111111";
+        let cand_digest = "sha256:2222222222222222222222222222222222222222222222222222222222222222";
+        // Build a baseline template to read its shapes and exact shapes_sha256 / shape_sha256.
+        let sample = arms(&VerdictConfig::default(), &steps(3, 1.0), &steps(3, 1.0));
+        let shapes_cfg: Vec<&crate::schema::ShapeConfig> = sample[0].block.shapes.iter().map(|m| &m.shape).collect();
+        let skip_steps = sample[0].block.skip_steps;
+        let shapes_sha =
+            sha256_json(&json!({"shapes": shapes_cfg, "skip_steps": skip_steps, "continuous_usage": true}));
+        let model = sample[0].block.key.model.clone();
+        let make_cal = |shape: &crate::schema::ShapeConfig, stat: Statistic, class: ChangeClass, digest: &str| {
+            crate::schema::FloorCalibration {
+                statistic: stat,
+                class,
+                shape_sha256: sha256_json(&json!({"shape": shape, "skip_steps": skip_steps, "continuous_usage": true})),
+                model: model.clone(),
+                image_digest: digest.into(),
+                tool_build: "prev-build".into(),
+                seed: "calib".into(),
+                blocks: 3,
+                blocks_sha256: "sha256:calib".into(),
+            }
+        };
+        let make_blocks = |cfg: &VerdictConfig, base_img: Option<&str>| {
+            let mut x = arms(cfg, &steps(3, 1.0), &steps(3, 1.0));
+            for i in &mut x {
+                i.block.key.shapes_sha256 = shapes_sha.clone();
+                if i.block.arm == "base" {
+                    i.block.key.image_digest = base_img.map(str::to_string);
+                } else {
+                    i.block.boot.as_mut().unwrap().id = "boot-2".into();
+                    i.block.key.image_digest = Some(cand_digest.into());
+                }
+            }
+            x
+        };
+        let mut cfg = VerdictConfig::default();
+        for s in &shapes_cfg {
+            cfg.boot_floors.insert(
+                s.id.clone(),
+                crate::schema::BootFloor {
+                    sd: 0.0005,
+                    boots: 30,
+                    calibration: Some(make_cal(s, Statistic::StepMsExStalls, ChangeClass::Identical, base_digest)),
+                },
+            );
+        }
+        // Matching binding passes across boots.
+        let v = run(&make_blocks(&cfg, Some(base_digest))).unwrap();
+        assert_eq!((v.design, v.outcome), (Design::OneBootPerArm, Outcome::Pass), "{}", terminal(&v));
+
+        // Each binding key mismatch voids the verdict, naming the mismatched key.
+        let assert_void = |v: Verdict, key: &str| {
+            assert_eq!(v.outcome, Outcome::Void, "{key}: {}", terminal(&v));
+            assert!(v.reasons.iter().any(|r| r.contains(key)), "{key}: {:?}", v.reasons);
+        };
+        let mut bad_stat = cfg.clone();
+        bad_stat.boot_floors.get_mut("decode@c1").unwrap().calibration.as_mut().unwrap().statistic =
+            Statistic::DecodeTokS;
+        assert_void(run(&make_blocks(&bad_stat, Some(base_digest))).unwrap(), "statistic");
+
+        let mut bad_class = cfg.clone();
+        bad_class.boot_floors.get_mut("decode@c1").unwrap().calibration.as_mut().unwrap().class = ChangeClass::Numerics;
+        assert_void(run(&make_blocks(&bad_class, Some(base_digest))).unwrap(), "class");
+
+        let mut bad_shape = cfg.clone();
+        bad_shape.boot_floors.get_mut("decode@c1").unwrap().calibration.as_mut().unwrap().shape_sha256 =
+            "sha256:wrong".into();
+        assert_void(run(&make_blocks(&bad_shape, Some(base_digest))).unwrap(), "shape_sha256");
+
+        let mut bad_model = cfg.clone();
+        bad_model.boot_floors.get_mut("decode@c1").unwrap().calibration.as_mut().unwrap().model = "other-model".into();
+        assert_void(run(&make_blocks(&bad_model, Some(base_digest))).unwrap(), "model");
+
+        assert_void(run(&make_blocks(&cfg, Some(cand_digest))).unwrap(), "image_digest");
+        assert_void(run(&make_blocks(&cfg, None)).unwrap(), "image_digest");
+
+        // Same-boot runs do not use boot floors, so a mismatched cross-boot floor does not block them.
+        let mut same_boot = arms(&bad_stat, &steps(3, 1.0), &steps(3, 1.0));
+        for i in &mut same_boot {
+            i.block.key.shapes_sha256 = shapes_sha.clone();
+        }
+        assert_eq!(run(&same_boot).unwrap().outcome, Outcome::Pass);
     }
 }

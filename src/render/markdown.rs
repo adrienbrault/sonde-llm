@@ -7,7 +7,7 @@ use super::{
     CAPACITY_BOUND, Headline, cell_label, failed_cells, fmt_num, fmt_rate, fmt_secs, hardware_line, measured_on,
     sorted_cells, streams,
 };
-use crate::bench::receipt::{Cell, CellKind, Determinism, Receipt, Sweep, fmt_depth};
+use crate::bench::receipt::{Cell, CellKind, Credit, Determinism, Receipt, Sweep, fmt_depth};
 use crate::release::waiver::{self, Waiver};
 use crate::schema::Status;
 
@@ -66,12 +66,15 @@ const COLUMNS: &[Column] = &[
     Column { header: "Errors", value: |c| Some(c.errors.to_string()) },
     Column { header: "Prompt tokens p50", value: |c| c.prompt_tokens_p50.map(|v| fmt_num(v, 0)) },
     Column { header: "Long prompt tokens", value: |c| c.long_prompt_tokens.map(|v| fmt_num(v, 0)) },
+    Column { header: "Long stream decode p50 (tok/s)", value: |c| c.long_decode_tok_s_p50.map(fmt_rate) },
     Column { header: "Cached tokens p50", value: |c| c.cached_tokens_p50.map(|v| fmt_num(v, 0)) },
     Column { header: "Max tokens", value: |c| c.max_tokens.map(|v| fmt_num(v as f64, 0)) },
     Column { header: "Generated p50", value: |c| c.gen_tokens_p50.map(|v| fmt_num(v, 0)) },
     Column { header: "Early stops", value: |c| c.max_tokens.map(|_| c.early_stops.to_string()) },
     Column { header: "Decode p50 (tok/s)", value: |c| c.decode_tok_s_p50.map(fmt_rate) },
     Column { header: "Decode p10 (tok/s)", value: |c| c.decode_tok_s_p10.map(fmt_rate) },
+    Column { header: "Thinking decode p50 (tok/s)", value: |c| c.thinking_decode_tok_s_p50.map(fmt_rate) },
+    Column { header: "Thinking decode p10 (tok/s)", value: |c| c.thinking_decode_tok_s_p10.map(fmt_rate) },
     Column { header: "Decode aggregate (tok/s)", value: |c| c.decode_aggregate_tok_s.map(fmt_rate) },
     Column { header: "Burst, end to end (tok/s)", value: |c| c.burst_tok_s.map(fmt_rate) },
     Column { header: "TTFT p50 (s)", value: |c| c.ttft_s_p50.map(fmt_secs) },
@@ -95,6 +98,7 @@ pub fn render_with(r: &Receipt, history: &[Receipt], waivers: &[Waiver]) -> Stri
     let mut out = vec![format!("## {}", md(&r.recipe.name)), String::new()];
     let screen = match r.mode.as_str() {
         "screen" => " (reduced counts: for comparisons, not for publication)",
+        "quick" => " (compact zero-config benchmark, not a full qualification)",
         "sweep" => " (an exploration curve, not a qualification)",
         _ => "",
     };
@@ -138,6 +142,10 @@ pub fn render_with(r: &Receipt, history: &[Receipt], waivers: &[Waiver]) -> Stri
     }
     out.extend(["".into(), "### Provenance".into(), "".into()]);
     out.extend(provenance(r));
+    if !r.recipe.credits.is_empty() {
+        out.extend(["".into(), "### Credits".into(), "".into()]);
+        out.extend(r.recipe.credits.iter().map(credit_md));
+    }
     if !history.is_empty() {
         out.extend(["".into(), "### Progression".into(), "".into()]);
         out.extend(progression(r, history));
@@ -214,7 +222,9 @@ pub(crate) fn readme_numbers(r: &Receipt, receipt_sha8: &str) -> String {
             "<details>".into(),
             format!("<summary>Prefill and decode at depth full table ({date} UTC)</summary>"),
             "".into(),
-            table_row(&["Depth", "Prompt tokens", "TTFT p50 (s)", "Prefill (tok/s)", "Decode p50 (tok/s)"].map(String::from)),
+            table_row(
+                &["Depth", "Prompt tokens", "TTFT p50 (s)", "Prefill (tok/s)", "Decode p50 (tok/s)"].map(String::from),
+            ),
             table_row(&["---", "---:", "---:", "---:", "---:"].map(String::from)),
         ]);
         for c in &prefill_cells {
@@ -237,6 +247,10 @@ pub(crate) fn readme_numbers(r: &Receipt, receipt_sha8: &str) -> String {
         out.extend(pressure(r));
         out.extend(["".into(), "</details>".into()]);
     }
+    if !r.recipe.credits.is_empty() {
+        out.extend(["".into(), "**Credits:**".into(), "".into()]);
+        out.extend(r.recipe.credits.iter().map(credit_md));
+    }
     out.join("\n")
 }
 
@@ -251,11 +265,21 @@ fn headline(n: &Numbers, r: &Receipt) -> Vec<String> {
     let tok_s = |v: f64| format!("{} tok/s", fmt_rate(v));
     let many = n.many();
     let bound = |b: bool| if b { CAPACITY_BOUND } else { "" };
+    let sel = super::Selection::of(r);
     let mut rows: Vec<[String; 2]> =
         n.one.iter().map(|b| [format!("1 agent · {}{}", b.label, bound(b.bound)), tok_s(b.rate)]).collect();
+    if let Some(deep) = sel.floor_deep
+        && let Some(rate) = deep.decode_tok_s_p50
+    {
+        let depth = deep.depth_label().unwrap_or_else(|| "deep".into());
+        rows.push([format!("1 agent · deep thinking ({depth}){}", bound(deep.capacity_bound())), tok_s(rate)]);
+    }
     rows.push(["1 agent · first token".into(), n.one_ttft.clone()]);
-    if let Some(rt) =
-        r.cells.iter().find(|c| c.kind == CellKind::Floor && c.concurrency == 1).and_then(Cell::request_time_s_p50)
+    if let Some(rt) = r
+        .cells
+        .iter()
+        .find(|c| c.kind == CellKind::Floor && !c.id.starts_with("sampled@") && c.concurrency == 1)
+        .and_then(Cell::request_time_s_p50)
     {
         rows.push(["1 agent · request time".into(), format!("{} s", fmt_secs(rt))]);
     }
@@ -265,7 +289,7 @@ fn headline(n: &Numbers, r: &Receipt) -> Vec<String> {
     if let Some(rt) = r
         .cells
         .iter()
-        .find(|c| c.kind == CellKind::Floor && c.concurrency == many.agents)
+        .find(|c| c.kind == CellKind::Floor && !c.id.starts_with("sampled@") && c.concurrency == many.agents)
         .and_then(Cell::request_time_s_p50)
     {
         rows.push([format!("{} · request time", agents(many.agents)), format!("{} s", fmt_secs(rt))]);
@@ -481,6 +505,22 @@ fn provenance(r: &Receipt) -> Vec<String> {
     out
 }
 
+/// Escaped Markdown bullet for one [`Credit`], keeping untrusted text inert.
+fn credit_md(c: &Credit) -> String {
+    let author = md(&c.author);
+    let who = match &c.repo {
+        Some(r) if r.starts_with("http://") || r.starts_with("https://") => {
+            let url = r.replace([' ', '(', ')', '<', '>', '\n', '\r'], "");
+            format!("[{author}]({url})")
+        }
+        Some(r) => format!("{author} ({})", code(r)),
+        None => author,
+    };
+    let kind = c.kind.as_deref().map(|k| format!(" [{}]", md(k))).unwrap_or_default();
+    let commit = c.commit.as_deref().map(|s| format!(" @ {}", code(&s[..s.len().min(12)]))).unwrap_or_default();
+    format!("- {who}{kind}{commit}: {}", md(&c.what))
+}
+
 /// `repo@sha256:…` for `docker pull`: the image reference with its tag swapped for the measured digest.
 fn pinned(image: Option<&str>, digest: &str) -> String {
     let Some(image) = image else {
@@ -663,6 +703,7 @@ mod tests {
             reference: None,
             matches_reference: None,
             advisory: Some("kernels not batch-invariant".into()),
+            divergence: None,
         };
         let text = determinism(Some(&d));
         assert!(text.contains("**different**") && text.contains("advisory on this engine: kernels"), "{text}");
@@ -688,6 +729,10 @@ mod tests {
             top1_agreement: 0.971,
             top5_agreement: 0.93,
             mean_abs_delta_logprob: Some(0.04),
+            high_conf_positions: None,
+            high_conf_flips: None,
+            delta_nll: None,
+            exact_vocab: None,
             text_tier: None,
         };
         let text = kl(&k);
@@ -752,5 +797,26 @@ mod tests {
         assert_eq!(pinned(None, d), "sha256:ab");
         assert_eq!(split_tag("localhost:5000/r:v1@sha256:ab"), ("localhost:5000/r", Some("v1")));
         assert_eq!(split_tag("localhost:5000/r"), ("localhost:5000/r", None));
+    }
+
+    #[test]
+    fn credits_render_in_recipe_and_readme_only_when_present() {
+        let mut r: Receipt = serde_json::from_str(include_str!("../../tests/fixtures/sample_receipt.json")).unwrap();
+        assert!(!render(&r, &[]).contains("### Credits"));
+        assert!(!readme_numbers(&r, "0123abcd").contains("**Credits:**"));
+        r.recipe.credits.push(Credit {
+            author: "@alice".into(),
+            repo: Some("https://example.invalid/alice/trick".into()),
+            commit: Some("0123456789abcdef".into()),
+            kind: Some("adapted".into()),
+            what: "fused warp dequant".into(),
+        });
+        let full = render(&r, &[]);
+        let block = readme_numbers(&r, "0123abcd");
+        assert!(
+            full.contains("### Credits") && full.contains("[@alice](https://example.invalid/alice/trick)"),
+            "{full}"
+        );
+        assert!(block.contains("**Credits:**") && block.contains("fused warp dequant"), "{block}");
     }
 }

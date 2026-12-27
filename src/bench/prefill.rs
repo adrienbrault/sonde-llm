@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 
 use super::receipt::{Cell, CellKind, fmt_depth};
 use super::runner::{self, prefill_s, stream, unmeasured};
-use super::{PREFILL_REPS, Plan, bench_request, patient};
+use super::{PREFILL_REPS, Plan, patient, qualify_request};
 use crate::check::Ctx;
 use crate::cliff;
 use crate::http::{Completion, now_s, round3};
@@ -26,9 +26,11 @@ use crate::workload::filler;
 const RAMP_START: u64 = 4096;
 
 /// Fixed leading instruction placed *before* the growing filler so rung `i` is a byte-for-byte prefix of rung `i + 1`.
-/// Asks for open-ended prose/reasoning analysis so decode-at-depth reflects the realistic writing/reasoning floor.
-const RAMP_HEAD: &str = "Read the notes below and write a thoughtful, original analysis of the themes and tradeoffs they \
-                         raise. Write in plain prose and do not stop early.";
+/// Neutral framing lets `floor-deep@c1` reuse the exact cached prefix by appending `Task:\n...`, while prefill rungs
+/// with no trailing task elicit open-ended prose/reasoning decode at depth.
+const RAMP_HEAD: &str = "Background session notes follow. If a specific task appears at the end after \"Task:\", ignore \
+                         the notes and solve only that task; otherwise write a thoughtful, original analysis of the \
+                         themes and tradeoffs they raise.";
 
 /// Target token counts for the prefill ramp, ascending and capped inside the served window.
 /// An empty result means the profile explicitly disabled the ramp (`prefill_ramp: []`).
@@ -84,6 +86,12 @@ pub(crate) fn ramp_prompt(words: usize, seed: &str) -> Value {
     json!([{"role": "user", "content": format!("{RAMP_HEAD}\n\n{}", filler(words, seed))}])
 }
 
+/// Extends [`ramp_prompt`] with a trailing task so `floor-deep@c1` shares the cached 128K prefix byte for byte while
+/// varying the reasoning question across requests.
+pub(crate) fn ramp_task_prompt(words: usize, seed: &str, task: &str) -> Value {
+    json!([{"role": "user", "content": format!("{RAMP_HEAD}\n\n{}\n\nTask:\n{task}", filler(words, seed))}])
+}
+
 /// Prefix left warm in the server's KV cache by a successful chained prefill ramp, reusable by `floor-long`.
 pub(crate) struct CachedRampPrefix {
     pub seed: String,
@@ -129,7 +137,7 @@ async fn legacy_cold_prefill(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) ->
 async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>) -> PrefillRun {
     let ramp_seed = format!("{}-prefill-ramp", plan.seed);
     let max_tokens = ctx.profile.bench.prefill_decode_tokens.max(1);
-    let extra = bench_request(ctx, max_tokens);
+    let extra = qualify_request(ctx, max_tokens);
     let opts = patient(ctx);
     let mut cells = Vec::with_capacity(rungs.len());
     let mut seen_ids = BTreeSet::new();
@@ -226,7 +234,7 @@ pub(crate) async fn single_cold_rung(ctx: &Ctx, plan: &Plan, id: &str, target: u
     }
     let words = cliff::words_for(target, plan.tokens_per_word).max(1);
     let seed = format!("{}-screen-prefill-{id}", plan.seed);
-    let extra = bench_request(ctx, max_tokens);
+    let extra = qualify_request(ctx, max_tokens);
     let watch = plan.pressure.start(ctx, notes).await;
     let t0 = now_s();
     let resp = ctx.client.chat_opts(ramp_prompt(words, &seed), extra, patient(ctx)).await;
@@ -258,9 +266,12 @@ fn failed_cell(id: &str, target: u64, max_tokens: u64, wall_s: f64) -> Cell {
         prompt_tokens_p50: None,
         target_tokens: Some(target),
         long_prompt_tokens: None,
+        long_decode_tok_s_p50: None,
         cached_tokens_p50: None,
         decode_tok_s_p50: None,
         decode_tok_s_p10: None,
+        thinking_decode_tok_s_p50: None,
+        thinking_decode_tok_s_p10: None,
         decode_aggregate_tok_s: None,
         burst_tok_s: None,
         ttft_s_p50: None,
@@ -335,6 +346,7 @@ fn finish_rung(
     } else {
         (None, None, None)
     };
+    let thinking_rate = if max_tokens > 1 { c.thinking_decode_tok_s().map(round3) } else { None };
     let cell = Cell {
         id: id.into(),
         kind: CellKind::Prefill,
@@ -348,9 +360,12 @@ fn finish_rung(
         prompt_tokens_p50: Some(prompt_toks as f64),
         target_tokens: Some(target),
         long_prompt_tokens: None,
+        long_decode_tok_s_p50: None,
         cached_tokens_p50: cached.filter(|&ct| ct > 0).map(|ct| ct as f64),
         decode_tok_s_p50: decode_rate,
         decode_tok_s_p10: None,
+        thinking_decode_tok_s_p50: thinking_rate,
+        thinking_decode_tok_s_p10: None,
         decode_aggregate_tok_s: None,
         burst_tok_s: None,
         ttft_s_p50: Some(ttft),

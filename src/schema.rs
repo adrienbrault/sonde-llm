@@ -760,6 +760,11 @@ pub struct BenchConfig {
     pub floor_max_tokens: u64,
     /// Fresh (uncached) prefix tokens on every floor request.
     pub floor_prefix_tokens: u64,
+    /// Cached deep-context tokens for `floor-deep@c1` (default 131,072 = 128K, capped inside the served window;
+    /// `0` disables `floor-deep@c1`).
+    pub floor_deep_tokens: u64,
+    /// Requests of the `floor-deep@c1` cell (default 8).
+    pub floor_deep_requests: usize,
     /// Prompt categories kept for floor cells (`None`: defaults to `["writing", "reasoning"]` when present in the
     /// dataset, avoiding high-acceptance code/extraction skew; `Some([])`: keep every category in the dataset).
     pub floor_categories: Option<Vec<String>>,
@@ -813,6 +818,48 @@ pub struct BenchConfig {
     /// Ask for usage on every streamed frame (vLLM's `stream_options.continuous_usage_stats`), which makes a pass's
     /// tokens per step exact over its steady window; a server that ignores it leaves the whole-request ratio.
     pub continuous_usage: bool,
+    /// Opt-in built-in diverse real-world workloads (Python code, Rust code, stochastic prose, tool calling)
+    /// appended to `bench` receipts and `compare` tables.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub run_workloads: bool,
+    /// Custom diverse workloads for `bench --workloads`; non-empty implies running these instead of the built-in 4.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workloads: Vec<WorkloadCaseConfig>,
+    /// Optional measured DRAM / unified memory bandwidth (GB/s) for decode roofline annotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dram_bandwidth_gbs: Option<f64>,
+    /// Optional active weight bytes streamed per decode step (GB) for decode roofline annotation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_bytes_gb: Option<f64>,
+}
+
+fn d_workload_max_tokens() -> u64 {
+    512
+}
+
+/// One diverse single-stream workload entry under `bench.workloads`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkloadCaseConfig {
+    /// Stable slug, e.g. `python_code_greedy`, `prose_stochastic`, `tool_calling_greedy`.
+    pub id: String,
+    /// Optional category tag (`code`, `prose`, `tools`, `custom`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// User prompt text.
+    pub prompt: String,
+    #[serde(default = "d_workload_max_tokens")]
+    pub max_tokens: u64,
+    #[serde(default)]
+    pub temperature: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
+    /// Optional OpenAI function-calling tool definitions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tools: Vec<Value>,
+    /// Extra request fields for this workload.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub request: Map<String, Value>,
 }
 
 /// What fills a shape's context.
@@ -933,6 +980,35 @@ impl BenchConfig {
                 return Err(format!("bench.shapes.{id}.top_logprobs must be in 2..=20"));
             }
         }
+        if self.dram_bandwidth_gbs.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            return Err("bench.dram_bandwidth_gbs must be a positive finite number".into());
+        }
+        if self.active_bytes_gb.is_some_and(|v| !v.is_finite() || v <= 0.0) {
+            return Err("bench.active_bytes_gb must be a positive finite number".into());
+        }
+        let mut wl_ids = std::collections::BTreeSet::new();
+        for w in &self.workloads {
+            if w.id.trim().is_empty() || !wl_ids.insert(w.id.as_str()) {
+                return Err(format!("bench.workloads: workload id {:?} is empty or repeated", w.id));
+            }
+            if w.prompt.trim().is_empty() {
+                return Err(format!("bench.workloads.{}: prompt must be non-empty", w.id));
+            }
+            if w.max_tokens == 0 {
+                return Err(format!("bench.workloads.{}: max_tokens must be at least 1", w.id));
+            }
+            if !w.temperature.is_finite() || w.temperature < 0.0 {
+                return Err(format!("bench.workloads.{}: temperature must be finite and >= 0", w.id));
+            }
+            if w.top_p.is_some_and(|p| !p.is_finite() || p <= 0.0 || p > 1.0) {
+                return Err(format!("bench.workloads.{}: top_p must be in (0, 1]", w.id));
+            }
+            if let Some(k) =
+                w.request.keys().find(|k| RESERVED.contains(&k.as_str()) || k.as_str() == "return_token_ids")
+            {
+                return Err(format!("bench.workloads.{}.request must not set the reserved field {k}", w.id));
+            }
+        }
         Ok(())
     }
 }
@@ -1035,7 +1111,8 @@ pub struct BootFloor {
     /// Boots it was estimated from (boots − 1 degrees of freedom), at least 2.
     pub boots: usize,
     /// What the floor was calibrated on. Serialized only when set, so profiles and blocks written before it existed
-    /// keep their rule hash; `verdict` does not read it, `plan` reads a floor without it as unbound.
+    /// keep their rule hash; both `plan` and cross-boot `verdict` enforce it when present, and `plan` reads a floor
+    /// without it as unbound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub calibration: Option<FloorCalibration>,
 }
@@ -1269,6 +1346,8 @@ impl Default for BenchConfig {
             floor_requests: 120,
             floor_max_tokens: 1024,
             floor_prefix_tokens: 2048,
+            floor_deep_tokens: 131_072,
+            floor_deep_requests: 8,
             floor_categories: None,
             code_ctx_tokens: 65536,
             code_gen_tokens: 8192,
@@ -1289,6 +1368,10 @@ impl Default for BenchConfig {
             shapes: Vec::new(),
             skip_steps: 16,
             continuous_usage: false,
+            run_workloads: false,
+            workloads: Vec::new(),
+            dram_bandwidth_gbs: None,
+            active_bytes_gb: None,
         }
     }
 }

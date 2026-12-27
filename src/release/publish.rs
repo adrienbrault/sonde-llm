@@ -193,12 +193,10 @@ mod tests {
     async fn ssh_host_runs_docker_over_ssh_with_remote_credentials() {
         let id = format!("sha256:{}", "c".repeat(64));
         let repo_digest = format!("ghcr.io/example/recipe@sha256:{}", "d".repeat(64));
-        let fake = Fake::default()
-            .on(&["ssh", "builder"], Ok(&format!("[\"{repo_digest}\"]")));
+        let fake = Fake::default().on(&["ssh", "builder"], Ok(&format!("[\"{repo_digest}\"]")));
         let runner = crate::release::fake::FnRunner(|argv: &[String], _| {
             let joined = argv.join(" ");
-            assert_eq!(argv[0], "ssh");
-            assert_eq!(argv[1], "builder");
+            assert_eq!(&argv[..5], ["ssh", "-o", "BatchMode=yes", "--", "builder"]);
             if joined.contains("{{.Id}}") {
                 Ok(format!("{id}\n"))
             } else if joined.contains("{{json .RepoDigests}}") {

@@ -60,6 +60,136 @@ impl Engine {
     }
 }
 
+/// Options for `sonde-llm init --profile-only`: writes a standalone, annotated `sonde-llm.yaml` for bare-metal or
+/// custom `/v1` servers (llama.cpp, MLX, SGLang, vLLM, TabbyAPI, or custom CUDA/ROCm/Metal engines) with no Docker
+/// launcher required.
+#[derive(Debug, Clone)]
+pub struct ProfileOnlyOptions {
+    pub model: Option<String>,
+    pub port: u16,
+    pub max_model_len: u64,
+    pub max_num_seqs: u32,
+    pub reasoning_parser: Option<String>,
+    pub tool_parser: Option<String>,
+    pub vision: bool,
+    pub out: PathBuf,
+    pub force: bool,
+}
+
+/// Render and validate an annotated `sonde-llm.yaml` target profile for bare-metal or custom `/v1` servers.
+pub fn profile_yaml(o: &ProfileOnlyOptions) -> anyhow::Result<String> {
+    if let Some(m) = o.model.as_deref() {
+        checked("--model", m, &SERVED, "letters, digits and . _ : / -")?;
+    }
+    for (flag, parser) in [("--reasoning-parser", &o.reasoning_parser), ("--tool-parser", &o.tool_parser)] {
+        if let Some(p) = parser {
+            checked(flag, p, &NAME, "a parser name (letters, digits, . _ -)")?;
+        }
+    }
+    if o.port == 0 {
+        return Err(config_err("--port must be a TCP port"));
+    }
+    if o.max_num_seqs == 0 || o.max_num_seqs > 64 {
+        return Err(config_err("--max-num-seqs must be between 1 and 64"));
+    }
+    let margin = TargetProfile::default().context_margin;
+    if o.max_model_len <= margin {
+        return Err(config_err(format!(
+            "--max-model-len must exceed the profile's context margin ({margin}): the client window is the difference"
+        )));
+    }
+    let window = o.max_model_len - margin;
+    let mut levels: Vec<u32> = [1, 4, 8].into_iter().filter(|&c| c <= o.max_num_seqs).collect();
+    if levels.is_empty() {
+        levels.push(1);
+    }
+    let levels_yaml = levels.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+
+    let mut out = String::new();
+    out.push_str("# sonde-llm target profile (auto-discovered from ./sonde-llm.yaml or $SONDE_PROFILE).\n");
+    out.push_str("# Pass --no-profile to ignore this file and run in zero-config discovery mode.\n");
+    out.push_str("# Unknown keys are rejected so typos never silently disable a check. See docs/profiles.md.\n\n");
+    match o.model.as_deref() {
+        Some(m) => out.push_str(&format!("model: {m}\n")),
+        None => out.push_str("# model: my-model-id   # omit to auto-discover from /v1/models\n"),
+    }
+    out.push_str(&format!("server_port: {}\n", o.port));
+    out.push_str(&format!("context_window: {window}\n"));
+    out.push_str(&format!("context_margin: {margin}\n"));
+    out.push_str(&format!("concurrency: {}\n", o.max_num_seqs));
+    if o.vision {
+        out.push_str("vision: true\n");
+        out.push_str("min_images: 12\n");
+    } else {
+        out.push_str("# vision: true\n# min_images: 12\n");
+    }
+    if let Some(p) = o.reasoning_parser.as_deref() {
+        out.push_str(&format!("reasoning_parser: {p}\nreasoning_history: after_last_user\n"));
+    } else {
+        out.push_str("# reasoning_parser: deepseek_r1\n# reasoning_history: after_last_user\n");
+    }
+    if let Some(p) = o.tool_parser.as_deref() {
+        out.push_str(&format!("tool_parser: {p}\n"));
+    } else {
+        out.push_str("# tool_parser: hermes\n");
+    }
+    out.push_str(
+        "\n# Uncomment to enforce strict prefix-cache identity (N19) or reasoning effort levels (N05):\n\
+         # cache_identity_gate: true\n\
+         # cache_max_drift: 0.05\n\
+         # efforts: [low, medium, high]\n\n",
+    );
+    out.push_str(&format!(
+        "cliff:\n  \
+           long_tokens: {}\n  \
+           decode_tokens: 256\n  \
+           prefill_tokens: {}\n  \
+           deep_warm_ttft_ratio: 0.25\n  \
+           prefill_contention_min: 0.50\n  \
+           # stall_s: 1.0\n  \
+           # itl_p99_max_ms: 250.0\n  \
+           # request:\n  \
+           #   ignore_eos: true\n\n",
+        (window / 2).clamp(4096, 131_072),
+        (window / 8).clamp(2048, 16_384),
+    ));
+    out.push_str(&format!(
+        "bench:\n  \
+           concurrency: [{levels_yaml}]\n  \
+           # prefill_ramp: [4096, 16384, 32768]\n  \
+           # determinism_advisory: \"kernels not batch-invariant\"\n  \
+           # dataset: ./prompts.jsonl\n\n"
+    ));
+    out.push_str(
+        "telemetry:\n  \
+           nvidia_smi: false\n  \
+           # nvidia_smi: true\n  \
+           # metrics_url: http://127.0.0.1:8000/metrics\n  \
+           # min_free_mib: 1024\n",
+    );
+
+    // Guarantee the generated YAML parses cleanly under deny_unknown_fields and passes validation.
+    let parsed: TargetProfile =
+        serde_yaml_ng::from_str(&out).map_err(|e| anyhow::anyhow!("generated profile failed to parse: {e}"))?;
+    parsed.validate()?;
+    Ok(out)
+}
+
+/// Write an annotated standalone `sonde-llm.yaml` to `o.out` (or `<o.out>/sonde-llm.yaml` when `o.out` is an
+/// existing directory), refusing to overwrite without `o.force`.
+pub fn write_profile_only(o: &ProfileOnlyOptions) -> anyhow::Result<PathBuf> {
+    let yaml = profile_yaml(o)?;
+    let path = if o.out.is_dir() { o.out.join("sonde-llm.yaml") } else { o.out.clone() };
+    if !o.force && path.exists() {
+        return Err(config_err(format!("{} already exists (pass --force to overwrite)", path.display())));
+    }
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(&path, yaml)?;
+    Ok(path)
+}
+
 /// What `sonde-llm init` was asked for.
 #[derive(Debug, Clone)]
 pub struct Options {

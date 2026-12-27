@@ -191,8 +191,7 @@ pub fn plan(i: &PlanInputs) -> Result<(Plan, Readiness), String> {
     let costs: BTreeMap<String, f64> = i.costs.iter().cloned().collect();
     let assume: BTreeMap<String, f64> = i.assume.iter().cloned().collect();
     let mut faults = Vec::new();
-    let mut limits =
-        BTreeSet::from(["verdict does not read BootFloor.calibration yet: only this plan checks it".into()]);
+    let mut limits = BTreeSet::new();
 
     let hashes = [&shapes_sha256, &request_sha256, &verdict_sha256];
     let evidence::Evidence { blocks, own, pairs, mut files } = evidence::read(i, class, hashes)?;

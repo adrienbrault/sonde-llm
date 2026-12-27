@@ -12,6 +12,7 @@ use svg::Document;
 use svg::node::element::{Circle, Group, Line, Path as SvgPath, Rectangle, Title, path::Data};
 
 use super::{DARK, Set, Theme, card, ellipsize, fmt_num, px, text, text_width};
+use crate::bench::receipt::Credit;
 use crate::kl::CategoryStats;
 
 pub const SCHEMA: &str = "sonde-llm/quant-card/v1";
@@ -85,6 +86,8 @@ pub struct QuantCardSpec {
     pub license: String,
     pub served_label: String,
     pub checkpoints: Vec<CheckpointSpec>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub credits: Vec<Credit>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -110,6 +113,7 @@ pub struct ResolvedQuantCard {
     pub license: String,
     pub served_label: String,
     pub checkpoints: Vec<ResolvedCheckpoint>,
+    pub credits: Vec<Credit>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -244,6 +248,7 @@ pub fn resolve_spec(spec: &QuantCardSpec, base_dir: &Path) -> anyhow::Result<Res
         license: spec.license.clone(),
         served_label: spec.served_label.clone(),
         checkpoints: resolved,
+        credits: spec.credits.clone(),
     })
 }
 
@@ -445,7 +450,7 @@ pub fn pareto_svg(card_data: &ResolvedQuantCard) -> String {
         .filter(|c| c.status == CheckpointStatus::Pending)
         .map(|c| c.label.as_str())
         .collect();
-    let footer = if pending_labels.is_empty() {
+    let mut footer = if pending_labels.is_empty() {
         format!("Candidate: {} · license: {}", card_data.served_label, card_data.license)
     } else {
         format!(
@@ -455,6 +460,10 @@ pub fn pareto_svg(card_data: &ResolvedQuantCard) -> String {
             card_data.license
         )
     };
+    if !card_data.credits.is_empty() {
+        let cs = card_data.credits.iter().map(Credit::short_label).collect::<Vec<_>>().join(" · ");
+        footer.push_str(&format!(" · credits: {cs}"));
+    }
 
     let mut doc = dark_frame(PARETO_W, PARETO_H, &title, &subtitle, &footer);
 
@@ -755,7 +764,11 @@ pub fn categories_svg(card_data: &ResolvedQuantCard) -> Option<String> {
 
     let title = format!("{} · Per-Category Mean Forward KL", card_data.model);
     let subtitle = format!("Mean forward KL (nats, lower is better) across categories · parent: {}", card_data.parent);
-    let footer = format!("Candidate: {} · license: {}", card_data.served_label, card_data.license);
+    let mut footer = format!("Candidate: {} · license: {}", card_data.served_label, card_data.license);
+    if !card_data.credits.is_empty() {
+        let cs = card_data.credits.iter().map(Credit::short_label).collect::<Vec<_>>().join(" · ");
+        footer.push_str(&format!(" · credits: {cs}"));
+    }
 
     let mut doc = dark_frame(CAT_W, total_h, &title, &subtitle, &footer);
 
@@ -936,6 +949,16 @@ pub fn render_readme(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
     out.push_str(BLOCK_END);
     out.push('\n');
 
+    // Credits section (when declared on the spec).
+    if !card_data.credits.is_empty() {
+        out.push_str("## Credits\n\n");
+        for c in &card_data.credits {
+            out.push_str(&c.markdown_line());
+            out.push('\n');
+        }
+        out.push('\n');
+    }
+
     out
 }
 
@@ -1032,6 +1055,16 @@ pub fn render_tables(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
                     ev.unit.as_deref().map(esc_cell).unwrap_or_else(|| "—".into())
                 ));
             }
+        }
+        out.push('\n');
+    }
+
+    // Credits section (when declared on the spec).
+    if !card_data.credits.is_empty() {
+        out.push_str("## Credits\n\n");
+        for c in &card_data.credits {
+            out.push_str(&c.markdown_line());
+            out.push('\n');
         }
         out.push('\n');
     }
@@ -1298,7 +1331,25 @@ mod tests {
                     status: Some(CheckpointStatus::Pending),
                 },
             ],
+            credits: Vec::new(),
         }
+    }
+
+    #[test]
+    fn quant_card_renders_credits_in_readme_and_svg_footer() {
+        let mut spec = sample_inline_spec();
+        spec.credits.push(Credit {
+            author: "@quant-author".into(),
+            repo: Some("https://example.invalid/quant".into()),
+            commit: Some("deadbeef12345678".into()),
+            kind: Some("adapted".into()),
+            what: "importance-weighted hessian calibration".into(),
+        });
+        let resolved = resolve_spec(&spec, Path::new("")).unwrap();
+        let md = render_readme(&resolved, "", true);
+        assert!(md.contains("## Credits") && md.contains("[@quant-author](https://example.invalid/quant)"), "{md}");
+        let p = pareto_svg(&resolved);
+        assert!(p.contains("credits: @quant-author (importance-weighted hessian calibration)"), "{p}");
     }
 
     #[test]

@@ -79,6 +79,14 @@ fn shell_quote(arg: &str) -> String {
     }
 }
 
+/// Reject option-like or whitespace-bearing SSH host names before invoking `ssh`.
+pub fn validate_ssh_host(host: &str) -> anyhow::Result<()> {
+    if host.is_empty() || host.starts_with('-') || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        bail!("invalid --ssh-host {host:?}: must be a non-empty host name not starting with '-'");
+    }
+    Ok(())
+}
+
 impl Docker<'_> {
     pub async fn run(&self, args: &[&str], timeout: Duration) -> anyhow::Result<String> {
         let docker_argv: Vec<String> = std::iter::once("docker".to_string())
@@ -87,8 +95,16 @@ impl Docker<'_> {
             .collect();
         let argv = match &self.ssh_host {
             Some(host) => {
+                validate_ssh_host(host)?;
                 let remote_cmd = docker_argv.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
-                vec!["ssh".to_string(), host.clone(), remote_cmd]
+                vec![
+                    "ssh".to_string(),
+                    "-o".to_string(),
+                    "BatchMode=yes".to_string(),
+                    "--".to_string(),
+                    host.clone(),
+                    remote_cmd,
+                ]
             }
             None => docker_argv,
         };
@@ -202,5 +218,36 @@ mod tests {
     async fn a_failure_names_the_command_and_its_stderr() {
         let err = Process.run(&argv(&["sh", "-c", "echo nope >&2; exit 3"]), QUICK).await.unwrap_err().to_string();
         assert!(err.contains("sh -c") && err.contains("nope"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ssh_host_uses_batch_mode_terminator_and_rejects_flags() {
+        for bad in ["", "-oProxyCommand=evil", "-J", "host name", "host\nnext"] {
+            let fake = fake::Fake::default();
+            let docker = Docker { runner: &fake, target: vec![], ssh_host: Some(bad.into()) };
+            let err = docker.run(&["ps"], QUICK).await.unwrap_err().to_string();
+            assert!(err.contains("--ssh-host"), "{bad:?}: {err}");
+            assert!(fake.calls().is_empty(), "{bad:?} must not invoke runner");
+        }
+        let seen = std::sync::Mutex::new(Vec::<Vec<String>>::new());
+        let runner = fake::FnRunner(|argv: &[String], _| {
+            seen.lock().unwrap().push(argv.to_vec());
+            Ok(String::new())
+        });
+        let docker = Docker { runner: &runner, target: vec![], ssh_host: Some("user@builder.example".into()) };
+        docker.run(&["push", "ghcr.io/org/recipe:2026-12-27"], QUICK).await.unwrap();
+        let calls = seen.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0],
+            vec![
+                "ssh",
+                "-o",
+                "BatchMode=yes",
+                "--",
+                "user@builder.example",
+                "docker push ghcr.io/org/recipe:2026-12-27"
+            ]
+        );
     }
 }

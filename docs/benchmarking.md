@@ -6,20 +6,21 @@ Every published table, chart, and recipe card is rendered directly from JSON rec
 
 ## Qualifying a recipe (`bench --mode qualify`)
 
-Rather than an arbitrary grid, `bench` measures two honest operating bounds plus a greedy determinism digest:
+Rather than an arbitrary grid, `bench` measures honest operating bounds at realistic agent sampling (`temperature: 1.0, top_p: 0.95` by default — override via `bench.request` for the model's recommended sampler, or `{"temperature": 0}` to opt back into greedy) plus a standalone greedy N12 determinism digest:
 
-1. **Floor** — fresh prefixes with reasoning decode at the target concurrency (`c1`, `c4`, `c8`, …), plus a mixed-depth cell with one high-context stream alongside the others.
+1. **Floor** — fresh 2K prefixes with reasoning decode at the target concurrency (`c1`, `c4`, `c8`, …), a **deep thinking floor (`floor-deep@c1`)** at fixed 128K cached context (capped cleanly inside `max_model_len`, configurable via `bench.floor_deep_tokens` / `bench.floor_deep_requests`, set `0` to disable) reusing the prefill ramp's cached prefix with long-horizon reasoning prompts (`thinking/v1`), and a mixed-depth cell (`floor-long@cN`) with one high-context stream alongside the others.
 2. **Ceiling** — steady-state decode on cached code prompts (one distinct prompt per stream) at one stream and at full concurrency.
-3. **Prefill curve** — a chained 2× geometric ramp from 4K up to ~95 % of `max_model_len`, growing one prefix-cached prompt so each rung prefills only the newly appended tokens (`(prompt_tokens - cached_tokens) / TTFT`). The entire curve costs the same GPU time as a single full-context prefill; if the server does not report `cached_tokens`, remaining rungs switch to fresh cold nonces so no rate is guessed. Override depths with `bench.prefill_ramp` (or set `[]` for the legacy single-length cold `bench.prefill_tokens` cell).
+3. **Prefill curve** — a chained 2× geometric ramp from 4K up to ~95 % of `max_model_len`, growing one prefix-cached prompt so each rung prefills only the newly appended tokens (`(prompt_tokens - cached_tokens) / TTFT`) and measures sampled single-stream decode at each depth. The entire curve costs the same GPU time as a single full-context prefill; if the server does not report `cached_tokens`, remaining rungs switch to fresh cold nonces so no rate is guessed. Override depths with `bench.prefill_ramp` (or set `[]` for the legacy single-length cold `bench.prefill_tokens` cell).
 
 ### Honest metrics
 
-- **Per-stream decode**: median of `(n - 1) / (t_last - t_first)` across streams.
+- **Per-stream decode**: median (`p50`) and slow-tail `p10` of `(n - 1) / (t_last - t_first)` across streams.
+- **Thinking-phase decode**: when a request stays inside thinking or reports exact reasoning tokens (`usage.completion_tokens_details.reasoning_tokens` or per-frame continuous usage), `thinking_decode_tok_s_p50` / `p10` isolate thinking-phase speed from faster answer tokens.
 - **Decode aggregate**: the actual sum of concurrently decoding streams' rates over the overlap window — **never** `per-stream median × stream count`.
-- **Secondary metrics**: TTFT p50/p99, engine step time, tokens per step, and end-to-end burst (generated tokens / wall time) are reported separately.
-- **Context depth**: a prefill rung's depth is its target in 1,024-token units with an upper-case `K` at every size (`4K`, `501K`, `1024K`), the same string the cell ID carries in lower case (`prefill@501k`, `prefill@1024k`). Charts, tables and cards use that one label; the measured prompt median stays in full digits beside it.
+- **Secondary metrics**: TTFT p50/p99, TTFA p50, engine step time, tokens per step, and end-to-end burst (generated tokens / wall time) are reported separately.
+- **Context depth**: a prefill rung's or deep floor's depth is its target in 1,024-token units with an upper-case `K` at every size (`4K`, `128K`, `501K`, `1024K`), the same string the cell ID carries in lower case (`prefill@501k`, `prefill@1024k`). Charts, tables and cards use that one label; the measured prompt median stays in full digits beside it.
 - **Rates and counts** use decimal units with lower-case suffixes (`950`, `31.3k`, `2.46M`), never the depth's 1,024-token units.
-- **Mixed cell depth**: `floor-long@cN` records `long_prompt_tokens`, the long stream's measured prompt tokens (median over its requests), shown in the numbers table and the cell's chart tooltip.
+- **Mixed cell depth & speed**: `floor-long@cN` records both `long_prompt_tokens` and `long_decode_tok_s_p50` (the long stream's own measured prompt tokens and decode rate, kept separate from the shorter concurrent streams), shown in the numbers table and the cell's chart tooltip.
 
 ### Cache pressure per cell
 
@@ -37,6 +38,15 @@ Answers that stop early before `max_tokens` cover less work than requested and a
 
 - Set `cliff.request: {"ignore_eos": true}` (or your engine's equivalent).
 - If the engine ignores `ignore_eos` and honors a minimum-length parameter instead, set `bench.length_field` (for example `"min_tokens"`). Every bench cell and sweep request will set that field to its own `max_tokens` (avoiding HTTP 500 errors from engines like TabbyAPI when a static `min_tokens` exceeds a cell's `max_tokens`). The gate's cliff decode streams (every stream of `cliff/long-concurrency`, the N15 decode streams of `cliff/mixed-prefill` and `cliff/prefill-contention`) set it too: they must still be decoding when their window ends, and a model that stops on its own (a fast drafter counts a hundred numbers in under a second) leaves the window uncovered and the row at WARN. When `cliff/long-concurrency`'s short streams decode together for less than half their time (a fast engine finishing a short answer before the last stream's prefill ends), its baseline runs once more with answers eight times longer.
+
+### Diverse workloads, memory telemetry, speculative stats, and roofline
+
+- **Diverse single-stream workloads (`--workloads` / `bench.workloads`):** Runs 4 built-in single-stream cases (greedy Python code, greedy Rust code, stochastic prose at `temperature=0.7, top_p=0.95`, and greedy OpenAI multi-tool calling) — or custom `bench.workloads` entries from the profile — recording throughput, TTFT, and tool-call counts on `receipt.workloads` and as `workload.*` rows in `compare`.
+- **Peak memory watermark (`--sample-vram`):** Samples GPU VRAM (`nvidia-smi`) or Apple Silicon unified memory (`sysctl`, `vm_stat`, `memory_pressure -Q`, `ioreg AGXAccelerator`) around the prefill ramp in both `qualify` and `quick` runs, recording `hardware.memory` (`peak_used_mib`, `min_free_mib`, `min_free_pressure_pct`) and surfacing `hardware.peak_memory_gb` in `compare`.
+- **Speculative decoding stats (`--server-log` / `--boot-audit`):** Parses `MTP[...]` runtime cycle lines (`tok/cycle`, `accept%`, `backbone_ms/cyc`, `mtp_ms/cyc`, `sample_ms/cyc`, `cache_ms/cyc`) and optimization lines (FitQ, A8, sparse MXFP4, paged cache) into `receipt.speculative` and `compare` (`spec.*`).
+- **Exact-KL attachment (`--kl-report [NAME=]PATH`):** Accepts both full `sonde-llm/kl-compare/v1` reports and compact external exact-KL JSON (`mean_kl_nats`, `p95_kl_nats`, `hiconf_flips`, `hiconf_total`, `top1_agree_pct`, `delta_nll`). `compare` automatically reads KL attached to arm receipts and renders a prominent Fidelity strip at the top of comparison cards and HTML.
+- **DRAM roofline annotation (`--dram-bw-gbs`, `--active-bytes-gb`):** Records hardware memory bandwidth and active decode weight bytes on `receipt.hardware` and displays the c1 decode roofline percentage in `bench` output, single-receipt cards, and `compare` (`hardware.roofline_pct`).
+- **N12 determinism diagnostics:** When two identical greedy requests diverge, `receipt.determinism.divergence` records `first_diff_index`, normalized Levenshtein edit distance, `similarity_pct`, classification (`late_tie_flip` vs `early_divergence`), and short fork snippets.
 
 ### Release manifest
 

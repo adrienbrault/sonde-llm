@@ -22,8 +22,9 @@ const HISTORY_CHARTS: [&str; 3] = ["release-history.svg", "release-history-wide.
 
 static CARD_PNG_REF: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"recipe-card-[0-9a-f]{8}\.png").expect("pattern"));
-static CARD_ALT_DATE: std::sync::LazyLock<Regex> =
-    std::sync::LazyLock::new(|| Regex::new(r"(!\[Recipe card:[^\]]*, measured )\d{4}-\d{2}-\d{2}(\])").expect("pattern"));
+static CARD_ALT_DATE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r"(!\[Recipe card:[^\]]*, measured )\d{4}-\d{2}-\d{2}(\])").expect("pattern")
+});
 static DOCKER_PULL_DIGEST: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"(docker pull [^\s@]+)@sha256:[0-9a-f]{64}").expect("pattern"));
 static LAUNCHER_PATH_RE: std::sync::LazyLock<Regex> =
@@ -169,7 +170,7 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
     }
 
     let mut stage_lines: Vec<String> = Vec::new();
-    let (active_receipt_path, bytes, staged_kl_value) = if let Some(rel_stage) = &opts.stage_dir {
+    let (stage_plan, active_receipt_path, bytes, staged_kl_value) = if let Some(rel_stage) = &opts.stage_dir {
         let stage_abs = resolve_config_path(&opts.repo, rel_stage.clone(), "stage_dir")?;
         let planned = plan_stage(opts, &stage_abs, spec.as_deref(), &results)?;
         let verb = if opts.dry_run { "would write" } else { "wrote" };
@@ -180,20 +181,13 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
             let hc_verb = if opts.dry_run { "would update" } else { "updated" };
             stage_lines.push(format!("[stage] {hc_verb} {}", hc_path.display()));
         }
-        if !opts.dry_run && !opts.check {
-            std::fs::create_dir_all(&stage_abs).map_err(|e| format!("{}: {e}", stage_abs.display()))?;
-            for (p, data) in &planned.files {
-                std::fs::write(p, data).map_err(|e| format!("{}: {e}", p.display()))?;
-            }
-            if let Some((hc_path, hc_bytes)) = &planned.history_spec {
-                std::fs::write(hc_path, hc_bytes).map_err(|e| format!("{}: {e}", hc_path.display()))?;
-            }
-        }
-        (stage_abs.join("qualify.json"), planned.qualify_bytes, planned.kl_value)
+        let q_bytes = planned.qualify_bytes.clone();
+        let kl_val = planned.kl_value.clone();
+        (Some(planned), stage_abs.join("qualify.json"), q_bytes, kl_val)
     } else {
         let raw = std::fs::read(&opts.receipt).map_err(|e| format!("{}: {e}", opts.receipt.display()))?;
         let kl_val = load_kl_value(opts.kl_report.as_deref(), &opts.receipt)?;
-        (opts.receipt.clone(), raw, kl_val)
+        (None, opts.receipt.clone(), raw, kl_val)
     };
 
     let receipt: Receipt =
@@ -208,22 +202,21 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         .map(|p| p.to_string_lossy().replace('\\', "/"));
 
     let card_recipe_plan = match &card_recipe_path {
-        Some(path) => Some(plan_card_recipe(
-            path,
-            &receipt,
-            &bytes,
-            staged_kl_value.as_ref(),
-            results_rel.as_deref(),
-        )?),
+        Some(path) => Some(plan_card_recipe(path, &receipt, &bytes, staged_kl_value.as_ref(), results_rel.as_deref())?),
         None => None,
     };
 
-    let noise_bands = load_noise_bands(spec.as_deref());
+    // Build an in-memory/tempdir view of staged files so history scanning, noise bands, README planning and
+    // history-chart rendering all see the post-stage state before anything is written to the repository.
+    let (_overlay_tmp, effective_results, effective_spec) =
+        build_stage_overlay(&results, spec.as_deref(), stage_plan.as_ref())?;
+
+    let noise_bands = load_noise_bands(effective_spec.as_deref());
     let charts = decode_prefill(&receipt, &bytes, theme, &noise_bands);
     let current = std::fs::read_to_string(&readme_path).map_err(|e| format!("{}: {e}", readme_path.display()))?;
     let (has_numbers, has_progression) = check_managed_blocks(&current)?;
-    let scanned_history = if has_progression && results.is_dir() {
-        Some(history::scan(&results).map_err(|e| format!("history: {e}"))?)
+    let scanned_history = if has_progression && effective_results.is_dir() {
+        Some(history::scan(&effective_results).map_err(|e| format!("history: {e}"))?)
     } else {
         None
     };
@@ -234,6 +227,7 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
     if has_progression && scanned_history.is_some() {
         only_blocks.push("progression".into());
     }
+    let staged_files: &[(PathBuf, Vec<u8>)] = stage_plan.as_ref().map_or(&[], |s| s.files.as_slice());
     let mut plan = if !only_blocks.is_empty() {
         readme::plan(
             &readme_path,
@@ -247,6 +241,7 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
                 allow_unpublishable: false,
                 waivers: &waivers,
                 only: &only_blocks,
+                staged: staged_files,
             },
         )?
     } else {
@@ -265,15 +260,17 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         }
     }
     // Drawn aside so a spec the history chart refuses does not leave charts or a README half-updated.
-    let history_files = stage_history(spec.as_deref(), &results)?;
+    let history_files = stage_history(effective_spec.as_deref(), &effective_results)?;
 
     if opts.check {
         return check_up_to_date(
             opts,
+            &receipt,
             &chart_out,
             &readme_path,
             &current,
             &mut plan,
+            stage_plan.as_ref(),
             card_recipe_plan.as_ref(),
             card_cmd.as_deref(),
             card_out_src.as_deref(),
@@ -349,6 +346,21 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         None => None,
     };
 
+    if let Some(planned) = &stage_plan {
+        for (p, data) in &planned.files {
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            std::fs::write(p, data).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        if let Some((hc_path, hc_bytes)) = &planned.history_spec {
+            if let Some(parent) = hc_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            std::fs::write(hc_path, hc_bytes).map_err(|e| format!("{}: {e}", hc_path.display()))?;
+        }
+    }
+
     if let Some(png_bytes) = card_png {
         let card_name = card::file_name(&png_bytes);
         std::fs::create_dir_all(&chart_out).map_err(|e| format!("{}: {e}", chart_out.display()))?;
@@ -418,10 +430,12 @@ fn load_waivers(receipt_path: &Path, receipt: &Receipt, receipt_sha256: &str) ->
 #[allow(clippy::too_many_arguments)]
 fn check_up_to_date(
     opts: &Options,
+    receipt: &Receipt,
     chart_out: &Path,
     readme_path: &Path,
     current_readme: &str,
     plan: &mut readme::Plan,
+    stage_plan: Option<&StagePlan>,
     card_recipe_plan: Option<&(PathBuf, Vec<u8>, bool)>,
     card_cmd: Option<&str>,
     card_out_src: Option<&Path>,
@@ -430,6 +444,19 @@ fn check_up_to_date(
 ) -> Result<Summary, String> {
     let mut lines = Vec::new();
     let mut stale: Vec<PathBuf> = Vec::new();
+
+    if let Some(planned) = stage_plan {
+        for (path, expected) in &planned.files {
+            if !bytes_match(path, expected)? {
+                stale.push(path.clone());
+            }
+        }
+        if let Some((hc_path, expected)) = &planned.history_spec
+            && !bytes_match(hc_path, expected)?
+        {
+            stale.push(hc_path.clone());
+        }
+    }
 
     if let Some((path, _, changed)) = card_recipe_plan
         && *changed
@@ -450,6 +477,8 @@ fn check_up_to_date(
             }
         }
         let updated = CARD_PNG_REF.replace_all(&plan.readme, card_name.as_str());
+        let date = render::measured_on(receipt);
+        let updated = CARD_ALT_DATE.replace_all(&updated, format!("${{1}}{date}${{2}}"));
         if updated != plan.readme {
             plan.readme = updated.into_owned();
         }
@@ -560,6 +589,60 @@ struct StagePlan {
     history_spec: Option<(PathBuf, Vec<u8>)>,
 }
 
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("{}: {e}", dst.display()))?;
+    for entry in std::fs::read_dir(src).map_err(|e| format!("{}: {e}", src.display()))? {
+        let entry = entry.map_err(|e| format!("{}: {e}", src.display()))?;
+        let path = entry.path();
+        let target = dst.join(entry.file_name());
+        let ty = entry.file_type().map_err(|e| format!("{}: {e}", path.display()))?;
+        if ty.is_dir() {
+            copy_dir_recursive(&path, &target)?;
+        } else if ty.is_file() {
+            std::fs::copy(&path, &target).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Mirror `results` and apply any staged files and updated history spec inside a temporary directory so planning,
+/// `--dry-run`, and `--check` see the post-stage tree without mutating the repository.
+fn build_stage_overlay(
+    results: &Path,
+    spec: Option<&Path>,
+    stage_plan: Option<&StagePlan>,
+) -> Result<(Option<tempfile::TempDir>, PathBuf, Option<PathBuf>), String> {
+    let Some(planned) = stage_plan else {
+        return Ok((None, results.to_path_buf(), spec.map(Path::to_path_buf)));
+    };
+    let tmp = tempfile::tempdir().map_err(|e| format!("stage overlay: {e}"))?;
+    let overlay_results = tmp.path().join("results");
+    if results.is_dir() {
+        copy_dir_recursive(results, &overlay_results)?;
+    } else {
+        std::fs::create_dir_all(&overlay_results).map_err(|e| format!("{}: {e}", overlay_results.display()))?;
+    }
+    for (p, data) in &planned.files {
+        if let Ok(rel) = p.strip_prefix(results) {
+            let dest = overlay_results.join(rel);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+            }
+            std::fs::write(&dest, data).map_err(|e| format!("{}: {e}", dest.display()))?;
+        }
+    }
+    let overlay_spec = match (&planned.history_spec, spec) {
+        (Some((_, hc_bytes)), _) => {
+            let p = tmp.path().join("history-chart.json");
+            std::fs::write(&p, hc_bytes).map_err(|e| format!("{}: {e}", p.display()))?;
+            Some(p)
+        }
+        (None, Some(s)) => Some(s.to_path_buf()),
+        (None, None) => None,
+    };
+    Ok((Some(tmp), overlay_results, overlay_spec))
+}
+
 fn sanitize_json_value(v: serde_json::Value, extra: &[(String, String)]) -> serde_json::Value {
     match v {
         serde_json::Value::String(mut s) => {
@@ -575,9 +658,9 @@ fn sanitize_json_value(v: serde_json::Value, extra: &[(String, String)]) -> serd
         serde_json::Value::Array(arr) => {
             serde_json::Value::Array(arr.into_iter().map(|x| sanitize_json_value(x, extra)).collect())
         }
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.into_iter().map(|(k, val)| (k, sanitize_json_value(val, extra))).collect(),
-        ),
+        serde_json::Value::Object(map) => {
+            serde_json::Value::Object(map.into_iter().map(|(k, val)| (k, sanitize_json_value(val, extra))).collect())
+        }
         other => other,
     }
 }
@@ -592,8 +675,7 @@ fn load_kl_value(kl_opt: Option<&Path>, receipt_path: &Path) -> Result<Option<se
     };
     let Some(path) = candidate else { return Ok(None) };
     let raw = std::fs::read(&path).map_err(|e| format!("--kl {}: {e}", path.display()))?;
-    let val: serde_json::Value =
-        serde_json::from_slice(&raw).map_err(|e| format!("--kl {}: {e}", path.display()))?;
+    let val: serde_json::Value = serde_json::from_slice(&raw).map_err(|e| format!("--kl {}: {e}", path.display()))?;
     Ok(Some(val))
 }
 
@@ -678,7 +760,9 @@ fn plan_stage(
             entry["kl_nats"] = serde_json::json!(rounded);
         }
         if let Some(arr) = hc.get_mut("releases").and_then(serde_json::Value::as_array_mut) {
-            if let Some(slot) = arr.iter_mut().find(|r| r.get("source").and_then(serde_json::Value::as_str) == Some(&src_key)) {
+            if let Some(slot) =
+                arr.iter_mut().find(|r| r.get("source").and_then(serde_json::Value::as_str) == Some(&src_key))
+            {
                 *slot = entry;
             } else {
                 arr.push(entry);
@@ -1244,5 +1328,92 @@ mod tests {
         assert!(readme.contains(&format!("docker pull ghcr.io/org/recipe@{new_digest}")), "{readme}");
         assert!(readme.contains("1214-wave8d"), "{readme}");
         assert!(joined(&summary).contains("[stage] wrote"), "{}", joined(&summary));
+    }
+
+    #[test]
+    fn stage_dir_error_leaves_repo_untouched() {
+        let (_tmp, mut opts) = fixture(false);
+        let src_dir = tempfile::tempdir().unwrap();
+        // A receipt that does not match README's declared `receipt=bench/receipt.json` fails readme::plan.
+        let mut r: serde_json::Value = serde_json::from_str(RECEIPT).unwrap();
+        r["created_utc"] = json!("2026-12-22T00:00:00Z");
+        std::fs::write(src_dir.path().join("qualify.json"), serde_json::to_vec_pretty(&r).unwrap()).unwrap();
+        let hc_path = opts.repo.join("bench/history-chart.json");
+        let hc_before = r#"{"title":"Test","releases":[]}"#;
+        std::fs::write(&hc_path, hc_before).unwrap();
+
+        opts.receipt = src_dir.path().join("qualify.json");
+        opts.stage_dir = Some(PathBuf::from("bench/results/2026-12-22-fail"));
+
+        let err = ship(&opts).unwrap_err();
+        assert!(err.contains("is not the receipt given"), "{err}");
+        assert!(!opts.repo.join("bench/results/2026-12-22-fail").exists(), "stage dir must not be created on error");
+        assert_eq!(std::fs::read_to_string(&hc_path).unwrap(), hc_before, "history-chart.json must stay untouched");
+        assert!(!opts.repo.join("docs/img").exists());
+    }
+
+    #[test]
+    fn check_detects_stale_card_alt_date_and_stage_dir_drift() {
+        // 1. Card alt-text date drift is caught by --check and cleared by ship.
+        let (_tmp, mut opts) = fixture(false);
+        let png = tiny_png();
+        let expected_name = card::file_name(&png);
+        let src_png = opts.repo.join("out/rendered.png");
+        std::fs::create_dir_all(src_png.parent().unwrap()).unwrap();
+        std::fs::write(&src_png, &png).unwrap();
+        let readme_path = opts.repo.join("README.md");
+        let with_card = format!(
+            "![Recipe card: Demo, measured 2020-01-01](docs/img/{expected_name})\n\n{}",
+            std::fs::read_to_string(&readme_path).unwrap()
+        );
+        std::fs::write(&readme_path, with_card).unwrap();
+        opts.card_cmd = Some("true".into());
+        opts.card_out_src = Some(src_png);
+
+        let shipped = ship(&opts).unwrap();
+        assert_eq!(shipped.code, 0, "{}", joined(&shipped));
+        let updated_readme = std::fs::read_to_string(&readme_path).unwrap();
+        assert!(!updated_readme.contains("measured 2020-01-01"), "{updated_readme}");
+
+        // Freshly shipped -> --check passes (including matching alt date).
+        opts.check = true;
+        let fresh = ship(&opts).unwrap();
+        assert_eq!(fresh.code, 0, "{}", joined(&fresh));
+
+        // Corrupt only the card alt-text date -> --check detects stale README.
+        let stale_date = CARD_ALT_DATE.replace(&updated_readme, "${1}2020-01-01${2}").into_owned();
+        assert_ne!(stale_date, updated_readme);
+        std::fs::write(&readme_path, &stale_date).unwrap();
+        let drift = ship(&opts).unwrap();
+        assert_eq!(drift.code, 1, "{}", joined(&drift));
+        assert!(joined(&drift).contains("README.md"), "{}", joined(&drift));
+
+        // 2. --check with --stage-dir detects missing staged files without writing, then passes after ship.
+        let (_tmp2, mut opts2) = fixture(false);
+        let src_dir = tempfile::tempdir().unwrap();
+        std::fs::write(src_dir.path().join("qualify.json"), RECEIPT).unwrap();
+        let hc_path = opts2.repo.join("bench/history-chart.json");
+        std::fs::write(&hc_path, r#"{"title":"Test","releases":[]}"#).unwrap();
+        std::fs::write(
+            opts2.repo.join("README.md"),
+            "# Test\n\n<!-- sonde-llm:numbers:start receipt=bench/results/2026-12-22-stage/qualify.json -->\nold\n<!-- sonde-llm:numbers:end -->\n",
+        )
+        .unwrap();
+        opts2.receipt = src_dir.path().join("qualify.json");
+        opts2.stage_dir = Some(PathBuf::from("bench/results/2026-12-22-stage"));
+        opts2.check = true;
+
+        let before_ship = ship(&opts2).unwrap();
+        assert_eq!(before_ship.code, 1, "{}", joined(&before_ship));
+        assert!(joined(&before_ship).contains("2026-12-22-stage/qualify.json"), "{}", joined(&before_ship));
+        assert!(!opts2.repo.join("bench/results/2026-12-22-stage").exists());
+
+        opts2.check = false;
+        let wrote = ship(&opts2).unwrap();
+        assert_eq!(wrote.code, 0, "{}", joined(&wrote));
+
+        opts2.check = true;
+        let after_ship = ship(&opts2).unwrap();
+        assert_eq!(after_ship.code, 0, "{}", joined(&after_ship));
     }
 }

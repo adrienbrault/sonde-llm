@@ -8,7 +8,7 @@
 use serde_json::{Value, json};
 
 use super::receipt::{Cell, CellKind};
-use super::{Plan, bench_request, pass, patient, runner};
+use super::{Plan, pass, patient, qualify_request, runner};
 use crate::check::Ctx;
 use crate::cliff;
 use crate::http::{ApiError, ApiResult, Completion};
@@ -38,7 +38,7 @@ pub(crate) async fn tokens_per_line(ctx: &Ctx, seed: &str) -> Result<f64, ApiErr
     {
         return Ok(ids.len() as f64 / lines);
     }
-    let r = ctx.client.chat(json!([{"role": "user", "content": sample}]), bench_request(ctx, 1)).await?;
+    let r = ctx.client.chat(json!([{"role": "user", "content": sample}]), qualify_request(ctx, 1)).await?;
     let n = r.prompt_tokens().ok_or_else(|| ApiError::Protocol("no usage.prompt_tokens to size prompts".into()))?;
     Ok(n as f64 / lines)
 }
@@ -81,7 +81,7 @@ pub(crate) async fn ceiling_cells(
     // 400/422) so we know whether the server streams token IDs before the timed cell starts.
     let (warm_done, ask_token_ids): (Option<Vec<ApiResult<Completion>>>, bool) = match &prompts {
         Ok(p) if probe_ids && !p.is_empty() => {
-            let base = bench_request(ctx, 1);
+            let base = qualify_request(ctx, 1);
             let mut with_ids = base.clone();
             with_ids.insert("return_token_ids".into(), json!(true));
             let tasks: Vec<_> = p
@@ -108,7 +108,7 @@ pub(crate) async fn ceiling_cells(
             let has_ids = done[0].as_ref().is_ok_and(|c| c.token_ids.as_deref().is_some_and(|t| !t.is_empty()));
             (Some(done), has_ids)
         }
-        Ok(p) => (Some(pass::send(ctx, p.clone(), &bench_request(ctx, 1), None).await.done), false),
+        Ok(p) => (Some(pass::send(ctx, p.clone(), &qualify_request(ctx, 1), None).await.done), false),
         Err(_) => (None, false),
     };
     let mut levels = vec![1];
@@ -133,7 +133,7 @@ pub(crate) async fn ceiling_cells(
                     wall_s: 0.0,
                 };
                 for round in 0..cfg.ceiling_rounds {
-                    let mut req = bench_request(ctx, gen_tokens);
+                    let mut req = qualify_request(ctx, gen_tokens);
                     if c == 1 && ask_token_ids && round < 2 {
                         req.insert("return_token_ids".into(), json!(true));
                     }

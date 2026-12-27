@@ -10,6 +10,7 @@ pub mod charts;
 pub mod compare;
 pub mod history;
 pub mod history_chart;
+pub mod kl_card;
 pub mod markdown;
 pub mod qualify_report;
 pub mod quant_card;
@@ -169,6 +170,7 @@ pub struct Headline {
 /// so a receipt cannot show two different numbers under one label.
 pub(crate) struct Selection<'a> {
     pub floor_one: Option<&'a Cell>,
+    pub floor_deep: Option<&'a Cell>,
     pub ceiling_one: Option<&'a Cell>,
     /// The floor cell with the most streams.
     pub floor_widest: Option<&'a Cell>,
@@ -182,10 +184,12 @@ impl<'a> Selection<'a> {
     pub(crate) fn of(r: &'a Receipt) -> Self {
         let cells = sorted_cells(r);
         let one = |kind: CellKind| cells.iter().copied().find(|c| c.kind == kind && c.concurrency == 1);
+        let is_canonical_floor = |c: &&Cell| c.kind == CellKind::Floor && !c.id.starts_with("sampled@");
         Selection {
-            floor_one: one(CellKind::Floor),
+            floor_one: cells.iter().copied().find(|c| is_canonical_floor(c) && c.concurrency == 1),
+            floor_deep: one(CellKind::FloorDeep),
             ceiling_one: one(CellKind::Ceiling),
-            floor_widest: cells.iter().copied().filter(|c| c.kind == CellKind::Floor).max_by_key(|c| c.concurrency),
+            floor_widest: cells.iter().copied().filter(is_canonical_floor).max_by_key(|c| c.concurrency),
             ceiling_widest_aggregate: cells
                 .iter()
                 .filter(|c| c.kind == CellKind::Ceiling)
@@ -217,13 +221,14 @@ impl Headline {
     }
 }
 
-/// Cells in reading order: floor, floor + long context, ceiling, prefill; then by streams and id.
+/// Cells in reading order: floor, floor (deep), floor + long context, ceiling, prefill; then by streams and id.
 pub(crate) fn sorted_cells(r: &Receipt) -> Vec<&Cell> {
     let rank = |k: CellKind| match k {
         CellKind::Floor => 0,
-        CellKind::FloorLong => 1,
-        CellKind::Ceiling => 2,
-        CellKind::Prefill => 3,
+        CellKind::FloorDeep => 1,
+        CellKind::FloorLong => 2,
+        CellKind::Ceiling => 3,
+        CellKind::Prefill => 4,
     };
     let mut cells: Vec<&Cell> = r.cells.iter().collect();
     cells.sort_by(|a, b| {
@@ -247,6 +252,7 @@ pub(crate) fn sorted_cells(r: &Receipt) -> Vec<&Cell> {
 pub(crate) fn kind_label(kind: CellKind) -> &'static str {
     match kind {
         CellKind::Floor => "Floor",
+        CellKind::FloorDeep => "Floor (deep)",
         CellKind::FloorLong => "Floor + long context",
         CellKind::Ceiling => "Ceiling",
         CellKind::Prefill => "Cold prefill",
@@ -269,6 +275,10 @@ pub(crate) fn cell_label(c: &Cell) -> String {
                 None => kind.into(),
             }
         }
+        CellKind::FloorDeep => match c.depth_label() {
+            Some(depth) => format!("Floor (deep · {depth}) · {}", streams(c.concurrency)),
+            None => format!("{} · {}", kind_label(CellKind::FloorDeep), streams(c.concurrency)),
+        },
         kind => format!("{} · {}", kind_label(kind), streams(c.concurrency)),
     };
     if c.capacity_bound() {
@@ -306,6 +316,12 @@ pub(crate) fn hardware_line(r: &Receipt) -> String {
         })
         .collect();
     parts.extend(r.hardware.notes.iter().cloned());
+    if let Some(rl) = r.decode_roofline() {
+        parts.push(format!(
+            "{:.0}% DRAM roofline ({:.1}/{:.0} GB/s @ {:.2} GB active)",
+            rl.roofline_pct, rl.effective_bw_gbs, rl.dram_bandwidth_gbs, rl.active_bytes_gb
+        ));
+    }
     parts.join(" · ")
 }
 

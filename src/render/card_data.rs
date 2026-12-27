@@ -82,7 +82,8 @@ impl Numbers {
         }
         let cells = sorted_cells(r);
         let sel = Selection::of(r);
-        let floors: Vec<&Cell> = cells.iter().copied().filter(|c| c.kind == CellKind::Floor).collect();
+        let floors: Vec<&Cell> =
+            cells.iter().copied().filter(|c| c.kind == CellKind::Floor && !c.id.starts_with("sampled@")).collect();
         if let Some(w) = floors.windows(2).find(|w| w[0].concurrency == w[1].concurrency) {
             return Err(format!("two floor cells at {} ({} and {})", streams(w[0].concurrency), w[0].id, w[1].id));
         }
@@ -272,7 +273,12 @@ pub fn merge_with_context(
                 .map(|t| fmt_depth(t.round() as u64))
                 .or_else(|| fl.depth_label())
                 .unwrap_or_else(|| "long".into());
-            format!("{} tok/s summed · {} mixed {ldepth} c{}", fmt_num(round(csum), 1), fmt_num(round(lsum), 1), fl.concurrency)
+            format!(
+                "{} tok/s summed · {} mixed {ldepth} c{}",
+                fmt_num(round(csum), 1),
+                fmt_num(round(lsum), 1),
+                fl.concurrency
+            )
         } else {
             format!("{} tok/s summed · {} agents", fmt_num(round(csum), 1), c_max.concurrency)
         };
@@ -320,16 +326,14 @@ pub fn merge_with_context(
     if let Some(setup) = merged.get_mut("setup").and_then(Value::as_array_mut) {
         for row in setup.iter_mut() {
             let Some(arr) = row.as_array_mut() else { continue };
-            let Some(label) = arr.get(0).and_then(Value::as_str).map(str::to_string) else { continue };
+            let Some(label) = arr.first().and_then(Value::as_str).map(str::to_string) else { continue };
             let lower = label.to_ascii_lowercase();
             if lower.contains("cached code") {
                 if let Some(c_max) = ceil_widest
                     && let (Some(sum), Some(each)) = (c_max.decode_aggregate_tok_s, c_max.decode_tok_s_p50)
                 {
-                    let cdepth = c_max
-                        .prompt_tokens_p50
-                        .map(|t| fmt_depth(t.round() as u64))
-                        .unwrap_or_else(|| "64K".into());
+                    let cdepth =
+                        c_max.prompt_tokens_p50.map(|t| fmt_depth(t.round() as u64)).unwrap_or_else(|| "64K".into());
                     arr[0] = json!(format!("{cdepth} cached code · {} agents", c_max.concurrency));
                     arr[1] = json!(format!("{} each · {} sum tok/s", fmt_num(round(each), 1), fmt_num(round(sum), 1)));
                 }
@@ -371,15 +375,22 @@ pub fn merge_with_context(
                         arr[1] = json!(format!("{head} · {pdepth}"));
                     }
                 }
-            } else if lower.contains("fresh") && lower.contains("sum tok/s")
+            } else if lower.contains("fresh")
+                && lower.contains("sum tok/s")
                 && let Some(n_agents) = parse_agents_count(&label)
-                && let Some(fcell) = cells.iter().copied().find(|c| c.kind == CellKind::Floor && c.concurrency == n_agents)
+                && let Some(fcell) = cells
+                    .iter()
+                    .copied()
+                    .find(|c| c.kind == CellKind::Floor && !c.id.starts_with("sampled@") && c.concurrency == n_agents)
                 && let Some(sum) = fcell.decode_aggregate_tok_s
             {
                 arr[0] = json!(fmt_num(round(sum), 1));
             } else if lower.contains("decode step p50")
                 && let Some(n_agents) = parse_agents_count(&label)
-                && let Some(fcell) = cells.iter().copied().find(|c| c.kind == CellKind::Floor && c.concurrency == n_agents)
+                && let Some(fcell) = cells
+                    .iter()
+                    .copied()
+                    .find(|c| c.kind == CellKind::Floor && !c.id.starts_with("sampled@") && c.concurrency == n_agents)
                 && let Some(step) = fcell.step_ms_p50
             {
                 arr[0] = json!(format!("{:.1} ms", step));
@@ -390,29 +401,28 @@ pub fn merge_with_context(
     // 8. Refresh `evals` from KL report when provided.
     if let Some(kl) = ctx.kl
         && let Some(evals) = merged.get_mut("evals").and_then(Value::as_object_mut)
+        && let Some(items) = evals.get_mut("items").and_then(Value::as_array_mut)
     {
-        if let Some(items) = evals.get_mut("items").and_then(Value::as_array_mut) {
-            let mean_kl = kl.get("mean_kl").and_then(Value::as_f64);
-            let top1 = kl.get("top1_agreement").and_then(Value::as_f64);
-            let code_top1 = kl
-                .get("categories")
-                .and_then(Value::as_array)
-                .and_then(|cats| cats.iter().find(|c| c.get("category").and_then(Value::as_str) == Some("code")))
-                .and_then(|c| c.get("top1_agreement").and_then(Value::as_f64));
-            for row in items.iter_mut() {
-                let Some(arr) = row.as_array_mut() else { continue };
-                let Some(label) = arr.get(1).and_then(Value::as_str).map(str::to_string) else { continue };
-                if label.contains("Live vLLM KL")
-                    && let Some(v) = mean_kl
-                {
-                    arr[0] = json!(format!("{v:.4}"));
-                } else if label.contains("Top-1 agreement")
-                    && let Some(v) = top1
-                {
-                    arr[0] = json!(format!("{:.2}%", v * 100.0));
-                    if let Some(ct) = code_top1 {
-                        arr[1] = json!(format!("Top-1 agreement ({:.2}% code)", ct * 100.0));
-                    }
+        let mean_kl = kl.get("mean_kl").and_then(Value::as_f64);
+        let top1 = kl.get("top1_agreement").and_then(Value::as_f64);
+        let code_top1 = kl
+            .get("categories")
+            .and_then(Value::as_array)
+            .and_then(|cats| cats.iter().find(|c| c.get("category").and_then(Value::as_str) == Some("code")))
+            .and_then(|c| c.get("top1_agreement").and_then(Value::as_f64));
+        for row in items.iter_mut() {
+            let Some(arr) = row.as_array_mut() else { continue };
+            let Some(label) = arr.get(1).and_then(Value::as_str).map(str::to_string) else { continue };
+            if label.contains("Live vLLM KL")
+                && let Some(v) = mean_kl
+            {
+                arr[0] = json!(format!("{v:.4}"));
+            } else if label.contains("Top-1 agreement")
+                && let Some(v) = top1
+            {
+                arr[0] = json!(format!("{:.2}%", v * 100.0));
+                if let Some(ct) = code_top1 {
+                    arr[1] = json!(format!("Top-1 agreement ({:.2}% code)", ct * 100.0));
                 }
             }
         }
@@ -430,10 +440,10 @@ pub fn merge_with_context(
                 }
             }
         }
-        if let Some(hl) = merged.get_mut("headline").and_then(Value::as_object_mut) {
-            if hl.contains_key("results") {
-                hl.insert("results".into(), Value::String(rel.to_string()));
-            }
+        if let Some(hl) = merged.get_mut("headline").and_then(Value::as_object_mut)
+            && hl.contains_key("results")
+        {
+            hl.insert("results".into(), Value::String(rel.to_string()));
         }
     }
 
@@ -874,5 +884,41 @@ mod tests {
         assert_eq!(merged["provenance"]["cachedCode"], json!("bench/results/2026-12-21-wave8d/qualify.json"));
         assert_eq!(merged["provenance"]["gpuMemory"], json!("bench/results/2026-12-15-static/boot-audit.json"));
         assert_eq!(merged["headline"]["results"], json!("bench/results/2026-12-21-wave8d"));
+    }
+
+    #[test]
+    fn floor_deep_and_sampled_cells_render_without_colliding_with_floor_curve() {
+        let mut r = sample();
+        let floor1 = r.cell("floor@c1").unwrap().clone();
+        // A legacy sampled@c1 cell sharing CellKind::Floor must not collide with floor@c1 in card_data.
+        let mut sampled1 = floor1.clone();
+        sampled1.id = "sampled@c1".into();
+        sampled1.decode_tok_s_p50 = Some(70.0);
+        // A 128K floor-deep@c1 cell with thinking decode rate renders in markdown and qualify_report cleanly.
+        let mut deep = floor1;
+        deep.id = "floor-deep@c1".into();
+        deep.kind = CellKind::FloorDeep;
+        deep.target_tokens = Some(131_072);
+        deep.prompt_tokens_p50 = Some(131_200.0);
+        deep.cached_tokens_p50 = Some(131_040.0);
+        deep.decode_tok_s_p50 = Some(68.4);
+        deep.decode_tok_s_p10 = Some(64.2);
+        deep.thinking_decode_tok_s_p50 = Some(66.1);
+        deep.thinking_decode_tok_s_p10 = Some(62.5);
+        r.cells.push(sampled1);
+        r.cells.push(deep);
+
+        let card = data(&r, b"receipt").unwrap().unwrap();
+        assert_eq!(invariants(&card), Vec::<String>::new());
+        let md = super::super::markdown::render(&r, &[]);
+        assert!(md.contains("1 agent · deep thinking (128K)") && md.contains("68.4 tok/s"), "{md}");
+        assert!(md.contains("Floor (deep · 128K) · 1 stream"), "{md}");
+        assert!(md.contains("Thinking decode p50 (tok/s)") && md.contains("66.1"), "{md}");
+        let html = super::super::qualify_report::render(&super::super::qualify_report::Input {
+            receipt: Some(&r),
+            tool_build: "test",
+            ..Default::default()
+        });
+        assert!(html.contains("Floor deep (128K)") && html.contains("68.4") && html.contains("Think tok/s"), "{html}");
     }
 }

@@ -520,8 +520,11 @@ async fn run_with(
         request_sha256,
         verdict_sha256,
     };
-    let hardware =
-        Hardware { gpus: gpus_before.iter().map(|(g, _)| g.clone()).collect(), notes: opts.hardware_notes.clone() };
+    let hardware = Hardware {
+        gpus: gpus_before.iter().map(|(g, _)| g.clone()).collect(),
+        notes: opts.hardware_notes.clone(),
+        ..Default::default()
+    };
     let prompt_set = Some(specbench::prompt_set(&prompt_set_id(&ctx.profile), dataset));
     let mut receipt = receipt_for(ctx, &opts.recipe, "measure", created_utc, hardware, notes, prompt_set);
     receipt.workload = Some(super::fingerprint::measure(ctx, dataset, opts.class));

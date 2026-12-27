@@ -16,6 +16,7 @@ fn bench_profile() -> Value {
         "bench": {
             "dataset": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bench/prompts.jsonl"),
             "floor_requests_c1": 4, "floor_requests": 8, "floor_max_tokens": 24, "floor_prefix_tokens": 200,
+            "floor_deep_tokens": 4000, "floor_deep_requests": 3,
             "code_ctx_tokens": 2000, "code_gen_tokens": 48, "prefill_tokens": 3000,
             "prefill_ramp": [1024, 2048, 4096], "prefill_decode_tokens": 16, "long_ctx_tokens": 20000,
             "concurrency": [4, 1], "request": {"ignore_eos": true}
@@ -57,15 +58,42 @@ async fn a_qualify_run_measures_every_cell() {
     r.validate().unwrap();
     assert_eq!(
         ids(r),
-        ["floor@c1", "floor@c4", "floor-long@c4", "ceiling@c1", "ceiling@c4", "prefill@1k", "prefill@2k", "prefill@4k"]
+        [
+            "floor@c1",
+            "floor@c4",
+            "floor-deep@c1",
+            "floor-long@c4",
+            "ceiling@c1",
+            "ceiling@c4",
+            "prefill@1k",
+            "prefill@2k",
+            "prefill@4k"
+        ]
     );
     assert!(r.cells.iter().all(|c| c.errors == 0), "{:?}\n{:?}", r.cells, run.notes);
     assert!(run.notes.is_empty(), "{:?}", run.notes);
     assert_eq!(
-        requests(r, &["floor@c1", "floor@c4", "ceiling@c1", "ceiling@c4", "prefill@1k", "prefill@2k", "prefill@4k"]),
-        [4, 8, 2, 8, 1, 1, 1]
+        requests(
+            r,
+            &[
+                "floor@c1",
+                "floor@c4",
+                "floor-deep@c1",
+                "ceiling@c1",
+                "ceiling@c4",
+                "prefill@1k",
+                "prefill@2k",
+                "prefill@4k"
+            ]
+        ),
+        [4, 8, 3, 2, 8, 1, 1, 1]
     );
-    // The long slot completes requests of its own beside the eight floor requests, and records how deep its prompt ran.
+    // Deep floor reuses the prefill ramp's cached prefix and records its target depth and cached tokens.
+    let deep = r.cell("floor-deep@c1").unwrap();
+    assert_eq!(deep.target_tokens, Some(4000));
+    assert!(deep.prompt_tokens_p50.unwrap() >= 3800.0, "{deep:?}");
+    assert!(deep.cached_tokens_p50.unwrap_or(0.0) >= 3600.0, "{deep:?}");
+    // The long slot completes requests of its own beside the eight floor requests, and records its own depth and rate.
     let long = r.cell("floor-long@c4").unwrap();
     assert!(long.requests > 8, "{long:?}");
     assert!(
@@ -73,6 +101,7 @@ async fn a_qualify_run_measures_every_cell() {
             .is_some_and(|t| t > 2000.0 && t > r.cell("floor@c4").unwrap().prompt_tokens_p50.unwrap()),
         "{long:?}"
     );
+    assert!(long.long_decode_tok_s_p50.is_some_and(|v| v > 0.0), "{long:?}");
     assert!(r.cells.iter().filter(|c| !c.id.starts_with("floor-long")).all(|c| c.long_prompt_tokens.is_none()));
     for c in r.cells.iter().filter(|c| !c.id.starts_with("prefill")) {
         let measured = [
@@ -122,10 +151,25 @@ async fn floor_long_needs_a_window() {
     let run = bench(&[], Mode::Qualify, false).await;
     let r = &run.receipt;
     r.validate().unwrap();
-    assert_eq!(ids(r), ["floor@c1", "floor@c4", "ceiling@c1", "ceiling@c4", "prefill@1k", "prefill@2k", "prefill@3k"]);
     assert_eq!(
-        requests(r, &["floor@c1", "floor@c4", "ceiling@c1", "ceiling@c4", "prefill@1k", "prefill@2k", "prefill@3k"]),
-        [4, 8, 2, 8, 1, 1, 1]
+        ids(r),
+        ["floor@c1", "floor@c4", "floor-deep@c1", "ceiling@c1", "ceiling@c4", "prefill@1k", "prefill@2k", "prefill@3k"]
+    );
+    assert_eq!(
+        requests(
+            r,
+            &[
+                "floor@c1",
+                "floor@c4",
+                "floor-deep@c1",
+                "ceiling@c1",
+                "ceiling@c4",
+                "prefill@1k",
+                "prefill@2k",
+                "prefill@3k"
+            ]
+        ),
+        [4, 8, 3, 2, 8, 1, 1, 1]
     );
     assert!(r.cells.iter().all(|c| c.errors == 0), "{:?}", r.cells);
     assert!(run.notes.iter().any(|n| n.starts_with("floor-long: skipped, served window unknown")), "{:?}", run.notes);
@@ -136,7 +180,14 @@ async fn failed_requests_stay_in_the_cell_as_errors() {
     let run = bench(&["flaky"], Mode::Qualify, true).await;
     let r = &run.receipt;
     r.validate().unwrap();
-    assert!(ids(r).starts_with(&["floor@c1", "floor@c4", "floor-long@c4", "ceiling@c1", "ceiling@c4"]));
+    assert!(ids(r).starts_with(&[
+        "floor@c1",
+        "floor@c4",
+        "floor-deep@c1",
+        "floor-long@c4",
+        "ceiling@c1",
+        "ceiling@c4"
+    ]));
     assert!(r.cells.iter().map(|c| c.errors).sum::<u32>() > 0, "{:?}", r.cells);
     for (id, planned) in [("floor@c1", 4), ("floor@c4", 8)] {
         let c = r.cell(id).unwrap();
@@ -155,7 +206,10 @@ async fn a_spent_budget_leaves_every_cell_with_errors_not_a_failed_run() {
     assert!(t.elapsed().as_secs_f64() < 10.0, "took {:?}", t.elapsed());
     let r = &run.receipt;
     r.validate().unwrap();
-    assert_eq!(ids(r), ["floor@c1", "floor@c4", "floor-long@c4", "ceiling@c1", "ceiling@c4", "prefill@1k"]);
+    assert_eq!(
+        ids(r),
+        ["floor@c1", "floor@c4", "floor-deep@c1", "floor-long@c4", "ceiling@c1", "ceiling@c4", "prefill@1k"]
+    );
     for c in &r.cells {
         assert!(c.errors > 0, "{c:?}");
     }
@@ -359,6 +413,11 @@ async fn cached_cells_say_when_the_server_reports_no_cached_tokens() {
         let noted = run.notes.iter().any(|n| n.starts_with(id) && n.contains("no cached_tokens reported"));
         assert!(noted, "{id}: {:?}", run.notes);
     }
+    assert!(
+        run.notes.iter().any(|n| n.starts_with("floor-deep@c1:") && n.contains("no cached_tokens reported")),
+        "{:?}",
+        run.notes
+    );
     // Prefill ramp switches to fresh cold nonces when cached_tokens is absent.
     assert!(run.notes.iter().any(|n| n.contains("prefill ramp: server did not report")), "{:?}", run.notes);
     for id in ["prefill@1k", "prefill@2k", "prefill@4k"] {
@@ -375,7 +434,10 @@ async fn empty_prefill_ramp_uses_legacy_cold_prefill_cell() {
     let run = bench_with(&[], Mode::Qualify, true, p, 120.0).await;
     let r = &run.receipt;
     r.validate().unwrap();
-    assert_eq!(ids(r), ["floor@c1", "floor@c4", "floor-long@c4", "ceiling@c1", "ceiling@c4", "prefill"]);
+    assert_eq!(
+        ids(r),
+        ["floor@c1", "floor@c4", "floor-deep@c1", "floor-long@c4", "ceiling@c1", "ceiling@c4", "prefill"]
+    );
     let prefill = r.cell("prefill").unwrap();
     assert_eq!((prefill.requests, prefill.errors, prefill.cached_tokens_p50), (3, 0, None), "{prefill:?}");
     assert!(prefill.prompt_tokens_p50.unwrap() >= 2900.0 && prefill.prefill_tok_s.unwrap() > 0.0, "{prefill:?}");

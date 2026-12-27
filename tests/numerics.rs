@@ -128,6 +128,8 @@ async fn numerics_save_ref_and_verdict_end_to_end() {
         .unwrap();
     assert!(out.status.success(), "A1 failed: {}", String::from_utf8_lossy(&out.stderr));
     assert!(a1.is_file());
+    let a1_text = std::fs::read_to_string(&a1).unwrap();
+    assert!(!a1_text.contains("base_url") && !a1_text.contains("127.0.0.1"), "saved ref leaked endpoint: {a1_text}");
 
     // 2. Capture second baseline reference A2 (slight perturbation, forks late at pos 20).
     {

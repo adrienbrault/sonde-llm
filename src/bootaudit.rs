@@ -77,6 +77,26 @@ pattern!(UNKNOWN_ENV, r"Unknown vLLM environment variable detected: (\S+)");
 pattern!(KV_PADDING, r"may waste at most ([\d.]+)% KV cache memory");
 pattern!(NON_DEFAULT_ARGS, r"\bnon-default args: (\{.*\})\s*$");
 
+// oMLX / MLX boot, optimization, and speculative decoding (MTP) runtime patterns.
+pattern!(OMLX_VERSION, r"(?i)\boMLX\s+v?([\w.+-]+)|\bmlx[-_]lm\s+v?([\w.+-]+)");
+pattern!(OMLX_MODEL_LOADED, r"(?i)(?:Loaded model\b.*? in|Model loaded in) ([\d.]+) ?s");
+pattern!(OMLX_MODEL_SIZE, r"(?i)(?:Model size|Weights size|Loaded weights)[:=]\s*([\d.]+)\s*(GiB|GB)");
+pattern!(
+    OMLX_OPT_LINE,
+    r"(?i)\b(?:FitQ|FITQ\d?|sparse[ _-]?mxfp4|mxfp4|w4a8|int8[ _-]act|a8[ _-]quant|paged[ _-]?cache|memory[ _-]?guard|mlx_memory_limit|turboquant)\b"
+);
+pattern!(OMLX_READY, r"(?i)oMLX server (?:ready|listening|started)|Listening on https?://");
+pattern!(MTP_LINE, r"\bMTP(?:\[[^\]]*\]|\s+stats?:)");
+pattern!(MTP_TOKENS, r"\btokens?=(\d+)");
+pattern!(MTP_CYCLES, r"\bcycles?=(\d+)");
+pattern!(MTP_TOK_PER_CYC, r"\btok(?:ens)?/cyc(?:le)?=([\d.]+)");
+pattern!(MTP_ACCEPT_PCT, r"\baccept(?:_rate)?=([\d.]+)%");
+pattern!(MTP_ACCEPT_FRAC, r"(?:\baccept(?:ed)?=[^(]*\(|\baccepted=)(\d+)/(\d+)");
+pattern!(MTP_BACKBONE_MS, r"\bbackbone(?:_ms)?=([\d.]+)\s*(?:ms(?:/cyc)?)?");
+pattern!(MTP_DRAFT_MS, r"\b(?:mtp|draft)(?:_ms)?=([\d.]+)\s*(?:ms(?:/cyc)?)?");
+pattern!(MTP_SAMPLE_MS, r"\bsample(?:_ms)?=([\d.]+)\s*(?:ms(?:/cyc)?)?");
+pattern!(MTP_CACHE_MS, r"\bcache(?:_ms)?=([\d.]+)\s*(?:ms(?:/cyc)?)?");
+
 /// Words that mark an argument as able to hold a credential, matched anywhere in its name (case-insensitive): such an
 /// argument is never copied out of a log or into a release manifest, whatever its value. A pattern, so a name not seen
 /// before (`admin_api_key`, `otlp_headers`) stays out too.
@@ -396,7 +416,7 @@ pub struct Flag {
 pub struct Audit {
     pub schema: String,
     pub tool: ToolInfo,
-    /// vllm, tabbyapi or unknown.
+    /// `vllm`, `tabbyapi`, `omlx` or `unknown`.
     pub engine: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
@@ -411,6 +431,12 @@ pub struct Audit {
     pub kv: Kv,
     pub compile: Compile,
     pub flags: Vec<Flag>,
+    /// Recognized runtime optimizations logged by the engine (e.g. oMLX FitQ, A8, sparse MXFP4, paged cache, memory guard).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub optimizations: Vec<String>,
+    /// Aggregated speculative-decoding cycle stats parsed from `MTP[...]` runtime lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speculative: Option<crate::bench::receipt::SpeculativeStats>,
     /// The engine's own record of its non-default arguments (vLLM's `non-default args: {...}` line), name to value:
     /// string literals unquoted, other values as printed. Credentials are left out ([`is_credential`]). Absent when
     /// the log has no such line, it does not parse, or several such lines differ; and in audits written before it was
@@ -498,7 +524,19 @@ pub fn audit(text: &str) -> Audit {
     let (mut autotune_start, mut autotune_end) = (None::<f64>, None::<f64>);
     let (mut tabby_loading, mut tabby_done) = (None::<f64>, None::<f64>);
     let (mut ready_final, mut ready_other) = (None::<Option<f64>>, None::<Option<f64>>);
-    let (mut vllm, mut tabby, mut version) = (false, false, None);
+    let (mut vllm, mut tabby, mut omlx, mut version) = (false, false, false, None);
+    let mut optimizations: Vec<String> = Vec::new();
+    let mut mtp_requests = 0usize;
+    let mut mtp_tokens = 0u64;
+    let mut mtp_cycles = 0u64;
+    let mut mtp_accepted = 0u64;
+    let mut mtp_proposed = 0u64;
+    let mut mtp_tpc_vals: Vec<f64> = Vec::new();
+    let mut mtp_acc_vals: Vec<f64> = Vec::new();
+    let mut mtp_backbone: Vec<(f64, f64)> = Vec::new();
+    let mut mtp_draft: Vec<(f64, f64)> = Vec::new();
+    let mut mtp_sample: Vec<(f64, f64)> = Vec::new();
+    let mut mtp_cache: Vec<(f64, f64)> = Vec::new();
     let mut matched: BTreeMap<&str, (usize, usize, String, Vec<String>)> = BTreeMap::new();
     // The first engine-args line (its number and parse), and how a later one disagrees with it.
     let mut args: Option<(usize, Option<EngineArgs>)> = None;
@@ -518,14 +556,70 @@ pub fn audit(text: &str) -> Audit {
         let m = l.msg.as_str();
         vllm |= !l.proc_.is_empty() || m.contains("vLLM") || m.contains("LLM engine");
         tabby |= m.contains("TabbyAPI") || m.contains("Serving OAI API") || EXL_VERSION.is_match(m);
+        omlx |= m.contains("oMLX")
+            || m.contains("omlx")
+            || m.contains("mlx-lm")
+            || m.contains("mlx_lm")
+            || m.contains("PagedCacheManager")
+            || m.contains("Lightning MTP")
+            || MTP_LINE.is_match(m);
         if version.is_none() {
             if let Some(c) = VLLM_VERSION.captures(m) {
                 version = Some(c[1].to_string());
             } else if let Some(c) = EXL_VERSION.captures(m) {
                 version = Some(format!("{} {}", c[1].to_lowercase(), &c[2]));
+            } else if let Some(c) = OMLX_VERSION.captures(m) {
+                version = c.get(1).or_else(|| c.get(2)).map(|g| g.as_str().to_string());
             }
         }
         let f = |c: &regex::Captures, i: usize| c.get(i).and_then(|g| num(g.as_str()));
+        if let Some(v) = OMLX_MODEL_LOADED.captures(m).and_then(|c| f(&c, 1)) {
+            p.weights_s = max_opt(p.weights_s, v);
+        }
+        if let Some(c) = OMLX_MODEL_SIZE.captures(m)
+            && let Some(v) = f(&c, 1)
+        {
+            let gib = if c[2].eq_ignore_ascii_case("GB") { round2(v / 1.073_741_824) } else { v };
+            weights_gib = max_opt(weights_gib, gib);
+        }
+        if OMLX_OPT_LINE.is_match(m) && !MTP_LINE.is_match(m) {
+            let clean: String = m.chars().take(160).collect();
+            if !optimizations.contains(&clean) && optimizations.len() < 16 {
+                optimizations.push(clean);
+            }
+        }
+        if MTP_LINE.is_match(m) {
+            mtp_requests += 1;
+            let cyc = MTP_CYCLES.captures(m).and_then(|c| c[1].parse::<u64>().ok()).unwrap_or(0);
+            let toks = MTP_TOKENS.captures(m).and_then(|c| c[1].parse::<u64>().ok()).unwrap_or(0);
+            mtp_tokens = mtp_tokens.saturating_add(toks);
+            mtp_cycles = mtp_cycles.saturating_add(cyc);
+            if let Some(v) = MTP_TOK_PER_CYC.captures(m).and_then(|c| f(&c, 1)) {
+                mtp_tpc_vals.push(v);
+            }
+            if let Some(v) = MTP_ACCEPT_PCT.captures(m).and_then(|c| f(&c, 1)) {
+                mtp_acc_vals.push(v);
+            }
+            if let Some(c) = MTP_ACCEPT_FRAC.captures(m)
+                && let (Ok(a), Ok(pr)) = (c[1].parse::<u64>(), c[2].parse::<u64>())
+            {
+                mtp_accepted = mtp_accepted.saturating_add(a);
+                mtp_proposed = mtp_proposed.saturating_add(pr);
+            }
+            let w = if cyc > 0 { cyc as f64 } else { 1.0 };
+            if let Some(v) = MTP_BACKBONE_MS.captures(m).and_then(|c| f(&c, 1)) {
+                mtp_backbone.push((v, w));
+            }
+            if let Some(v) = MTP_DRAFT_MS.captures(m).and_then(|c| f(&c, 1)) {
+                mtp_draft.push((v, w));
+            }
+            if let Some(v) = MTP_SAMPLE_MS.captures(m).and_then(|c| f(&c, 1)) {
+                mtp_sample.push((v, w));
+            }
+            if let Some(v) = MTP_CACHE_MS.captures(m).and_then(|c| f(&c, 1)) {
+                mtp_cache.push((v, w));
+            }
+        }
         if let Some(c) = MODEL_LOADING.captures(m) {
             weights_gib = f(&c, 1).map_or(weights_gib, |v| max_opt(weights_gib, v));
             model_loading = f(&c, 2).map_or(model_loading, |v| max_opt(model_loading, v));
@@ -594,7 +688,7 @@ pub fn audit(text: &str) -> Audit {
         if READY_FINAL.is_match(m) && ready_final.is_none() {
             ready_final = Some(known_t);
         }
-        if READY.is_match(m) && ready_other.is_none() {
+        if (READY.is_match(m) || OMLX_READY.is_match(m)) && ready_other.is_none() {
             ready_other = Some(known_t);
         }
         if matches!(l.level.as_deref(), Some("ERROR" | "CRITICAL"))
@@ -695,11 +789,45 @@ pub fn audit(text: &str) -> Audit {
             Vec::new(),
         );
     }
+    let weighted_mean = |pairs: &[(f64, f64)]| -> Option<f64> {
+        let wsum: f64 = pairs.iter().map(|(_, w)| *w).sum();
+        (wsum > 0.0).then(|| round2(pairs.iter().map(|(v, w)| v * w).sum::<f64>() / wsum))
+    };
+    let speculative = (mtp_requests > 0).then(|| {
+        let mean_tok_per_cycle = if mtp_cycles > 0 && mtp_tokens > 0 {
+            Some(round2(mtp_tokens as f64 / mtp_cycles as f64))
+        } else {
+            crate::stats::mean(&mtp_tpc_vals).map(round2)
+        };
+        let accept_rate_pct = if mtp_proposed > 0 {
+            Some(round2(mtp_accepted as f64 / mtp_proposed as f64 * 100.0))
+        } else {
+            crate::stats::mean(&mtp_acc_vals).map(round2)
+        };
+        crate::bench::receipt::SpeculativeStats {
+            requests: mtp_requests,
+            total_tokens: mtp_tokens,
+            total_cycles: mtp_cycles,
+            mean_tok_per_cycle,
+            accepted_drafts: mtp_accepted,
+            proposed_drafts: mtp_proposed,
+            accept_rate_pct,
+            backbone_ms_per_cycle: weighted_mean(&mtp_backbone),
+            mtp_ms_per_cycle: weighted_mean(&mtp_draft),
+            sample_ms_per_cycle: weighted_mean(&mtp_sample),
+            cache_ms_per_cycle: weighted_mean(&mtp_cache),
+            optimizations: optimizations.clone(),
+        }
+    });
     let ready = ready_at.is_some();
     if !ready {
         push("not-ready", 1, None, "no startup-complete or listening line".into(), Vec::new());
     }
-    if p.rows().iter().all(|(_, v)| v.is_none()) && kv.tokens.is_none() {
+    if p.rows().iter().all(|(_, v)| v.is_none())
+        && kv.tokens.is_none()
+        && speculative.is_none()
+        && optimizations.is_empty()
+    {
         push("nothing-recognised", 1, None, "no phase or KV pool line recognised".into(), Vec::new());
     }
     let kept = if args_conflict.is_some() { None } else { args.and_then(|(_, a)| a) };
@@ -710,6 +838,8 @@ pub fn audit(text: &str) -> Audit {
             "vllm"
         } else if tabby {
             "tabbyapi"
+        } else if omlx {
+            "omlx"
         } else {
             "unknown"
         }
@@ -724,6 +854,8 @@ pub fn audit(text: &str) -> Audit {
         kv,
         compile,
         flags,
+        optimizations,
+        speculative,
         engine_args: kept.as_ref().map(|e| e.args.clone()),
         engine_args_withheld: kept.map(|e| e.withheld).unwrap_or_default(),
         engine_args_conflict: args_conflict,
@@ -848,6 +980,38 @@ impl Audit {
                 base, self.kv.group_sizes
             ));
         }
+        if !self.optimizations.is_empty() {
+            out.push_str(&format!("optimizations  {} detected\n", self.optimizations.len()));
+            for opt in self.optimizations.iter().take(6) {
+                out.push_str(&format!("  - {opt}\n"));
+            }
+        }
+        if let Some(sp) = &self.speculative {
+            let mut parts = vec![format!("{} req(s)", sp.requests)];
+            if let Some(tpc) = sp.mean_tok_per_cycle {
+                parts.push(format!("{tpc:.2} tok/cycle"));
+            }
+            if let Some(acc) = sp.accept_rate_pct {
+                if sp.proposed_drafts > 0 {
+                    parts.push(format!("accept {acc:.1}% ({}/{})", sp.accepted_drafts, sp.proposed_drafts));
+                } else {
+                    parts.push(format!("accept {acc:.1}%"));
+                }
+            }
+            if let Some(b) = sp.backbone_ms_per_cycle {
+                parts.push(format!("backbone {b:.2} ms/cyc"));
+            }
+            if let Some(m) = sp.mtp_ms_per_cycle {
+                parts.push(format!("mtp {m:.2} ms/cyc"));
+            }
+            if let Some(s) = sp.sample_ms_per_cycle {
+                parts.push(format!("sample {s:.2} ms/cyc"));
+            }
+            if let Some(c) = sp.cache_ms_per_cycle {
+                parts.push(format!("cache {c:.2} ms/cyc"));
+            }
+            out.push_str(&format!("speculative    {}\n", parts.join(" · ")));
+        }
         for f in &self.flags {
             let sev = if f.severity == "warn" { "WARN" } else { "info" };
             let at = f.line.map(|l| format!(" line {l}")).unwrap_or_default();
@@ -963,5 +1127,38 @@ mod tests {
                 n["checks"]["boot"].as_array().map_or(vec![], |a| a.iter().filter_map(|v| v.as_str()).collect());
             assert!(boot.contains(&id), "{id} is not a boot check of {need} in needs.json");
         }
+    }
+
+    #[test]
+    fn omlx_boot_and_mtp_speculative_stats_are_parsed() {
+        let log = "\
+2026-12-27 10:00:00 INFO oMLX v0.4.1 starting server
+2026-12-27 10:00:01 INFO Model size: 24.6 GB
+2026-12-27 10:00:03 INFO Enabled FitQ W4A8 sparse MXFP4 projection + PagedCacheManager + memory_guard
+2026-12-27 10:00:05 INFO Loaded model demo-model in 4.32s
+2026-12-27 10:00:06 INFO Uvicorn running on http://127.0.0.1:8000
+2026-12-27 10:00:12 INFO MTP[req=1] tokens=300 cycles=100 tok/cycle=3.00 accept=66.7% (200/300) backbone=4.0ms/cyc mtp=1.0ms/cyc sample=0.3ms/cyc cache=0.2ms/cyc
+2026-12-27 10:00:20 INFO MTP[req=2] tokens=360 cycles=100 tok/cycle=3.60 accept=86.7% (260/300) backbone=4.4ms/cyc mtp=1.2ms/cyc sample=0.3ms/cyc cache=0.2ms/cyc
+";
+        let a = audit(log);
+        assert_eq!(a.engine, "omlx");
+        assert_eq!(a.version.as_deref(), Some("0.4.1"));
+        assert!(a.ready);
+        assert_eq!(a.phases.weights_s, Some(4.32));
+        assert!(a.weights_gib.unwrap() > 22.0 && a.weights_gib.unwrap() < 23.5);
+        assert!(!a.optimizations.is_empty());
+        assert!(!a.flags.iter().any(|f| f.id == "nothing-recognised"), "{:?}", a.flags);
+        let sp = a.speculative.as_ref().expect("speculative parsed");
+        assert_eq!((sp.requests, sp.total_tokens, sp.total_cycles), (2, 660, 200));
+        assert_eq!(sp.mean_tok_per_cycle, Some(3.3));
+        assert_eq!((sp.accepted_drafts, sp.proposed_drafts), (460, 600));
+        assert_eq!(sp.accept_rate_pct, Some(76.67));
+        assert_eq!(sp.backbone_ms_per_cycle, Some(4.2));
+        assert_eq!(sp.mtp_ms_per_cycle, Some(1.1));
+        assert_eq!(sp.sample_ms_per_cycle, Some(0.3));
+        assert_eq!(sp.cache_ms_per_cycle, Some(0.2));
+        let term = a.terminal();
+        assert!(term.contains("speculative    2 req(s) · 3.30 tok/cycle · accept 76.7% (460/600)"), "{term}");
+        assert!(term.contains("optimizations  1 detected"), "{term}");
     }
 }
