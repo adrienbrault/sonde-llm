@@ -517,7 +517,14 @@ fn credit_md(c: &Credit) -> String {
         None => author,
     };
     let kind = c.kind.as_deref().map(|k| format!(" [{}]", md(k))).unwrap_or_default();
-    let commit = c.commit.as_deref().map(|s| format!(" @ {}", code(&s[..s.len().min(12)]))).unwrap_or_default();
+    let commit = c
+        .commit
+        .as_deref()
+        .map(|s| {
+            let short: String = s.chars().take(12).collect();
+            format!(" @ {}", code(&short))
+        })
+        .unwrap_or_default();
     format!("- {who}{kind}{commit}: {}", md(&c.what))
 }
 

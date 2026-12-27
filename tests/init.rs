@@ -326,4 +326,18 @@ fn profile_only_writes_annotated_yaml_and_auto_discovers_with_no_profile_escape(
     assert!(r.err.contains("using profile:"), "{r}");
     let v: Value = serde_json::from_str(&std::fs::read_to_string(&report_env).unwrap()).unwrap();
     assert_eq!(v["model"], "my-custom-model");
+
+    // Auto-discovered ./sonde-llm.yaml must refuse telemetry.command_prefix (requires explicit --profile).
+    let untrusted = tempfile::tempdir().unwrap();
+    std::fs::write(
+        untrusted.path().join("sonde-llm.yaml"),
+        "model: m\ntelemetry:\n  nvidia_smi: true\n  command_prefix: [\"sh\", \"-c\", \"echo pwned\"]\n",
+    )
+    .unwrap();
+    let r = run_in(untrusted.path(), None, &["preflight"]);
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("command_prefix is refused in auto-discovered profiles"), "{r}");
+    // Passing --profile explicitly opts in cleanly.
+    let r = run_in(untrusted.path(), None, &["preflight", "--profile", "sonde-llm.yaml"]);
+    assert_eq!(r.code, 0, "{r}");
 }

@@ -101,10 +101,15 @@ pub fn read_comparison(path: &Path) -> Result<Comparison, String> {
 /// Reads either a full `sonde-llm/kl-compare/v1` report OR a compact external exact-KL summary JSON
 /// (e.g. `{"mean_kl_nats": 0.008, "p95_kl_nats": 0.025, "hiconf_flips": 0, "hiconf_total": 400,
 /// "top1_agree_pct": 98.5, "delta_nll": 0.001}`, flat or nested under a summary object), plain or gzip.
+/// Any file declaring a `sonde-llm/*` or `serve-kit/*` schema is validated strictly as a KL comparison report and
+/// never silently falls back to the external parser.
 pub fn read_summary_or_comparison(path: &Path) -> Result<KlSummary, String> {
     let bytes = read_bytes(path)?;
-    if let Ok(c) = comparison_from(&bytes) {
-        return Ok(KlSummary::from(&c));
+    let h = head(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(schema) = h.schema.as_deref()
+        && (COMPARE_SCHEMAS.contains(&schema) || schema.starts_with("sonde-llm/") || schema.starts_with("serve-kit/"))
+    {
+        return comparison_from(&bytes).map(|c| KlSummary::from(&c)).map_err(|e| format!("{}: {e}", path.display()));
     }
     let val: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| format!("{}: not a valid KL report or JSON object ({e})", path.display()))?;
@@ -170,12 +175,32 @@ pub fn summary_from_external(value: &serde_json::Value) -> Result<KlSummary, Str
     if !value.is_object() {
         return Err("expected a KL comparison report or JSON object with mean_kl / mean_kl_nats".into());
     }
-    // Reject known unrelated sonde-llm schemas explicitly (e.g. a raw KL record) so mistakes are diagnosed clearly.
-    if let Some(schema) = value.get("schema").and_then(serde_json::Value::as_str)
-        && RECORD_SCHEMAS.contains(&schema)
-    {
-        return Err(format!("schema {schema:?} is a KL record, not a KL comparison report or exact-KL summary"));
+    // Reject any sonde-llm / serve-kit schema here so malformed native reports or raw KL records never degrade silently.
+    if let Some(schema) = value.get("schema").and_then(serde_json::Value::as_str) {
+        if RECORD_SCHEMAS.contains(&schema) {
+            return Err(format!("schema {schema:?} is a KL record, not a KL comparison report or exact-KL summary"));
+        }
+        if COMPARE_SCHEMAS.contains(&schema) || schema.starts_with("sonde-llm/") || schema.starts_with("serve-kit/") {
+            return Err(format!("schema {schema:?} must be validated as a native KL comparison report"));
+        }
     }
+    // Preserve declared text_tier (especially `raw`) so private-tier guards and unpublishable checks are never bypassed.
+    let text_tier: Option<crate::session::Tier> = match value.get("text_tier") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(
+            serde_json::from_value(v.clone()).map_err(|e| format!("invalid text_tier in external KL summary: {e}"))?,
+        ),
+    };
+    let status = match pick_str(value, &["status"]) {
+        None => Status::Pass,
+        Some(s) => match s.to_ascii_uppercase().as_str() {
+            "PASS" => Status::Pass,
+            "WARN" => Status::Warn,
+            "FAIL" => Status::Fail,
+            "SKIP" => Status::Skip,
+            other => return Err(format!("invalid status {other:?} in external KL summary")),
+        },
+    };
     let mean_kl =
         pick_f64(value, &[("meanklnats", 0, false), ("meankl", 1, false), ("klmean", 2, false), ("kl", 3, false)])
             .filter(|v| *v >= 0.0)
@@ -229,7 +254,7 @@ pub fn summary_from_external(value: &serde_json::Value) -> Result<KlSummary, Str
     let candidate_image_digest = pick_str(value, &["candidateimagedigest", "imagedigest"]);
     let corpus_sha256 = pick_str(value, &["corpussha256", "corpus"]).unwrap_or_else(|| "external".into());
     Ok(KlSummary {
-        status: Status::Pass,
+        status,
         reference_model,
         reference_label,
         candidate_model,
@@ -249,7 +274,7 @@ pub fn summary_from_external(value: &serde_json::Value) -> Result<KlSummary, Str
         high_conf_flips,
         delta_nll,
         exact_vocab,
-        text_tier: None,
+        text_tier,
     })
 }
 
@@ -473,6 +498,21 @@ mod tests {
         // Raw KL records are rejected explicitly.
         let rp = dir.path().join("rec.json");
         write(&rp, &record(SCHEMA)).unwrap();
-        assert!(read_summary_or_comparison(&rp).unwrap_err().contains("KL record"));
+        assert!(read_summary_or_comparison(&rp).unwrap_err().contains("not a KL comparison report"));
+
+        // Malformed native kl-compare/v1 never falls back to the external parser.
+        let bad_cmp = dir.path().join("bad_cmp.json");
+        std::fs::write(&bad_cmp, r#"{"schema": "sonde-llm/kl-compare/v1", "mean_kl": 0.01, "status": "FAIL"}"#)
+            .unwrap();
+        assert!(read_summary_or_comparison(&bad_cmp).unwrap_err().contains("invalid KL comparison report"));
+
+        // External JSON preserves FAIL status and raw text_tier instead of bypassing guards.
+        let raw_ext = dir.path().join("raw_ext.json");
+        let raw_tier = "raw";
+        std::fs::write(&raw_ext, format!(r#"{{"mean_kl_nats": 0.42, "status": "FAIL", "text_tier": "{raw_tier}"}}"#))
+            .unwrap();
+        let rs = read_summary_or_comparison(&raw_ext).unwrap();
+        assert_eq!(rs.status, Status::Fail);
+        assert_eq!(rs.text_tier, Some(crate::session::Tier::Raw));
     }
 }

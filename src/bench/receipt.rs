@@ -637,7 +637,7 @@ impl PassStats {
 pub fn pooled_double_share<'a>(passes: impl IntoIterator<Item = &'a PassStats>) -> Option<f64> {
     let (doubles, lone) =
         passes.into_iter().map(PassStats::double_gap_counts).fold((0.0, 0.0), |(d, n), (x, y)| (d + x, n + y));
-    (lone > 0.0).then(|| doubles / lone)
+    (lone > 0.0).then_some(doubles / lone)
 }
 
 /// A shape's passes together: means over passes, and their spread.
@@ -926,16 +926,37 @@ impl Credit {
         format!("{} ({})", self.author, self.what)
     }
 
-    /// Markdown bullet line with link and commit when present.
+    /// Markdown bullet line with escaped text, safe link, and char-safe commit prefix.
     pub fn markdown_line(&self) -> String {
-        let who = match &self.repo {
-            Some(r) if r.starts_with("http://") || r.starts_with("https://") => format!("[{}]({r})", self.author),
-            Some(r) => format!("{} (`{r}`)", self.author),
-            None => self.author.clone(),
+        let esc = |s: &str| {
+            s.replace('\\', "\\\\")
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('[', "\\[")
+                .replace(']', "\\]")
+                .replace('|', "\\|")
+                .replace('`', "\\`")
         };
-        let kind = self.kind.as_deref().map(|k| format!(" [{k}]")).unwrap_or_default();
-        let commit = self.commit.as_deref().map(|c| format!(" @ `{}`", &c[..c.len().min(12)])).unwrap_or_default();
-        format!("- {who}{kind}{commit}: {}", self.what)
+        let author = esc(&self.author);
+        let who = match &self.repo {
+            Some(r) if r.starts_with("http://") || r.starts_with("https://") => {
+                let url = r.replace([' ', '(', ')', '<', '>', '\n', '\r'], "");
+                format!("[{author}]({url})")
+            }
+            Some(r) => format!("{author} (`{}`)", r.replace('`', "")),
+            None => author,
+        };
+        let kind = self.kind.as_deref().map(|k| format!(" [{}]", esc(k))).unwrap_or_default();
+        let commit = self
+            .commit
+            .as_deref()
+            .map(|c| {
+                let short: String = c.chars().take(12).collect();
+                format!(" @ `{}`", short.replace('`', ""))
+            })
+            .unwrap_or_default();
+        format!("- {who}{kind}{commit}: {}", esc(&self.what))
     }
 }
 

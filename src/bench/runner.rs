@@ -211,7 +211,7 @@ pub(crate) fn decode_aggregate(streams: &[Stream], concurrency: u32) -> Option<f
         }
         (decoding, sum, prev) = (decoding + dn, sum + dr, t);
     }
-    (span > 0.0).then(|| area / span)
+    (span > 0.0).then_some(area / span)
 }
 
 /// The cell's statistics over its measured requests; everything else planned is an error, noted with its causes.

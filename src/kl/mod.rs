@@ -1016,7 +1016,7 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         (None, None, None)
     };
     let (hc_pos_opt, hc_flips_opt, hc_rate_opt) = if !kls.is_empty() {
-        let rate = (high_conf_positions > 0).then(|| high_conf_flips as f64 / high_conf_positions as f64);
+        let rate = (high_conf_positions > 0).then_some(high_conf_flips as f64 / high_conf_positions as f64);
         (Some(high_conf_positions), Some(high_conf_flips), rate)
     } else {
         (None, None, None)

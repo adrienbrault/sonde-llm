@@ -831,7 +831,7 @@ impl DecodeRun {
     }
     fn agreement(&self) -> Option<f64> {
         let (agree, tokens) = self.totals();
-        (tokens > 0).then(|| agree as f64 / tokens as f64)
+        (tokens > 0).then_some(agree as f64 / tokens as f64)
     }
     /// (mean, max) |Δ logprob| over every generated token; None when a request lacked decode logprobs.
     fn drift(&self) -> Option<(f64, f64)> {

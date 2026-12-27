@@ -319,9 +319,12 @@ def tier_of(bundle, *outputs):
     .sonde-private marker, checked before any request."""
     tier = bundle.get("text_tier")
     for path in outputs:
-        marker = os.path.join(os.path.dirname(os.path.abspath(path)), ".sonde-private")
-        if tier == "raw" and not os.path.isfile(marker):
-            raise Refused("a raw-tier output goes only into a directory holding .sonde-private")
+        if tier == "raw":
+            if os.path.islink(path):
+                raise Refused("a raw-tier output refuses a symlink destination")
+            marker = os.path.join(os.path.dirname(os.path.abspath(path)), ".sonde-private")
+            if not os.path.isfile(marker):
+                raise Refused("a raw-tier output goes only into a directory holding .sonde-private")
     return tier
 
 

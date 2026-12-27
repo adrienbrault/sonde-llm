@@ -84,7 +84,7 @@ impl Req {
     fn stream_in(&self, s0: f64, s1: f64, mean: f64) -> Option<Stream> {
         let (a, b) = (self.steps.first()?.max(s0), self.steps.last()?.min(s1));
         let tokens = self.decode_frames_in(s0, s1) as f64 * self.tokens_per_frame().unwrap_or(mean);
-        (b > a && tokens > 0.0).then(|| Stream { rate: tokens / (b - a), t0: a, t1: b })
+        (b > a && tokens > 0.0).then_some(Stream { rate: tokens / (b - a), t0: a, t1: b })
     }
 
     /// Time inside [s0, s1) between the request's first and last output frames.
@@ -182,7 +182,7 @@ impl Book {
             .iter()
             .filter(|r| r.tokens_per_frame().is_some() && keep(r))
             .fold((0u64, 0usize), |(t, f), r| (t + r.tokens.unwrap_or(0), f + r.steps.len()));
-        (frames > 0).then(|| tokens as f64 / frames as f64)
+        (frames > 0).then_some(tokens as f64 / frames as f64)
     }
 
     /// Every token emitted inside [s0, s1); frames of requests without usage count `mean` tokens.
@@ -197,7 +197,7 @@ impl Book {
             tokens += r.decode_frames_in(w0, w1) as f64 * r.tokens_per_frame().unwrap_or(mean);
             active += r.active_in(w0, w1);
         }
-        (active > 0.0).then(|| tokens / active)
+        (active > 0.0).then_some(tokens / active)
     }
 
     /// Throughput of each of `n` equal batches of [w0, w1).

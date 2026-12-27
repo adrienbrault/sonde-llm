@@ -328,7 +328,7 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
                 s.candidate_model, ctx.client.model
             ));
         }
-        if s.candidate_image_digest.is_none() && s.exact_vocab != Some(true) {
+        if s.candidate_image_digest.is_none() {
             receipt.notes.push(format!(
                 "the KL report {name} names no image digest (kl record --image-digest): not tied to this image"
             ));
@@ -882,7 +882,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
                 s.candidate_model, served_model
             ));
         }
-        if s.candidate_image_digest.is_none() && s.exact_vocab != Some(true) {
+        if s.candidate_image_digest.is_none() {
             receipt.notes.push(format!(
                 "the KL report {name} names no image digest (kl record --image-digest): not tied to this image"
             ));

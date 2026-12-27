@@ -319,6 +319,9 @@ pub(crate) enum Release {
         /// Shell command (`sh -c`) to render an external recipe card PNG (supports `{card_out}` or `--card-out-src`).
         #[arg(long)]
         card_cmd: Option<String>,
+        /// Allow executing `card_cmd` defined in `<repo>/bench/ship.json` (refused by default).
+        #[arg(long)]
+        allow_config_cmd: bool,
         /// File path written by `--card-cmd` (hashed into `docs/img/recipe-card-<sha8>.png`).
         #[arg(long)]
         card_out_src: Option<PathBuf>,
@@ -326,7 +329,7 @@ pub(crate) enum Release {
         #[arg(long, value_enum)]
         theme: Option<ShipThemeArg>,
         /// Stage and sanitize the receipt (+ sibling `gate.json`, `--kl`, `--publish-record`) into this repo-relative
-        /// directory (e.g. `bench/results/2026-12-21-wave8d`) and upsert it into `bench/history-chart.json`.
+        /// directory (e.g. `bench/results/2026-12-21-r2`) and upsert it into `bench/history-chart.json`.
         #[arg(long)]
         stage_dir: Option<PathBuf>,
         /// Optional `sonde-llm kl` JSON report to stage as `kl.json`, feed into `history-chart.json`, and sync into
@@ -853,6 +856,7 @@ pub(super) async fn run_release(cmd: Release) -> anyhow::Result<i32> {
             results_dir,
             card_recipe,
             card_cmd,
+            allow_config_cmd,
             card_out_src,
             theme,
             stage_dir,
@@ -876,6 +880,7 @@ pub(super) async fn run_release(cmd: Release) -> anyhow::Result<i32> {
                 results_dir,
                 card_recipe,
                 card_cmd,
+                allow_config_cmd,
                 card_out_src,
                 theme: theme.map(Into::into),
                 stage_dir,

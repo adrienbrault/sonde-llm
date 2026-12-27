@@ -617,26 +617,37 @@ pub(crate) fn is_config(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ConfigError>().is_some() || matches!(e.downcast_ref::<ApiError>(), Some(ApiError::Config(_)))
 }
 
+/// Where a loaded target profile came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ProfileSource {
+    /// Passed explicitly on the command line (`--profile`).
+    Explicit,
+    /// Configured explicitly via `$SONDE_PROFILE`.
+    Env,
+    /// Auto-discovered from `./sonde-llm.{yaml,yml,json}` in the current working directory.
+    CwdAuto,
+}
+
 /// Resolve the effective profile path (`--profile`, else `$SONDE_PROFILE`, else `./sonde-llm.{yaml,yml,json}`),
-/// returning `(path, auto_discovered)`. Returns `None` when `--no-profile` is set, when `--client-config` is used
+/// returning `(path, source)`. Returns `None` when `--no-profile` is set, when `--client-config` is used
 /// without `--profile`, or when no default profile exists.
-pub(super) fn resolve_profile_path(args: &ProfileArgs) -> Option<(PathBuf, bool)> {
+pub(super) fn resolve_profile_path(args: &ProfileArgs) -> Option<(PathBuf, ProfileSource)> {
     if args.no_profile {
         return None;
     }
     if let Some(p) = &args.profile {
-        return Some((p.clone(), false));
+        return Some((p.clone(), ProfileSource::Explicit));
     }
     if args.client_config.is_some() {
         return None;
     }
     if let Some(env_p) = std::env::var_os(ENV_PROFILE).filter(|s| !s.is_empty()) {
-        return Some((PathBuf::from(env_p), true));
+        return Some((PathBuf::from(env_p), ProfileSource::Env));
     }
     for name in AUTO_PROFILE_NAMES {
         let candidate = PathBuf::from(name);
         if candidate.is_file() {
-            return Some((candidate, true));
+            return Some((candidate, ProfileSource::CwdAuto));
         }
     }
     None
@@ -644,11 +655,13 @@ pub(super) fn resolve_profile_path(args: &ProfileArgs) -> Option<(PathBuf, bool)
 
 /// Load, merge and validate the profile. None = zero-config discovery.
 pub(super) fn load_profile(args: &ProfileArgs, model: Option<&str>) -> anyhow::Result<Option<TargetProfile>> {
+    let mut cwd_auto = false;
     let mut p = match resolve_profile_path(args) {
-        Some((path, auto)) => {
-            if auto {
+        Some((path, source)) => {
+            if source != ProfileSource::Explicit {
                 eprintln!("using profile: {}", path.display());
             }
+            cwd_auto = source == ProfileSource::CwdAuto;
             Some(TargetProfile::load(&path)?)
         }
         None => None,
@@ -663,6 +676,13 @@ pub(super) fn load_profile(args: &ProfileArgs, model: Option<&str>) -> anyhow::R
     }
     if let Some(p) = &p {
         p.validate()?;
+        // Never execute arbitrary commands declared in an implicitly auto-discovered CWD profile.
+        if cwd_auto && !p.telemetry.command_prefix.is_empty() {
+            return Err(sonde_llm::schema::config_err(format!(
+                "{}: telemetry.command_prefix is refused in auto-discovered profiles; pass --profile {} explicitly",
+                p.source, p.source
+            )));
+        }
     }
     Ok(p)
 }

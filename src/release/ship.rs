@@ -82,12 +82,14 @@ pub struct Options {
     pub card_recipe: Option<PathBuf>,
     /// Shell command (`sh -c`) to render an external recipe card PNG.
     pub card_cmd: Option<String>,
+    /// Opt in to executing `card_cmd` declared in `<repo>/bench/ship.json` (never executed implicitly).
+    pub allow_config_cmd: bool,
     /// File path written by `card_cmd` (alternative to `{card_out}` in `card_cmd`).
     pub card_out_src: Option<PathBuf>,
     /// Decode/prefill chart theme (`dark`, `light`, or `both`).
     pub theme: Option<ShipTheme>,
     /// Stage and sanitize the receipt (plus sibling `gate.json`, `--kl`, `--publish-record`) into this repo-relative
-    /// directory (e.g. `bench/results/2026-12-21-wave8d`) and upsert it into `bench/history-chart.json`.
+    /// directory (e.g. `bench/results/2026-12-21-r2`) and upsert it into `bench/history-chart.json`.
     pub stage_dir: Option<PathBuf>,
     /// Optional `sonde-llm kl` JSON report to stage as `kl.json`, feed into `history-chart.json`, and sync into
     /// `--card-recipe` `evals`.
@@ -96,9 +98,9 @@ pub struct Options {
     pub publish_record: Option<PathBuf>,
     /// Chart label for `bench/history-chart.json` upsert (defaults to `--release-label` or `receipt.recipe.release`).
     pub chart_label: Option<String>,
-    /// Override `recipe.image` in the staged `qualify.json` (e.g. `ghcr.io/org/recipe:2026-12-21-wave8d`).
+    /// Override `recipe.image` in the staged `qualify.json` (e.g. `ghcr.io/org/recipe:2026-12-21-r2`).
     pub image_ref: Option<String>,
-    /// Override `recipe.release` in the staged `qualify.json` (e.g. `1214-wave8d`).
+    /// Override `recipe.release` in the staged `qualify.json` (e.g. `r2`).
     pub release_label: Option<String>,
     /// Override `recipe.description` in the staged `qualify.json`.
     pub release_desc: Option<String>,
@@ -153,7 +155,20 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         Some(p) => Some(p.clone()),
         None => cfg.card_recipe.map(|p| resolve_config_path(&opts.repo, p, "card_recipe")).transpose()?,
     };
-    let card_cmd = opts.card_cmd.clone().or(cfg.card_cmd);
+    let card_cmd = match (&opts.card_cmd, cfg.card_cmd) {
+        (Some(cli), _) => Some(cli.clone()),
+        (None, Some(from_cfg)) => {
+            if !opts.allow_config_cmd {
+                return Err(
+                    "bench/ship.json sets card_cmd, which runs a shell command: pass --allow-config-cmd (or pass \
+                     --card-cmd on the CLI) to execute it"
+                        .into(),
+                );
+            }
+            Some(from_cfg)
+        }
+        (None, None) => None,
+    };
     let card_out_src = match &opts.card_out_src {
         Some(p) => Some(p.clone()),
         None => cfg.card_out_src.map(|p| resolve_config_path(&opts.repo, p, "card_out_src")).transpose()?,
@@ -802,7 +817,62 @@ fn plan_card_recipe(
     Ok((path.to_path_buf(), merged_bytes, changed))
 }
 
+/// Wall-clock limit for an external `--card-cmd` shell renderer.
+const CARD_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Substitutes `{card_out}` placeholders with `"$SONDE_CARD_OUT"` (or `${SONDE_CARD_OUT}` when already inside double
+/// quotes) so paths with spaces or shell metacharacters stay safely quoted.
+fn expand_card_cmd(cmd: &str) -> String {
+    let mut out = String::with_capacity(cmd.len() + 16);
+    let bytes = cmd.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < bytes.len() {
+        let rest = &cmd[i..];
+        if !in_double && !in_single && (rest.starts_with("\"{card_out}\"") || rest.starts_with("'{card_out}'")) {
+            out.push_str("\"$SONDE_CARD_OUT\"");
+            i += 12;
+            continue;
+        }
+        if !in_single && rest.starts_with("{card_out}") {
+            if in_double {
+                out.push_str("${SONDE_CARD_OUT}");
+            } else {
+                out.push_str("\"$SONDE_CARD_OUT\"");
+            }
+            i += 10;
+            continue;
+        }
+        let ch = rest.chars().next().expect("non-empty");
+        if ch == '\\' && !in_single && i + 1 < bytes.len() {
+            let next = cmd[i + 1..].chars().next().expect("next char");
+            out.push(ch);
+            out.push(next);
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 fn run_card_cmd(repo: &Path, cmd: &str, out_src: Option<&Path>) -> Result<Vec<u8>, String> {
+    run_card_cmd_with_timeout(repo, cmd, out_src, CARD_CMD_TIMEOUT)
+}
+
+fn run_card_cmd_with_timeout(
+    repo: &Path,
+    cmd: &str,
+    out_src: Option<&Path>,
+    timeout: std::time::Duration,
+) -> Result<Vec<u8>, String> {
     let _tmp = match out_src {
         Some(_) => None,
         None => Some(tempfile::tempdir().map_err(|e| format!("card-cmd tempdir: {e}"))?),
@@ -812,21 +882,34 @@ fn run_card_cmd(repo: &Path, cmd: &str, out_src: Option<&Path>) -> Result<Vec<u8
         None => _tmp.as_ref().expect("created above").path().join("card.png"),
     };
     let raw_out = src_path.to_string_lossy();
-    // Substitute quoted and unquoted `{card_out}` via `"$SONDE_CARD_OUT"` so spaces/metacharacters and caller quotes work.
-    let expanded = cmd
-        .replace("\"{card_out}\"", "\"$SONDE_CARD_OUT\"")
-        .replace("'{card_out}'", "\"$SONDE_CARD_OUT\"")
-        .replace("{card_out}", "\"$SONDE_CARD_OUT\"");
-    let output = Command::new("sh")
+    let expanded = expand_card_cmd(cmd);
+    let mut child = Command::new("sh")
         .arg("-c")
         .arg(&expanded)
         .env("SONDE_CARD_OUT", raw_out.as_ref())
         .current_dir(repo)
-        .output()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .map_err(|e| format!("--card-cmd: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("--card-cmd exited with {}: {}", output.status, stderr.trim()));
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(|e| format!("--card-cmd: {e}"))? {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("--card-cmd timed out after {} s", timeout.as_secs_f64()));
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    };
+    if !status.success() {
+        let mut stderr = String::new();
+        if let Some(mut err) = child.stderr.take() {
+            let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
+        }
+        return Err(format!("--card-cmd exited with {status}: {}", stderr.trim()));
     }
     let png = std::fs::read(&src_path).map_err(|e| format!("--card-cmd output {}: {e}", src_path.display()))?;
     if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -967,6 +1050,7 @@ mod tests {
             results_dir: None,
             card_recipe: None,
             card_cmd: None,
+            allow_config_cmd: false,
             card_out_src: None,
             theme: None,
             stage_dir: None,
@@ -1281,11 +1365,11 @@ mod tests {
         let mut r: serde_json::Value = serde_json::from_str(RECEIPT).unwrap();
         let new_digest = format!("sha256:{}", "a".repeat(64));
         r["recipe"]["image_digest"] = json!(new_digest);
-        r["gates"][0]["location"] = json!("opera/dsv41/release/results/raw/launcher.json:1");
+        r["gates"][0]["location"] = json!("lab/model-a/release/results/raw/launcher.json:1");
         std::fs::write(src_dir.path().join("qualify.json"), serde_json::to_vec_pretty(&r).unwrap()).unwrap();
         std::fs::write(
             src_dir.path().join("gate.json"),
-            br#"{"location":"opera/dsv41/release/results/raw/launcher.json:1","note":"opera_true_ring"}"#,
+            br#"{"location":"lab/model-a/release/results/raw/launcher.json:1","note":"lab_true_ring"}"#,
         )
         .unwrap();
         std::fs::write(src_dir.path().join("kl.json"), br#"{"mean_kl":0.02483,"top1_agreement":0.9454}"#).unwrap();
@@ -1303,30 +1387,30 @@ mod tests {
         .unwrap();
 
         opts.receipt = src_dir.path().join("qualify.json");
-        opts.stage_dir = Some(PathBuf::from("bench/results/2026-12-21-wave8d"));
+        opts.stage_dir = Some(PathBuf::from("bench/results/2026-12-21-r2"));
         opts.kl_report = Some(src_dir.path().join("kl.json"));
-        opts.chart_label = Some("Wave 8D".into());
-        opts.release_label = Some("1214-wave8d".into());
-        opts.image_ref = Some("ghcr.io/org/recipe:2026-12-21-wave8d".into());
-        opts.sanitize = vec![("opera_true_ring".into(), "dsv41_true_ring".into())];
+        opts.chart_label = Some("Release 2".into());
+        opts.release_label = Some("r2".into());
+        opts.image_ref = Some("ghcr.io/org/recipe:2026-12-21-r2".into());
+        opts.sanitize = vec![("lab_true_ring".into(), "model_true_ring".into())];
 
         let summary = ship(&opts).unwrap();
-        let out_q = std::fs::read_to_string(opts.repo.join("bench/results/2026-12-21-wave8d/qualify.json")).unwrap();
-        assert!(!out_q.contains("opera/dsv41"));
+        let out_q = std::fs::read_to_string(opts.repo.join("bench/results/2026-12-21-r2/qualify.json")).unwrap();
+        assert!(!out_q.contains("lab/model-a"));
         assert!(out_q.contains("scripts/serve.sh"));
-        assert!(out_q.contains("1214-wave8d"));
+        assert!(out_q.contains("\"r2\""));
 
-        let out_g = std::fs::read_to_string(opts.repo.join("bench/results/2026-12-21-wave8d/gate.json")).unwrap();
-        assert!(out_g.contains("scripts/serve.sh") && out_g.contains("dsv41_true_ring"));
+        let out_g = std::fs::read_to_string(opts.repo.join("bench/results/2026-12-21-r2/gate.json")).unwrap();
+        assert!(out_g.contains("scripts/serve.sh") && out_g.contains("model_true_ring"));
 
         let hc: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&hc_path).unwrap()).unwrap();
         assert_eq!(hc["releases"].as_array().unwrap().len(), 1);
-        assert_eq!(hc["releases"][0]["label"], json!("Wave 8D"));
+        assert_eq!(hc["releases"][0]["label"], json!("Release 2"));
         assert_eq!(hc["releases"][0]["kl_nats"], json!(0.0248));
 
         let readme = std::fs::read_to_string(opts.repo.join("README.md")).unwrap();
         assert!(readme.contains(&format!("docker pull ghcr.io/org/recipe@{new_digest}")), "{readme}");
-        assert!(readme.contains("1214-wave8d"), "{readme}");
+        assert!(readme.contains("r2"), "{readme}");
         assert!(joined(&summary).contains("[stage] wrote"), "{}", joined(&summary));
     }
 
@@ -1415,5 +1499,46 @@ mod tests {
         opts2.check = true;
         let after_ship = ship(&opts2).unwrap();
         assert_eq!(after_ship.code, 0, "{}", joined(&after_ship));
+    }
+
+    #[test]
+    fn ship_json_card_cmd_requires_explicit_opt_in_and_card_cmd_quotes_and_times_out() {
+        let (_tmp, mut opts) = fixture(false);
+        let marker = opts.repo.join("should-not-run");
+        std::fs::write(
+            opts.repo.join("bench/ship.json"),
+            serde_json::json!({
+                "card_cmd": format!("touch {} && cp {{card_out}} {{card_out}}", marker.display())
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Refused by default, including under --check, without executing the shell command.
+        opts.check = true;
+        let err = ship(&opts).unwrap_err();
+        assert!(err.contains("--allow-config-cmd"), "{err}");
+        assert!(!marker.exists(), "ship.json card_cmd must not execute without opt-in");
+        opts.check = false;
+        let err = ship(&opts).unwrap_err();
+        assert!(err.contains("--allow-config-cmd"), "{err}");
+        assert!(!marker.exists());
+
+        // Quote expansion keeps embedded double-quoted args intact.
+        assert_eq!(
+            expand_card_cmd(r#"tool "--out={card_out}" {card_out}"#),
+            r#"tool "--out=${SONDE_CARD_OUT}" "$SONDE_CARD_OUT""#
+        );
+        assert_eq!(expand_card_cmd("tool '{card_out}' \"{card_out}\""), "tool \"$SONDE_CARD_OUT\" \"$SONDE_CARD_OUT\"");
+
+        // Timeout terminates hung card commands cleanly.
+        let err = run_card_cmd_with_timeout(
+            &opts.repo,
+            "sleep 10",
+            Some(&opts.repo.join("unused.png")),
+            std::time::Duration::from_millis(80),
+        )
+        .unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
     }
 }

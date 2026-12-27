@@ -197,7 +197,7 @@ pub fn data(r: &Receipt, receipt_bytes: &[u8]) -> Result<Option<Value>, String> 
 pub struct CardContext<'a> {
     /// Parsed `sonde-llm kl` JSON report (e.g. sibling `kl.json` or `--kl`).
     pub kl: Option<&'a Value>,
-    /// Repo-relative results directory for this release, e.g. `bench/results/2026-12-21-dsv41-1214-wave8d`.
+    /// Repo-relative results directory for this release, e.g. `bench/results/2026-12-21-r2`.
     pub results_rel: Option<&'a str>,
 }
 
@@ -868,7 +868,7 @@ mod tests {
             "top1_agreement": 0.9454,
             "categories": [{ "category": "code", "top1_agreement": 0.9819 }]
         });
-        let ctx = CardContext { kl: Some(&kl), results_rel: Some("bench/results/2026-12-21-wave8d") };
+        let ctx = CardContext { kl: Some(&kl), results_rel: Some("bench/results/2026-12-21-r2") };
         let merged = merge_with_context(existing, &c, &r, &ctx).unwrap();
         assert_eq!(merged["pool"], json!(4_841_717));
         assert_eq!(merged["one"]["kinds"][0][0], json!("fresh 2K"));
@@ -879,11 +879,11 @@ mod tests {
         assert_eq!(merged["evals"]["items"][1][1], json!("Top-1 agreement (98.19% code)"));
         assert_eq!(
             merged["provenance"]["recipeResults"],
-            json!("https://github.com/example/repo/tree/main/bench/results/2026-12-21-wave8d")
+            json!("https://github.com/example/repo/tree/main/bench/results/2026-12-21-r2")
         );
-        assert_eq!(merged["provenance"]["cachedCode"], json!("bench/results/2026-12-21-wave8d/qualify.json"));
+        assert_eq!(merged["provenance"]["cachedCode"], json!("bench/results/2026-12-21-r2/qualify.json"));
         assert_eq!(merged["provenance"]["gpuMemory"], json!("bench/results/2026-12-15-static/boot-audit.json"));
-        assert_eq!(merged["headline"]["results"], json!("bench/results/2026-12-21-wave8d"));
+        assert_eq!(merged["headline"]["results"], json!("bench/results/2026-12-21-r2"));
     }
 
     #[test]

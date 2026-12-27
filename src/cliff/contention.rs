@@ -34,7 +34,7 @@ pub fn pace(steps: &[f64], tokens: &[u64], a: f64, b: f64) -> (Option<f64>, Opti
         return (None, None);
     }
     let inside: Vec<usize> = (0..steps.len()).filter(|&i| steps[i] > a && steps[i] <= b).collect();
-    let step_rate = (!inside.is_empty()).then(|| inside.len() as f64 / (b - a));
+    let step_rate = (!inside.is_empty()).then_some(inside.len() as f64 / (b - a));
     let token_rate = match (inside.first(), inside.last()) {
         (Some(&first), Some(&last)) if tokens.len() == steps.len() => {
             // Tokens produced by the steps inside the window: the count at the last one minus the count just before.

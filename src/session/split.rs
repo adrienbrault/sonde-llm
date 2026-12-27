@@ -509,7 +509,7 @@ pub fn coverage(cmp: &Comparison, sampled: &SampledCorpus, map: &IdMap) -> Resul
         (c.positions, c.kl, c.top1) =
             (c.positions + row.positions as u64, c.kl + row.mean_kl * n, c.top1 + row.top1_agreement * n);
     }
-    let per = |sum: f64, c: &CoverageCell| (c.positions > 0).then(|| sum / c.positions as f64);
+    let per = |sum: f64, c: &CoverageCell| (c.positions > 0).then_some(sum / c.positions as f64);
     let categories = floor_partition(cells, "other").unwrap_or_default().into_iter().map(|(k, c)| {
         let row = CoverageRow {
             entries: c.entries,
