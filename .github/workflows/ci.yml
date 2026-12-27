@@ -33,7 +33,7 @@ jobs:
       - name: Test suite
         run: cargo test --all-features --locked
       - name: Hygiene scan
-        run: cargo run --release --locked -- hygiene .
+        run: cargo run --locked -- hygiene .
 
   docker:
     name: Distroless Docker Image
@@ -41,7 +41,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3
-      - name: Build and smoke-test image
-        run: |
-          docker build -t sonde-llm:ci .
-          docker run --rm sonde-llm:ci --help >/dev/null
+      - name: Build image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: sonde-llm:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Smoke-test image
+        run: docker run --rm sonde-llm:ci --help >/dev/null

@@ -9,7 +9,7 @@ use sonde_llm::check::{Ctx, Probe, cache_usage, reasoning_history, run_live, run
 use sonde_llm::schema::{Findings, Status};
 
 fn mode(faults: &[&'static str]) -> Mode {
-    Mode { faults: faults.to_vec(), prefill_us_per_token: 20, ..Default::default() }
+    Mode { faults: faults.to_vec(), prefill_us_per_token: 80, ..Default::default() }
 }
 
 async fn live(m: Mode, auto: bool, p: serde_json::Value) -> Vec<sonde_llm::schema::Finding> {
@@ -332,7 +332,7 @@ async fn replay_with(faults: &[&'static str], floor: Option<f64>) -> Vec<sonde_l
     if let Some(floor) = floor {
         p["replay_cache_full_floor"] = json!(floor);
     }
-    let server = start(mode(faults)).await;
+    let server = start(Mode { prefill_us_per_token: 2, ..mode(faults) }).await;
     let ctx = Ctx::new(common::client(&server, 180.0), profile(p), false, Some(300_000));
     sonde_llm::check::context_replay::run(&ctx, None).await
 }

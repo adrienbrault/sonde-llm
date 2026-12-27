@@ -35,7 +35,7 @@ fn run(args: Vec<String>) -> Run {
 
 /// A prefill slow enough that a warm turn is measurably faster than a cold one, as in the check tests.
 fn checked_mock() -> Mode {
-    Mode { token_delay_ms: 1, prefill_us_per_token: 20, ..Default::default() }
+    Mode { token_delay_ms: 1, prefill_us_per_token: 80, ..Default::default() }
 }
 
 /// The binary blocks; the mock needs the runtime meanwhile.
