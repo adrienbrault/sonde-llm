@@ -17,9 +17,11 @@ sonde-llm check --base-url http://127.0.0.1:8000/v1
 # 2. Fast speed benchmark + shareable 1600×900 dark PNG card (~1–2 min, zero profile)
 sonde-llm bench --quick --url http://127.0.0.1:8000/v1 --workloads --sample-vram --card bench.png
 
-# 3. Did the quant or kernel break logits? (8-domain KL, high-conf flips at p ≥ 0.90, ΔPPL + dark PNG card)
-sonde-llm kl record --corpus-preset extended --url http://127.0.0.1:8000/v1 --label BF16 --out ref-kl.json
+# 3. Did the quant or kernel break logits? (8-domain KL default, high-conf flips at p ≥ 0.90, ΔPPL + dark PNG card)
+sonde-llm kl record --url http://127.0.0.1:8000/v1 --label BF16 --out ref-kl.json
 sonde-llm kl score --ref ref-kl.json --url http://127.0.0.1:8001/v1 --label MyQuant --card kl.png --json-out kl.json
+# Or sample a chat-templated sampled/v2 corpus (default 14-item suite; --depths 16000,64000 for deep KV/RoPE)
+sonde-llm kl sample --url http://127.0.0.1:8000/v1 --out corpus.json.gz
 
 # 4. Honest side-by-side comparison PNG card (speed + Fidelity strip + KL + eval deltas vs baseline)
 sonde-llm compare --arm base=base.json --arm cand=cand.json --kl cand=kl.json --card compare.png
@@ -98,7 +100,7 @@ Every check maps to a documented serving failure mode in [NEEDS.md](NEEDS.md):
   - Multi-turn screenshot history (`>32` images, cold and warm ingestion), prefix-cache reuse (`cached_tokens`), short appended-turn TTFT over a cached prefix, and KV-tier restart persistence (`--tier-seed`/`--tier-verify`)
   - `reasoning_effort` wiring, `reasoning_content` separation/round-trip, tool-call parsing (including literal `</think>` / `<tool_call>` delimiters), and Anthropic `/v1/messages` streaming
 - **Fidelity & correctness at speed and depth (`N12`, `N19`–`N23`)**
-  - Teacher-forced `kl` divergence with Mean/p95 KL, Top-1/Top-5 agreement, **high-confidence flip rate (`p ≥ 0.90`)**, and **Perplexity / ΔPPL**, on the `standard` (4-category), `extended` (8-domain: `code`, `structured`, `stem`, `agentic`, `long_context`, `multilingual`, `chat`, `raw_anchor`), or on-policy sampled long-context corpora
+  - Teacher-forced `kl` divergence with Mean/p95 KL, Top-1/Top-5 agreement, **high-confidence flip rate (`p ≥ 0.90`)**, **Perplexity / ΔPPL**, and position buckets (`pos 1..5`, `6..15`, `16..50`, `51+` with missing-BOS startup detection), on the default `extended` (16-item / 8-domain, ~2.8K-tok medium-depth `long_context`), legacy `standard` (4-category), or chat-templated `kl sample` corpora (default 14-item `sampled/v2` suite; pass `--depths 16000,64000` for true 16K–64K KV-cache/RoPE drift)
   - Greedy token-level `identity` diffs, cached-vs-cold output equivalence, multi-stream decode-path `numerics` gates, and stop-sequence truncation under speculative decoding
   - Opt-in concurrent behaviour probes (`--behaviour`): long exact counts beside churning requests, cached vs. cold follow-ups resending generated token IDs, decode against teacher-forced prefill, and batched greedy repeatability
 - **Load cliffs and hardware health (`N14–N16`)**
@@ -186,7 +188,7 @@ Recipe authors can select the exact release runs and name benchmark changes. [Ch
 |---|---|---|
 | Zero-config sanity check | `check --base-url http://127.0.0.1:8000/v1 [--replay]` | ~15–45 s |
 | Quick speed + dark PNG card | `bench --quick --base-url ... --card-out bench.png` | ~1–2 min |
-| Checking quant or kernel KL | `kl record --corpus-preset extended` → `kl score --ref ref.json --card-out kl.png` | ~1–2 min |
+| Checking quant or kernel KL | `kl record` (or `kl sample` chat-templated) → `kl score --ref ref.json --card kl.png` | ~1–2 min |
 | Before stopping a live server | `preflight --launcher serve.sh --profile p.yaml --strict` | < 1 s |
 | Right after boot | `gate --smoke --profile p.yaml --base-url ...` | ~1 min |
 | Re-checking one failed row | `gate --only <row> --repeats 20 --margin ...` | seconds–min |
@@ -203,13 +205,13 @@ Recipe authors can select the exact release runs and name benchmark changes. [Ch
 | Command | Server | What it does |
 |---|---|---|
 | `check` | Yes | Zero-config or profile-enforced agent contract probes (`N01–N13`, `N18` `/v1/messages`, `N19` cache identity, vision ingest); `--replay` adds multi-agent sessions (`N04`); `--behaviour` adds concurrent behaviour probes (`N20`–`N23`); `--tier-seed`/`--tier-verify` prove a cached prefix survives a restart (`N24`) |
-| `kl` | `record`/`score`/`sample` | Teacher-forced next-token KL divergence, Top-1/Top-5 agreement, high-confidence flips (`p ≥ 0.90`), Perplexity / ΔPPL, and `\|Δ logprob\|` (`.json`/`.json.gz`); `--corpus-preset standard\|extended` (8 domains) or `--prompts` manifests; `--card-out <PNG>` renders a 1600×900 dark card; `kl export` bundles for outside scorers; offline `kl table` and `kl diff` |
+| `kl` | `record`/`score`/`sample` | Teacher-forced next-token KL divergence, Top-1/Top-5 agreement, high-confidence flips (`p ≥ 0.90`), Perplexity / ΔPPL, position buckets (`pos 1..5`..`51+`), and `\|Δ logprob\|` (`.json`/`.json.gz`); `kl record` defaults to `extended` (8 domains, ~2.8K-tok medium-depth `long_context`; `--corpus-preset standard` for legacy 8-item); `kl sample` defaults to a 14-item chat-templated `sampled/v2` suite (`--depths 16000,64000` for 16K–64K KV/RoPE, `--dump-prompts` offline); `--card` renders a 1600×900 dark card; `kl export` bundles ref+corpus or corpus-only (`--corpus`) for outside scorers; offline `kl table` and `kl diff` |
 | `identity` | `record`/`repeat` | Records greedy token IDs on six frozen prompts (`record`), reports first-token divergence (`compare`), and checks greedy repeatability per concurrency before an A/A (`repeat`) |
 | `numerics` | Yes | Multi-stream decode-path KL numerics gate: captures greedy top-k logprob trajectories (`--save-ref`) and compares against references (`--ref`) for `WITHIN_FLOOR` / `SHIFT` |
-| `preflight` | No | Statically parses launcher scripts or JSON argv (`brush-parser`, never executed) for flags, Day-0 settings (`N17`), parsers, and context margin; `--launcher -` reads from stdin |
+| `preflight` | No | Statically parses **vLLM**, **SGLang**, **llama-server**, and **TabbyAPI** launcher scripts or JSON argv (`brush-parser`, never executed) for flags, Day-0 settings (`N17`), parsers, and context margin; `--launcher -` reads from stdin |
 | `cliff` | Load | Concurrent long-context throughput (`N14`), cold-prefill contention (`N15`), and GPU/host telemetry (`N16`) |
 | `gate` | Load | Runs `preflight → check (+ --replay, --behaviour) → cliff` under one budget; `--smoke` for fast boot checks, `--only <row>` for targeted repeats/margins |
-| `qualify` | Load | Combined single-invocation qualification: optional `boot-audit` + `gate --replay --strict` + `bench --mode qualify` + dark `report.html` + optional `--card-out` / `--credit`; `--screen-first` aborts early (exit 3) when baseline cells regress |
+| `qualify` | Load | Combined single-invocation qualification: optional `boot-audit` + `gate --replay --strict` (with parallelized independent live probes and `phase_timings_s`) + `bench --mode qualify` + dark `report.html` + optional `--card-out` / `--credit`; `--baseline` adds live per-cell `% vs base` deltas to stderr, `status.json`, and `report.html`; `--screen-first` (defaulting to concurrent `floor@c*` + lowest `>= 32k` prefill rung) and `--fail-fast-delta` abort early (exit 3) on regressions |
 | `boot-audit` | No | Parses vLLM, TabbyAPI, or oMLX / MLX boot and runtime logs into phase timings, KV pool size, optimizations (FitQ / A8 / MXFP4 / paged cache), speculative `MTP[...]` cycle stats, and `--baseline` regressions |
 
 ### Benchmark, compare, and lab experiments
@@ -226,7 +228,7 @@ Recipe authors can select the exact release runs and name benchmark changes. [Ch
 | `plan` | No | Offline experiment plan before any GPU time (`sonde-llm/experiment-plan/v1`): maps cells to runners, verifies boot-floor calibration binding, estimates cost, and names one next action |
 | `experiment` | Adapter | Runs a saved plan through a host adapter (`sonde-llm/host-adapter/v1`), journaled and reconciled (`adapter-test`, `--pairs 0` conformance, `--pairs N` lease runs, optional `--qualify`, `status`) |
 | `run` | Adapter | Runs an arbitrary command inside an exclusive GPU slot managed by a host adapter (`--pre-cmd`, `<CMD...>`, `--post-cmd`, `--result-file`), restoring the daily on exit or signal unless `--keep-down` |
-| `profile` | No | Offline GPU profile reduction (`profile reduce`) turning Kineto / Chrome `.json`/`.json.gz` traces into bucketed kernel summaries |
+| `profile` | No | Offline GPU trace analysis: `profile reduce` aggregates Kineto / Chrome `.json`/`.json.gz` traces into bucketed kernel & timeline summaries; `profile diff` compares two reports; `profile what-if` separates exposed critical-path vs overlapped multi-stream time, flags cross-stream launch-queue / SM starvation, and replays `--scale`/`--delta` perturbations |
 | `session` | No | Offline session-corpus pipeline: `session check`, `session weights`, `session split`, `session export`, `session kl-coverage`, and `session coverage` |
 | `replay` | Yes | Replays a recorded session corpus (`replay run --mode frozen\|live`, `--cache warm` steady cohorts) and pairs records offline (`replay pair`) |
 
@@ -246,7 +248,7 @@ Run `sonde-llm <command> --help` for full options.
 
 ## Exit codes and security
 
-- **Exit codes:** `0` PASS (or WARN without `--strict`), `1` FAIL (or WARN with `--strict`), `2` invalid input / config / incomparable blocks, `3` `verdict` needs another pair (`MORE`) or `qualify --screen-first` aborted early. `score` uses `0` decided, `1` not_met / covered / blocked / insufficient, `2` invalid / incomparable / not_decidable. `experiment run` uses `5` restoration failed / cleanup outstanding, `4` incomplete, `2` refused, `6` qualification failed, `1` FAIL/VOID or descriptive PASS, `3` MORE, `0` PASS or conformance passed.
+- **Exit codes:** `0` PASS (or WARN without `--strict`), `1` FAIL (or WARN with `--strict`), `2` invalid input / config / incomparable blocks, `3` `verdict` needs another pair (`MORE`) or `qualify --screen-first` / `--fail-fast-delta` aborted early. `score` uses `0` decided, `1` not_met / covered / blocked / insufficient, `2` invalid / incomparable / not_decidable. `experiment run` uses `5` restoration failed / cleanup outstanding, `4` incomplete, `2` refused, `6` qualification failed, `1` FAIL/VOID or descriptive PASS, `3` MORE, `0` PASS or conformance passed.
 - **Machine output & flag aliases:** `--json-out` (`--out` on `check`/`preflight`/`cliff`/`gate`/`bench`/`qualify`) writes the structured JSON report; `--url` aliases `--base-url` on every live command; `--card` aliases `--card-out` on `bench`, `qualify`, `compare`, `kl compare`, and `kl score`.
 - **Security defaults:**
   - API keys are passed by env-var name (`--api-key-env OPENAI_API_KEY`), never raw values.

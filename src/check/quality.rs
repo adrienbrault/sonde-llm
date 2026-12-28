@@ -74,38 +74,49 @@ pub fn case_names() -> [&'static str; 6] {
 }
 
 /// The known-answer cases named in `names`, in table order (`gate --smoke` runs two of them).
+/// Independent cases run concurrently with isolated excerpt buffers while preserving exact table order.
 pub async fn run_cases(ctx: &Ctx, f: &mut Findings, names: &[&str]) {
-    for (name, prompt) in CASES.into_iter().filter(|(name, _)| names.contains(name)) {
-        let c = ctx.clone();
-        let fut = Box::pin(async move {
-            let max_tokens = c.profile.max_tokens().min(1024);
-            if name.starts_with("raw-") {
-                let r = match c.client.completions(prompt, opts(&[("max_tokens", json!(64))])).await {
-                    Err(e) if route_absent(&e) && c.auto => {
-                        return Ok(Probe::new(Status::Skip, "server has no /v1/completions route", Value::Null));
+    let layer = f.layer.clone();
+    let futs = CASES.into_iter().filter(|(name, _)| names.contains(name)).map(|(name, prompt)| {
+        let c = ctx.isolated();
+        let layer = layer.clone();
+        async move {
+            let mut local = Findings::new(&layer);
+            let client = c.client.clone();
+            let fut = Box::pin(async move {
+                let max_tokens = c.profile.max_tokens().min(1024);
+                if name.starts_with("raw-") {
+                    let r = match c.client.completions(prompt, opts(&[("max_tokens", json!(64))])).await {
+                        Err(e) if route_absent(&e) && c.auto => {
+                            return Ok(Probe::new(Status::Skip, "server has no /v1/completions route", Value::Null));
+                        }
+                        other => other?,
+                    };
+                    if name == "raw-fib" {
+                        return fib_behaves(&c, prompt, r).await;
                     }
-                    other => other?,
-                };
-                if name == "raw-fib" {
-                    return fib_behaves(&c, prompt, r).await;
+                    let text = &r.message.content;
+                    return Ok(Probe::ok(
+                        known(name, text) && !repeated(text),
+                        "Known answer and nondegenerate decode",
+                        r.metrics(),
+                    ));
                 }
+                let r = c.client.chat(user(prompt), opts(&[("max_tokens", json!(max_tokens))])).await?;
+                c.note_reasoning(&r);
                 let text = &r.message.content;
-                return Ok(Probe::ok(
-                    known(name, text) && !repeated(text),
-                    "Known answer and nondegenerate decode",
-                    r.metrics(),
-                ));
-            }
-            let r = c.client.chat(user(prompt), opts(&[("max_tokens", json!(max_tokens))])).await?;
-            c.note_reasoning(&r);
-            let text = &r.message.content;
-            let mut detail = "Known answer and nondegenerate decode".to_string();
-            if !r.terminal_ok() {
-                detail.push_str(&format!("; non-terminal finish {:?}", r.finish));
-            }
-            Ok(Probe::ok(r.terminal_ok() && known(name, text) && !repeated(text), detail, r.metrics()))
-        });
-        run_probe(f, &ctx.client, name, "N12", FIX, fut).await;
+                let mut detail = "Known answer and nondegenerate decode".to_string();
+                if !r.terminal_ok() {
+                    detail.push_str(&format!("; non-terminal finish {:?}", r.finish));
+                }
+                Ok(Probe::ok(r.terminal_ok() && known(name, text) && !repeated(text), detail, r.metrics()))
+            });
+            run_probe(&mut local, &client, name, "N12", FIX, fut).await;
+            local.items
+        }
+    });
+    for items in futures_util::future::join_all(futs).await {
+        f.extend(items);
     }
 }
 

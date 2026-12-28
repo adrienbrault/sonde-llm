@@ -443,6 +443,14 @@ impl Branch<'_> {
                 self.vllm_rows(f, profile, vision);
                 ("--max-model-len", "--max-num-seqs", "--port")
             }
+            Backend::Sglang => {
+                self.sglang_rows(f, profile, vision);
+                ("--context-length", "--max-running-requests", "--port")
+            }
+            Backend::LlamaCpp => {
+                self.llama_cpp_rows(f, profile, vision);
+                ("--ctx-size", "--parallel", "--port")
+            }
             Backend::Tabby => {
                 self.tabby_rows(f, profile, vision);
                 ("max_seq_len", "max_batch_size", "port")
@@ -467,22 +475,40 @@ impl Branch<'_> {
         };
         if let Some(window) = profile.client_window() {
             let need = i128::from(window) + i128::from(profile.context_margin);
+            let extra = if self.cfg.backend == Backend::LlamaCpp
+                && self.number("--parallel").is_some_and(|p| p > 1)
+                && !self.enabled("--kv-unified")
+            {
+                " (note: llama-server shares --ctx-size across --parallel slots unless --kv-unified is enabled)"
+            } else {
+                ""
+            };
             self.check(
                 f,
                 "context-margin",
                 "N09",
                 &[length],
                 self.number(length).map(|n| Status::from_ok(need <= n)),
-                format!("client window {window} + margin {} <= server {}", profile.context_margin, self.shown(length)),
+                format!(
+                    "client window {window} + margin {} <= server {}{extra}",
+                    profile.context_margin,
+                    self.shown(length)
+                ),
                 "Lower the client contextWindow or raise the qualified max model length; keep the prompt-estimate margin.",
             );
         }
+        let seqs_verdict = if self.cfg.backend == Backend::Sglang && self.val(seqs).is_none() {
+            // SGLang sizes running slots dynamically from KV memory when --max-running-requests is omitted.
+            Some(Status::Warn)
+        } else {
+            self.number(seqs).map(|n| Status::from_ok(n >= i128::from(profile.concurrency)))
+        };
         self.check(
             f,
             "agent-capacity",
             "N11",
             &[seqs],
-            self.number(seqs).map(|n| Status::from_ok(n >= i128::from(profile.concurrency))),
+            seqs_verdict,
             format!("configured slots={}; need={}", self.shown(seqs), profile.concurrency),
             "Set enough slots for the recipe's concurrent agents and qualify with check --replay.",
         );
@@ -674,5 +700,128 @@ impl Branch<'_> {
             .fix("Run `sonde-llm check --replay` against the listener.");
         }
         self.day0_tabby(f, profile);
+    }
+
+    fn sglang_rows(&self, f: &mut Findings, profile: &TargetProfile, vision: Option<bool>) {
+        let text_only = self.enabled("--language-only");
+        self.check(
+            f,
+            "vision-served",
+            "N01",
+            &["--language-only"],
+            vision.map(|v| Status::from_ok(!text_only == v)),
+            format!("SGLang vision served={}, expected={}", !text_only, tri(vision)),
+            "Serve a multimodal checkpoint without --language-only; for a text-only recipe set profile vision:false and text_only_reason.",
+        );
+        let radix_disabled = self.enabled("--disable-radix-cache");
+        self.check(
+            f,
+            "prefix-caching",
+            "N04",
+            &["--disable-radix-cache"],
+            Some(Status::from_ok(!radix_disabled)),
+            if radix_disabled {
+                "SGLang RadixAttention prefix caching disabled (--disable-radix-cache)".into()
+            } else {
+                "SGLang RadixAttention prefix caching enabled (default)".into()
+            },
+            "Remove --disable-radix-cache so multi-turn agent prefixes stay cached.",
+        );
+        f.add(
+            &self.id("cached-token-usage"),
+            "N03",
+            Status::Skip,
+            "SGLang reports prompt_tokens_details.cached_tokens automatically when RadixAttention is active; verify with live check",
+        )
+        .at(self.location("--model-path"))
+        .fix("Run `sonde-llm check --replay` against the listener.");
+        for (id, key, expected, need) in [
+            ("tool-call-parser", "--tool-call-parser", &profile.tool_parser, "N08"),
+            ("reasoning-parser", "--reasoning-parser", &profile.reasoning_parser, "N07"),
+        ] {
+            let ok = self.val(key).is_some_and(|a| expected.as_deref().is_none_or(|e| a.text() == e));
+            self.check(
+                f,
+                id,
+                need,
+                &[key],
+                Some(Status::from_ok(ok)),
+                format!(
+                    "SGLang {key}={}; expected={}",
+                    self.shown(key),
+                    expected.as_deref().unwrap_or("an explicit declaration")
+                ),
+                &format!("Declare the template-matching {key}."),
+            );
+        }
+        self.day0_sglang(f, profile);
+    }
+
+    fn llama_cpp_rows(&self, f: &mut Findings, profile: &TargetProfile, vision: Option<bool>) {
+        let has_mmproj = self.val("--mmproj").is_some_and(Arg::enabled);
+        self.check(
+            f,
+            "vision-served",
+            "N01",
+            &["--mmproj"],
+            vision.map(|v| Status::from_ok(has_mmproj == v)),
+            format!("llama-server --mmproj={}; expected vision={}", self.shown("--mmproj"), tri(vision)),
+            "Pass --mmproj <mmproj.gguf> to serve vision, or set profile vision:false and text_only_reason for text-only.",
+        );
+        let cache_off =
+            self.enabled("--no-cache-prompt") || self.val("--cache-reuse").is_some_and(|a| a.text().trim() == "0");
+        self.check(
+            f,
+            "prefix-caching",
+            "N04",
+            &["--no-cache-prompt", "--cache-reuse"],
+            Some(Status::from_ok(!cache_off)),
+            if cache_off {
+                "llama-server slot prompt caching disabled (--no-cache-prompt or --cache-reuse 0)".into()
+            } else {
+                "llama-server slot prompt caching enabled (default)".into()
+            },
+            "Remove --no-cache-prompt and keep --cache-reuse positive so follow-up turns reuse KV slots.",
+        );
+        f.add(
+            &self.id("cached-token-usage"),
+            "N03",
+            Status::Skip,
+            "llama-server cached_tokens telemetry is verified live by check",
+        )
+        .at(self.location("--model"))
+        .fix("Run `sonde-llm check --replay` against the listener.");
+        self.check(
+            f,
+            "tool-call-parser",
+            "N08",
+            &["--jinja"],
+            Some(Status::from_ok(self.enabled("--jinja"))),
+            format!("llama-server --jinja={}", self.shown("--jinja")),
+            "Pass --jinja so llama-server uses the GGUF chat template for native OpenAI tool calling.",
+        );
+        let rf = self.val("--reasoning-format").map(Arg::text);
+        let rf_ok = match (&profile.reasoning_parser, rf) {
+            (Some(exp), Some(got)) => got == exp,
+            (Some(_), None) => false,
+            (None, Some(got)) => !got.eq_ignore_ascii_case("none"),
+            (None, None) => false,
+        };
+        let rf_verdict =
+            if profile.reasoning_parser.is_none() && rf.is_none() { Status::Warn } else { Status::from_ok(rf_ok) };
+        self.check(
+            f,
+            "reasoning-parser",
+            "N07",
+            &["--reasoning-format"],
+            Some(rf_verdict),
+            format!(
+                "llama-server --reasoning-format={}; expected={}",
+                self.shown("--reasoning-format"),
+                profile.reasoning_parser.as_deref().unwrap_or("explicit (e.g. deepseek or auto)")
+            ),
+            "Pass --reasoning-format (e.g. deepseek or auto) for models with reasoning separation.",
+        );
+        self.day0_llama_cpp(f, profile);
     }
 }

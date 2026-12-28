@@ -898,7 +898,7 @@ pub(crate) async fn run(ctx: &Ctx, opts: &BenchOptions) -> anyhow::Result<BenchR
         wall_s: round3(t_end - t_start),
         settings: cfg.clone(),
     });
-    Ok(BenchRun { receipt: r, findings: Vec::new(), notes })
+    Ok(BenchRun { receipt: r, findings: Vec::new(), notes, fail_fast_abort: None, ceiling_warmup_s: None })
 }
 
 /// Levels whose throughput is unsettled on the final numbers (the window closed first, or it settled live on requests

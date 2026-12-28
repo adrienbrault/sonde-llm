@@ -89,41 +89,59 @@ pub(crate) enum IdentityCmd {
 
 #[derive(Subcommand)]
 pub(crate) enum KlCmd {
-    /// Sample a reusable on-policy corpus from a reference server (BF16 weights or BF16 KV) at one or more context
-    /// depths (e.g. 16K, 64K) to test KV-cache quantization and sparse attention at depth, or from a `--prompts`
-    /// manifest (chat messages, OpenAI tools, request extras such as thinking on/off). Saves exact prompt and
-    /// completion token IDs with a canonical `corpus_sha256` (covering each prompt as sent) for `kl record --corpus`
-    /// and `kl score --corpus`. A malformed manifest exits 2 naming the entry. The manifest's `text_tier`, which each
-    /// entry repeats, goes into the corpus and its hash; on the raw tier --out must be in a directory holding
-    /// `.sonde-private`, else exit 2 before any request.
+    /// Sample a reusable on-policy `sampled/v2` corpus from a reference server (BF16 weights or BF16 KV).
+    ///
+    /// With no `--prompts` and no `--depths`/`--code`/`--prose`, samples the built-in 14-item chat-templated suite
+    /// (`code`, `code-think`, `code-long`, `math-think`, `tools`, `structured`, `prose`) through the server's real
+    /// chat template (eliminating missing-BOS startup artifacts and scoring completion tokens only). Pass `--depths`
+    /// (e.g. `16000,64000`) for long-context KV/sparse-attention depth sampling, `--prompts` for a custom manifest, or
+    /// `--dump-prompts <FILE>` to inspect/edit the built-in suite offline without contacting a server.
     Sample {
-        #[command(flatten)]
-        target: Target,
-        /// Write the sampled corpus JSON here (gzip when the path ends in `.gz`).
+        /// Server base URL including /v1 (e.g. http://127.0.0.1:8000/v1); omitted only with `--dump-prompts`.
+        #[arg(long, alias = "url", required_unless_present = "dump_prompts")]
+        base_url: Option<String>,
+        /// Model ID; default: the profile's model, else the first model /v1/models lists.
         #[arg(long)]
-        out: PathBuf,
+        model: Option<String>,
+        /// Name of an environment variable that holds the API key (never the key itself).
+        #[arg(long)]
+        api_key_env: Option<String>,
+        #[command(flatten)]
+        profile: super::ProfileArgs,
+        /// Write the sampled corpus JSON here (gzip when the path ends in `.gz`).
+        #[arg(long, required_unless_present = "dump_prompts")]
+        out: Option<PathBuf>,
+        /// Write the built-in 14-item `sonde-llm/kl-prompts/v1` prompt manifest here and exit without contacting a
+        /// server (respects `--thinking` and `--no-thinking`).
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["prompts", "depths", "per", "code_files", "prose_files"])]
+        dump_prompts: Option<PathBuf>,
         /// A prompt manifest (`sonde-llm/kl-prompts/v1`): entries with id, category, chat `messages`, optional
         /// `tools`, `extra_body` (merged into /tokenize and the chat request, e.g. `{"chat_template_kwargs":
         /// {"enable_thinking": false}}`) and `max_tokens`, rendered by the server's chat template and sampled in order
-        /// instead of the built-in depth prompts.
-        #[arg(long, conflicts_with_all = ["depths", "per", "thinking", "code_files", "prose_files"])]
+        /// instead of the built-in suite or depth prompts.
+        #[arg(long, conflicts_with_all = ["depths", "per", "thinking", "no_thinking", "code_files", "prose_files", "dump_prompts"])]
         prompts: Option<PathBuf>,
-        /// Comma-separated target prompt depths in tokens (default: 16000,64000; pass 0 for short prompts).
-        #[arg(long, value_delimiter = ',', default_values_t = vec![16_000u64, 64_000u64])]
+        /// Comma-separated target prompt depths in tokens (e.g. `16000,64000`; pass `0` for short prompts). Passing
+        /// `--depths`, `--per`, `--code`, or `--prose` selects the depth-fitting generator instead of the built-in
+        /// 14-item chat suite.
+        #[arg(long, value_delimiter = ',')]
         depths: Vec<u64>,
-        /// Items per (kind, depth) pair (code + prose).
-        #[arg(long, default_value_t = 2)]
-        per: usize,
+        /// Items per (kind, depth) pair when using the depth-fitting generator (default: 2).
+        #[arg(long)]
+        per: Option<usize>,
         /// Completion tokens sampled per item (with --prompts: per entry without its own `max_tokens`).
         #[arg(long, default_value_t = 512)]
         max_tokens: u64,
-        /// Enable thinking mode (`chat_template_kwargs.enable_thinking`).
-        #[arg(long)]
+        /// Force thinking mode ON (`chat_template_kwargs.enable_thinking = true`) on all built-in suite or depth items.
+        #[arg(long, conflicts_with = "no_thinking")]
         thinking: bool,
-        /// Optional code source files for long-context excerpts (built-in synthetic code if omitted).
+        /// Force thinking mode OFF (`chat_template_kwargs.enable_thinking = false`) on all built-in suite items.
+        #[arg(long, conflicts_with = "thinking")]
+        no_thinking: bool,
+        /// Optional code source files for long-context depth excerpts (built-in synthetic code if omitted).
         #[arg(long = "code")]
         code_files: Vec<PathBuf>,
-        /// Optional prose source files for long-context excerpts (built-in synthetic ops notebook if omitted).
+        /// Optional prose source files for long-context depth excerpts (built-in synthetic ops notebook if omitted).
         #[arg(long = "prose")]
         prose_files: Vec<PathBuf>,
         /// Hard wall-clock seconds for the whole command (default: 1800 s).
@@ -144,9 +162,10 @@ pub(crate) enum KlCmd {
         /// context depth).
         #[arg(long, conflicts_with = "corpus_preset")]
         corpus: Option<PathBuf>,
-        /// Built-in frozen corpus preset (`standard`: 8 items / 4 categories; `extended`: 16 items / 8 domains
-        /// including agentic, long_context, stem, multilingual, chat, raw_anchor).
-        #[arg(long, value_enum, default_value_t = sonde_llm::kl::CorpusPreset::Standard)]
+        /// Built-in frozen corpus preset (`extended` [default]: 16 items / 8 domains with ~2.8K-tok medium-depth
+        /// `long_context` excerpts — use `kl sample --depths 16000,64000` for true 16K–64K KV/RoPE drift; `standard`:
+        /// legacy 8 items / 4 categories).
+        #[arg(long, value_enum, default_value_t = sonde_llm::kl::CorpusPreset::Extended)]
         corpus_preset: sonde_llm::kl::CorpusPreset,
         /// Alternatives per position, at least 5 (vLLM refuses more than its --max-logprobs, 20 by default).
         #[arg(long, default_value_t = sonde_llm::kl::DEFAULT_TOP_LOGPROBS)]
@@ -183,17 +202,19 @@ pub(crate) enum KlCmd {
         #[arg(long)]
         strict: bool,
     },
-    /// Write a reference record and its corpus as one versioned bundle (`sonde-llm/kl-export/v1`) for a scorer
-    /// outside sonde-llm: per item the prompt as given and its sha256, the token IDs to teacher-force, where the
-    /// scored positions start, and the reference's token, logprob and top-k there, plus the corpus sha256 and a
-    /// `bundle_sha256` over the whole bundle. Exits 2 when the record is of another corpus, misses an item, or names
-    /// no token IDs (an `echo` record), and when the record and its corpus differ in text tier; a raw-tier bundle goes
-    /// only into a directory holding `.sonde-private`.
+    /// Write a reference record and its corpus as one versioned bundle (`sonde-llm/kl-export/v1`), or export a
+    /// sampled corpus alone (`--corpus` without `--ref`, `sonde-llm/kl-corpus-export/v1`), for an offline scorer
+    /// outside sonde-llm (e.g. PyTorch / layer-stream): per item the prompt as given and its sha256, the full token
+    /// IDs to teacher-force, where the scored positions start (`scored_from`), and (when `--ref` is given) the
+    /// reference's token, logprob and top-k there, plus `corpus_sha256` and `bundle_sha256`. Exits 2 on mismatched
+    /// corpora/tiers or `echo` records without token IDs; a raw-tier export goes only into a directory holding
+    /// `.sonde-private`.
     Export {
-        /// The reference record.
-        #[arg(long = "ref")]
-        reference: PathBuf,
-        /// The sampled corpus the reference scored (absent: the built-in frozen corpus).
+        /// The reference record (omit with `--corpus` to export token IDs and metadata for an offline reference scorer).
+        #[arg(long = "ref", required_unless_present = "corpus")]
+        reference: Option<PathBuf>,
+        /// The sampled corpus (with `--ref`: the corpus the reference scored; without `--ref`: exports the corpus for
+        /// offline scoring into `sonde-llm/kl/v1`).
         #[arg(long)]
         corpus: Option<PathBuf>,
         /// Write the bundle here.
@@ -250,8 +271,8 @@ pub(crate) enum KlCmd {
         /// reference repeat. A name none of whose labels occurs in any report is listed as missing. Repeatable.
         #[arg(long = "arm", value_name = "NAME=LABELS")]
         arms: Vec<String>,
-        /// Also write the Markdown here.
-        #[arg(long)]
+        /// Also write the Markdown here (`--markdown` is the same flag).
+        #[arg(long, alias = "markdown")]
         markdown_out: Option<PathBuf>,
         /// Also write the table as JSON (`sonde-llm/kl-table/v1`; gzip when the path ends in `.gz`).
         #[arg(long)]
@@ -653,11 +674,55 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
     use sonde_llm::kl::{Thresholds, compare, sampled};
     use sonde_llm::schema::config_err;
     match cmd {
-        KlCmd::Sample { target, out, prompts, depths, per, max_tokens, thinking, code_files, prose_files, budget } => {
-            let (tier, prompts) = match prompts.as_deref().map(sampled::load_prompts).transpose().map_err(config_err)? {
-                Some((tier, prompts)) => (tier, prompts),
-                None => (None, Vec::new()),
+        KlCmd::Sample {
+            base_url,
+            model,
+            api_key_env,
+            profile,
+            out,
+            dump_prompts,
+            prompts,
+            depths,
+            per,
+            max_tokens,
+            thinking,
+            no_thinking,
+            code_files,
+            prose_files,
+            budget,
+        } => {
+            let thinking_mode = match (thinking, no_thinking) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
             };
+            if let Some(dump_path) = dump_prompts {
+                let manifest = sampled::builtin_suite_manifest(thinking_mode);
+                write_json(&dump_path, &manifest)?;
+                let count = manifest["prompts"].as_array().map_or(0, Vec::len);
+                println!("wrote {count} built-in chat-templated prompts to {}", dump_path.display());
+                return Ok(0);
+            }
+            let target = Target {
+                base_url: base_url.ok_or_else(|| config_err("--base-url is required unless --dump-prompts is set"))?,
+                model,
+                api_key_env,
+                profile,
+            };
+            let out = out.ok_or_else(|| config_err("--out is required unless --dump-prompts is set"))?;
+            let use_depth_plan =
+                !depths.is_empty() || per.is_some() || !code_files.is_empty() || !prose_files.is_empty();
+            let (tier, prompts, effective_depths, effective_per) =
+                match prompts.as_deref().map(sampled::load_prompts).transpose().map_err(config_err)? {
+                    Some((tier, prompts)) => (tier, prompts, Vec::new(), 2),
+                    None if use_depth_plan => (
+                        None,
+                        Vec::new(),
+                        if depths.is_empty() { vec![16_000, 64_000] } else { depths },
+                        per.unwrap_or(2),
+                    ),
+                    None => (None, sampled::builtin_suite(thinking_mode), Vec::new(), 2),
+                };
             kl_private_outputs(tier, &[("--out", Some(&out))])?;
             let started = Instant::now();
             let profile = load_profile(&target.profile, target.model.as_deref())?;
@@ -669,8 +734,16 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                 print!("{}", report.terminal());
                 return Ok(1);
             };
-            let opts =
-                sampled::SampleOptions { depths, per, max_tokens, thinking, code_files, prose_files, prompts, tier };
+            let opts = sampled::SampleOptions {
+                depths: effective_depths,
+                per: effective_per,
+                max_tokens,
+                thinking,
+                code_files,
+                prose_files,
+                prompts,
+                tier,
+            };
             match sampled::sample(&ctx, &opts).await? {
                 Ok(c) => {
                     write(&out, &c)?;
@@ -715,25 +788,55 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             Ok(0)
         }
         KlCmd::Export { reference, corpus, out } => {
-            let r = read_record(&reference).map_err(config_err)?;
             let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
-            let b = sonde_llm::kl::export::export(&r, loaded.as_ref())
-                .map_err(|e| config_err(format!("{}: {e}", reference.display())))?;
-            kl_private_outputs(b.text_tier, &[("--out", Some(&out))])?;
-            write_json(&out, &b)?;
-            for it in &b.items {
-                println!(
-                    "{:16} {:12} {:>6} tokens, {:>5} scored",
-                    it.id,
-                    it.category,
-                    it.token_ids.len(),
-                    it.positions.len()
-                );
+            match reference {
+                Some(ref_path) => {
+                    let r = read_record(&ref_path).map_err(config_err)?;
+                    let b = sonde_llm::kl::export::export(&r, loaded.as_ref())
+                        .map_err(|e| config_err(format!("{}: {e}", ref_path.display())))?;
+                    kl_private_outputs(b.text_tier, &[("--out", Some(&out))])?;
+                    write_json(&out, &b)?;
+                    for it in &b.items {
+                        println!(
+                            "{:16} {:12} {:>6} tokens, {:>5} scored",
+                            it.id,
+                            it.category,
+                            it.token_ids.len(),
+                            it.positions.len()
+                        );
+                    }
+                    let (file, corpus) = kl_shown(b.text_tier, "--out", &out, &b.corpus_sha256);
+                    println!("{} items, corpus {corpus} ({}), {}", b.items.len(), b.corpus_hash, b.schema);
+                    println!("bundle: {file}");
+                    Ok(0)
+                }
+                None => {
+                    let c = loaded.ok_or_else(|| config_err("pass --ref or --corpus"))?;
+                    let b = sonde_llm::kl::export::export_corpus(&c).map_err(config_err)?;
+                    kl_private_outputs(b.text_tier, &[("--out", Some(&out))])?;
+                    write_json(&out, &b)?;
+                    for it in &b.items {
+                        println!(
+                            "{:16} {:12} {:>6} tokens, {:>5} scored (from {})",
+                            it.id,
+                            it.category,
+                            it.token_ids.len(),
+                            it.scored_len,
+                            it.scored_from
+                        );
+                    }
+                    let (file, corpus) = kl_shown(b.text_tier, "--out", &out, &b.corpus_sha256);
+                    println!(
+                        "{} items, corpus {corpus} ({}), {} -> {}",
+                        b.items.len(),
+                        b.corpus_hash,
+                        b.schema,
+                        b.record_schema
+                    );
+                    println!("bundle: {file}");
+                    Ok(0)
+                }
             }
-            let (file, corpus) = kl_shown(b.text_tier, "--out", &out, &b.corpus_sha256);
-            println!("{} items, corpus {corpus} ({}), {}", b.items.len(), b.corpus_hash, b.schema);
-            println!("bundle: {file}");
-            Ok(0)
         }
         KlCmd::Compare {
             reference,
@@ -792,7 +895,10 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             };
             let expected_sha = match loaded.as_ref() {
                 Some(c) => c.corpus_sha256.clone(),
-                None => detected_preset.map_or_else(sonde_llm::kl::corpus_sha256, sonde_llm::kl::preset_sha256),
+                None => detected_preset.map_or_else(
+                    || sonde_llm::kl::preset_sha256(sonde_llm::kl::CorpusPreset::default()),
+                    sonde_llm::kl::preset_sha256,
+                ),
             };
             let tier = sonde_llm::kl::same_tier(
                 r.text_tier,
@@ -820,7 +926,7 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             kl_raw_endpoint_allowed(tier, profile.as_ref(), &target.base_url)?;
             let t: Thresholds = limits.into();
             t.validate().map_err(config_err)?;
-            let preset = detected_preset.unwrap_or(sonde_llm::kl::CorpusPreset::Standard);
+            let preset = detected_preset.unwrap_or_default();
             let c = match kl_record(&target, loaded.as_ref(), preset, r.top_logprobs, tags, budget, Some(&r.method))
                 .await?
             {

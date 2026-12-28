@@ -127,6 +127,14 @@ pub struct BenchOptions {
     pub dram_bandwidth_gbs: Option<f64>,
     /// Optional active weight bytes streamed per decode step (GB) for decode roofline annotation (overrides profile).
     pub active_bytes_gb: Option<f64>,
+    /// Optional baseline `qualify.json` receipt for live per-cell `% delta` reporting (stderr + `--status-file`)
+    /// and optional `--fail-fast-delta` early abort.
+    pub baseline: Option<Receipt>,
+    /// Path label for `baseline` (recorded in `fail-fast-abort.json`).
+    pub baseline_path: Option<std::path::PathBuf>,
+    /// When `Some(min_pct)` with `baseline`, abort `bench` immediately after any cell whose primary metric regresses
+    /// below `min_pct`% vs `baseline` (or incurs cell errors).
+    pub fail_fast_delta_pct: Option<f64>,
 }
 
 impl Default for BenchOptions {
@@ -142,6 +150,9 @@ impl Default for BenchOptions {
             run_workloads: false,
             dram_bandwidth_gbs: None,
             active_bytes_gb: None,
+            baseline: None,
+            baseline_path: None,
+            fail_fast_delta_pct: None,
         }
     }
 }
@@ -189,6 +200,10 @@ pub struct BenchRun {
     pub receipt: Receipt,
     pub findings: Vec<Finding>,
     pub notes: Vec<String>,
+    /// Set when `--fail-fast-delta` stopped the bench run early on a regressed or errored cell.
+    pub fail_fast_abort: Option<ScreenFirstReport>,
+    /// Cold cache warm-up duration spent preparing `ceiling@c*` prompts before timed passes.
+    pub ceiling_warmup_s: Option<f64>,
 }
 
 /// Cells a qualify run will write, so `--status-file` can name a total before the first cell finishes. A skipped
@@ -221,6 +236,23 @@ pub(crate) struct Plan {
 }
 
 pub const SCREEN_ABORT_SCHEMA: &str = "sonde-llm/screen-abort/v1";
+pub const FAIL_FAST_ABORT_SCHEMA: &str = "sonde-llm/fail-fast-abort/v1";
+/// Minimum prompt token depth for the default prefill rung added to `--screen-first` when `--screen-cells` is omitted.
+pub const DEFAULT_SCREEN_PREFILL_MIN_TOKENS: u64 = 32_000;
+
+/// Primary throughput metric for live progress and baseline delta comparisons on a bench cell.
+pub fn cell_primary_metric(cell: &receipt::Cell) -> Option<f64> {
+    if cell.kind == receipt::CellKind::Prefill {
+        cell.prefill_tok_s
+    } else {
+        cell.decode_tok_s_p50.or(cell.decode_aggregate_tok_s).or(cell.step_ms_p50)
+    }
+}
+
+/// Map from cell ID to primary throughput metric for live baseline `% delta` reporting.
+pub fn baseline_metric_map(baseline: &Receipt) -> BTreeMap<String, f64> {
+    baseline.cells.iter().filter_map(|c| cell_primary_metric(c).map(|m| (c.id.clone(), m))).collect()
+}
 
 /// A single cell targeted by `qualify --screen-first --screen-cells`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,8 +420,42 @@ pub fn resolve_screen_levels(profile: &TargetProfile, screen_cells: Option<&str>
     Ok(levels)
 }
 
+fn default_screen_prefill_target(profile: &TargetProfile, baseline: &Receipt) -> Option<ScreenTarget> {
+    if profile.bench.prefill_ramp.as_deref() == Some(&[]) {
+        return None;
+    }
+    let ramp = prefill::ramp_targets(
+        profile.context_window,
+        profile.bench.prefill_tokens,
+        profile.bench.prefill_ramp.as_deref(),
+    );
+    let mut ramp_ids = BTreeSet::new();
+    let ramp_pairs: Vec<(String, u64)> = ramp.into_iter().map(|t| (prefill::rung_id(t, &mut ramp_ids), t)).collect();
+    if let Some((id, target_tokens)) = ramp_pairs
+        .into_iter()
+        .filter(|(id, t)| {
+            *t >= DEFAULT_SCREEN_PREFILL_MIN_TOKENS && baseline.cell(id).is_some_and(|c| c.prefill_tok_s.is_some())
+        })
+        .min_by_key(|(_, t)| *t)
+    {
+        return Some(ScreenTarget::Prefill { id, target_tokens });
+    }
+    let cap = profile.context_window.map(|w| w.saturating_sub(1024 + w / 50).max(1));
+    baseline
+        .cells
+        .iter()
+        .filter(|c| c.kind == receipt::CellKind::Prefill && c.id.starts_with("prefill@") && c.prefill_tok_s.is_some())
+        .filter_map(|c| {
+            let toks = c.target_tokens.or_else(|| c.prompt_tokens_p50.map(|v| v.round() as u64))?;
+            (toks >= DEFAULT_SCREEN_PREFILL_MIN_TOKENS && cap.is_none_or(|m| toks <= m)).then(|| (toks, c.id.clone()))
+        })
+        .min_by_key(|(toks, _)| *toks)
+        .map(|(target_tokens, id)| ScreenTarget::Prefill { id, target_tokens })
+}
+
 /// Resolves which `floor@c*` and/or `prefill@*` cells `--screen-first` will measure.
-/// Defaults to all configured `bench.concurrency` levels with `c > 1`.
+/// Defaults to all configured `bench.concurrency` levels with `c > 1`, plus the lowest `>= 32k` prefill rung present
+/// in `--baseline` when the profile uses a prefill ramp.
 pub fn resolve_screen_targets(
     profile: &TargetProfile,
     baseline: Option<&Receipt>,
@@ -402,11 +468,16 @@ pub fn resolve_screen_targets(
         return Err(config_err("bench.concurrency lists no level"));
     }
     let Some(raw) = screen_cells else {
-        let concurrent: Vec<ScreenTarget> = levels.into_iter().filter(|&c| c > 1).map(ScreenTarget::Floor).collect();
-        if concurrent.is_empty() {
+        let mut selected: Vec<ScreenTarget> = levels.into_iter().filter(|&c| c > 1).map(ScreenTarget::Floor).collect();
+        if selected.is_empty() {
             return Err(config_err("no concurrent floor@c* cells (concurrency > 1) to screen; pass --screen-cells"));
         }
-        return Ok(concurrent);
+        if let Some(base) = baseline
+            && let Some(pf) = default_screen_prefill_target(profile, base)
+        {
+            selected.push(pf);
+        }
+        return Ok(selected);
     };
     let ramp = prefill::ramp_targets(
         profile.context_window,
@@ -610,7 +681,8 @@ pub async fn run_screen_first(ctx: &Ctx, opts: &ScreenFirstOptions<'_>) -> anyho
     };
     let plan = Plan { prompts, tokens_per_word, seed, top, pressure };
 
-    let progress = status::Progress::new(opts.status_file.clone(), "screen");
+    let progress =
+        status::Progress::with_baseline(opts.status_file.clone(), "screen", baseline_metric_map(opts.baseline));
     let planned = opts.targets.len().max(1);
     let mut pre_measured = BTreeMap::new();
     let mut pre_measured_sampled = BTreeMap::new();
@@ -629,8 +701,7 @@ pub async fn run_screen_first(ctx: &Ctx, opts: &ScreenFirstOptions<'_>) -> anyho
                 prefill::single_cold_rung(ctx, &plan, id, *target_tokens, &mut notes).await
             }
         };
-        let metric = cell.prefill_tok_s.or(cell.decode_tok_s_p50).or(cell.step_ms_p50);
-        progress.tick(idx + 1, planned, &cell.id, metric);
+        progress.tick(idx + 1, planned, &cell.id, cell_primary_metric(&cell));
         let base_cell = opts.baseline.cell(&cell.id).ok_or_else(|| {
             config_err(format!("--baseline {} has no cell {}", opts.baseline_path.display(), cell.id))
         })?;
@@ -742,12 +813,58 @@ pub async fn run_bench_with_session(
         };
     let workload = fingerprint::qualify(ctx, &plan.prompts, &levels);
 
-    let progress = status::Progress::new(opts.status_file.clone(), "bench");
-    let planned = qualify_plan(ctx, &levels, opts.mode);
-    let mut completed = 0usize;
-    let mut tick = |cell: &receipt::Cell| {
-        completed += 1;
-        progress.tick(completed, planned.max(completed), &cell.id, cell.decode_tok_s_p50.or(cell.step_ms_p50));
+    let base_map = opts.baseline.as_ref().map(baseline_metric_map).unwrap_or_default();
+    struct CellObserver<'a> {
+        progress: status::Progress,
+        planned: usize,
+        completed: usize,
+        baseline: Option<&'a Receipt>,
+        baseline_label: String,
+        fail_fast_delta_pct: Option<f64>,
+        evaluated: Vec<ScreenCellResult>,
+        abort: Option<ScreenFirstReport>,
+    }
+    impl CellObserver<'_> {
+        fn observe(&mut self, cell: &receipt::Cell) -> bool {
+            self.completed += 1;
+            self.progress.tick(self.completed, self.planned.max(self.completed), &cell.id, cell_primary_metric(cell));
+            if self.abort.is_some() {
+                return false;
+            }
+            if let (Some(base), Some(min_delta)) = (self.baseline, self.fail_fast_delta_pct)
+                && let Some(base_cell) = base.cell(&cell.id)
+            {
+                let res = evaluate_screen_cell(cell, base_cell, min_delta);
+                let failed = !res.passed;
+                let reason = res.reason.as_ref().map(|r| format!("{}: {r}", res.id));
+                self.evaluated.push(res);
+                if failed {
+                    self.abort = Some(ScreenFirstReport {
+                        schema: FAIL_FAST_ABORT_SCHEMA.into(),
+                        status: "FAIL_FAST_ABORT".into(),
+                        baseline: self.baseline_label.clone(),
+                        min_delta_pct: min_delta,
+                        reasons: reason.into_iter().collect(),
+                        cells: std::mem::take(&mut self.evaluated),
+                    });
+                    return false;
+                }
+            }
+            true
+        }
+        fn aborted(&self) -> bool {
+            self.abort.is_some()
+        }
+    }
+    let mut obs = CellObserver {
+        progress: status::Progress::with_baseline(opts.status_file.clone(), "bench", base_map),
+        planned: qualify_plan(ctx, &levels, opts.mode),
+        completed: 0,
+        baseline: opts.baseline.as_ref(),
+        baseline_label: opts.baseline_path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
+        fail_fast_delta_pct: opts.fail_fast_delta_pct,
+        evaluated: Vec::new(),
+        abort: None,
     };
 
     let mut floor_cells = Vec::with_capacity(levels.len());
@@ -756,61 +873,81 @@ pub async fn run_bench_with_session(
             Some(already) => already,
             None => specbench::floor_cell(ctx, &plan, c, &mut notes).await,
         };
-        tick(&cell);
+        let keep_going = obs.observe(&cell);
         floor_cells.push(cell);
+        if !keep_going {
+            break;
+        }
     }
 
-    let mut sampled_levels = ctx.profile.bench.sampled_concurrency.clone();
-    sampled_levels.sort_unstable();
-    sampled_levels.dedup();
-    let mut sampled_cells = Vec::with_capacity(sampled_levels.len());
-    for &c in &sampled_levels {
-        let cell = match pre_measured_sampled.remove(&c) {
-            Some(already) => already,
-            None => specbench::sampled_floor_cell(ctx, &plan, c, &mut notes).await,
-        };
-        tick(&cell);
-        sampled_cells.push(cell);
+    let mut sampled_cells = Vec::new();
+    if !obs.aborted() {
+        let mut sampled_levels = ctx.profile.bench.sampled_concurrency.clone();
+        sampled_levels.sort_unstable();
+        sampled_levels.dedup();
+        sampled_cells.reserve(sampled_levels.len());
+        for &c in &sampled_levels {
+            let cell = match pre_measured_sampled.remove(&c) {
+                Some(already) => already,
+                None => specbench::sampled_floor_cell(ctx, &plan, c, &mut notes).await,
+            };
+            let keep_going = obs.observe(&cell);
+            sampled_cells.push(cell);
+            if !keep_going {
+                break;
+            }
+        }
     }
 
     // Only reuse ceiling@c1 for N12 greedy determinism when qualify requests are explicitly greedy (`temperature: 0`).
     let ceiling_is_greedy = is_greedy(&qualify_request(ctx, 1));
     let reuse_det = opts.reuse_determinism && ceiling_is_greedy && ctx.profile.bench.reference_digest.is_none();
-    let (ceiling_cells, det_pair) = code_ctx::ceiling_cells(ctx, &plan, reuse_det, &mut notes).await;
-    for cell in &ceiling_cells {
-        tick(cell);
-    }
+    let (ceiling_cells, det_pair, ceiling_warmup_s) = if !obs.aborted() {
+        let (cells, det, warm_s) =
+            code_ctx::ceiling_cells_with(ctx, &plan, reuse_det, &mut notes, |c| obs.observe(c)).await;
+        if warm_s >= 1.0 {
+            notes.push(format!("ceiling warmup: {warm_s:.1}s cold prefill for {} prompt(s)", plan.top));
+        }
+        (cells, det, Some(crate::http::round3(warm_s)))
+    } else {
+        (Vec::new(), None, None)
+    };
 
-    if let Some(ref sampler) = opts.vram_sampler {
-        sampler.start(ctx);
-    }
-    let prefill_out = prefill::prefill_cells(ctx, &plan, &mut notes).await;
-    if let Some(ref sampler) = opts.vram_sampler {
-        sampler.stop().await;
-    }
-    for cell in &prefill_out.cells {
-        tick(cell);
-    }
+    let prefill_out = if !obs.aborted() {
+        if let Some(ref sampler) = opts.vram_sampler {
+            sampler.start(ctx);
+        }
+        let out = prefill::prefill_cells_with(ctx, &plan, &mut notes, |c| obs.observe(c)).await;
+        if let Some(ref sampler) = opts.vram_sampler {
+            sampler.stop().await;
+        }
+        out
+    } else {
+        prefill::PrefillRun { cells: Vec::new(), cached_prefix: None }
+    };
 
-    let floor_deep = if opts.mode == Mode::Quick {
+    let floor_deep = if obs.aborted() || opts.mode == Mode::Quick {
         None
     } else if let Some(already) = pre_measured_deep {
+        let _ = obs.observe(&already);
         Some(already)
     } else {
-        specbench::floor_deep_cell(ctx, &plan, prefill_out.cached_prefix.as_ref(), &mut notes).await
+        let cell = specbench::floor_deep_cell(ctx, &plan, prefill_out.cached_prefix.as_ref(), &mut notes).await;
+        if let Some(ref c) = cell {
+            let _ = obs.observe(c);
+        }
+        cell
     };
-    if let Some(ref cell) = floor_deep {
-        tick(cell);
-    }
 
-    let floor_long = if opts.mode == Mode::Quick {
+    let floor_long = if obs.aborted() || opts.mode == Mode::Quick {
         None
     } else {
-        specbench::floor_long_cell(ctx, &plan, prefill_out.cached_prefix.as_ref(), &mut notes).await
+        let cell = specbench::floor_long_cell(ctx, &plan, prefill_out.cached_prefix.as_ref(), &mut notes).await;
+        if let Some(ref c) = cell {
+            let _ = obs.observe(c);
+        }
+        cell
     };
-    if let Some(ref cell) = floor_long {
-        tick(cell);
-    }
 
     // Keep exact presentation order: floor cells by level, sampled floor cells, floor-deep, floor-long, ceiling, prefill.
     let mut cells = floor_cells;
@@ -823,8 +960,24 @@ pub async fn run_bench_with_session(
     }
     cells.extend(ceiling_cells);
     cells.extend(prefill_out.cells);
+
+    if obs.aborted() {
+        let mut hardware = hardware;
+        if hardware.dram_bandwidth_gbs.is_none() {
+            hardware.dram_bandwidth_gbs = opts.dram_bandwidth_gbs.or(ctx.profile.bench.dram_bandwidth_gbs);
+        }
+        if hardware.active_bytes_gb.is_none() {
+            hardware.active_bytes_gb = opts.active_bytes_gb.or(ctx.profile.bench.active_bytes_gb);
+        }
+        let prompt_set = Some(specbench::prompt_set(&prompt_set_id(&ctx.profile), &plan.prompts));
+        let mut receipt = receipt(ctx, opts, created_utc, hardware, notes.clone(), prompt_set);
+        receipt.workload = Some(workload);
+        receipt.cells = cells;
+        return Ok(BenchRun { receipt, findings: Vec::new(), notes, fail_fast_abort: obs.abort, ceiling_warmup_s });
+    }
+
     if let Some(last) = cells.last() {
-        progress.tick(cells.len(), cells.len(), &last.id, last.decode_tok_s_p50.or(last.step_ms_p50));
+        obs.progress.tick(cells.len(), cells.len(), &last.id, cell_primary_metric(last));
     }
 
     let (determinism, findings) = match det_pair {
@@ -890,7 +1043,7 @@ pub async fn run_bench_with_session(
     receipt.determinism = determinism;
     receipt.vision = vision;
     receipt.workloads = workloads;
-    Ok(BenchRun { receipt, findings, notes })
+    Ok(BenchRun { receipt, findings, notes, fail_fast_abort: None, ceiling_warmup_s })
 }
 
 fn now_utc() -> String {
@@ -1413,5 +1566,94 @@ mod tests {
         let r_bad = evaluate_screen_cell(&slower, &base_pf, -2.0);
         assert!(!r_bad.passed);
         assert!(r_bad.reason.as_deref().unwrap().contains("prefill_tok_s"));
+    }
+
+    #[test]
+    fn default_screen_targets_include_lowest_32k_prefill_rung_from_baseline() {
+        let mut profile = TargetProfile::default();
+        profile.bench.concurrency = vec![1, 4, 8];
+        profile.context_window = Some(262_144);
+        profile.bench.prefill_ramp = Some(vec![4096, 16_384, 32_768, 65_536, 131_072]);
+
+        let pf_cell = |id: &str, toks: u64, rate: f64| receipt::Cell {
+            id: id.into(),
+            kind: receipt::CellKind::Prefill,
+            concurrency: 1,
+            requests: 1,
+            errors: 0,
+            wall_s: 5.0,
+            max_tokens: Some(128),
+            gen_tokens_p50: Some(128.0),
+            early_stops: 0,
+            prompt_tokens_p50: Some(toks as f64),
+            target_tokens: Some(toks),
+            long_prompt_tokens: None,
+            long_decode_tok_s_p50: None,
+            cached_tokens_p50: Some(0.0),
+            decode_tok_s_p50: None,
+            decode_tok_s_p10: None,
+            thinking_decode_tok_s_p50: None,
+            thinking_decode_tok_s_p10: None,
+            decode_aggregate_tok_s: None,
+            burst_tok_s: None,
+            ttft_s_p50: Some(4.0),
+            ttft_s_p99: Some(4.0),
+            ttfa_s_p50: None,
+            ttfa_samples: 0,
+            thinking_truncated: 0,
+            decode_tok_s_samples: Vec::new(),
+            step_ms_p50: None,
+            tokens_per_step: None,
+            prefill_tok_s: Some(rate),
+            pressure: None,
+        };
+
+        let mut base = Receipt {
+            schema: RECEIPT_SCHEMA.into(),
+            tool: "sonde-llm".into(),
+            tool_build: None,
+            created_utc: "2026-01-01T00:00:00Z".into(),
+            recipe: Recipe::default(),
+            hardware: Hardware::default(),
+            mode: "qualify".into(),
+            gates: Vec::new(),
+            cells: vec![
+                pf_cell("prefill@16k", 16_384, 7000.0),
+                pf_cell("prefill@32k", 32_768, 8200.0),
+                pf_cell("prefill@64k", 65_536, 8100.0),
+            ],
+            determinism: None,
+            notes: Vec::new(),
+            sweep: None,
+            measure: None,
+            kl: None,
+            kl_reports: Vec::new(),
+            kv_pool_tokens: None,
+            vision: None,
+            workload: None,
+            prompt_set: None,
+            workloads: Vec::new(),
+            speculative: None,
+        };
+        let targets = resolve_screen_targets(&profile, Some(&base), None).unwrap();
+        assert_eq!(
+            targets,
+            vec![
+                ScreenTarget::Floor(4),
+                ScreenTarget::Floor(8),
+                ScreenTarget::Prefill { id: "prefill@32k".into(), target_tokens: 32_768 },
+            ]
+        );
+
+        // When baseline only has < 32k rungs, no prefill rung is added by default.
+        base.cells.retain(|c| c.id == "prefill@16k");
+        let small_targets = resolve_screen_targets(&profile, Some(&base), None).unwrap();
+        assert_eq!(small_targets, vec![ScreenTarget::Floor(4), ScreenTarget::Floor(8)]);
+
+        // When profile disables the prefill ramp ([]), no prefill rung is added.
+        base.cells.push(pf_cell("prefill@64k", 65_536, 8100.0));
+        profile.bench.prefill_ramp = Some(Vec::new());
+        let no_ramp = resolve_screen_targets(&profile, Some(&base), None).unwrap();
+        assert_eq!(no_ramp, vec![ScreenTarget::Floor(4), ScreenTarget::Floor(8)]);
     }
 }

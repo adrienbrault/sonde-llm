@@ -64,7 +64,7 @@ fn edited(name: &str, from: &str, to: &str) -> (tempfile::TempDir, PathBuf) {
 
 /// Every row names a registered need whose preflight checks list the row (a `.branchN` row under its check).
 fn assert_registered(rows: &[Finding]) {
-    let r: Value = serde_json::from_str(include_str!("../needs.json")).unwrap();
+    let r: Value = serde_json::from_str(include_str!("../../needs.json")).unwrap();
     for f in rows {
         let id = f.id.rsplit_once(".branch").map_or(f.id.as_str(), |(base, _)| base);
         for need in f.need.split(',') {
@@ -422,7 +422,7 @@ fn fixtures_tokenizer_and_template() {
     }
     assert_eq!(status(&rows, "chat-template"), Status::Fail, "{}", show(&rows));
     // These rows name registered needs; their check IDs are preflight's own.
-    let registry = include_str!("../needs.json");
+    let registry = include_str!("../../needs.json");
     assert!(rows.iter().all(|r| registry.contains(&format!("\"{}\"", r.need))), "{}", show(&rows));
 }
 
@@ -948,4 +948,122 @@ fn a_trailing_unresolved_argv_taints_the_flags_it_can_override() {
         assert_eq!(r.status, Status::Warn, "{id}\n{}", show(&rows));
         assert!(r.detail.contains("Unresolved branch/expansion"), "{id}: {}", r.detail);
     }
+}
+
+#[test]
+fn sglang_and_llama_server_launchers_are_analyzed_statically() {
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Healthy bare SGLang launcher (python -m sglang.launch_server + --tp + narrow KV + parsers).
+    let sglang_ok = dir.path().join("sglang-ok.sh");
+    std::fs::write(
+        &sglang_ok,
+        "#!/usr/bin/env bash\n\
+         exec python3 -m sglang.launch_server \\\n\
+           --model-path /models/demo \\\n\
+           --port 30000 \\\n\
+           --tp 2 \\\n\
+           --context-length 65536 \\\n\
+           --max-running-requests 8 \\\n\
+           --kv-cache-dtype fp8_e5m2 \\\n\
+           --tool-call-parser qwen25 \\\n\
+           --reasoning-parser deepseek-r1\n",
+    )
+    .unwrap();
+    let rows = run(
+        &sglang_ok,
+        with(json!({
+            "vision": false,
+            "text_only_reason": "text-only demo",
+            "server_port": 30000,
+            "tool_parser": "qwen25",
+            "reasoning_parser": "deepseek-r1",
+            "concurrency": 4
+        })),
+    );
+    assert_registered(&rows);
+    for id in [
+        "prefix-caching",
+        "tool-call-parser",
+        "reasoning-parser",
+        "agent-capacity",
+        "serving-port",
+        "day0-kv-dtype",
+        "day0-chunked-prefill",
+        "day0-cuda-graphs",
+        "day0-allreduce",
+    ] {
+        assert_eq!(status(&rows, id), Status::Pass, "{id}\n{}", show(&rows));
+    }
+
+    // 2. SGLang with disabled radix cache, eager mode, and no narrow KV flags failures/warnings.
+    let sglang_bad = dir.path().join("sglang-bad.sh");
+    std::fs::write(
+        &sglang_bad,
+        "#!/usr/bin/env bash\n\
+         exec sglang serve --model-path /models/demo --disable-radix-cache --disable-cuda-graph --chunked-prefill-size -1\n",
+    )
+    .unwrap();
+    let rows = run(
+        &sglang_bad,
+        with(json!({"vision": false, "text_only_reason": "text", "concurrency": 4, "day0_accept": {}})),
+    );
+    assert_registered(&rows);
+    assert_eq!(status(&rows, "prefix-caching"), Status::Fail, "{}", show(&rows));
+    assert_eq!(status(&rows, "tool-call-parser"), Status::Fail, "{}", show(&rows));
+    assert_eq!(status(&rows, "agent-capacity"), Status::Warn, "{}", show(&rows));
+    assert_eq!(status(&rows, "day0-kv-dtype"), Status::Warn, "{}", show(&rows));
+    assert_eq!(status(&rows, "day0-chunked-prefill"), Status::Warn, "{}", show(&rows));
+    assert_eq!(status(&rows, "day0-cuda-graphs"), Status::Warn, "{}", show(&rows));
+
+    // 3. Healthy llama-server launcher using short flags (-c, -np, -ctk, -ctv, -kvu, --jinja, --mmproj).
+    let llama_ok = dir.path().join("llama-ok.sh");
+    std::fs::write(
+        &llama_ok,
+        "#!/usr/bin/env bash\n\
+         exec llama-server -m /models/demo.gguf --mmproj /models/mmproj.gguf \\\n\
+           -c 65536 -np 4 -kvu --jinja --reasoning-format deepseek \\\n\
+           -ctk q8_0 -ctv q8_0 --port 8080\n",
+    )
+    .unwrap();
+    let rows = run(
+        &llama_ok,
+        with(json!({
+            "vision": true,
+            "server_port": 8080,
+            "reasoning_parser": "deepseek",
+            "concurrency": 4
+        })),
+    );
+    assert_registered(&rows);
+    for id in [
+        "vision-served",
+        "prefix-caching",
+        "tool-call-parser",
+        "reasoning-parser",
+        "agent-capacity",
+        "serving-port",
+        "day0-kv-dtype",
+    ] {
+        assert_eq!(status(&rows, id), Status::Pass, "{id}\n{}", show(&rows));
+    }
+
+    // 4. Dockerized llama-server missing --jinja, --mmproj (when vision expected), and quantized KV fails/warns.
+    let llama_bad = dir.path().join("llama-bad.sh");
+    std::fs::write(
+        &llama_bad,
+        "#!/usr/bin/env bash\n\
+         exec docker run --rm -p 18080:8080 ghcr.io/ggml-org/llama.cpp:server \\\n\
+           -m /models/demo.gguf -c 16384 -np 2 --no-cache-prompt\n",
+    )
+    .unwrap();
+    let rows =
+        run(&llama_bad, with(json!({"vision": true, "server_port": 18080, "concurrency": 4, "day0_accept": {}})));
+    assert_registered(&rows);
+    assert_eq!(status(&rows, "serving-port"), Status::Pass, "{}", show(&rows));
+    assert_eq!(status(&rows, "vision-served"), Status::Fail, "{}", show(&rows));
+    assert_eq!(status(&rows, "prefix-caching"), Status::Fail, "{}", show(&rows));
+    assert_eq!(status(&rows, "tool-call-parser"), Status::Fail, "{}", show(&rows));
+    assert_eq!(status(&rows, "agent-capacity"), Status::Fail, "{}", show(&rows));
+    assert_eq!(status(&rows, "day0-kv-dtype"), Status::Warn, "{}", show(&rows));
 }

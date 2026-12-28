@@ -16,6 +16,9 @@ use crate::schema::ToolInfo;
 use crate::session::Tier;
 
 pub const EXPORT_SCHEMA: &str = "sonde-llm/kl-export/v1";
+/// Corpus-only export (no reference positions) so an offline scorer (e.g. PyTorch / layer-stream) can score a
+/// sampled corpus and emit a `sonde-llm/kl/v1` record directly.
+pub const CORPUS_EXPORT_SCHEMA: &str = "sonde-llm/kl-corpus-export/v1";
 /// `corpus_hash` values: the rule that recomputes `corpus_sha256` from the items.
 pub const HASH_FROZEN: &str = "frozen";
 pub const HASH_SAMPLED_V1: &str = "sampled/v1";
@@ -252,6 +255,161 @@ impl Bundle {
             HASH_SAMPLED_V1 => sha256_hex(&serde_json::to_vec(&rows(false)).expect("JSON")),
             HASH_SAMPLED_V2 => sha256_hex(&serde_json::to_vec(&rows(true)).expect("JSON")),
             other => return Err(format!("corpus_hash {other:?} is none of frozen, sampled/v1, sampled/v2")),
+        };
+        let hashed = super::sampled::tiered_sha256(hashed, self.text_tier);
+        if hashed != self.corpus_sha256 {
+            return Err(format!("corpus_sha256 {} but the items hash to {hashed}", self.corpus_sha256));
+        }
+        Ok(())
+    }
+}
+
+/// One item in a corpus-only export (`sonde-llm/kl-corpus-export/v1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorpusExportItem {
+    pub id: String,
+    /// Category `kl record --corpus` and `kl compare` assign to this item (`<category>-think` when built-in thinking).
+    pub category: String,
+    /// The corpus's own category where it differs from `category`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus_category: Option<String>,
+    /// The prompt as sent: `{"messages", "tools"?, "extra_body"?}`.
+    pub prompt: Value,
+    /// sha256 of `prompt`'s canonical JSON (keys sorted, compact).
+    pub prompt_sha256: String,
+    /// Full sequence (`prompt_token_ids ++ completion_token_ids`) to teacher-force.
+    pub token_ids: Vec<u64>,
+    /// Index in `token_ids` of the first completion token to score (`token_ids[scored_from..]`).
+    pub scored_from: usize,
+    /// Number of completion positions to emit (`token_ids.len() - scored_from`).
+    pub scored_len: usize,
+}
+
+impl CorpusExportItem {
+    fn corpus_category(&self) -> &str {
+        self.corpus_category.as_deref().unwrap_or(&self.category)
+    }
+}
+
+/// `kl export --corpus <sampled>` (without `--ref`) output: everything an offline reference scorer needs to score a
+/// sampled corpus on identical token IDs and emit a `sonde-llm/kl/v1` record.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorpusExport {
+    pub schema: String,
+    /// Target record schema the offline scorer should emit (`sonde-llm/kl/v1`).
+    pub record_schema: String,
+    pub tool: ToolInfo,
+    pub created_utc: String,
+    /// Model that sampled the corpus.
+    pub model: String,
+    pub corpus_sha256: String,
+    /// [`HASH_SAMPLED_V1`] or [`HASH_SAMPLED_V2`].
+    pub corpus_hash: String,
+    /// sha256 of the export's canonical JSON without this field.
+    pub bundle_sha256: String,
+    pub items: Vec<CorpusExportItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_tier: Option<Tier>,
+}
+
+/// Exports a sampled corpus without a reference record so an offline scorer can compute reference logprobs and write
+/// a `sonde-llm/kl/v1` record with matching `corpus_sha256`, item IDs, categories, and completion token IDs.
+pub fn export_corpus(c: &SampledCorpus) -> Result<CorpusExport, String> {
+    if c.items.is_empty() {
+        return Err("sampled corpus has no items".into());
+    }
+    let expected = c.expected_sha256();
+    if c.corpus_sha256 != expected {
+        return Err(format!("sampled corpus hash mismatch: {} vs {expected}", c.corpus_sha256));
+    }
+    let mut items = Vec::with_capacity(c.items.len());
+    for ci in &c.items {
+        if ci.prompt_token_ids.is_empty() {
+            return Err(format!("{}: empty prompt_token_ids", ci.id));
+        }
+        if ci.completion_token_ids.is_empty() {
+            return Err(format!("{}: empty completion_token_ids", ci.id));
+        }
+        let category = if ci.thinking { format!("{}-think", ci.category) } else { ci.category.clone() };
+        let prompt = ci.prompt();
+        let mut token_ids = ci.prompt_token_ids.clone();
+        token_ids.extend(&ci.completion_token_ids);
+        items.push(CorpusExportItem {
+            id: ci.id.clone(),
+            corpus_category: (category != ci.category).then(|| ci.category.clone()),
+            category,
+            prompt_sha256: prompt_sha256(&prompt),
+            prompt,
+            scored_from: ci.prompt_token_ids.len(),
+            scored_len: ci.completion_token_ids.len(),
+            token_ids,
+        });
+    }
+    let corpus_hash = if c.schema == SAMPLED_CORPUS_SCHEMA { HASH_SAMPLED_V2 } else { HASH_SAMPLED_V1 };
+    let mut out = CorpusExport {
+        schema: CORPUS_EXPORT_SCHEMA.into(),
+        record_schema: SCHEMA.into(),
+        tool: ToolInfo::default(),
+        created_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        model: c.model.clone(),
+        corpus_sha256: c.corpus_sha256.clone(),
+        corpus_hash: corpus_hash.into(),
+        bundle_sha256: String::new(),
+        items,
+        text_tier: c.text_tier,
+    };
+    out.bundle_sha256 = out.content_sha256();
+    out.verify()?;
+    Ok(out)
+}
+
+impl CorpusExport {
+    fn content_sha256(&self) -> String {
+        let mut v = serde_json::to_value(self).expect("a corpus export serializes");
+        v.as_object_mut().expect("a corpus export is an object").remove("bundle_sha256");
+        sha256_hex(&canonical_json(&v))
+    }
+
+    pub fn verify(&self) -> Result<(), String> {
+        if self.schema != CORPUS_EXPORT_SCHEMA {
+            return Err(format!("schema {:?}, expected {CORPUS_EXPORT_SCHEMA:?}", self.schema));
+        }
+        let content = self.content_sha256();
+        if content != self.bundle_sha256 {
+            return Err(format!("bundle_sha256 {} but the export hashes to {content}", self.bundle_sha256));
+        }
+        for it in &self.items {
+            let p = prompt_sha256(&it.prompt);
+            if p != it.prompt_sha256 {
+                return Err(format!("{}: prompt_sha256 {} but the prompt hashes to {p}", it.id, it.prompt_sha256));
+            }
+            if it.scored_from == 0 || it.scored_len == 0 || it.scored_from + it.scored_len != it.token_ids.len() {
+                return Err(format!(
+                    "{}: scored_from {} + scored_len {} does not match {} token IDs",
+                    it.id,
+                    it.scored_from,
+                    it.scored_len,
+                    it.token_ids.len()
+                ));
+            }
+        }
+        let rows = |with_prompt: bool| -> Vec<Value> {
+            self.items
+                .iter()
+                .map(|it| {
+                    let (prompt, completion) = it.token_ids.split_at(it.scored_from);
+                    if with_prompt {
+                        json!([it.id, it.corpus_category(), it.prompt_sha256, prompt, completion])
+                    } else {
+                        json!([it.id, it.corpus_category(), prompt, completion])
+                    }
+                })
+                .collect()
+        };
+        let hashed = match self.corpus_hash.as_str() {
+            HASH_SAMPLED_V1 => sha256_hex(&serde_json::to_vec(&rows(false)).expect("JSON")),
+            HASH_SAMPLED_V2 => sha256_hex(&serde_json::to_vec(&rows(true)).expect("JSON")),
+            other => return Err(format!("corpus_hash {other:?} is neither sampled/v1 nor sampled/v2")),
         };
         let hashed = super::sampled::tiered_sha256(hashed, self.text_tier);
         if hashed != self.corpus_sha256 {
@@ -520,5 +678,31 @@ mod tests {
         let mut short = sampled_record(&c);
         short.items[1].positions.pop();
         assert!(export(&short, Some(&c)).unwrap_err().contains("not the corpus's completion tokens"));
+    }
+
+    #[test]
+    fn corpus_export_round_trips_and_rejects_tampering() {
+        for schema in [SAMPLED_CORPUS_SCHEMA, SAMPLED_CORPUS_SCHEMA_V1] {
+            let c = sampled(schema);
+            let exp = export_corpus(&c).unwrap();
+            exp.verify().unwrap();
+            assert_eq!(exp.schema, CORPUS_EXPORT_SCHEMA);
+            assert_eq!(exp.record_schema, SCHEMA);
+            assert_eq!(exp.corpus_sha256, c.corpus_sha256);
+            assert_eq!(exp.items.len(), 2);
+            assert_eq!(
+                (exp.items[0].category.as_str(), exp.items[0].scored_from, exp.items[0].scored_len),
+                ("chat", 3, 2)
+            );
+            assert_eq!(
+                (exp.items[1].category.as_str(), exp.items[1].corpus_category.as_deref(), exp.items[1].scored_len),
+                ("chat-think", Some("chat"), 3)
+            );
+            let mut tampered = exp.clone();
+            tampered.items[0].token_ids[4] = 999;
+            assert!(tampered.verify().unwrap_err().contains("bundle_sha256"));
+            tampered.bundle_sha256 = tampered.content_sha256();
+            assert!(tampered.verify().unwrap_err().contains("corpus_sha256"));
+        }
     }
 }

@@ -191,8 +191,8 @@ pub(crate) struct VerdictCmdArgs {
     /// candidate image digest is on every paired candidate block.
     #[arg(long, conflicts_with = "seed")]
     pub(super) kl_report: Option<PathBuf>,
-    /// Also write the verdict as Markdown.
-    #[arg(long)]
+    /// Also write the verdict as Markdown (`--markdown` is the same flag).
+    #[arg(long, alias = "markdown")]
     pub(super) markdown_out: Option<PathBuf>,
     /// Also write the verdict as JSON.
     #[arg(long)]
@@ -241,8 +241,8 @@ pub(crate) struct ScoreCmdArgs {
     /// The candidate's non-measure receipt, with --qualify-base.
     #[arg(long, value_name = "PATH", requires = "qualify_base", conflicts_with_all = ["blocks", "run_dir"])]
     pub(super) qualify_candidate: Option<PathBuf>,
-    /// Also write the workload score as Markdown.
-    #[arg(long)]
+    /// Also write the workload score as Markdown (`--markdown` is the same flag).
+    #[arg(long, alias = "markdown")]
     pub(super) markdown_out: Option<PathBuf>,
     /// Also write the workload score as JSON.
     #[arg(long)]
@@ -472,6 +472,46 @@ pub(crate) enum ProfileCmd {
         #[arg(long, alias = "markdown", value_name = "FILE")]
         markdown_out: Option<PathBuf>,
     },
+    /// Replay Kineto / Chrome-trace multi-stream GPU timelines to separate exposed (critical-path) vs overlapped
+    /// (hidden) time, detect cross-stream launch-queue / SM starvation, and estimate wall-time impact under `--scale`
+    /// and `--delta` kernel perturbations.
+    WhatIf {
+        /// Chrome-trace `.json` / `.json.gz` files or directories to replay (pass `-` for stdin).
+        #[arg(required = true)]
+        traces: Vec<PathBuf>,
+        /// Multiply matching kernel durations by a factor, repeatable (e.g. `--scale "nccl|allreduce=0.5"`).
+        #[arg(long = "scale", value_name = "REGEX=FACTOR")]
+        scales: Vec<String>,
+        /// Add a signed per-call duration delta to matching kernels, repeatable (e.g. `--delta "quant_local=+15us"`).
+        #[arg(long = "delta", value_name = "REGEX=±Nus|ms")]
+        deltas: Vec<String>,
+        /// Built-in architecture map: `default`, `moe-sm80`, `moe-sm120`, or `dense-cuda`.
+        #[arg(
+            long,
+            value_name = "NAME",
+            conflicts_with_all = ["rules", "buckets"],
+            value_parser = ["default", "moe-sm80", "moe-sm120", "dense-cuda"]
+        )]
+        preset: Option<String>,
+        /// Custom buckets JSON: `[{"bucket": name, "patterns": [regex, ...]}]` in priority order (first match wins).
+        #[arg(long, value_name = "FILE", conflicts_with_all = ["rules", "preset"])]
+        buckets: Option<PathBuf>,
+        /// Legacy regex rules JSON (`[{"bucket": "...", "pattern": "..."}]` or `{"rules": [...]}`).
+        #[arg(long, value_name = "FILE")]
+        rules: Option<PathBuf>,
+        /// Override step count for ms/step normalization (default: auto-detected from ProfilerStep events).
+        #[arg(long)]
+        steps: Option<u64>,
+        /// Minimum cross-stream launch-queue wait (microseconds) flagged as potential SM starvation.
+        #[arg(long, value_name = "US", default_value_t = sonde_llm::profile::what_if::DEFAULT_STARVATION_US)]
+        starvation_us: f64,
+        /// Also write the structured report (`sonde-llm/profile-what-if/v1`) as JSON (`--out` is the same flag).
+        #[arg(long, alias = "out", value_name = "FILE")]
+        json_out: Option<PathBuf>,
+        /// Also write the Markdown summary here (`--markdown` is the same flag).
+        #[arg(long, alias = "markdown", value_name = "FILE")]
+        markdown_out: Option<PathBuf>,
+    },
 }
 
 pub(super) fn run_profile(cmd: ProfileCmd) -> anyhow::Result<i32> {
@@ -517,6 +557,53 @@ pub(super) fn run_profile(cmd: ProfileCmd) -> anyhow::Result<i32> {
             }
             if let Some(out) = json_out {
                 write_json(&out, &diff)?;
+            }
+            Ok(0)
+        }
+        ProfileCmd::WhatIf {
+            traces,
+            scales,
+            deltas,
+            preset,
+            buckets,
+            rules,
+            steps,
+            starvation_us,
+            json_out,
+            markdown_out,
+        } => {
+            let specs = if let Some(path) = buckets {
+                sonde_llm::profile::read_buckets(&path).map_err(sonde_llm::schema::config_err)?
+            } else if let Some(name) = preset {
+                sonde_llm::profile::preset_rules(&name).map_err(sonde_llm::schema::config_err)?
+            } else if let Some(path) = rules {
+                sonde_llm::profile::read_rules(&path).map_err(sonde_llm::schema::config_err)?
+            } else {
+                sonde_llm::profile::default_rules()
+            };
+            let mut perts = Vec::with_capacity(scales.len() + deltas.len());
+            for s in &scales {
+                perts.push(
+                    sonde_llm::profile::what_if::Perturbation::parse_scale(s).map_err(sonde_llm::schema::config_err)?,
+                );
+            }
+            for d in &deltas {
+                perts.push(
+                    sonde_llm::profile::what_if::Perturbation::parse_delta(d).map_err(sonde_llm::schema::config_err)?,
+                );
+            }
+            let report = sonde_llm::profile::what_if::analyze_files(&traces, &specs, steps, &perts, starvation_us)
+                .map_err(sonde_llm::schema::config_err)?;
+            let md = report.markdown();
+            print!("{md}");
+            if let Some(out) = markdown_out {
+                if let Some(dir) = out.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(&out, &md)?;
+            }
+            if let Some(out) = json_out {
+                write_json(&out, &report)?;
             }
             Ok(0)
         }

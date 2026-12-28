@@ -2,7 +2,7 @@
 //! tokens, text), the request it is recorded with, and the comparison's first divergence and exit codes; `identity
 //! repeat`'s levels, their requests and its advice.
 
-mod common;
+use super::common;
 
 use std::process::Command;
 

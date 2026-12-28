@@ -506,6 +506,48 @@ async fn qualify_aborts_after_live_check_failure_without_running_cliff_or_bench(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn qualify_continue_on_gate_fail_writes_truthful_gate_and_unpublishable_receipt() {
+    let server = start(Mock::with(&["gen_token_ids", "tools_as_text"])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_fake_telemetry(dir.path(), None);
+    let launcher = write_launcher(dir.path());
+    let prof_path = dir.path().join("profile.json");
+    std::fs::write(&prof_path, qualify_profile(dir.path(), &script).to_string()).unwrap();
+    let out_dir = dir.path().join("out");
+    let digest = format!("sha256:{}", "e".repeat(64));
+
+    let res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--no-replay",
+        "--continue-on-gate-fail",
+    ])
+    .await;
+    assert_eq!(res.code, 1, "qualify must still exit 1 when gate failed:\n{}", res.out);
+    assert!(res.out.contains("--continue-on-gate-fail"), "{}", res.out);
+
+    let gate: GateReport = serde_json::from_str(&std::fs::read_to_string(out_dir.join("gate.json")).unwrap()).unwrap();
+    assert_eq!(gate.status, Status::Fail);
+    assert!(gate.findings.iter().any(|f| f.layer == "cliff"), "cliff must run when --continue-on-gate-fail is set");
+
+    let receipt: Receipt =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("qualify.json")).unwrap()).unwrap();
+    assert!(!receipt.cells.is_empty(), "bench cells must be measured");
+    assert_eq!(receipt.gates.len(), 1);
+    assert_eq!(receipt.gates[0].status, Status::Fail);
+    assert!(!receipt.unpublishable().is_empty(), "receipt with failed gate must remain unpublishable until waived");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn qualify_screen_first_aborts_early_on_regression_without_running_cliff_or_full_bench() {
     let fast_server = start(Mock {
         faults: vec!["gen_token_ids"],
@@ -705,4 +747,193 @@ async fn qualify_screen_first_passes_reuses_cells_and_writes_publishable_receipt
         count_floor(&base_reqs),
         "screened floor@c2 must be reused without duplicate requests"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qualify_baseline_live_deltas_phase_timings_and_fail_fast_delta_abort() {
+    let fast_server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 40,
+        token_delay_ms: 2,
+        ..Default::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_fake_telemetry(dir.path(), None);
+    let launcher = write_launcher(dir.path());
+    let prof_path = dir.path().join("profile.json");
+    std::fs::write(&prof_path, qualify_profile(dir.path(), &script).to_string()).unwrap();
+    let base_out = dir.path().join("baseline");
+    let digest = format!("sha256:{}", "a".repeat(64));
+
+    let base_res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &fast_server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        base_out.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--prefill-ramp",
+        "4k,8k",
+        "--no-replay",
+    ])
+    .await;
+    assert_eq!(base_res.code, 0, "baseline qualify failed:\n{}", base_res.out);
+    let baseline_json = base_out.join("qualify.json");
+
+    // 1. Standalone `--baseline` (without `--screen-first`) writes baseline_metric + delta_pct into status.json
+    //    and records phase_timings_s in gate.json.
+    let cand_out = dir.path().join("with-baseline");
+    let status_path = cand_out.join("status.json");
+    let with_base_res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &fast_server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        cand_out.to_str().unwrap(),
+        "--status-file",
+        status_path.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--prefill-ramp",
+        "4k,8k",
+        "--no-replay",
+        "--baseline",
+        baseline_json.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(with_base_res.code, 0, "baseline-only qualify failed:\n{}", with_base_res.out);
+    assert!(with_base_res.out.contains("vs base"), "live progress should include vs base:\n{}", with_base_res.out);
+    let snap: Value = serde_json::from_str(&std::fs::read_to_string(&status_path).unwrap()).unwrap();
+    assert!(snap["baseline_metric"].as_f64().is_some(), "status.json missing baseline_metric: {snap}");
+    assert!(snap["delta_pct"].as_f64().is_some(), "status.json missing delta_pct: {snap}");
+    let gate: GateReport = serde_json::from_str(&std::fs::read_to_string(cand_out.join("gate.json")).unwrap()).unwrap();
+    for phase in ["preflight", "discovery", "live", "cliff", "bench"] {
+        assert!(gate.phase_timings_s.contains_key(phase), "missing phase {phase}: {:?}", gate.phase_timings_s);
+    }
+
+    // 2. `--fail-fast-delta -2.0` aborts immediately on the very first regressed cell (`floor@c1`) with exit 3,
+    //    writing `fail-fast-abort.json` and skipping remaining bench cells.
+    let slow_server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 40,
+        token_delay_ms: 15,
+        ..Default::default()
+    })
+    .await;
+    let ff_out = dir.path().join("fail-fast");
+    let ff_res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &slow_server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        ff_out.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--prefill-ramp",
+        "4k,8k",
+        "--no-replay",
+        "--baseline",
+        baseline_json.to_str().unwrap(),
+        "--fail-fast-delta",
+        "-2.0",
+    ])
+    .await;
+    assert_eq!(ff_res.code, 3, "fail-fast regression must exit 3:\n{}", ff_res.out);
+    assert!(ff_res.out.contains("FAIL_FAST_ABORT"), "{}", ff_res.out);
+    assert!(!ff_out.join("qualify.json").exists(), "qualify.json must not be written on FAIL_FAST_ABORT");
+    let ff_report: Value =
+        serde_json::from_str(&std::fs::read_to_string(ff_out.join("fail-fast-abort.json")).unwrap()).unwrap();
+    assert_eq!(ff_report["status"], "FAIL_FAST_ABORT");
+    let cells = ff_report["cells"].as_array().unwrap();
+    assert_eq!(cells.len(), 1, "must abort on the very first regressed cell: {ff_report}");
+    assert_eq!(cells[0]["id"], "floor@c1");
+    assert_eq!(cells[0]["passed"], false);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qualify_screen_first_default_includes_32k_prefill_rung_and_catches_prefill_regression() {
+    let fast_pf =
+        start(Mock { faults: vec!["gen_token_ids"], prefill_us_per_token: 5, token_delay_ms: 2, ..Default::default() })
+            .await;
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_fake_telemetry(dir.path(), None);
+    let launcher = write_launcher(dir.path());
+    let prof_path = dir.path().join("profile.json");
+    std::fs::write(&prof_path, qualify_profile(dir.path(), &script).to_string()).unwrap();
+    let base_out = dir.path().join("base-32k");
+    let digest = format!("sha256:{}", "b".repeat(64));
+
+    let base_res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &fast_pf.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        base_out.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--prefill-ramp",
+        "32k",
+        "--no-replay",
+    ])
+    .await;
+    assert_eq!(base_res.code, 0, "baseline 32k qualify failed:\n{}", base_res.out);
+    let baseline_json = base_out.join("qualify.json");
+
+    // Same fast decode (so floor@c2 passes!), but 6x slower prefill -> default screen-first catches prefill@32k!
+    let slow_pf = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 35,
+        token_delay_ms: 1,
+        ..Default::default()
+    })
+    .await;
+    let abort_out = dir.path().join("abort-pf");
+    let abort_res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &slow_pf.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        abort_out.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--prefill-ramp",
+        "32k",
+        "--no-replay",
+        "--screen-first",
+        "--baseline",
+        baseline_json.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(abort_res.code, 3, "default screen-first must catch prefill@32k regression:\n{}", abort_res.out);
+    let abort_report: Value =
+        serde_json::from_str(&std::fs::read_to_string(abort_out.join("screen-abort.json")).unwrap()).unwrap();
+    let screened = abort_report["cells"].as_array().unwrap();
+    assert_eq!(screened.len(), 2, "expected floor@c2 (PASS) then prefill@32k (FAIL): {abort_report}");
+    assert_eq!(screened[0]["id"], "floor@c2");
+    assert_eq!(screened[0]["passed"], true);
+    assert_eq!(screened[1]["id"], "prefill@32k");
+    assert_eq!(screened[1]["passed"], false);
+    assert!(screened[1]["prefill_delta_pct"].as_f64().unwrap() < -2.0, "{abort_report}");
 }

@@ -1,9 +1,8 @@
 //! Promote against the mock: a healthy cutover stands; a failing verify, a failing or hung restart, a dead
 //! listener or a container on the wrong image puts the previous pin back (or removes a pin that did not exist)
 //! and restarts again. With a release manifest, its pin moves with the image pin, both ways.
-#![cfg(unix)]
 
-mod common;
+use super::common;
 
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Mutex;

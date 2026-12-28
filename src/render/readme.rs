@@ -6,6 +6,7 @@
 //! [`crate::recipe::blocks::RECEIPT_ATTR`]) and refuses a receipt that would break them. Everything is planned before
 //! the first write, so a refusal leaves the repository untouched.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
@@ -287,4 +288,377 @@ pub fn apply(path: &Path, plan: &Plan) -> Result<(), String> {
         std::fs::remove_file(old).map_err(|e| format!("{}: {e}", old.display()))?;
     }
     Ok(())
+}
+
+static REF_DEF: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"^( {0,3}\[[^\]]+\]:\s*)(<[^>]*>|\S+)").expect("pattern"));
+static MD_DEST: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"(!?\[[^\]]*\]\(\s*)(<[^>]*>|[^)\s]+)").expect("pattern"));
+static HTML_IMG_SRC: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r#"(?i)(<img\b[^>]*?\bsrc\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).expect("pattern")
+});
+static HTML_SOURCE_SRCSET: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r#"(?i)(<source\b[^>]*?\bsrcset\s*=\s*)(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#).expect("pattern")
+});
+
+fn normalize_lexical(path: &Path) -> Option<PathBuf> {
+    let abs = if path.is_absolute() { path.to_path_buf() } else { std::env::current_dir().ok()?.join(path) };
+    let mut out = PathBuf::new();
+    for c in abs.components() {
+        match c {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !out.pop() {
+                    return None;
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Some(out)
+}
+
+/// Path of `chart_out` relative to `readme_path`'s parent directory (`/`-separated, `""` when identical),
+/// computed purely lexically so it works in `--dry-run` / `--check` before `chart_out` exists on disk.
+pub fn chart_dir_rel(readme_path: &Path, chart_out: &Path) -> Option<String> {
+    let readme_dir = readme_path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let base = normalize_lexical(readme_dir)?;
+    let target = normalize_lexical(chart_out)?;
+    let base_c: Vec<_> = base.components().collect();
+    let target_c: Vec<_> = target.components().collect();
+    if base_c.first() != target_c.first() {
+        return None;
+    }
+    let common = base_c.iter().zip(&target_c).take_while(|(a, b)| a == b).count();
+    let mut rel = Vec::new();
+    for _ in common..base_c.len() {
+        rel.push("..".to_string());
+    }
+    for c in &target_c[common..] {
+        rel.push(c.as_os_str().to_string_lossy().into_owned());
+    }
+    Some(rel.join("/"))
+}
+
+/// Byte spans of inline CommonMark code spans (`` `...` ``) on a single line.
+fn inline_code_spans(line: &str) -> Vec<(usize, usize)> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'`' {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i] == b'`' {
+            i += 1;
+        }
+        let ticks = i - start;
+        let mut j = i;
+        let mut closed = None;
+        while j < bytes.len() {
+            if bytes[j] == b'`' {
+                let run_start = j;
+                while j < bytes.len() && bytes[j] == b'`' {
+                    j += 1;
+                }
+                if j - run_start == ticks {
+                    closed = Some(j);
+                    break;
+                }
+            } else {
+                j += 1;
+            }
+        }
+        if let Some(end) = closed {
+            spans.push((start, end));
+            i = end;
+        }
+    }
+    spans
+}
+
+fn rewrite_chart_dest(dest: &str, hashes: &BTreeMap<String, String>) -> Option<String> {
+    let q_idx = dest.find('?');
+    let h_idx = dest.find('#');
+    let path_end = match (q_idx, h_idx) {
+        (Some(q), Some(h)) => q.min(h),
+        (Some(q), None) => q,
+        (None, Some(h)) => h,
+        (None, None) => dest.len(),
+    };
+    let path_part = &dest[..path_end];
+    if path_part.contains("://") || path_part.starts_with("//") {
+        return None;
+    }
+    let fragment = h_idx.map_or("", |h| &dest[h..]);
+    let (prefix, clean) = match path_part.strip_prefix("./") {
+        Some(rest) => ("./", rest),
+        None => ("", path_part),
+    };
+    let sha8 = hashes.get(clean)?;
+    Some(format!("{prefix}{clean}?v={sha8}{fragment}"))
+}
+
+fn rewrite_srcset(srcset: &str, hashes: &BTreeMap<String, String>) -> Option<String> {
+    let mut changed = false;
+    let mut parts = Vec::new();
+    for item in srcset.split(',') {
+        let lead_len = item.len() - item.trim_start().len();
+        let lead = &item[..lead_len];
+        let rest = &item[lead_len..];
+        let url_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let url = &rest[..url_end];
+        let tail = &rest[url_end..];
+        if let Some(new_url) = rewrite_chart_dest(url, hashes) {
+            if new_url != url {
+                changed = true;
+            }
+            parts.push(format!("{lead}{new_url}{tail}"));
+        } else {
+            parts.push(item.to_string());
+        }
+    }
+    changed.then(|| parts.join(","))
+}
+
+fn rewrite_line_outside_code(line: &str, hashes: &BTreeMap<String, String>) -> String {
+    let (body, eol) = match line.strip_suffix("\r\n") {
+        Some(b) => (b, "\r\n"),
+        None => match line.strip_suffix('\n') {
+            Some(b) => (b, "\n"),
+            None => (line, ""),
+        },
+    };
+    // 1. Reference link definition (`[label]: dest` or `[label]: <dest>`).
+    if let Some(c) = REF_DEF.captures(body) {
+        let m = c.get(2).expect("dest");
+        let raw = m.as_str();
+        let (angle, inner) = match raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+            Some(s) => (true, s),
+            None => (false, raw),
+        };
+        if let Some(new_dest) = rewrite_chart_dest(inner, hashes) {
+            let replaced = if angle { format!("<{new_dest}>") } else { new_dest };
+            return format!("{}{}{}{eol}", &body[..m.start()], replaced, &body[m.end()..]);
+        }
+        return line.to_string();
+    }
+
+    let spans = inline_code_spans(body);
+    let in_code = |pos: usize| spans.iter().any(|&(s, e)| pos >= s && pos < e);
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+
+    // 2. Inline Markdown images & links (`![alt](dest)`, `[text](dest)`).
+    for c in MD_DEST.captures_iter(body) {
+        let whole = c.get(0).expect("match");
+        if in_code(whole.start()) {
+            continue;
+        }
+        let m = c.get(2).expect("dest");
+        let raw = m.as_str();
+        let (angle, inner) = match raw.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+            Some(s) => (true, s),
+            None => (false, raw),
+        };
+        if let Some(new_dest) = rewrite_chart_dest(inner, hashes) {
+            let replaced = if angle { format!("<{new_dest}>") } else { new_dest };
+            if replaced != raw {
+                edits.push((m.start(), m.end(), replaced));
+            }
+        }
+    }
+
+    // 3. HTML `<img src="...">`.
+    for c in HTML_IMG_SRC.captures_iter(body) {
+        let whole = c.get(0).expect("match");
+        if in_code(whole.start()) {
+            continue;
+        }
+        if let Some(m) = c.get(2).or_else(|| c.get(3)).or_else(|| c.get(4))
+            && let Some(new_dest) = rewrite_chart_dest(m.as_str(), hashes)
+            && new_dest != m.as_str()
+        {
+            edits.push((m.start(), m.end(), new_dest));
+        }
+    }
+
+    // 4. HTML `<source srcset="...">` (GitHub dark/light `<picture>` blocks).
+    for c in HTML_SOURCE_SRCSET.captures_iter(body) {
+        let whole = c.get(0).expect("match");
+        if in_code(whole.start()) {
+            continue;
+        }
+        if let Some(m) = c.get(2).or_else(|| c.get(3)).or_else(|| c.get(4))
+            && let Some(new_srcset) = rewrite_srcset(m.as_str(), hashes)
+        {
+            edits.push((m.start(), m.end(), new_srcset));
+        }
+    }
+
+    if edits.is_empty() {
+        return line.to_string();
+    }
+    edits.sort_by_key(|(s, _, _)| *s);
+    let mut out = String::with_capacity(line.len() + 32);
+    let mut cursor = 0;
+    for (s, e, rep) in edits {
+        if s < cursor {
+            continue;
+        }
+        out.push_str(&body[cursor..s]);
+        out.push_str(&rep);
+        cursor = e;
+    }
+    out.push_str(&body[cursor..]);
+    out.push_str(eol);
+    out
+}
+
+/// Stamp `?v=<sha8>` cache-busters onto README references pointing to files in `charts` (`.svg`/`.png`, excluding
+/// content-addressed `recipe-card-*.png`). Rewrites Markdown inline images/links, reference link definitions,
+/// HTML `<img src>`, and `<source srcset>` while ignoring fenced code blocks, inline code spans, external URLs,
+/// and any chart filename absent from `charts`.
+pub fn stamp_chart_cache_busters(
+    readme: &str,
+    readme_path: &Path,
+    chart_out: &Path,
+    charts: &[(&str, &[u8])],
+) -> String {
+    let Some(dir) = chart_dir_rel(readme_path, chart_out) else {
+        return readme.to_string();
+    };
+    let dir = dir.trim_matches('/');
+    let mut hashes: BTreeMap<String, String> = BTreeMap::new();
+    for (name, bytes) in charts {
+        if name.starts_with("recipe-card-") || !(name.ends_with(".svg") || name.ends_with(".png")) {
+            continue;
+        }
+        let sha8 = hex::encode(Sha256::digest(bytes))[..8].to_string();
+        let rel = if dir.is_empty() { (*name).to_string() } else { format!("{dir}/{name}") };
+        hashes.insert(rel, sha8);
+    }
+    if hashes.is_empty() {
+        return readme.to_string();
+    }
+
+    let mut out = String::with_capacity(readme.len() + 64);
+    let mut fence: Option<(char, usize)> = None;
+    for line in readme.split_inclusive('\n') {
+        let stripped = line.trim_end_matches(['\r', '\n']);
+        let leading_spaces = stripped.chars().take_while(|&c| c == ' ').count();
+        let trimmed = stripped.trim_start_matches(' ');
+        if let Some((fc, flen)) = fence {
+            out.push_str(line);
+            if leading_spaces < 4 {
+                let run = trimmed.chars().take_while(|&c| c == fc).count();
+                if run >= flen && trimmed[run * fc.len_utf8()..].trim().is_empty() {
+                    fence = None;
+                }
+            }
+            continue;
+        }
+        if leading_spaces < 4
+            && let Some(ch) = trimmed.chars().next().filter(|c| matches!(c, '`' | '~'))
+        {
+            let run = trimmed.chars().take_while(|&c| c == ch).count();
+            if run >= 3 && (ch == '~' || !trimmed[run..].contains('`')) {
+                fence = Some((ch, run));
+                out.push_str(line);
+                continue;
+            }
+        }
+        out.push_str(&rewrite_line_outside_code(line, &hashes));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chart_dir_rel_handles_subdirs_siblings_and_nonexistent_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        assert_eq!(chart_dir_rel(&root.join("README.md"), &root.join("docs/img")).as_deref(), Some("docs/img"));
+        assert_eq!(chart_dir_rel(&root.join("docs/README.md"), &root.join("docs/img")).as_deref(), Some("img"));
+        assert_eq!(chart_dir_rel(&root.join("docs/README.md"), &root.join("img")).as_deref(), Some("../img"));
+        assert_eq!(chart_dir_rel(&root.join("docs/README.md"), &root.join("docs")).as_deref(), Some(""));
+        // Relative inputs with differing `./` spelling normalize identically without requiring disk existence.
+        assert_eq!(
+            chart_dir_rel(Path::new("./recipe/README.md"), Path::new("recipe/assets/img")).as_deref(),
+            Some("assets/img")
+        );
+    }
+
+    #[test]
+    fn stamp_chart_cache_busters_rewrites_all_destinations_and_ignores_code_and_external_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        let readme_path = dir.path().join("README.md");
+        let chart_out = dir.path().join("docs/img");
+        let svg_a = b"<svg>decode</svg>";
+        let svg_b = b"<svg>decode-light</svg>";
+        let sha_a = &hex::encode(Sha256::digest(svg_a))[..8];
+        let sha_b = &hex::encode(Sha256::digest(svg_b))[..8];
+
+        let input = concat!(
+            "![Decode](docs/img/decode.svg?v=1)\n",
+            "![Upper](./docs/img/decode.svg?v=ABCDEF12#gh-dark-mode-only)\n",
+            "<picture>\n",
+            "  <source media=\"(prefers-color-scheme: light)\" srcset=\"docs/img/decode-light.svg?raw=true 1x, docs/img/decode.svg 2x\">\n",
+            "  <img src=\"docs/img/decode.svg?raw=true\" width=\"49%\" />\n",
+            "</picture>\n",
+            "[dec-ref]: docs/img/decode.svg?v=old#frag\n",
+            "![History](docs/img/release-history.svg?v=deadbeef)\n",
+            "![External](https://example.com/other/docs/img/decode.svg)\n",
+            "Inline code `![x](docs/img/decode.svg)` stays untouched.\n",
+            "```markdown\n",
+            "![Fence](docs/img/decode.svg)\n",
+            "<img src=\"docs/img/decode.svg\" />\n",
+            "```\n",
+        );
+
+        let charts: Vec<(&str, &[u8])> =
+            vec![("decode.svg", svg_a), ("decode-light.svg", svg_b), ("recipe-card-12345678.png", b"png")];
+        let out = stamp_chart_cache_busters(input, &readme_path, &chart_out, &charts);
+        assert!(out.contains(&format!("![Decode](docs/img/decode.svg?v={sha_a})\n")), "{out}");
+        assert!(out.contains(&format!("![Upper](./docs/img/decode.svg?v={sha_a}#gh-dark-mode-only)\n")), "{out}");
+        assert!(
+            out.contains(&format!(
+                "srcset=\"docs/img/decode-light.svg?v={sha_b} 1x, docs/img/decode.svg?v={sha_a} 2x\""
+            )),
+            "{out}"
+        );
+        assert!(out.contains(&format!("<img src=\"docs/img/decode.svg?v={sha_a}\" width=\"49%\" />")), "{out}");
+        assert!(out.contains(&format!("[dec-ref]: docs/img/decode.svg?v={sha_a}#frag\n")), "{out}");
+        // Untouched charts, external URLs, inline code spans, and fenced code blocks stay verbatim.
+        assert!(out.contains("![History](docs/img/release-history.svg?v=deadbeef)\n"), "{out}");
+        assert!(out.contains("![External](https://example.com/other/docs/img/decode.svg)\n"), "{out}");
+        assert!(out.contains("Inline code `![x](docs/img/decode.svg)` stays untouched.\n"), "{out}");
+        assert!(
+            out.contains("```markdown\n![Fence](docs/img/decode.svg)\n<img src=\"docs/img/decode.svg\" />\n```"),
+            "{out}"
+        );
+        // Idempotent across repeated passes.
+        assert_eq!(stamp_chart_cache_busters(&out, &readme_path, &chart_out, &charts), out);
+    }
+
+    #[test]
+    fn stamp_chart_cache_busters_resolves_relative_to_readme_subdirectory() {
+        let dir = tempfile::tempdir().unwrap();
+        let readme_path = dir.path().join("docs/README.md");
+        let chart_out = dir.path().join("docs/img");
+        let svg = b"<svg>sub</svg>";
+        let sha = &hex::encode(Sha256::digest(svg))[..8];
+        let out = stamp_chart_cache_busters("![D](img/decode.svg)\n", &readme_path, &chart_out, &[("decode.svg", svg)]);
+        assert_eq!(out, format!("![D](img/decode.svg?v={sha})\n"));
+
+        // Sibling chart directory (`../img`).
+        let sib_out = dir.path().join("img");
+        let out2 =
+            stamp_chart_cache_busters("![D](../img/decode.svg)\n", &readme_path, &sib_out, &[("decode.svg", svg)]);
+        assert_eq!(out2, format!("![D](../img/decode.svg?v={sha})\n"));
+    }
 }

@@ -68,7 +68,7 @@ fn edited(name: &str, from: &str, to: &str) -> (tempfile::TempDir, PathBuf) {
 
 /// Every row names a registered need whose preflight checks list the row.
 fn assert_registered(rows: &[Finding]) {
-    let r: Value = serde_json::from_str(include_str!("../needs.json")).unwrap();
+    let r: Value = serde_json::from_str(include_str!("../../needs.json")).unwrap();
     for f in rows {
         let id = f.id.rsplit_once(".branch").map_or(f.id.as_str(), |(base, _)| base);
         for need in f.need.split(',') {
@@ -426,7 +426,7 @@ fn day0_accept_passes_a_deliberate_deviation_and_names_its_reason() {
 
 #[test]
 fn every_day0_row_is_registered_under_n17() {
-    let r: Value = serde_json::from_str(include_str!("../needs.json")).unwrap();
+    let r: Value = serde_json::from_str(include_str!("../../needs.json")).unwrap();
     let n17 = r["needs"].as_array().unwrap().iter().find(|n| n["id"] == "N17").unwrap();
     let checks: Vec<&str> = n17["checks"]["preflight"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert_eq!(checks, DAY0_ROWS);

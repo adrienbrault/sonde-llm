@@ -1,5 +1,4 @@
 //! `sonde-llm compare`: a self-contained dark HTML report over two or more qualify receipts.
-#![cfg(feature = "render")]
 
 use std::path::Path;
 use std::process::Command;

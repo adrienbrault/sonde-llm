@@ -2,7 +2,7 @@
 //! its output names the top-k tail estimator, and it refuses a bundle it cannot verify, another corpus or another
 //! tokenization with exit 2. A server without prompt logprobs makes `record` exit 1.
 
-mod common;
+use super::common;
 
 use std::path::Path;
 use std::process::{Command, Output};

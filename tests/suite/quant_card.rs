@@ -1,5 +1,4 @@
 //! `sonde-llm quant-card`: dark-mode opaque Pareto/category charts and HF README.md generator.
-#![cfg(feature = "render")]
 
 use std::path::Path;
 use std::process::Command;

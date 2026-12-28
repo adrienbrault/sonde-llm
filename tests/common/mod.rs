@@ -1016,7 +1016,12 @@ fn scored(st: &St, req: &Value) -> Option<Response> {
     let at = |i: usize| -> (Vec<(u64, String, f64)>, usize) {
         let own = words[i].clone();
         let mut list: Vec<(u64, String)> = vec![own.clone()];
-        list.extend((0..k + 1).map(|j| (tok(&format!("alt{j}-{}", own.1), 0), format!("alt{j}"))));
+        // Keep synthetic alternative IDs in disjoint bands above token IDs so `alt{j}` never collides with `own` or
+        // another alternative in the prompt_logprobs map.
+        list.extend(
+            (0..k + 1)
+                .map(|j| (1_000_000 + (j as u64) * 40_000 + tok(&format!("alt{j}-{}", own.1), 0), format!("alt{j}"))),
+        );
         let mut probs: Vec<f64> = (0..list.len()).map(|r| 0.5f64.powi(r as i32 + 1)).collect();
         // A token-ID prompt (the behaviour probes'): the token's own probability depends on its position, as a real
         // model's does, so a logprob compared at the wrong position differs; it still ranks first.

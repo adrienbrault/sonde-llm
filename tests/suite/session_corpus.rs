@@ -1,7 +1,7 @@
 //! The session corpus v1 and `session check`: the schema's rules, its request hash, the turns it classes and counts
 //! rather than refuses, and the floored summary. The fixture is synthetic and comes from [`generate`].
 
-mod common;
+use super::common;
 
 use std::process::Command;
 

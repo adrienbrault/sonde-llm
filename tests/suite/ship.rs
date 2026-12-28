@@ -1,5 +1,4 @@
 //! `sonde-llm release ship`: charts, the README numbers block, the history chart, then recipe lint.
-#![cfg(feature = "render")]
 
 use std::path::Path;
 use std::process::Command;
@@ -13,7 +12,7 @@ fn s(path: &Path) -> &str {
     path.to_str().unwrap()
 }
 
-const RECEIPT: &str = include_str!("fixtures/sample_receipt.json");
+const RECEIPT: &str = include_str!("../fixtures/sample_receipt.json");
 
 fn fixture(history: bool) -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
@@ -109,7 +108,7 @@ fn lint_failure_is_exit_one_after_the_writes() {
     assert!(!repo.join("docs/img/release-history.svg").exists());
 }
 
-const CARD_RECIPE: &str = include_str!("fixtures/render/card_recipe.json");
+const CARD_RECIPE: &str = include_str!("../fixtures/render/card_recipe.json");
 
 #[test]
 fn card_recipe_and_card_cmd_end_to_end_via_cli() {
@@ -307,4 +306,66 @@ fn check_flag_passes_when_fresh_and_exits_one_when_stale() {
     assert_eq!(code, Some(1), "{err}\n{out}");
     assert!(out.contains("card-recipe.json") && out.contains("[ship] check failed"), "{out}");
     assert_eq!(std::fs::read_to_string(&recipe_path).unwrap(), CARD_RECIPE);
+}
+
+#[test]
+fn render_readme_and_ship_check_stay_in_sync_on_cache_busters() {
+    let (_tmp, repo) = fixture(false);
+    let readme_path = repo.join("README.md");
+    let receipt_path = repo.join("bench/receipt.json");
+    let img_dir = repo.join("docs/img");
+    // README with card block, non-canonical ?v=/query params, <picture><source srcset>, and an unrelated stamped link.
+    std::fs::write(
+        &readme_path,
+        "# Example recipe\n\
+         \n\
+         <!-- sonde-llm:card:start -->\n\
+         <!-- sonde-llm:card:end -->\n\
+         \n\
+         <picture>\n\
+           <source media=\"(prefers-color-scheme: light)\" srcset=\"docs/img/decode-light.svg?raw=true 1x\">\n\
+           <img src=\"docs/img/decode.svg?v=ABCDEF12\" width=\"49%\" />\n\
+         </picture>\n\
+         \n\
+         ![Decode](docs/img/decode.svg?v=1#gh-dark-mode-only)\n\
+         ![External](https://example.com/other/docs/img/decode.svg)\n\
+         ![Other chart](docs/img/other-chart.png?v=deadbeef)\n\
+         \n\
+         <!-- sonde-llm:numbers:start receipt=bench/receipt.json -->\n\
+         Kept until render.\n\
+         <!-- sonde-llm:numbers:end -->\n",
+    )
+    .unwrap();
+
+    // 1. `render --out --readme` stamps decode.svg and decode-light.svg, preserves unrelated ?v=deadbeef & external URL.
+    let (code, out, err) =
+        sonde_llm(&["render", "--receipt", s(&receipt_path), "--out", s(&img_dir), "--readme", s(&readme_path)]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    let readme = std::fs::read_to_string(&readme_path).unwrap();
+    assert!(readme.contains("docs/img/other-chart.png?v=deadbeef"), "untouched chart clobbered:\n{readme}");
+    assert!(readme.contains("https://example.com/other/docs/img/decode.svg)"), "external URL modified:\n{readme}");
+    assert!(!readme.contains("?v=1") && !readme.contains("?v=ABCDEF12") && !readme.contains("?raw=true"), "{readme}");
+    assert!(readme.contains("#gh-dark-mode-only)"), "fragment dropped:\n{readme}");
+
+    // 2. `release ship --check` agrees with `render --out --readme` (zero drift).
+    let (code, out, err) =
+        sonde_llm(&["release", "ship", "--repo", s(&repo), "--receipt", s(&receipt_path), "--check"]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    assert!(out.contains("[ship] check ok"), "{out}");
+
+    // 3. Updating receipt + re-running `render --out --readme` updates ?v= and keeps `ship --check` green.
+    let mut updated_receipt: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&receipt_path).unwrap()).unwrap();
+    updated_receipt["cells"][0]["decode_tok_s_p50"] = serde_json::json!(91.5);
+    std::fs::write(&receipt_path, serde_json::to_string_pretty(&updated_receipt).unwrap()).unwrap();
+    let (code, out, err) =
+        sonde_llm(&["render", "--receipt", s(&receipt_path), "--out", s(&img_dir), "--readme", s(&readme_path)]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    let readme2 = std::fs::read_to_string(&readme_path).unwrap();
+    assert_ne!(readme2, readme, "expected updated cache-buster hash after receipt change");
+    assert!(readme2.contains("docs/img/other-chart.png?v=deadbeef"), "{readme2}");
+    let (code, out, err) =
+        sonde_llm(&["release", "ship", "--repo", s(&repo), "--receipt", s(&receipt_path), "--check"]);
+    assert_eq!(code, Some(0), "{err}\n{out}");
+    assert!(out.contains("[ship] check ok"), "{out}");
 }

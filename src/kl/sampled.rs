@@ -63,6 +63,533 @@ const SHORT_PROSE_PROMPTS: &[&str] = &[
     "Outline a practical two-week plan to finish a stalled technical writing project.",
 ];
 
+fn thinking_extra(enable: bool) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("chat_template_kwargs".into(), json!({"enable_thinking": enable}));
+    m
+}
+
+/// Deterministic ~18K-char (~5K-token) multi-module synthetic Rust codebase with a subtle compaction bug for
+/// `builtin_suite` long-context chat sampling.
+fn suite_long_rust_codebase() -> String {
+    let mut out = String::with_capacity(20_000);
+    out.push_str(
+        "// ===== src/ledger/types.rs =====\n\
+         use std::collections::{BTreeMap, HashMap};\n\n\
+         pub type AccountId = u64;\n\
+         pub type Seq = u64;\n\n\
+         #[derive(Debug, Clone, Copy, PartialEq, Eq)]\n\
+         pub enum Currency { Eur, Usd, Gbp }\n\n\
+         #[derive(Debug, Clone)]\n\
+         pub struct Entry {\n\
+             pub seq: Seq,\n\
+             pub key: String,\n\
+             pub debit: AccountId,\n\
+             pub credit: AccountId,\n\
+             pub amount: i64,\n\
+             pub currency: Currency,\n\
+         }\n\n",
+    );
+    let services = [
+        ("ingest", "validate_amount", "batch_limit"),
+        ("clearing", "settle_window", "cutoff_ms"),
+        ("escrow", "hold_reserve", "expiry_s"),
+        ("payout", "dispatch_wire", "retry_cap"),
+        ("ledger_idx", "rollup_bucket", "granularity_s"),
+        ("audit", "verify_digest", "window_size"),
+        ("quota", "charge_tenant", "burst_slots"),
+        ("webhook", "enqueue_event", "backoff_ms"),
+        ("reconcile", "compare_batch", "tolerance"),
+        ("archive", "seal_segment", "max_frames"),
+        ("metrics", "record_latency", "bucket_count"),
+        ("router", "pick_partition", "shard_mask"),
+        ("policy", "check_limits", "daily_cap"),
+        ("notify", "emit_receipt", "template_ver"),
+        ("gateway", "decode_frame", "max_bytes"),
+        ("health", "probe_store", "timeout_ms"),
+    ];
+    for (idx, (name, func, param)) in services.iter().enumerate() {
+        let cap = 128 + idx * 64;
+        let floor = 8 + idx * 3;
+        out.push_str(&format!(
+            "// ===== src/services/{name}.rs =====\n\
+             #[derive(Debug, Clone)]\n\
+             pub struct {name}_Config {{\n\
+                 pub {param}: usize,\n\
+                 pub soft_limit: usize,\n\
+                 pub enabled: bool,\n\
+             }}\n\n\
+             #[derive(Debug, Default)]\n\
+             pub struct {name}_State {{\n\
+                 pub processed: u64,\n\
+                 pub rejected: u64,\n\
+                 pub high_water: usize,\n\
+                 pub pending: Vec<u64>,\n\
+             }}\n\n\
+             pub fn {func}(cfg: &{name}_Config, st: &mut {name}_State, batch: &[u64]) -> Result<usize, &'static str> {{\n\
+                 if !cfg.enabled {{\n\
+                     return Err(\"{name} disabled\");\n\
+                 }}\n\
+                 if batch.len() > cfg.{param}.max({cap}) {{\n\
+                     st.rejected += batch.len() as u64;\n\
+                     return Err(\"{name} batch exceeds cap\");\n\
+                 }}\n\
+                 let mut accepted = 0usize;\n\
+                 for &item in batch {{\n\
+                     if st.pending.len() >= cfg.soft_limit.max({floor}) {{\n\
+                         st.rejected += 1;\n\
+                         continue;\n\
+                     }}\n\
+                     st.pending.push(item);\n\
+                     accepted += 1;\n\
+                 }}\n\
+                 st.processed += accepted as u64;\n\
+                 st.high_water = st.high_water.max(st.pending.len());\n\
+                 Ok(accepted)\n\
+             }}\n\n"
+        ));
+    }
+    out.push_str(
+        "// ===== src/ledger/recovery.rs =====\n\
+         pub struct WalFrame { pub seq: Seq, pub entry: Entry }\n\
+         pub struct Snapshot { pub at_seq: Seq, pub balances: BTreeMap<AccountId, i64> }\n\n\
+         pub fn compact_wal(frames: &mut Vec<WalFrame>, snap_seq: Seq) {\n\
+             // BUG: uses `>=` instead of `>` after saving snap_seq, or drops `seq == snap_seq + 1`?\n\
+             frames.retain(|f| f.seq > snap_seq + 1);\n\
+         }\n\n\
+         pub fn recover(snap: &Snapshot, frames: &[WalFrame]) -> Result<BTreeMap<AccountId, i64>, String> {\n\
+             let mut balances = snap.balances.clone();\n\
+             let mut expected = snap.at_seq + 1;\n\
+             for f in frames {\n\
+                 if f.seq <= snap.at_seq { continue; }\n\
+                 if f.seq != expected {\n\
+                     return Err(format!(\"gap in WAL: expected seq {expected}, got {}\", f.seq));\n\
+                 }\n\
+                 *balances.entry(f.entry.debit).or_default() -= f.entry.amount;\n\
+                 *balances.entry(f.entry.credit).or_default() += f.entry.amount;\n\
+                 expected += 1;\n\
+             }\n\
+             Ok(balances)\n\
+         }\n",
+    );
+    out
+}
+
+/// Deterministic ~18K-char (~5K-token) multi-module synthetic Python service codebase with concrete cross-module bugs
+/// for `builtin_suite` long-context chat sampling.
+fn suite_long_python_service() -> String {
+    let mut out = String::with_capacity(20_000);
+    out.push_str(
+        "# ===== service/webhook_models.py =====\n\
+         from dataclasses import dataclass, field\n\
+         from datetime import datetime, timezone\n\
+         import hashlib\n\
+         import hmac\n\n\
+         @dataclass\n\
+         class DeliveryJob:\n\
+             job_id: str\n\
+             endpoint_url: str\n\
+             payload: bytes\n\
+             secret: bytes\n\
+             attempts: int = 0\n\
+             max_attempts: int = 5\n\
+             next_run_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))\n\n",
+    );
+    let handlers = [
+        ("order_created", "orders", 200, 30),
+        ("order_cancelled", "orders", 200, 15),
+        ("payment_authorized", "payments", 202, 45),
+        ("payment_captured", "payments", 200, 60),
+        ("payment_failed", "payments", 200, 20),
+        ("refund_requested", "refunds", 202, 40),
+        ("refund_settled", "refunds", 200, 35),
+        ("shipment_packed", "fulfillment", 200, 25),
+        ("shipment_dispatched", "fulfillment", 200, 50),
+        ("shipment_delivered", "fulfillment", 200, 55),
+        ("invoice_issued", "billing", 201, 45),
+        ("invoice_overdue", "billing", 200, 10),
+        ("subscription_renewed", "billing", 200, 30),
+        ("subscription_paused", "billing", 200, 20),
+        ("customer_verified", "identity", 200, 15),
+        ("dispute_opened", "risk", 202, 60),
+        ("dispute_closed", "risk", 200, 40),
+        ("inventory_low", "warehouse", 200, 25),
+    ];
+    for (idx, (ev, topic, status, ttl)) in handlers.iter().enumerate() {
+        let max_kb = 16 + (idx % 6) * 8;
+        out.push_str(&format!(
+            "# ===== service/handlers/{ev}.py =====\n\
+             def build_{ev}_envelope(event_id: str, tenant_id: str, body: dict) -> dict:\n\
+                 \"\"\"Normalize `{ev}` event for topic `{topic}` with {ttl}s freshness budget.\"\"\"\n\
+                 if not event_id or not tenant_id:\n\
+                     raise ValueError(\"event_id and tenant_id are required\")\n\
+                 serialized_hint = len(str(body))\n\
+                 if serialized_hint > {max_kb} * 1024:\n\
+                     raise ValueError(f\"payload exceeds {max_kb} KiB budget for {ev}\")\n\
+                 return {{\n\
+                     \"event\": \"{ev}\",\n\
+                     \"topic\": \"{topic}\",\n\
+                     \"expected_status\": {status},\n\
+                     \"ttl_seconds\": {ttl},\n\
+                     \"event_id\": event_id,\n\
+                     \"tenant_id\": tenant_id,\n\
+                     \"data\": body,\n\
+                 }}\n\n"
+        ));
+    }
+    out.push_str(
+        "# ===== service/signer.py =====\n\
+         def sign_payload(secret: bytes, timestamp_s: int, payload: bytes) -> str:\n\
+             msg = f\"{timestamp_s}.\".encode(\"utf-8\") + payload\n\
+             return hmac.new(secret, msg, hashlib.sha256).hexdigest()\n\n\
+         def verify_signature(secret: bytes, timestamp_s: int, payload: bytes, header_sig: str, now_s: int) -> bool:\n\
+             if abs(now_s - timestamp_s) > 300:\n\
+                 return False\n\
+             expected = sign_payload(secret, timestamp_s, payload)\n\
+             return expected == header_sig\n\n\
+         # ===== service/scheduler.py =====\n\
+         def compute_backoff_seconds(attempts: int, base_s: float = 2.0, cap_s: float = 300.0) -> float:\n\
+             return min(cap_s, base_s * (2 ** max(0, attempts)))\n\n\
+         def mark_failure(job: DeliveryJob, now: datetime) -> bool:\n\
+             \"\"\"Returns True if the job should be moved to the dead-letter queue.\"\"\"\n\
+             job.attempts += 1\n\
+             if job.attempts > job.max_attempts:\n\
+                 return True\n\
+             delay = compute_backoff_seconds(job.attempts)\n\
+             job.next_run_at = datetime.fromtimestamp(now.timestamp() + delay)\n\
+             return False\n",
+    );
+    out
+}
+
+/// Built-in 14-item chat-templated `sampled/v2` prompt suite for `kl sample` (default when `--prompts`, `--depths`,
+/// `--code`, and `--prose` are omitted).
+///
+/// Covers 7 domains (`code`, `code-think`, `code-long`, `math-think`, `tools`, `structured`, `prose`) through the
+/// server's real chat template (avoiding missing-BOS artifacts on raw `/v1/completions` prompts and scoring only
+/// completion tokens). `thinking`:
+/// - `None`: mixed (thinking ON for `code-think`/`math-think`, OFF for `code`/`code-long`/`tools`/`structured`/`prose`)
+/// - `Some(false)`: thinking OFF for all 14 items (`--no-thinking`)
+/// - `Some(true)`: thinking ON for all 14 items (`--thinking`)
+pub fn builtin_suite(thinking: Option<bool>) -> Vec<PromptEntry> {
+    let think_for = |default_on: bool| thinking.unwrap_or(default_on);
+    let user = |content: String| json!([{"role": "user", "content": content}]);
+    let entry = |id: &str, category: &str, default_think: bool, messages: Value, tools: Option<Value>| PromptEntry {
+        id: id.into(),
+        category: category.into(),
+        messages,
+        tools,
+        extra_body: Some(thinking_extra(think_for(default_think))),
+        max_tokens: None,
+        text_tier: None,
+    };
+
+    let code_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a line range from a source file in the repository.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {"type": "string"},
+                        "start_line": {"type": "integer"},
+                        "end_line": {"type": "integer"}
+                    },
+                    "required": ["path", "start_line", "end_line"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "grep",
+                "description": "Search repository files with a regular expression.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "pattern": {"type": "string"},
+                        "path": {"type": "string"}
+                    },
+                    "required": ["pattern"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "run_tests",
+                "description": "Execute a targeted unit test filter.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "filter": {"type": "string"}
+                    },
+                    "required": ["filter"]
+                }
+            }
+        }
+    ]);
+
+    let support_tools = json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "get_order",
+                "description": "Fetch order metadata and fulfillment status by order ID.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"order_id": {"type": "string"}},
+                    "required": ["order_id"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "issue_refund",
+                "description": "Refund a specific amount in minor currency units for a cancelled or damaged order.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "order_id": {"type": "string"},
+                        "amount_cents": {"type": "integer"},
+                        "reason": {"type": "string"}
+                    },
+                    "required": ["order_id", "amount_cents", "reason"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "send_email",
+                "description": "Send a confirmation message to the customer.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "to": {"type": "string"},
+                        "subject": {"type": "string"},
+                        "body": {"type": "string"}
+                    },
+                    "required": ["to", "subject", "body"]
+                }
+            }
+        }
+    ]);
+
+    vec![
+        entry(
+            "code-0",
+            "code",
+            false,
+            user(
+                "Write a Rust function `merge_intervals(intervals: &[(i64, i64)]) -> Vec<(i64, i64)>` that merges \
+                 all overlapping or touching closed intervals `[start, end]`, handling empty and unsorted inputs. \
+                 Include two concise unit tests and state the time and space complexity."
+                    .into(),
+            ),
+            None,
+        ),
+        entry(
+            "code-1",
+            "code",
+            false,
+            user(
+                "Implement a thread-safe `TokenBucket` rate limiter in Python using `threading.Lock` and \
+                 `time.monotonic()`. Support `capacity`, `refill_per_sec`, and `try_acquire(tokens: float = 1.0) -> bool` \
+                 with burst clamping, plus a short test verifying refill and rejection."
+                    .into(),
+            ),
+            None,
+        ),
+        entry(
+            "code-think-0",
+            "code-think",
+            true,
+            user(
+                "Consider two worker threads transferring funds between two accounts locked individually:\n\
+                 Thread A calls `transfer(acc_1, acc_2, 50)` locking `from` then `to`.\n\
+                 Thread B calls `transfer(acc_2, acc_1, 30)` locking `from` then `to`.\n\
+                 1. Show the minimal interleaving that deadlocks.\n\
+                 2. Explain what breaks if `transfer(acc_1, acc_1, 10)` is called with a non-reentrant mutex.\n\
+                 3. Write a clean Rust fix using canonical lock ordering and handle self-transfers."
+                    .into(),
+            ),
+            None,
+        ),
+        entry(
+            "code-think-1",
+            "code-think",
+            true,
+            user(
+                "A PostgreSQL table `jobs(id BIGINT PRIMARY KEY, tenant_id INT NOT NULL, status TEXT NOT NULL, \
+                 created_at TIMESTAMPTZ NOT NULL)` has 40M rows, of which 99.5% have `status = 'done'` and 0.5% have \
+                 `status = 'queued'`. Workers poll:\n\
+                 `SELECT id FROM jobs WHERE tenant_id = $1 AND status = 'queued' ORDER BY created_at ASC LIMIT 20;`\n\
+                 Compare a full B-tree index on `(tenant_id, created_at)` against a partial index on \
+                 `(tenant_id, created_at) WHERE status = 'queued'` in terms of index size, write overhead, and query \
+                 plan, and provide the zero-downtime migration SQL."
+                    .into(),
+            ),
+            None,
+        ),
+        entry(
+            "code-long-0",
+            "code-long",
+            false,
+            user(format!(
+                "{}\n\n===== end of codebase =====\n\n\
+                 Review the codebase above. First summarize how `Entry`, `WalFrame`, `Snapshot`, and the service \
+                 modules interact. Then identify the concrete bug in `src/ledger/recovery.rs`, trace the exact \
+                 sequence numbers that fail during recovery after `compact_wal`, and write the corrected function.",
+                suite_long_rust_codebase()
+            )),
+            None,
+        ),
+        entry(
+            "code-long-1",
+            "code-long",
+            false,
+            user(format!(
+                "{}\n\n===== end of codebase =====\n\n\
+                 Audit `service/signer.py` and `service/scheduler.py` in the Python service above. Identify at least \
+                 three distinct correctness or security bugs (timing side-channel, timezone-naive timestamp, and \
+                 off-by-one retry limit), explain their production impact, and provide fixed implementations.",
+                suite_long_python_service()
+            )),
+            None,
+        ),
+        entry(
+            "math-think-0",
+            "math-think",
+            true,
+            user(
+                "A fair 6-sided die is rolled repeatedly until every face in `{1, 2, 3, 4}` has appeared at least once \
+                 (faces 5 and 6 are ignored when checking completion). Find the exact expected number of rolls as a \
+                 reduced fraction, and double-check your derivation by writing out the recurrence for the number of \
+                 remaining target faces."
+                    .into(),
+            ),
+            None,
+        ),
+        entry(
+            "math-think-1",
+            "math-think",
+            true,
+            user(
+                "Let `u = [1, 2, -1, 1]^T` and `v = [2, -1, 1, 3]^T`, and define `A = I_4 + u v^T`.\n\
+                 1. Find all four eigenvalues of `A` with their algebraic multiplicities.\n\
+                 2. Compute `det(A)` using both the eigenvalues and the matrix determinant lemma.\n\
+                 3. Write `A^{-1}` explicitly using the Sherman-Morrison formula and verify `A * A^{-1} = I_4` on \
+                 the first column."
+                    .into(),
+            ),
+            None,
+        ),
+        entry(
+            "tools-0",
+            "tools",
+            false,
+            json!([
+                {"role": "system", "content": "You are a concise coding assistant. Call the appropriate tool before answering."},
+                {"role": "user", "content": "The test `parse_header_rejects_crlf` is failing around line 140 of `src/parser.rs`. Inspect lines 120 to 170 of that file first."}
+            ]),
+            Some(code_tools),
+        ),
+        entry(
+            "tools-1",
+            "tools",
+            false,
+            json!([
+                {"role": "system", "content": "You are an order-operations assistant. Use tools accurately and never invent IDs or amounts."},
+                {"role": "user", "content": "Customer on order ord-9041 reported a damaged item and requested a full refund."},
+                {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "id": "call_order_1",
+                        "type": "function",
+                        "function": {"name": "get_order", "arguments": "{\"order_id\":\"ord-9041\"}"}
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call_order_1",
+                    "name": "get_order",
+                    "content": "{\"order_id\":\"ord-9041\",\"status\":\"delivered\",\"total_cents\":4850,\"currency\":\"USD\",\"customer_email\":\"buyer@example.invalid\"}"
+                },
+                {"role": "user", "content": "Go ahead and issue the full refund for the damaged item."}
+            ]),
+            Some(support_tools),
+        ),
+        entry(
+            "structured-0",
+            "structured",
+            false,
+            user(
+                "Return ONLY valid JSON (no markdown fences, no commentary) describing a service deployment with \
+                 exact keys: `service` (string \"billing-api\"), `replicas` (integer 3), `rolling_update` (object \
+                 with `max_surge`: 1 and `max_unavailable`: 0), `ports` (array of objects with `name`, `port`, \
+                 `protocol` for http=8080/TCP and metrics=9090/TCP), and `read_only_rootfs` (boolean true)."
+                    .into(),
+            ),
+            None,
+        ),
+        entry(
+            "structured-1",
+            "structured",
+            false,
+            user(
+                "Extract the purchase order below into ONLY a valid JSON object with keys `po_number`, `currency`, \
+                 `items` (array of `{sku, qty, unit_price, line_total}`), `subtotal`, `tax_rate`, `tax`, and `total`:\n\n\
+                 PO #INV-2026-884 (Currency: EUR)\n\
+                 - 4 x USB-C Dock (SKU: DOCK-4K) @ 89.50\n\
+                 - 2 x Mechanical Keyboard (SKU: KB-75) @ 124.00\n\
+                 - 10 x Cat6A Patch Cable 2m (SKU: C6A-2M) @ 4.20\n\
+                 VAT: 20%"
+                    .into(),
+            ),
+            None,
+        ),
+        entry(
+            "prose-0",
+            "prose",
+            false,
+            user(
+                "Explain in three concise paragraphs how thermohaline circulation in the Atlantic Ocean transports \
+                 heat from the tropics toward northern Europe, why salinity and temperature both drive deep-water \
+                 formation, and what coastal climate effects would follow a significant slowdown."
+                    .into(),
+            ),
+            None,
+        ),
+        entry(
+            "prose-1",
+            "prose",
+            false,
+            user(
+                "Translate the following short technical summary into clear French, Spanish, and Japanese (one \
+                 paragraph per language, keeping numbers exact):\n\n\
+                 \"Pumped-storage hydro plants absorb excess midday solar generation by pumping water uphill into an \
+                 upper reservoir, then release it through Francis turbines during evening demand peaks at 78% \
+                 round-trip efficiency.\""
+                    .into(),
+            ),
+            None,
+        ),
+    ]
+}
+
+/// Built-in 14-item chat-templated prompt suite formatted as a `sonde-llm/kl-prompts/v1` manifest JSON document.
+pub fn builtin_suite_manifest(thinking: Option<bool>) -> Value {
+    json!({
+        "schema": PROMPTS_SCHEMA,
+        "prompts": builtin_suite(thinking),
+    })
+}
+
 /// One sampled corpus item: exact prompt and completion token IDs so every server is teacher-forced on identical IDs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SampledItem {
@@ -969,5 +1496,45 @@ mod tests {
         assert!(synthetic_prose(200_000, 1).len() >= 200_000);
         assert_ne!(synthetic_code(2000, 0), synthetic_code(2000, 1));
         assert_ne!(synthetic_prose(2000, 0), synthetic_prose(2000, 1));
+    }
+
+    #[test]
+    fn builtin_suite_manifest_parses_and_covers_all_domains() {
+        for mode in [None, Some(false), Some(true)] {
+            let manifest = builtin_suite_manifest(mode);
+            let (tier, entries) = parse_prompts(&manifest).expect("builtin suite must parse as valid kl-prompts/v1");
+            assert_eq!(tier, None);
+            assert_eq!(entries.len(), 14);
+            let cats: std::collections::BTreeSet<&str> = entries.iter().map(|e| e.category.as_str()).collect();
+            assert_eq!(
+                cats.into_iter().collect::<Vec<_>>(),
+                ["code", "code-long", "code-think", "math-think", "prose", "structured", "tools"]
+            );
+            for long_it in entries.iter().filter(|e| e.category == "code-long") {
+                let text = long_it.messages[0]["content"].as_str().unwrap();
+                assert!(text.len() >= 12_000, "{} too short: {} chars", long_it.id, text.len());
+            }
+            assert_eq!(entries.iter().filter(|e| e.category == "tools" && e.tools.is_some()).count(), 2);
+            let think_of = |id: &str| {
+                entries
+                    .iter()
+                    .find(|e| e.id == id)
+                    .unwrap()
+                    .extra_body
+                    .as_ref()
+                    .unwrap()["chat_template_kwargs"]["enable_thinking"]
+                    .as_bool()
+                    .unwrap()
+            };
+            match mode {
+                None => {
+                    assert!(!think_of("code-0"));
+                    assert!(think_of("code-think-0"));
+                    assert!(think_of("math-think-0"));
+                    assert!(!think_of("tools-0"));
+                }
+                Some(v) => assert!(entries.iter().all(|e| think_of(&e.id) == v)),
+            }
+        }
     }
 }

@@ -37,11 +37,21 @@ use publish::{RecipeCmd, run_recipe, run_release};
 use publish::{RenderArgs, RenderTheme, run_compare, run_history, run_quant_card, run_render};
 use session::{ReplayCmd, SessionCmd, run_replay, run_replay_pair, run_session};
 
+const COMMAND_GROUPS_HELP: &str = "\
+Command groups:
+  Core (start here — zero-config or profile):
+    check, bench, kl, compare, qualify, preflight, gate, cliff, init
+  Fidelity, paired A/B & profiling:
+    identity, numerics, measure, verdict, screen, score, diff, boot-audit, profile
+  Lab orchestration, replay, recipes & releases:
+    plan, experiment, run, session, replay, render, quant-card, history, recipe, release, hygiene";
+
 #[derive(Parser)]
 #[command(
     name = "sonde-llm",
     version = sonde_llm::schema::LONG_VERSION,
-    about = "Qualify, gate, benchmark and release OpenAI-compatible LLM servers"
+    about = "Qualify, gate, benchmark and release OpenAI-compatible LLM servers",
+    after_help = COMMAND_GROUPS_HELP
 )]
 pub(crate) struct Cli {
     #[command(subcommand)]
@@ -154,6 +164,7 @@ pub(crate) enum Command {
     /// `--tier-seed FILE` and `--tier-verify FILE` run the KV-tier restart row (N24) beside the usual `models`
     /// discovery row: the first caches a set of nonce-unique prefixes and writes their evidence and the server's start
     /// time, the second resends them after the restart.
+    #[command(display_order = 1)]
     Check {
         #[command(flatten)]
         target: Target,
@@ -183,15 +194,20 @@ pub(crate) enum Command {
     /// commands unless `--no-profile` is passed) so bare-metal llama.cpp, MLX, SGLang, vLLM, or custom `/v1` users can
     /// customize checks and thresholds without Docker. Otherwise writes `<out>/serve.sh` and `<out>/profile.json`
     /// passing `preflight --strict`. Exits 2 without writing on invalid options or existing files (see `--force`).
+    #[command(display_order = 9)]
     Init(Box<InitArgs>),
     /// Static offline checks for launcher flags (never executed), client config, and profile fixtures.
     ///
     /// Prints PREFLIGHT_OK last when the exit code is 0.
+    #[command(display_order = 6)]
     Preflight {
         /// Launcher shell script, a JSON argv file (`["run", ..., IMAGE, <engine args>]`), or `-` to read either
         /// from stdin (e.g. `<launcher> --print-argv | sonde-llm preflight --launcher - ...`).
-        #[arg(long)]
+        #[arg(long, conflicts_with = "launcher_pos")]
         launcher: Option<PathBuf>,
+        /// Optional positional launcher path (same as `--launcher <PATH>`).
+        #[arg(value_name = "LAUNCHER", conflicts_with = "launcher")]
+        launcher_pos: Option<PathBuf>,
         #[command(flatten)]
         profile: ProfileArgs,
         /// Model ID selecting the client config entry; default: the profile's model.
@@ -207,6 +223,7 @@ pub(crate) enum Command {
     ///
     /// Tests long-context concurrency, prefill-during-decode contention, Prometheus metrics, and GPU telemetry. Loads
     /// the server for several minutes.
+    #[command(display_order = 8)]
     Cliff {
         #[command(flatten)]
         target: Target,
@@ -223,6 +240,7 @@ pub(crate) enum Command {
     /// `--only <row>` to replay one row).
     ///
     /// Stops before contacting the server if preflight fails.
+    #[command(display_order = 7)]
     Gate(Box<GateCmdArgs>),
     /// Fixed-work floor/ceiling measurements and a determinism digest, written to receipt.json; `--mode sweep`
     /// instead climbs concurrency in one closed loop to the knee.
@@ -232,15 +250,18 @@ pub(crate) enum Command {
     /// peak KV-cache usage and the preemption counter's growth. A cell that preempted is noted (its throughput
     /// includes recompute); without metrics the cells carry neither and the receipt says so once. `--no-telemetry`
     /// turns the scrapes off.
+    #[command(display_order = 2)]
     Bench(Box<BenchCmdArgs>),
     /// Combined qualification run: optional boot-audit + `gate --replay --strict` + `bench --mode qualify` in one
     /// invocation, deferring cliff's redundant cold deep prefill so N16 VRAM and host-memory watermarks are measured
     /// directly during bench's deeper max-context prefill ramp.
+    #[command(display_order = 5)]
     Qualify(Box<QualifyArgs>),
     /// Collect one synchronized steady-state block for an A/B speed comparison.
     ///
     /// Measures every shape of the profile's `bench.shapes` in steady passes on prompts fixed by `--seed` and
     /// `--block`, written as a receipt (never publishable). Exits 1 when a shape could not be measured.
+    #[command(display_order = 12)]
     Measure(Box<MeasureCmdArgs>),
     /// Fast workload-weighted screen over the top-weight shapes of a private workload profile.
     ///
@@ -248,12 +269,14 @@ pub(crate) enum Command {
     /// optional `--toggle-file`/`--toggle-cmd` and `--telemetry`), plus an optional fast teacher-forced KL canary
     /// (`--kl-canary <positions>` against `--kl-ref`), scores the result directly against the workload weights, and
     /// prints one decision line (`KEEP` / `KILL` / `ESCALATE`). Exits 0 KEEP, 1 KILL, 2 invalid input, 3 ESCALATE.
+    #[command(display_order = 14)]
     Screen(Box<ScreenArgs>),
     /// Decide a paired sequential A/B speed comparison offline from `measure` blocks.
     ///
     /// Pairs blocks of two arms by block index, shape by shape. Reads receipts only. A pair whose cell either arm's
     /// `measure` voided is dropped for that shape; a candidate-heavy void refuses a PASS. Exits 0 PASS, 1 FAIL or
     /// VOID, 2 not comparable, 3 MORE (measure the printed block in the printed arm order, then run verdict again).
+    #[command(display_order = 13)]
     Verdict(Box<VerdictCmdArgs>),
     /// Score completed paired measure blocks against a private workload profile.
     ///
@@ -262,6 +285,7 @@ pub(crate) enum Command {
     /// `--workload`. It is not a promotion gate. Exits 0 `decided`; 1 `not_met`, `covered`, `blocked` or
     /// `insufficient`; 2 invalid input, incomparable blocks or `not_decidable` (old qualify receipts). `verdict`'s own
     /// 0/1/2/3 map is unchanged.
+    #[command(display_order = 15)]
     Score(Box<ScoreCmdArgs>),
     /// Plan a paired comparison offline: which cells a run can decide, its cost, its faults and the one next action.
     ///
@@ -270,6 +294,7 @@ pub(crate) enum Command {
     /// Readiness is verdict-level, never a measurement decision; an unknown cost stays unknown. Opens no socket; with
     /// `--created-utc` the same inputs give byte-identical output. Exits 0 decidable, 1 descriptive or blocked, 2
     /// invalid input.
+    #[command(display_order = 20)]
     Plan(Box<PlanArgs>),
     /// Run a saved plan against a host through its adapter, resumably, or read a run directory's state.
     ///
@@ -277,7 +302,7 @@ pub(crate) enum Command {
     /// (`boot`, `verify`, `restore`): request JSON on stdin, one reply JSON on stdout. Every step is journaled in
     /// RUN/journal.jsonl before it happens, so a later invocation reconciles the host first.
     #[cfg(unix)]
-    #[command(subcommand)]
+    #[command(subcommand, display_order = 21)]
     Experiment(Box<ExperimentCmd>),
     /// Run an arbitrary command inside an exclusive GPU slot managed by a host adapter (`sonde-llm/host-adapter/v1`).
     ///
@@ -285,6 +310,7 @@ pub(crate) enum Command {
     /// stdout/stderr streamed live, runs optional `--post-cmd`, runs a post-check verify, and either leaves the daily
     /// down (`--keep-down` on clean exit 0) or restores the daily on any error, failure, or signal.
     #[cfg(unix)]
+    #[command(display_order = 22)]
     Run {
         /// The host adapter executable; a relative path resolves against the cwd.
         #[arg(long, value_parser = existing_path)]
@@ -335,6 +361,7 @@ pub(crate) enum Command {
     /// Under the header, a note when the receipts measured different workloads (naming each differing component with
     /// both values) or when either records none (written before workloads were recorded), and the two builds when
     /// they differ. Neither changes the exit code.
+    #[command(display_order = 16)]
     Diff {
         /// The receipt to compare against.
         base: PathBuf,
@@ -343,8 +370,8 @@ pub(crate) enum Command {
         /// Percent drop in decode, aggregate or prefill rate counted as a regression.
         #[arg(long, default_value_t = sonde_llm::bench::diff::DEFAULT_THRESHOLD_PCT)]
         threshold_pct: f64,
-        /// Also write the comparison as Markdown.
-        #[arg(long)]
+        /// Also write the comparison as Markdown (`--markdown` is the same flag).
+        #[arg(long, alias = "markdown")]
         markdown_out: Option<PathBuf>,
     },
     /// Compare two or more qualify receipts in one self-contained dark-mode HTML report.
@@ -355,6 +382,7 @@ pub(crate) enum Command {
     /// against mean KL or the primary eval score) and a table of absolute values and percent deltas versus the
     /// baseline. The same inputs always produce the same files.
     #[cfg(feature = "render")]
+    #[command(display_order = 4)]
     Compare {
         /// Arm label and its qualify or receipt JSON (`LABEL=PATH`). Repeat for each arm; the first is the baseline.
         #[arg(long, value_name = "LABEL=RECEIPT_JSON", value_parser = pair, required = true)]
@@ -371,8 +399,8 @@ pub(crate) enum Command {
         /// Also (or instead) write a shareable 1600×900 dark-mode PNG comparison card here (`--card` is the same flag).
         #[arg(long, alias = "card")]
         card_out: Option<PathBuf>,
-        /// Also write the comparison table as Markdown.
-        #[arg(long)]
+        /// Also write the comparison table as Markdown (`--markdown` is the same flag).
+        #[arg(long, alias = "markdown")]
         markdown_out: Option<PathBuf>,
         /// Also write the comparison table as JSON (`sonde-llm/compare/v1`).
         #[arg(long)]
@@ -382,14 +410,15 @@ pub(crate) enum Command {
         title: Option<String>,
     },
     /// Token-level identity of greedy output (N12): record a frozen prompt set, then compare two records.
-    #[command(subcommand)]
+    #[command(subcommand, display_order = 10)]
     Identity(Box<IdentityCmd>),
     /// Teacher-forced logprob divergence (N12): score a frozen corpus's prompt logprobs, then measure a candidate's
     /// next-token distributions against a reference's.
-    #[command(subcommand)]
+    #[command(subcommand, display_order = 3)]
     Kl(Box<KlCmd>),
     /// Multi-stream decode-path KL numerics gate: capture greedy top-k logprob trajectories (`--save-ref`) and/or
     /// compare against one or more baseline references (`--ref`) for a `WITHIN_FLOOR` / `SHIFT` verdict.
+    #[command(display_order = 11)]
     Numerics(Box<NumericsArgs>),
     /// Audit a vLLM or TabbyAPI boot log offline for phase timings, KV pool layout, and warning flags.
     ///
@@ -399,6 +428,7 @@ pub(crate) enum Command {
     /// flags phases that grew, a pool that shrank, a compile cache that went cold, and warnings the baseline lacked;
     /// a changed KV group layout is printed, not flagged. Exits 1 on a warn flag under `--strict`, 2 on unreadable
     /// input.
+    #[command(display_order = 17)]
     BootAudit {
         /// The boot log (positional, or pass `--log <PATH>`).
         #[arg(required_unless_present = "log_flag", conflicts_with = "log_flag")]
@@ -430,6 +460,7 @@ pub(crate) enum Command {
     },
     /// Generate dark-mode opaque Pareto/category charts and a Hugging Face README.md from a quant-card spec.
     #[cfg(feature = "render")]
+    #[command(display_order = 26)]
     QuantCard {
         /// Path to the quant-card JSON spec (`sonde-llm/quant-card/v1`).
         #[arg(long)]
@@ -449,6 +480,7 @@ pub(crate) enum Command {
     },
     /// Render SVG charts, a 1600x900 recipe card PNG, Markdown tables, `card-data.json`, and README managed blocks.
     #[cfg(feature = "render")]
+    #[command(display_order = 25)]
     Render {
         /// The receipt. Rows waived for it (`<stem>.waivers.json` beside it, matching its sha256) show on the card
         /// and in recipe.md as `FAIL, waived: <reason>`; --readme still needs --allow-unpublishable for it.
@@ -533,11 +565,12 @@ pub(crate) enum Command {
     /// `prefill_cold`); `legacy_summaries` lists the declared legacy summaries with their file hash, numbers and
     /// labels.
     #[cfg(feature = "render")]
+    #[command(display_order = 27)]
     History {
         /// The results directory, scanned recursively.
         dir: PathBuf,
-        /// Also write the Markdown here.
-        #[arg(long)]
+        /// Also write the Markdown here (`--markdown` is the same flag).
+        #[arg(long, alias = "markdown")]
         markdown_out: Option<PathBuf>,
         /// Also write the JSON index here.
         #[arg(long)]
@@ -550,25 +583,28 @@ pub(crate) enum Command {
         chart_spec: Option<PathBuf>,
     },
     /// A public recipe repository: scaffold one, or lint one before a commit.
-    #[command(subcommand)]
+    #[command(subcommand, display_order = 28)]
     Recipe(Box<RecipeCmd>),
     /// Zero-drift release: bake one image, promote it by digest, publish that digest.
-    #[command(subcommand)]
+    #[command(subcommand, display_order = 29)]
     Release(Box<Release>),
     /// Session corpora (`sonde-llm/session-replay-corpus/v1`), offline: no session command opens a socket.
-    #[command(subcommand)]
+    #[command(subcommand, display_order = 23)]
     Session(Box<SessionCmd>),
     /// Replay a session corpus against one serving arm into a private run record, and pair two records offline
     /// (docs/replay.md).
-    #[command(subcommand)]
+    #[command(subcommand, display_order = 24)]
     Replay(Box<ReplayCmd>),
     /// Offline GPU profile reduction (Kineto / Chrome traces).
-    #[command(subcommand)]
+    #[command(subcommand, display_order = 18)]
     Profile(Box<ProfileCmd>),
-    /// Scan a tree (and the commit messages that touched it) for credentials and private patterns.
+    /// Scan one or more files or directory trees (and the commit messages that touched them) for credentials and
+    /// private patterns.
+    #[command(display_order = 30)]
     Hygiene {
+        /// Files or directory trees to scan (default: `.`).
         #[arg(default_value = ".")]
-        root: PathBuf,
+        paths: Vec<PathBuf>,
         /// Private patterns, one regex per line; keep this file outside the scanned tree. A line
         /// `@acknowledged-commit <sha> [why]` lists an already pushed commit whose message is to be reworded when the
         /// history is published: its hits are printed as acknowledged instead of failing the scan. `--patterns` is the
@@ -953,8 +989,8 @@ pub(crate) async fn dispatch(command: Command) -> anyhow::Result<i32> {
             run_check(target, replay, recorded, behaviour, tier, budget, out).await
         }
         Command::Init(args) => run_init(*args),
-        Command::Preflight { launcher, profile, model, checkpoint, out } => {
-            run_preflight(launcher, profile, model, checkpoint, out)
+        Command::Preflight { launcher, launcher_pos, profile, model, checkpoint, out } => {
+            run_preflight(launcher.or(launcher_pos), profile, model, checkpoint, out)
         }
         Command::Cliff { target, no_telemetry, budget, out } => run_cliff(target, no_telemetry, budget, out).await,
         Command::Gate(cmd) => {
@@ -1331,7 +1367,7 @@ pub(crate) async fn dispatch(command: Command) -> anyhow::Result<i32> {
             cmd => run_replay(cmd).await,
         },
         Command::Profile(cmd) => run_profile(*cmd),
-        Command::Hygiene { root, deny_file, git_history } => run_hygiene(root, deny_file, git_history),
+        Command::Hygiene { paths, deny_file, git_history } => run_hygiene(paths, deny_file, git_history),
         Command::JudgePython { .. } => unreachable!("handled above"),
     }
 }

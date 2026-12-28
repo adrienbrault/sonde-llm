@@ -407,12 +407,9 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         }
     }
 
-    let chart_dir_rel = chart_out
-        .strip_prefix(&opts.repo)
-        .ok()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|| "docs/img".into());
-    let stamped = stamp_chart_cache_busters(&plan.readme, &chart_dir_rel, &charts, history_files.as_deref());
+    let chart_refs: Vec<(&str, &[u8])> =
+        charts.iter().chain(history_files.iter().flatten()).map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let stamped = readme::stamp_chart_cache_busters(&plan.readme, &readme_path, &chart_out, &chart_refs);
     if stamped != plan.readme {
         plan.readme = stamped;
         lines.push("[charts] updated README chart cache-busters".into());
@@ -548,12 +545,9 @@ fn check_up_to_date(
         }
     }
 
-    let chart_dir_rel = chart_out
-        .strip_prefix(&opts.repo)
-        .ok()
-        .map(|p| p.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|| "docs/img".into());
-    let stamped = stamp_chart_cache_busters(&plan.readme, &chart_dir_rel, charts, history_files);
+    let chart_refs: Vec<(&str, &[u8])> =
+        charts.iter().chain(history_files.iter().copied().flatten()).map(|(n, b)| (n.as_str(), b.as_slice())).collect();
+    let stamped = readme::stamp_chart_cache_busters(&plan.readme, readme_path, chart_out, &chart_refs);
     if stamped != plan.readme {
         plan.readme = stamped;
     }
@@ -596,29 +590,6 @@ fn check_up_to_date(
         lines.push("[ship] check failed".into());
         Ok(Summary { lines, code: 1 })
     }
-}
-
-fn stamp_chart_cache_busters(
-    readme: &str,
-    chart_dir_rel: &str,
-    charts: &[ChartFile],
-    history: Option<&[ChartFile]>,
-) -> String {
-    let mut out = readme.to_string();
-    let dir = chart_dir_rel.trim_matches('/');
-    let all = charts.iter().chain(history.into_iter().flatten());
-    for (name, bytes) in all {
-        if name.starts_with("recipe-card-") || !(name.ends_with(".svg") || name.ends_with(".png")) {
-            continue;
-        }
-        let sha8 = &hex::encode(Sha256::digest(bytes))[..8];
-        let rel = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
-        let pat = format!(r#"({})(?:\?v=[0-9a-f]{{8}})?(["')>]|\s+["'])"#, regex::escape(&rel));
-        if let Ok(re) = Regex::new(&pat) {
-            out = re.replace_all(&out, format!("${{1}}?v={sha8}${{2}}")).into_owned();
-        }
-    }
-    out
 }
 
 fn bytes_match(path: &Path, expected: &[u8]) -> Result<bool, String> {
@@ -1765,6 +1736,7 @@ mod tests {
                 high_conf_flips: Some(0),
             }],
             length_buckets: Vec::new(),
+            position_buckets: Vec::new(),
             worst: Vec::new(),
             thresholds: crate::kl::Thresholds::default(),
             breaches: Vec::new(),

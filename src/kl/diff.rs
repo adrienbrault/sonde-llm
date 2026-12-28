@@ -432,6 +432,7 @@ mod tests {
                     top1_agreement: 0.95,
                 },
             ],
+            position_buckets: Vec::new(),
             worst: vec![Worst {
                 item: "prose-story".into(),
                 category: "prose".into(),

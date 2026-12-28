@@ -122,9 +122,19 @@ fn is_red(text: &str) -> bool {
 }
 
 pub async fn run(ctx: &Ctx, f: &mut Findings) {
+    if run_read_and_history(ctx, f).await {
+        run_ingest(ctx, f).await;
+    }
+}
+
+/// Runs N01 `image-read` and, when vision is served/expected, N02 `image-history`.
+/// Returns `true` when N02 `image-ingest` should follow (run isolated in `run_live`).
+pub(crate) async fn run_read_and_history(ctx: &Ctx, f: &mut Findings) -> bool {
     if run_read(ctx, f).await {
         run_history(ctx, f).await;
-        run_ingest(ctx, f).await;
+        true
+    } else {
+        false
     }
 }
 
@@ -261,7 +271,7 @@ pub async fn measure_ingest(
     })
 }
 
-async fn run_ingest(ctx: &Ctx, f: &mut Findings) {
+pub(crate) async fn run_ingest(ctx: &Ctx, f: &mut Findings) {
     let c = ctx.clone();
     // Respect small custom min_images profiles while defaulting to 16 screenshots when cap allows.
     let images = INGEST_IMAGES.min(ctx.profile.min_images.max(1));

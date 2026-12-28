@@ -1,4 +1,4 @@
-//! `sonde-llm profile reduce`: offline PyTorch Kineto / Chrome-trace reducer.
+//! `sonde-llm profile`: offline PyTorch Kineto / Chrome-trace reducer, diff, and critical-path what-if simulator.
 //!
 //! Reads one or more `.json` or `.json.gz` Chrome-trace files, aggregates GPU kernel durations (per step when
 //! `ProfilerStep` markers or `--steps` are present, else total), and classifies kernels with regex rules.
@@ -6,6 +6,8 @@
 //! custom JSON array of `{bucket, patterns}` in priority order. Without either, the legacy generic rules apply.
 //! JSON output (`sonde-llm/profile-reduce/v1`) carries `step_ms`, `buckets`, `bucket_rows` (`us`, `pct`, `count`,
 //! `top_kernels`) and `top_kernels`, so `--profile-hook` can write it to `$SONDE_OUT_DIR/profile-summary.json`.
+
+pub mod what_if;
 
 use std::collections::BTreeMap;
 use std::io::Read as _;
@@ -21,7 +23,7 @@ use crate::http::round3;
 
 pub const PROFILE_SCHEMA: &str = "sonde-llm/profile-reduce/v1";
 pub const PROFILE_DIFF_SCHEMA: &str = "sonde-llm/profile-diff/v1";
-const TOP_KERNELS: usize = 15;
+pub(crate) const TOP_KERNELS: usize = 15;
 const TOP_BUCKET_KERNELS: usize = 3;
 /// Built-in `--preset` names, in help order.
 pub const PRESET_NAMES: &[&str] = &["default", "moe-sm80", "moe-sm120", "dense-cuda"];
@@ -154,9 +156,9 @@ pub fn preset_rules(name: &str) -> Result<Vec<RuleSpec>, String> {
     Ok(specs)
 }
 
-struct CompiledRule {
-    bucket: String,
-    re: Regex,
+pub(crate) struct CompiledRule {
+    pub(crate) bucket: String,
+    pub(crate) re: Regex,
 }
 
 #[derive(Default)]
@@ -166,7 +168,7 @@ struct KernelAcc {
     kernels: Vec<(String, u64, f64)>,
 }
 
-fn compile_rules(specs: &[RuleSpec]) -> Result<Vec<CompiledRule>, String> {
+pub(crate) fn compile_rules(specs: &[RuleSpec]) -> Result<Vec<CompiledRule>, String> {
     specs
         .iter()
         .map(|s| {
@@ -444,7 +446,7 @@ fn read_trace_reader<R: std::io::Read>(mut r: R, label: &str) -> Result<Value, S
     }
 }
 
-fn read_trace_json(path: &Path) -> Result<Value, String> {
+pub(crate) fn read_trace_json(path: &Path) -> Result<Value, String> {
     if path == Path::new("-") {
         let stdin = std::io::stdin();
         return read_trace_reader(stdin.lock(), "<stdin>");
@@ -453,7 +455,7 @@ fn read_trace_json(path: &Path) -> Result<Value, String> {
     read_trace_reader(f, &path.display().to_string())
 }
 
-fn is_gpu_kernel(ev: &Value) -> bool {
+pub(crate) fn is_gpu_kernel(ev: &Value) -> bool {
     if ev.get("ph").and_then(Value::as_str) != Some("X") {
         return false;
     }
@@ -489,7 +491,7 @@ fn is_dtoh_memcpy(ev: &Value, name: &str) -> bool {
 }
 
 /// Merge overlapping GPU intervals `[start, end]` into `(wall_span_us, active_us, idle_gap_us)`.
-fn timeline_stats(intervals: &mut [(f64, f64)]) -> Option<(f64, f64, f64)> {
+pub(crate) fn timeline_stats(intervals: &mut [(f64, f64)]) -> Option<(f64, f64, f64)> {
     if intervals.is_empty() {
         return None;
     }
@@ -538,7 +540,7 @@ pub fn expand_trace_inputs(inputs: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     Ok(out)
 }
 
-fn is_step_marker(ev: &Value) -> bool {
+pub(crate) fn is_step_marker(ev: &Value) -> bool {
     if ev.get("ph").and_then(Value::as_str) != Some("X") {
         return false;
     }
@@ -547,7 +549,7 @@ fn is_step_marker(ev: &Value) -> bool {
     name.starts_with("ProfilerStep") || (cat == "user_annotation" && name.starts_with("step"))
 }
 
-fn pct_of(part: f64, total: f64) -> f64 {
+pub(crate) fn pct_of(part: f64, total: f64) -> f64 {
     if total > 0.0 { round3(part * 100.0 / total) } else { 0.0 }
 }
 
@@ -556,11 +558,11 @@ fn fmt_us(us: f64) -> String {
 }
 
 /// Legacy rules use title-case labels (`MoE`, `Other`). Architecture presets and snake_case custom buckets use `other`.
-fn unmatched_bucket(rules: &[RuleSpec]) -> &'static str {
+pub(crate) fn unmatched_bucket(rules: &[RuleSpec]) -> &'static str {
     if rules.iter().any(|r| r.bucket.chars().any(|c| c.is_ascii_uppercase())) { "Other" } else { "other" }
 }
 
-fn classify<'a>(rules: &'a [CompiledRule], name: &str, unmatched: &'a str) -> &'a str {
+pub(crate) fn classify<'a>(rules: &'a [CompiledRule], name: &str, unmatched: &'a str) -> &'a str {
     rules.iter().find(|r| r.re.is_match(name)).map(|r| r.bucket.as_str()).unwrap_or(unmatched)
 }
 

@@ -2,7 +2,6 @@
 //!
 //! After a deliberate rendering change, `UPDATE_GOLDEN=1 cargo test --test render` rewrites the files under
 //! `tests/fixtures/render/`; review their diff before committing.
-#![cfg(feature = "render")]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};

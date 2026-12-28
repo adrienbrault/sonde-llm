@@ -1,6 +1,6 @@
 [package]
 name = "sonde-llm"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2024"
 rust-version = "1.98"
 description = "Capability checks, performance-cliff gates, reproducible benchmarks, recipe rendering and zero-drift Docker releases for OpenAI-compatible LLM servers"
@@ -30,7 +30,7 @@ required-features = ["fake-adapter"]
 [features]
 default = ["render", "tokenizer"]
 # ECharts comparison HTML, SVG charts, PNG recipe card (resvg, embedded fonts) and Markdown tables.
-render = ["dep:charming", "dep:resvg", "dep:skrifa", "dep:svg"]
+render = ["dep:resvg", "dep:skrifa", "dep:svg"]
 # Local HuggingFace tokenizer.json support when a server has no /tokenize.
 tokenizer = ["dep:tokenizers"]
 # Builds sonde-fake-adapter, the scripted host the experiment runner's tests drive.
@@ -48,10 +48,6 @@ futures-util = "0.3.34"
 # Sandboxed Python for judging model-written code (raw-fib), run in a worker subprocess.
 monty = "=1.7.0"
 monty-types = "=1.7.0"
-# Python literal parser (monty's own) for the engine args a vLLM boot log prints: parsed, never evaluated.
-ruff_python_ast = "=0.0.21"
-ruff_python_parser = "=0.0.21"
-ruff_text_size = "=0.0.21"
 hex = "0.4.3"
 num-bigint = "0.4"
 num-integer = "0.1.47"
@@ -78,7 +74,6 @@ resvg = { version = "0.50.0", default-features = false, features = ["text"], opt
 skrifa = { version = "0.49.0", default-features = false, features = ["std"], optional = true }
 # SVG document builder: escapes text and attribute values, writes attributes in a fixed (sorted) order.
 svg = { version = "0.18.0", optional = true }
-charming = { version = "0.6", default-features = false, optional = true }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"], optional = true }
 png = "0.18.1"
 eventsource-stream = "0.2.3"
@@ -102,7 +97,7 @@ libc = "0.2.191"
 axum = "0.8.9"
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = true

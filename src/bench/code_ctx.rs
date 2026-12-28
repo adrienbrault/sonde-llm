@@ -62,15 +62,22 @@ const CACHE_MISS: &str = "the prefix cache did not serve its prompt (cached toke
 /// and a prompt that cannot be sized leaves every request unsent (errors), so the cells still appear.
 /// When `capture_determinism` is true and `ceiling@c1` completes at least two identical greedy rounds without cache
 /// misses, also returns those two completions so `bench` can reuse them for N12 determinism.
-pub(crate) async fn ceiling_cells(
+/// Invokes `on_cell` after each cell finishes; returning `false` aborts remaining ceiling cells early.
+/// Also returns the cold cache warm-up duration in seconds so `qualify` can surface it.
+pub(crate) async fn ceiling_cells_with<F>(
     ctx: &Ctx,
     plan: &Plan,
     capture_determinism: bool,
     notes: &mut Vec<String>,
-) -> (Vec<Cell>, Option<(Completion, Completion)>) {
+    mut on_cell: F,
+) -> (Vec<Cell>, Option<(Completion, Completion)>, f64)
+where
+    F: FnMut(&Cell) -> bool,
+{
     let cfg = &ctx.profile.bench;
     let gen_tokens = cfg.code_gen_tokens;
     let target = context_tokens(ctx);
+    let warm_t0 = std::time::Instant::now();
     let prompts: Result<Vec<Value>, ApiError> = tokens_per_line(ctx, &plan.seed).await.map(|per_line| {
         let lines = ((target as f64 / per_line.max(0.1)).floor() as usize).max(1);
         (0..plan.top).map(|i| code_prompt(lines, &format!("{}-ceiling-{i}", plan.seed))).collect()
@@ -111,13 +118,25 @@ pub(crate) async fn ceiling_cells(
         Ok(p) => (Some(pass::send(ctx, p.clone(), &qualify_request(ctx, 1), None).await.done), false),
         Err(_) => (None, false),
     };
+    let warmup_s = warm_t0.elapsed().as_secs_f64();
+    let warm_failed: Vec<String> = warm_done
+        .map(|done| {
+            done.into_iter()
+                .filter_map(|r| match r {
+                    Ok(c) if c.terminal_ok() => None,
+                    Ok(c) => Some(format!("ended without a terminal finish ({:?})", c.finish)),
+                    Err(e) => Some(e.to_string()),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     let mut levels = vec![1];
     if plan.top > 1 {
         levels.push(plan.top);
     }
     let mut cells = Vec::new();
     let mut det_pair: Option<(Completion, Completion)> = None;
-    for c in levels {
+    for (idx, c) in levels.into_iter().enumerate() {
         let n = cfg.ceiling_rounds * c as usize;
         let id = format!("ceiling@c{c}");
         let mut pressure = None;
@@ -155,27 +174,22 @@ pub(crate) async fn ceiling_cells(
             }
             Err(e) => runner::Run::unsent(n, gen_tokens, format!("not sent: code prompt sizing failed ({e})")),
         };
-        cells.push(Cell { pressure, ..runner::finish(&id, CellKind::Ceiling, c, &run, notes) });
-        runner::note_cache_misses(&id, "request(s)", &run.done, notes);
-    }
-    if let Some(warm_done) = warm_done {
-        let failed: Vec<String> = warm_done
-            .into_iter()
-            .filter_map(|r| match r {
-                Ok(c) if c.terminal_ok() => None,
-                Ok(c) => Some(format!("ended without a terminal finish ({:?})", c.finish)),
-                Err(e) => Some(e.to_string()),
-            })
-            .collect();
-        if !failed.is_empty() {
-            cells[0].errors += failed.len() as u32;
+        let mut cell = Cell { pressure, ..runner::finish(&id, CellKind::Ceiling, c, &run, notes) };
+        if idx == 0 && !warm_failed.is_empty() {
+            cell.errors += warm_failed.len() as u32;
             notes.push(format!(
                 "{}: cache warm-up failed for {} prompt(s) ({}); timed requests, if any, started cold",
-                cells[0].id,
-                failed.len(),
-                runner::causes(&failed)
+                cell.id,
+                warm_failed.len(),
+                runner::causes(&warm_failed)
             ));
         }
+        runner::note_cache_misses(&id, "request(s)", &run.done, notes);
+        let keep_going = on_cell(&cell);
+        cells.push(cell);
+        if !keep_going {
+            break;
+        }
     }
-    (cells, det_pair)
+    (cells, det_pair, warmup_s)
 }

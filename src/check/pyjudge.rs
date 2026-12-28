@@ -90,19 +90,30 @@ pub fn judge_in_process(source: &str, name: &str, inputs: &[i64], timeout_s: f64
     Ok(out)
 }
 
+/// Run `judge_in_process` on a worker thread with a bounded stack (32 MiB, falling back to 8 MiB or the OS default
+/// under tight `RLIMIT_AS` containers) so Monty's recursion limit (200) never overflows a 2 MiB default thread stack
+/// without reserving 256 MiB of virtual address space.
+fn spawn_judged(source: String, name: String, inputs: Vec<i64>, timeout_s: f64) -> Result<Vec<Outcome>, String> {
+    for size in [Some(32 << 20), Some(8 << 20), None] {
+        let mut builder = std::thread::Builder::new();
+        if let Some(bytes) = size {
+            builder = builder.stack_size(bytes);
+        }
+        let (s, n, i) = (source.clone(), name.clone(), inputs.clone());
+        if let Ok(handle) = builder.spawn(move || judge_in_process(&s, &n, &i, timeout_s)) {
+            return handle.join().unwrap_or_else(|_| Err("interpreter panicked".into()));
+        }
+    }
+    Err("could not spawn judge thread".into())
+}
+
 /// Worker entry point: source on stdin, one JSON reply on stdout.
 pub fn worker_main(name: &str, inputs: &[i64], timeout_s: f64) -> i32 {
     let mut source = String::new();
     if std::io::Read::read_to_string(&mut std::io::stdin().take_limit(1 << 20), &mut source).is_err() {
         return 2;
     }
-    let (name, inputs) = (name.to_string(), inputs.to_vec());
-    let reply = std::thread::Builder::new()
-        .stack_size(256 << 20)
-        .spawn(move || judge_in_process(&source, &name, &inputs, timeout_s))
-        .ok()
-        .and_then(|h| h.join().ok())
-        .unwrap_or_else(|| Err("interpreter panicked".into()));
+    let reply = spawn_judged(source, name.to_string(), inputs.to_vec(), timeout_s);
     let reply = match reply {
         Ok(values) => WorkerReply { values: Some(values), category: None },
         Err(c) => WorkerReply { values: None, category: Some(c) },
@@ -129,16 +140,9 @@ pub async fn judge(
 ) -> Result<Vec<Outcome>, String> {
     let Some(exe) = exe else {
         let (s, n, i) = (source.to_string(), name.to_string(), inputs.to_vec());
-        return tokio::task::spawn_blocking(move || {
-            std::thread::Builder::new()
-                .stack_size(256 << 20)
-                .spawn(move || judge_in_process(&s, &n, &i, timeout_s))
-                .ok()
-                .and_then(|h| h.join().ok())
-                .unwrap_or_else(|| Err("interpreter panicked".into()))
-        })
-        .await
-        .unwrap_or_else(|_| Err("interpreter task failed".into()));
+        return tokio::task::spawn_blocking(move || spawn_judged(s, n, i, timeout_s))
+            .await
+            .unwrap_or_else(|_| Err("interpreter task failed".into()));
     };
     let inputs_arg = inputs.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     let mut child = match tokio::process::Command::new(exe)

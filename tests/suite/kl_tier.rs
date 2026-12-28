@@ -4,7 +4,7 @@
 //! attachment keys its corpus hash, and a raw-tier figure stays off public renders. Without a tier, every file is the
 //! bytes it was before the tier existed.
 
-mod common;
+use super::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

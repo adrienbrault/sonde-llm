@@ -301,6 +301,7 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         run_workloads: workloads,
         dram_bandwidth_gbs: dram_bw_gbs,
         active_bytes_gb,
+        ..Default::default()
     };
     let run = sonde_llm::bench::run_bench(&ctx, &opts).await?;
     let mut receipt = run.receipt;
@@ -356,26 +357,7 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     }
     // Rates in tok/s: per-stream decode p50, decode aggregate (sum of concurrent streams' rates), end-to-end burst
     // (tokens over wall time), cold prefill input.
-    println!(
-        "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9}",
-        "cell", "ok", "err", "early", "decode p50", "decode agg", "burst", "prefill", "ttft p50", "ttft p99"
-    );
-    let num = |x: Option<f64>| x.map_or_else(|| "—".to_string(), |v| format!("{v:.1}"));
-    for c in &receipt.cells {
-        println!(
-            "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9}",
-            c.id,
-            c.requests,
-            c.errors,
-            c.early_stops,
-            num(c.decode_tok_s_p50),
-            num(c.decode_aggregate_tok_s),
-            num(c.burst_tok_s),
-            num(c.prefill_tok_s),
-            num(c.ttft_s_p50),
-            num(c.ttft_s_p99)
-        );
-    }
+    print_cells_table(&receipt.cells, None);
     print_extras(&receipt);
     for n in &receipt.notes {
         println!("note: {n}");
@@ -503,26 +485,37 @@ pub(crate) struct QualifyArgs {
     /// Hard wall-clock seconds for the combined run.
     #[arg(long)]
     pub(super) budget: Option<f64>,
-    /// Screen selected concurrent floor cells against `--baseline` after live checks and before `cliff`/full `bench`.
+    /// Screen selected floor/prefill cells against `--baseline` after live checks and before `cliff`/full `bench`.
     /// Aborts with exit code 3 and `<out-dir>/screen-abort.json` on regression or errors; otherwise continues in the
     /// same boot and reuses the screened cells.
     #[arg(long, requires = "baseline")]
     pub(super) screen_first: bool,
-    /// Baseline `qualify.json` receipt compared against when `--screen-first` is set.
-    #[arg(long, value_name = "QUALIFY_JSON", requires = "screen_first")]
+    /// Baseline `qualify.json` receipt for live per-cell `% delta` reporting (stderr, `--status-file`, `report.html`),
+    /// `--screen-first`, and `--fail-fast-delta`.
+    #[arg(long, value_name = "QUALIFY_JSON")]
     pub(super) baseline: Option<PathBuf>,
-    /// Comma-separated cell IDs to screen: `floor@c*` and/or `prefill@*` (default: all `floor@c*` with concurrency > 1).
+    /// Comma-separated cell IDs to screen: `floor@c*`, `sampled@c*`, `floor-deep@c1`, and/or `prefill@*`
+    /// (default: all `floor@c*` with concurrency > 1, plus the lowest `>= 32k` `prefill@*` rung present in `--baseline`).
     #[arg(long, value_name = "IDS", requires = "screen_first")]
     pub(super) screen_cells: Option<String>,
-    /// Minimum allowed decode throughput delta (%) vs `--baseline` before `--screen-first` aborts.
+    /// Minimum allowed throughput delta (%) vs `--baseline` before `--screen-first` aborts.
     #[arg(long, value_name = "PCT", default_value_t = -2.0, allow_hyphen_values = true, requires = "screen_first")]
     pub(super) screen_min_delta_pct: f64,
+    /// Abort `qualify` immediately (exit code 3, writing `<out-dir>/fail-fast-abort.json`) as soon as ANY bench cell
+    /// regresses past `PCT`% vs `--baseline` (e.g. `-3.0`) or incurs errors, without waiting for the remaining cells.
+    #[arg(long, value_name = "PCT", allow_hyphen_values = true, requires = "baseline")]
+    pub(super) fail_fast_delta: Option<f64>,
     /// Override path for the dark-mode HTML summary report (default <out-dir>/report.html).
     #[arg(long, value_name = "PATH", conflicts_with = "no_html")]
     pub(super) html_out: Option<PathBuf>,
     /// Do not write the HTML summary report (`report.html`).
     #[arg(long)]
     pub(super) no_html: bool,
+    /// Continue running cliff and bench even when preflight, live, behaviour, or cliff gate rows fail, so `gate.json`
+    /// and `qualify.json` are still produced in one pass (every FAIL stays in `gate.json`, the receipt remains
+    /// unpublishable unless explicitly waived, and the command still exits 1).
+    #[arg(long)]
+    pub(super) continue_on_gate_fail: bool,
 }
 
 pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
@@ -566,8 +559,10 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         baseline,
         screen_cells,
         screen_min_delta_pct,
+        fail_fast_delta,
         html_out,
         no_html,
+        continue_on_gate_fail,
     } = a;
     let started = Instant::now();
     let strict = !no_strict;
@@ -608,21 +603,31 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     if let Some(rungs) = ramp_override {
         profile.bench.prefill_ramp = Some(rungs);
     }
-    let screen_guard = if screen_first {
-        if !screen_min_delta_pct.is_finite() {
-            return Err(sonde_llm::schema::config_err("--screen-min-delta-pct must be finite"));
-        }
-        let baseline_path = baseline
-            .as_ref()
-            .ok_or_else(|| sonde_llm::schema::config_err("--screen-first requires --baseline <QUALIFY_JSON>"))?;
+    if let Some(d) = fail_fast_delta
+        && !d.is_finite()
+    {
+        return Err(sonde_llm::schema::config_err("--fail-fast-delta must be a finite number"));
+    }
+    let loaded_baseline = if let Some(ref baseline_path) = baseline {
         let baseline_receipt = read_receipt(baseline_path)?;
         baseline_receipt
             .validate()
             .map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", baseline_path.display())))?;
-        let screen_targets =
-            sonde_llm::bench::resolve_screen_targets(&profile, Some(&baseline_receipt), screen_cells.as_deref())?;
-        sonde_llm::bench::validate_screen_baseline(&baseline_receipt, &screen_targets, baseline_path)?;
-        Some((baseline_path.clone(), baseline_receipt, screen_targets))
+        Some((baseline_path.clone(), baseline_receipt))
+    } else {
+        None
+    };
+    let screen_targets = if screen_first {
+        if !screen_min_delta_pct.is_finite() {
+            return Err(sonde_llm::schema::config_err("--screen-min-delta-pct must be finite"));
+        }
+        let (baseline_path, baseline_receipt) = loaded_baseline
+            .as_ref()
+            .ok_or_else(|| sonde_llm::schema::config_err("--screen-first requires --baseline <QUALIFY_JSON>"))?;
+        let targets =
+            sonde_llm::bench::resolve_screen_targets(&profile, Some(baseline_receipt), screen_cells.as_deref())?;
+        sonde_llm::bench::validate_screen_baseline(baseline_receipt, &targets, baseline_path)?;
+        Some(targets)
     } else {
         None
     };
@@ -653,7 +658,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         let Some(ref path) = html_out else { return };
         let html = sonde_llm::render::qualify_report::render(&sonde_llm::render::qualify_report::Input {
             receipt,
-            baseline: screen_guard.as_ref().map(|(_, b, _)| b),
+            baseline: loaded_baseline.as_ref().map(|(_, b)| b),
             gate,
             boot_audit: parsed_boot_audit.as_ref(),
             screen,
@@ -715,21 +720,35 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         None
     };
 
+    let mut phase_timings_s: std::collections::BTreeMap<String, f64> = std::collections::BTreeMap::new();
+    let record_phase = |timings: &mut std::collections::BTreeMap<String, f64>, name: &str, t0: Instant| {
+        timings.insert(name.into(), sonde_llm::http::round3(t0.elapsed().as_secs_f64()));
+    };
+
     // Gate phase: preflight, discovery, live, replay, optional behaviour, and cliff (with optional deferred deep prefill).
+    let t_phase = Instant::now();
     let mut findings = preflight_rows(
         &target.profile,
         &profile,
         manifest.launcher.as_deref(),
         checkpoint.as_deref().or(manifest.checkpoint_dir.as_deref()),
     )?;
+    record_phase(&mut phase_timings_s, "preflight", t_phase);
     let model = target.model.clone().or(profile.model.clone());
     if findings.iter().any(|f| f.status == Status::Fail) {
-        let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, model);
-        write_json(&gate_out, &report)?;
-        print!("{}", report.terminal());
-        println!("qualify stopped after preflight: fix the FAIL rows before qualifying the server");
-        emit_html(None, Some(&report), None, Some("preflight"));
-        return Ok(report.exit_code());
+        if continue_on_gate_fail {
+            println!(
+                "warning: continuing past preflight failure (--continue-on-gate-fail); gate.json keeps every FAIL"
+            );
+        } else {
+            let mut report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, model);
+            report.phase_timings_s = phase_timings_s;
+            write_json(&gate_out, &report)?;
+            print!("{}", report.terminal());
+            println!("qualify stopped after preflight: fix the FAIL rows before qualifying the server");
+            emit_html(None, Some(&report), None, Some("preflight"));
+            return Ok(report.exit_code());
+        }
     }
 
     let gate_budget = profile.live_budget_s
@@ -738,10 +757,13 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         + profile.cliff.budget_s;
     let total_budget = budget.unwrap_or(gate_budget + 7200.0);
     let deadline = Deadline::after(total_budget);
+    let t_phase = Instant::now();
     let (ctx, discovery) = context(&target, Some(profile), deadline).await?;
+    record_phase(&mut phase_timings_s, "discovery", t_phase);
     findings.push(discovery);
     let Some(ctx) = ctx else {
-        let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, model);
+        let mut report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, model);
+        report.phase_timings_s = phase_timings_s;
         write_json(&gate_out, &report)?;
         print!("{}", report.terminal());
         emit_html(None, Some(&report), None, Some("discovery"));
@@ -756,60 +778,106 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         })
     };
 
-    findings.extend(check::run_check(&ctx, replay, recorded.as_deref(), deadline).await);
-    if has_gate_failure(&findings) {
-        let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
-        write_json(&gate_out, &report)?;
-        print!("{}", report.terminal());
-        println!("qualify stopped after live checks: fix the failing rows before running cliff or bench");
-        emit_html(None, Some(&report), None, Some("live checks"));
-        return Ok(report.exit_code());
+    let t_phase = Instant::now();
+    let live_deadline = ctx.client.deadline.min(deadline).capped(ctx.profile.live_budget_s);
+    let live_ctx = sonde_llm::check::Ctx { client: ctx.client.scoped(live_deadline), ..ctx.clone() };
+    findings.extend(check::run_live(&live_ctx).await);
+    record_phase(&mut phase_timings_s, "live", t_phase);
+    if replay {
+        let t_phase = Instant::now();
+        if deadline.left().is_err() {
+            findings.push(check::row(
+                "replay",
+                "budget",
+                "N11",
+                Status::Fail,
+                "Total budget exhausted; replay not run",
+                "Increase --budget.",
+            ));
+        } else {
+            let d = deadline.capped(ctx.profile.replay_budget_s);
+            let replay_ctx = sonde_llm::check::Ctx { client: ctx.client.scoped(d), ..ctx.clone() };
+            findings.extend(check::context_replay::run(&replay_ctx, recorded.as_deref()).await);
+        }
+        record_phase(&mut phase_timings_s, "replay", t_phase);
     }
-    if behaviour {
-        findings.extend(check::run_behaviour(&ctx, deadline).await);
-        if has_gate_failure(&findings) {
-            let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+    if has_gate_failure(&findings) {
+        if continue_on_gate_fail {
+            println!(
+                "warning: continuing past live-check failure (--continue-on-gate-fail); gate.json keeps every FAIL"
+            );
+        } else {
+            let mut report =
+                GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+            report.phase_timings_s = phase_timings_s;
             write_json(&gate_out, &report)?;
             print!("{}", report.terminal());
-            println!("qualify stopped after behaviour checks: fix the failing rows before running cliff or bench");
-            emit_html(None, Some(&report), None, Some("behaviour checks"));
+            println!("qualify stopped after live checks: fix the failing rows before running cliff or bench");
+            emit_html(None, Some(&report), None, Some("live checks"));
             return Ok(report.exit_code());
+        }
+    }
+    if behaviour {
+        let t_phase = Instant::now();
+        findings.extend(check::run_behaviour(&ctx, deadline).await);
+        record_phase(&mut phase_timings_s, "behaviour", t_phase);
+        if has_gate_failure(&findings) {
+            if continue_on_gate_fail {
+                println!(
+                    "warning: continuing past behaviour-check failure (--continue-on-gate-fail); gate.json keeps every FAIL"
+                );
+            } else {
+                let mut report =
+                    GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+                report.phase_timings_s = phase_timings_s;
+                write_json(&gate_out, &report)?;
+                print!("{}", report.terminal());
+                println!("qualify stopped after behaviour checks: fix the failing rows before running cliff or bench");
+                emit_html(None, Some(&report), None, Some("behaviour checks"));
+                return Ok(report.exit_code());
+            }
         }
     }
 
     let mut screen_pass_report: Option<sonde_llm::bench::ScreenFirstReport> = None;
-    let screen_session = if let Some((ref baseline_path, ref baseline_receipt, ref screen_targets)) = screen_guard {
-        let screen_opts = sonde_llm::bench::ScreenFirstOptions {
-            baseline: baseline_receipt,
-            baseline_path,
-            targets: screen_targets,
-            min_delta_pct: screen_min_delta_pct,
-            hardware_notes: &hardware_note,
-            no_telemetry,
-            status_file: status_file.clone(),
+    let screen_session =
+        if let (Some((baseline_path, baseline_receipt)), Some(targets)) = (&loaded_baseline, &screen_targets) {
+            let t_phase = Instant::now();
+            let screen_opts = sonde_llm::bench::ScreenFirstOptions {
+                baseline: baseline_receipt,
+                baseline_path,
+                targets,
+                min_delta_pct: screen_min_delta_pct,
+                hardware_notes: &hardware_note,
+                no_telemetry,
+                status_file: status_file.clone(),
+            };
+            let outcome = sonde_llm::bench::run_screen_first(&ctx, &screen_opts).await?;
+            record_phase(&mut phase_timings_s, "screen_first", t_phase);
+            match outcome {
+                sonde_llm::bench::ScreenFirstOutcome::Abort(abort_report) => {
+                    let mut gate_report =
+                        GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+                    gate_report.phase_timings_s = phase_timings_s;
+                    write_json(&gate_out, &gate_report)?;
+                    let abort_out = base_dir.join("screen-abort.json");
+                    write_json(&abort_out, &abort_report)?;
+                    print!("{}", abort_report.terminal());
+                    println!("qualify stopped at screen-first ({})", abort_out.display());
+                    emit_html(None, Some(&gate_report), Some(&abort_report), Some("screen-first"));
+                    return Ok(3);
+                }
+                sonde_llm::bench::ScreenFirstOutcome::Pass { report, session } => {
+                    print!("{}", report.terminal());
+                    screen_pass_report = Some(report);
+                    Some(*session)
+                }
+            }
+        } else {
+            None
         };
-        match sonde_llm::bench::run_screen_first(&ctx, &screen_opts).await? {
-            sonde_llm::bench::ScreenFirstOutcome::Abort(abort_report) => {
-                let gate_report =
-                    GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
-                write_json(&gate_out, &gate_report)?;
-                let abort_out = base_dir.join("screen-abort.json");
-                write_json(&abort_out, &abort_report)?;
-                print!("{}", abort_report.terminal());
-                println!("qualify stopped at screen-first ({})", abort_out.display());
-                emit_html(None, Some(&gate_report), Some(&abort_report), Some("screen-first"));
-                return Ok(3);
-            }
-            sonde_llm::bench::ScreenFirstOutcome::Pass { report, session } => {
-                print!("{}", report.terminal());
-                screen_pass_report = Some(report);
-                Some(*session)
-            }
-        }
-    } else {
-        None
-    };
 
+    let t_phase = Instant::now();
     let deferred_before = if defer_deep_prefill {
         let d = sonde_llm::cliff::run_cliff_deferred(&ctx, false, no_telemetry).await;
         findings.extend(d.findings);
@@ -818,15 +886,22 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         findings.extend(sonde_llm::cliff::run_cliff_opts(&ctx, false, no_telemetry).await);
         None
     };
+    record_phase(&mut phase_timings_s, "cliff", t_phase);
 
     // Stop early if any non-deferred gate row already failed (or warned under --strict).
     if has_gate_failure(&findings) {
-        let report = GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
-        write_json(&gate_out, &report)?;
-        print!("{}", report.terminal());
-        println!("qualify stopped after gate: fix the failing rows before running bench");
-        emit_html(None, Some(&report), screen_pass_report.as_ref(), Some("gate"));
-        return Ok(report.exit_code());
+        if continue_on_gate_fail {
+            println!("warning: continuing past gate failure (--continue-on-gate-fail); gate.json keeps every FAIL");
+        } else {
+            let mut report =
+                GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+            report.phase_timings_s = phase_timings_s;
+            write_json(&gate_out, &report)?;
+            print!("{}", report.terminal());
+            println!("qualify stopped after gate: fix the failing rows before running bench");
+            emit_html(None, Some(&report), screen_pass_report.as_ref(), Some("gate"));
+            return Ok(report.exit_code());
+        }
     }
 
     // Bench phase: attach the VRAM sampler around the deep prefill ramp when cliff deferred its deep prefill.
@@ -854,12 +929,34 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         run_workloads: workloads,
         dram_bandwidth_gbs: dram_bw_gbs,
         active_bytes_gb,
+        baseline: loaded_baseline.as_ref().map(|(_, b)| b.clone()),
+        baseline_path: loaded_baseline.as_ref().map(|(p, _)| p.clone()),
+        fail_fast_delta_pct: fail_fast_delta,
     };
+    let t_bench = Instant::now();
     let run = sonde_llm::bench::run_bench_with_session(&ctx, &bench_opts, screen_session).await?;
+    record_phase(&mut phase_timings_s, "bench", t_bench);
+    if let Some(warm_s) = run.ceiling_warmup_s.filter(|&s| s >= 0.5) {
+        phase_timings_s.insert("ceiling_warmup".into(), warm_s);
+    }
+
+    if let Some(abort_report) = run.fail_fast_abort {
+        let mut gate_report =
+            GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+        gate_report.phase_timings_s = phase_timings_s;
+        write_json(&gate_out, &gate_report)?;
+        let abort_out = base_dir.join("fail-fast-abort.json");
+        write_json(&abort_out, &abort_report)?;
+        print!("{}", abort_report.terminal());
+        println!("qualify stopped early by --fail-fast-delta ({})", abort_out.display());
+        emit_html(None, Some(&gate_report), Some(&abort_report), Some("fail-fast-delta"));
+        return Ok(3);
+    }
 
     // Finalize deferred N16 gpu-health and host-memory rows using bench's deeper prefill VRAM watermark.
     let mut gate_report =
         GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model.clone()));
+    gate_report.phase_timings_s = phase_timings_s;
     let mut receipt = run.receipt;
     if let (Some(before), Some(sampler)) = (deferred_before, vram_sampler) {
         receipt.hardware.memory = sonde_llm::cliff::telemetry::memory_telemetry(&ctx, &before, &sampler).await;
@@ -897,26 +994,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     receipt.validate().map_err(|e| anyhow::anyhow!("qualify produced an invalid receipt: {e}"))?;
     write_json(&receipt_out, &receipt)?;
 
-    println!(
-        "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9}",
-        "cell", "ok", "err", "early", "decode p50", "decode agg", "burst", "prefill", "ttft p50", "ttft p99"
-    );
-    let num = |x: Option<f64>| x.map_or_else(|| "—".to_string(), |v| format!("{v:.1}"));
-    for c in &receipt.cells {
-        println!(
-            "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9}",
-            c.id,
-            c.requests,
-            c.errors,
-            c.early_stops,
-            num(c.decode_tok_s_p50),
-            num(c.decode_aggregate_tok_s),
-            num(c.burst_tok_s),
-            num(c.prefill_tok_s),
-            num(c.ttft_s_p50),
-            num(c.ttft_s_p99)
-        );
-    }
+    print_cells_table(&receipt.cells, loaded_baseline.as_ref().map(|(_, b)| b));
     print_extras(&receipt);
     for n in &receipt.notes {
         println!("note: {n}");
@@ -958,6 +1036,68 @@ pub(super) fn run_diff(
         std::fs::write(path, sonde_llm::bench::diff::to_markdown(&d))?;
     }
     Ok(if d.has_regressions() { 1 } else { 0 })
+}
+
+fn print_cells_table(cells: &[sonde_llm::bench::receipt::Cell], baseline: Option<&Receipt>) {
+    let base_map = baseline.map(sonde_llm::bench::baseline_metric_map);
+    if base_map.is_some() {
+        println!(
+            "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9} {:>8}",
+            "cell",
+            "ok",
+            "err",
+            "early",
+            "decode p50",
+            "decode agg",
+            "burst",
+            "prefill",
+            "ttft p50",
+            "ttft p99",
+            "vs base"
+        );
+    } else {
+        println!(
+            "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9}",
+            "cell", "ok", "err", "early", "decode p50", "decode agg", "burst", "prefill", "ttft p50", "ttft p99"
+        );
+    }
+    let num = |x: Option<f64>| x.map_or_else(|| "—".to_string(), |v| format!("{v:.1}"));
+    for c in cells {
+        if let Some(ref bm) = base_map {
+            let delta = match (sonde_llm::bench::cell_primary_metric(c), bm.get(&c.id).copied()) {
+                (Some(m), Some(b)) if b > 0.0 => format!("{:+.1}%", (m - b) * 100.0 / b),
+                _ => "—".to_string(),
+            };
+            println!(
+                "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9} {:>8}",
+                c.id,
+                c.requests,
+                c.errors,
+                c.early_stops,
+                num(c.decode_tok_s_p50),
+                num(c.decode_aggregate_tok_s),
+                num(c.burst_tok_s),
+                num(c.prefill_tok_s),
+                num(c.ttft_s_p50),
+                num(c.ttft_s_p99),
+                delta
+            );
+        } else {
+            println!(
+                "{:<16} {:>4} {:>4} {:>5} {:>10} {:>10} {:>9} {:>9} {:>9} {:>9}",
+                c.id,
+                c.requests,
+                c.errors,
+                c.early_stops,
+                num(c.decode_tok_s_p50),
+                num(c.decode_aggregate_tok_s),
+                num(c.burst_tok_s),
+                num(c.prefill_tok_s),
+                num(c.ttft_s_p50),
+                num(c.ttft_s_p99)
+            );
+        }
+    }
 }
 
 fn print_extras(receipt: &Receipt) {

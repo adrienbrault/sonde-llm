@@ -3,13 +3,14 @@
 //! The file is replaced by writing a temporary file in the same directory and renaming it over the destination, so a
 //! reader sees the previous snapshot or the next one and never a partial write.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use serde::Serialize;
 
 /// One progress snapshot. `last_metric` is the last shape's stall-free step time (ms) when `measure` has one, or a
-/// bench cell's decode tok/s.
+/// bench cell's primary throughput metric (prefill or decode tok/s).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Snapshot {
     pub phase: String,
@@ -19,6 +20,10 @@ pub struct Snapshot {
     pub elapsed_s: f64,
     pub eta_s: f64,
     pub last_metric: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_metric: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_pct: Option<f64>,
 }
 
 /// Where to publish [`Snapshot`]s, and when the run started (elapsed and ETA are measured from here).
@@ -27,11 +32,16 @@ pub struct Progress {
     path: Option<PathBuf>,
     started: Instant,
     phase: String,
+    baseline: BTreeMap<String, f64>,
 }
 
 impl Progress {
     pub fn new(path: Option<PathBuf>, phase: impl Into<String>) -> Self {
-        Progress { path, started: Instant::now(), phase: phase.into() }
+        Progress { path, started: Instant::now(), phase: phase.into(), baseline: BTreeMap::new() }
+    }
+
+    pub fn with_baseline(path: Option<PathBuf>, phase: impl Into<String>, baseline: BTreeMap<String, f64>) -> Self {
+        Progress { path, started: Instant::now(), phase: phase.into(), baseline }
     }
 
     pub fn tick(&self, completed: usize, total: usize, current_shape: &str, last_metric: Option<f64>) {
@@ -39,9 +49,18 @@ impl Progress {
         let elapsed = self.started.elapsed().as_secs_f64();
         let eta =
             if completed == 0 { 0.0 } else { elapsed * (total.saturating_sub(completed) as f64) / completed as f64 };
+        let baseline_metric = self.baseline.get(current_shape).copied().filter(|b| b.is_finite() && *b > 0.0);
+        let delta_pct = match (last_metric, baseline_metric) {
+            (Some(m), Some(b)) if m.is_finite() => Some(crate::http::round3(((m - b) / b) * 100.0)),
+            _ => None,
+        };
         // Line-buffered progress on stderr (ignores EPIPE when stderr is closed).
         if matches!(self.phase.as_str(), "screen" | "bench") {
-            let metric = last_metric.map_or_else(String::new, |m| format!("  metric={m:.1}"));
+            let metric = match (last_metric, delta_pct) {
+                (Some(m), Some(d)) => format!("  metric={m:.1} ({d:+.1}% vs base)"),
+                (Some(m), None) => format!("  metric={m:.1}"),
+                (None, _) => String::new(),
+            };
             let _ = writeln!(
                 std::io::stderr(),
                 "[{} {completed}/{total}] {current_shape}{metric}  elapsed={elapsed:.1}s  eta={eta:.0}s",
@@ -58,6 +77,8 @@ impl Progress {
             elapsed_s: crate::http::round3(elapsed),
             eta_s: crate::http::round3(eta),
             last_metric,
+            baseline_metric,
+            delta_pct,
         };
         if let Err(e) = write_snapshot(path, &snap) {
             let _ = writeln!(std::io::stderr(), "warning: --status-file {}: {e}", path.display());
@@ -106,6 +127,8 @@ mod tests {
             elapsed_s: crate::http::round3(started.elapsed().as_secs_f64()),
             eta_s: 1.5,
             last_metric: Some(10.5),
+            baseline_metric: None,
+            delta_pct: None,
         };
         write_snapshot(&path, &snap(1)).unwrap();
         let first: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -116,6 +139,8 @@ mod tests {
         assert!(first["elapsed_s"].as_f64().unwrap() >= 0.0);
         assert_eq!(first["eta_s"], 1.5);
         assert_eq!(first["last_metric"], serde_json::json!(10.5));
+        assert!(first.get("baseline_metric").is_none());
+        assert!(first.get("delta_pct").is_none());
         write_snapshot(&path, &snap(2)).unwrap();
         let second: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(second["completed"], 2);
@@ -134,5 +159,13 @@ mod tests {
         assert_eq!(third["current_shape"], "decode@c1");
         assert!(third["last_metric"].is_null());
         assert!(third["eta_s"].as_f64().unwrap() >= 0.0);
+
+        let mut base = BTreeMap::new();
+        base.insert("floor@c4".into(), 100.0);
+        let with_base = Progress::with_baseline(Some(path.clone()), "bench", base);
+        with_base.tick(1, 4, "floor@c4", Some(96.5));
+        let fourth: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(fourth["baseline_metric"], serde_json::json!(100.0));
+        assert_eq!(fourth["delta_pct"], serde_json::json!(-3.5));
     }
 }

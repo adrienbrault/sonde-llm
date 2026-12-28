@@ -95,33 +95,49 @@ pub async fn run_efforts(ctx: &Ctx, f: &mut Findings) {
         let (mut signatures, mut signals, mut prompt_ids) = (BTreeMap::new(), BTreeMap::new(), BTreeMap::new());
         let mut rows = Map::new();
         let mut tokenize_errors = Vec::new();
-        for effort in &levels {
-            // The client's real field. Template kwargs only if the client sends them: injecting reasoning_effort
-            // there would hide forwarding bugs.
-            let mut args = p.effort_request.clone();
-            args.insert("reasoning_effort".into(), json!(effort));
-            if kwargs_transport {
-                args.remove("reasoning_effort");
-                let mut kw = args.get("chat_template_kwargs").and_then(Value::as_object).cloned().unwrap_or_default();
-                kw.insert("reasoning_effort".into(), json!(effort));
-                args.insert("chat_template_kwargs".into(), Value::Object(kw));
-                // /tokenize only for template kwargs: it ignores a top-level reasoning_effort.
-                match c.client.tokenize_messages(&messages, &args, None).await {
-                    Ok(t) => {
-                        if let Some(sig) = t.tokens.filter(|v| !v.is_empty()).map(|v| format!("{v:?}")).or(t.prompt) {
-                            signatures.insert(effort.clone(), sig);
+        // Send independent effort-level probes concurrently while preserving `levels` order for evaluation/errors.
+        let level_futs = levels.iter().map(|effort| {
+            let c = c.clone();
+            let effort = effort.clone();
+            let messages = messages.clone();
+            async move {
+                let p = &c.profile;
+                let mut args = p.effort_request.clone();
+                args.insert("reasoning_effort".into(), json!(effort));
+                let mut sig: Option<String> = None;
+                let mut tok_err: Option<String> = None;
+                if kwargs_transport {
+                    args.remove("reasoning_effort");
+                    let mut kw =
+                        args.get("chat_template_kwargs").and_then(Value::as_object).cloned().unwrap_or_default();
+                    kw.insert("reasoning_effort".into(), json!(effort));
+                    args.insert("chat_template_kwargs".into(), Value::Object(kw));
+                    // /tokenize only for template kwargs: it ignores a top-level reasoning_effort.
+                    match c.client.tokenize_messages(&messages, &args, None).await {
+                        Ok(t) => {
+                            sig = t.tokens.filter(|v| !v.is_empty()).map(|v| format!("{v:?}")).or(t.prompt);
                         }
+                        Err(e) => tok_err = Some(e.to_string()),
                     }
-                    Err(e) => tokenize_errors.push(e.to_string()),
                 }
+                args.insert("stream".into(), json!(true));
+                args.insert("max_tokens".into(), json!(p.max_tokens().min(p.effort_max_tokens)));
+                let resp = if kwargs_transport {
+                    c.client.chat(messages, args).await
+                } else {
+                    c.client.chat_ids(messages, args).await
+                };
+                (effort, sig, tok_err, resp)
             }
-            args.insert("stream".into(), json!(true));
-            args.insert("max_tokens".into(), json!(p.max_tokens().min(p.effort_max_tokens)));
-            let r = if kwargs_transport {
-                c.client.chat(messages.clone(), args).await?
-            } else {
-                c.client.chat_ids(messages.clone(), args).await?
-            };
+        });
+        for (effort, sig, tok_err, resp) in futures_util::future::join_all(level_futs).await {
+            if let Some(sig) = sig {
+                signatures.insert(effort.clone(), sig);
+            }
+            if let Some(err) = tok_err {
+                tokenize_errors.push(err);
+            }
+            let r = resp?;
             c.note_reasoning(&r);
             rows.insert(effort.clone(), r.metrics());
             if let Some(n) = r.prompt_tokens() {

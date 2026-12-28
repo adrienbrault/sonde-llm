@@ -219,6 +219,103 @@ impl Branch<'_> {
         }
     }
 
+    pub(super) fn day0_sglang(&self, f: &mut Findings, profile: &TargetProfile) {
+        let dtype = self.val("--kv-cache-dtype").map(Arg::text);
+        let narrow = dtype.is_some_and(|d| NARROW_KV.iter().any(|p| d.trim().to_ascii_lowercase().starts_with(p)));
+        self.day0(
+            f,
+            profile,
+            "day0-kv-dtype",
+            &["--kv-cache-dtype"],
+            Some(warn_unless(narrow)),
+            match dtype {
+                None => "no --kv-cache-dtype: SGLang keeps the model's 16-bit KV cache dtype".into(),
+                Some(d) if narrow => format!("SGLang --kv-cache-dtype={d} (8 bits or fewer)"),
+                Some(d) => format!("SGLang --kv-cache-dtype={d}: not an 8-bit or narrower KV type"),
+            },
+            "Pass --kv-cache-dtype fp8_e5m2 (or fp8_e4m3 / narrower type the model supports).",
+        );
+        let chunk_off = self.val("--chunked-prefill-size").is_some_and(|a| matches!(a.text().trim(), "-1" | "0"));
+        self.day0(
+            f,
+            profile,
+            "day0-chunked-prefill",
+            &["--chunked-prefill-size"],
+            Some(warn_unless(!chunk_off)),
+            if chunk_off {
+                format!(
+                    "SGLang --chunked-prefill-size={}: chunked prefill disabled, long prefills stall active decode",
+                    self.shown("--chunked-prefill-size")
+                )
+            } else if self.val("--chunked-prefill-size").is_some() {
+                format!("SGLang --chunked-prefill-size={}", self.shown("--chunked-prefill-size"))
+            } else {
+                "SGLang chunked prefill left to engine default (on)".into()
+            },
+            "Keep chunked prefill enabled (omit --chunked-prefill-size -1).",
+        );
+        let no_cg = self.enabled("--disable-cuda-graph");
+        self.day0(
+            f,
+            profile,
+            "day0-cuda-graphs",
+            &["--disable-cuda-graph"],
+            Some(warn_unless(!no_cg)),
+            if no_cg {
+                "SGLang --disable-cuda-graph: running decode eager without CUDA graphs".into()
+            } else {
+                "SGLang CUDA graphs enabled (default)".into()
+            },
+            "Remove --disable-cuda-graph so decode runs inside captured CUDA graphs.",
+        );
+        self.allreduce(f, profile);
+        if self.cfg.flags.contains_key("--reasoning-parser") {
+            let what = format!("SGLang --reasoning-parser {}", self.shown("--reasoning-parser"));
+            self.reasoning_history(f, profile, &what, self.location("--reasoning-parser"));
+        }
+    }
+
+    pub(super) fn day0_llama_cpp(&self, f: &mut Findings, profile: &TargetProfile) {
+        let is_narrow = |v: Option<&str>| {
+            v.is_some_and(|s| {
+                let low = s.trim().to_ascii_lowercase();
+                low.starts_with("q8")
+                    || low.starts_with("q5")
+                    || low.starts_with("q4")
+                    || low.starts_with("iq4")
+                    || NARROW_KV.iter().any(|p| low.starts_with(p))
+            })
+        };
+        let ck = self.val("--cache-type-k").map(Arg::text);
+        let cv = self.val("--cache-type-v").map(Arg::text);
+        let narrow = is_narrow(ck) && is_narrow(cv);
+        self.day0(
+            f,
+            profile,
+            "day0-kv-dtype",
+            &["--cache-type-k", "--cache-type-v"],
+            Some(warn_unless(narrow)),
+            match (ck, cv) {
+                (Some(k), Some(v)) if narrow => {
+                    format!("llama-server --cache-type-k={k}, --cache-type-v={v} (8 bits or fewer)")
+                }
+                (None, None) => "no --cache-type-k / --cache-type-v: llama-server defaults to f16 KV cache".into(),
+                _ => format!(
+                    "llama-server --cache-type-k={}, --cache-type-v={}: at least one KV side stays above 8 bits",
+                    self.shown("--cache-type-k"),
+                    self.shown("--cache-type-v")
+                ),
+            },
+            "Pass --cache-type-k q8_0 --cache-type-v q8_0 (or narrower quantized KV types verified with KL).",
+        );
+        if let Some(rf) = self.val("--reasoning-format").map(Arg::text)
+            && !rf.eq_ignore_ascii_case("none")
+        {
+            let what = format!("llama-server --reasoning-format {rf}");
+            self.reasoning_history(f, profile, &what, self.location("--reasoning-format"));
+        }
+    }
+
     /// Only a tensor-parallel launch all-reduces between GPUs.
     fn allreduce(&self, f: &mut Findings, profile: &TargetProfile) {
         let tp_key = "--tensor-parallel-size";

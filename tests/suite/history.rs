@@ -1,5 +1,4 @@
 //! `sonde-llm history`: a results tree of synthetic receipts scanned into one progression table and a JSON index.
-#![cfg(feature = "render")]
 
 use std::path::Path;
 use std::process::Command;

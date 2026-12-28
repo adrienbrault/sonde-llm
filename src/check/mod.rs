@@ -60,6 +60,11 @@ impl Ctx {
             judge_exe: None,
         }
     }
+    /// Clone sharing the connection pool and capability observations, with an isolated failure-excerpt buffer so
+    /// concurrent probes cannot wipe each other's excerpts.
+    pub fn isolated(&self) -> Self {
+        Ctx { client: self.client.scoped(self.client.deadline), ..self.clone() }
+    }
     pub fn saw_reasoning(&self) -> bool {
         self.reasoning_seen.load(Ordering::Relaxed)
     }
@@ -194,21 +199,92 @@ pub async fn discover(client: &Client, wanted: Option<&str>) -> Result<Discovery
 }
 
 /// The live layer: every N01–N13 probe the profile (or discovery) calls for.
+///
+/// Independent functional probes run concurrently (with isolated excerpt buffers and canonical output order), while
+/// latency-sensitive TTFT probes (`image-ingest`, `prefix-cache`, `prefix-append`) run isolated so concurrent load
+/// never distorts their ratios.
 pub async fn run_live(ctx: &Ctx) -> Vec<Finding> {
-    let mut f = Findings::new("live");
-    quality::run(ctx, &mut f).await;
-    quality::run_stop(ctx, &mut f).await;
-    quality::run_sampling(ctx, &mut f).await;
-    vision::run(ctx, &mut f).await;
-    cache_usage::run_prefix_cache(ctx, &mut f).await;
-    cache_usage::run_prefix_append(ctx, &mut f).await;
-    reasoning::run_efforts(ctx, &mut f).await;
-    tools::run(ctx, &mut f).await;
-    reasoning_history::run(ctx, &mut f).await;
-    cache_usage::run_stream_usage(ctx, &mut f).await;
-    reasoning::run_long_answers(ctx, &mut f).await;
-    messages::run(ctx, &mut f).await;
-    f.items
+    // Wave 1: independent functional probes (also populates `reasoning_seen` / `vision_seen` for auto mode).
+    let (f_quality, f_stop, f_sampling, (f_vision_rh, want_ingest), f_tools) = tokio::join!(
+        async {
+            let mut f = Findings::new("live");
+            quality::run(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+        async {
+            let mut f = Findings::new("live");
+            quality::run_stop(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+        async {
+            let mut f = Findings::new("live");
+            quality::run_sampling(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+        async {
+            let mut f = Findings::new("live");
+            let want_ingest = vision::run_read_and_history(&ctx.isolated(), &mut f).await;
+            (f.items, want_ingest)
+        },
+        async {
+            let mut f = Findings::new("live");
+            tools::run(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+    );
+
+    // Wave 2: TTFT/cache-timing probes run isolated (uncontended).
+    let mut f_vision_ingest = Findings::new("live");
+    if want_ingest {
+        vision::run_ingest(&ctx.isolated(), &mut f_vision_ingest).await;
+    }
+    let mut f_prefix_cache = Findings::new("live");
+    cache_usage::run_prefix_cache(&ctx.isolated(), &mut f_prefix_cache).await;
+    let mut f_prefix_append = Findings::new("live");
+    cache_usage::run_prefix_append(&ctx.isolated(), &mut f_prefix_append).await;
+    let mut f_stream_usage = Findings::new("live");
+    cache_usage::run_stream_usage(&ctx.isolated(), &mut f_stream_usage).await;
+
+    // Wave 3: reasoning & Anthropic Messages probes (run after quality so auto-mode `reasoning_seen` is set).
+    let (f_efforts, f_reasoning_history, f_long_answers, f_messages) = tokio::join!(
+        async {
+            let mut f = Findings::new("live");
+            reasoning::run_efforts(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+        async {
+            let mut f = Findings::new("live");
+            reasoning_history::run(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+        async {
+            let mut f = Findings::new("live");
+            reasoning::run_long_answers(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+        async {
+            let mut f = Findings::new("live");
+            messages::run(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+    );
+
+    // Preserve exact canonical row order.
+    let mut items = Vec::new();
+    items.extend(f_quality);
+    items.extend(f_stop);
+    items.extend(f_sampling);
+    items.extend(f_vision_rh);
+    items.extend(f_vision_ingest.items);
+    items.extend(f_prefix_cache.items);
+    items.extend(f_prefix_append.items);
+    items.extend(f_efforts);
+    items.extend(f_tools);
+    items.extend(f_reasoning_history);
+    items.extend(f_stream_usage.items);
+    items.extend(f_long_answers);
+    items.extend(f_messages);
+    items
 }
 
 /// `gate --smoke`'s live set: a few rows that each fail within seconds on a broken boot. The full gate runs the
@@ -224,16 +300,52 @@ pub async fn run_live(ctx: &Ctx) -> Vec<Finding> {
 pub async fn run_smoke_live(ctx: &Ctx, deadline: Deadline) -> Vec<Finding> {
     let live = ctx.client.deadline.min(deadline).capped(ctx.profile.live_budget_s);
     let ctx = Ctx { client: ctx.client.scoped(live), ..ctx.clone() };
-    let mut f = Findings::new("live");
     // Every known answer: a few seconds that catch decode corrupted by a kernel, a quantization or the KV cache.
-    quality::run(&ctx, &mut f).await;
-    quality::run_stop(&ctx, &mut f).await;
-    vision::run_read(&ctx, &mut f).await;
-    cache_usage::run_prefix_cache(&ctx, &mut f).await;
-    reasoning::run_efforts(&ctx, &mut f).await;
-    tools::run_modes(&ctx, &mut f, &[false]).await;
-    reasoning_history::run(&ctx, &mut f).await;
-    f.items
+    let (f_quality, f_stop, f_vision, f_tools) = tokio::join!(
+        async {
+            let mut f = Findings::new("live");
+            quality::run(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+        async {
+            let mut f = Findings::new("live");
+            quality::run_stop(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+        async {
+            let mut f = Findings::new("live");
+            vision::run_read(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+        async {
+            let mut f = Findings::new("live");
+            tools::run_modes(&ctx.isolated(), &mut f, &[false]).await;
+            f.items
+        },
+    );
+    let mut f_cache = Findings::new("live");
+    cache_usage::run_prefix_cache(&ctx.isolated(), &mut f_cache).await;
+    let (f_efforts, f_history) = tokio::join!(
+        async {
+            let mut f = Findings::new("live");
+            reasoning::run_efforts(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+        async {
+            let mut f = Findings::new("live");
+            reasoning_history::run(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+    );
+    let mut items = Vec::new();
+    items.extend(f_quality);
+    items.extend(f_stop);
+    items.extend(f_vision);
+    items.extend(f_cache.items);
+    items.extend(f_efforts);
+    items.extend(f_tools);
+    items.extend(f_history);
+    items
 }
 
 /// `--behaviour`: the concurrent behaviour probes, under their own cap within the deadline.

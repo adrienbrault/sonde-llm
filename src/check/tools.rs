@@ -9,8 +9,21 @@ use crate::http::{TOOL_CHOICE, opts, tools, valid_tools};
 use crate::schema::{Findings, Status};
 
 pub async fn run(ctx: &Ctx, f: &mut Findings) {
-    run_modes(ctx, f, &[false, true]).await;
-    run_literal_tags(ctx, f).await;
+    let layer = f.layer.clone();
+    let (f_modes, f_lit) = tokio::join!(
+        async {
+            let mut local = Findings::new(&layer);
+            run_modes(&ctx.isolated(), &mut local, &[false, true]).await;
+            local.items
+        },
+        async {
+            let mut local = Findings::new(&layer);
+            run_literal_tags(&ctx.isolated(), &mut local).await;
+            local.items
+        }
+    );
+    f.extend(f_modes);
+    f.extend(f_lit);
 }
 
 /// Reasoning and tool-call delimiters written as plain text inside an argument. Parsers that scan the raw output
@@ -85,47 +98,61 @@ pub async fn run_literal_tags(ctx: &Ctx, f: &mut Findings) {
 
 /// `tools-json` (false) and `tools-stream` (true), as listed (`gate --smoke` runs the JSON one).
 pub async fn run_modes(ctx: &Ctx, f: &mut Findings, modes: &[bool]) {
-    for &streaming in modes {
-        let c = ctx.clone();
-        let fut = Box::pin(async move {
-            let mt = c.profile.max_tokens().min(1024);
-            let req = opts(&[
-                ("stream", json!(streaming)),
-                ("tools", tools()),
-                ("tool_choice", json!(TOOL_CHOICE)),
-                ("max_tokens", json!(mt)),
-            ]);
-            let r = match c.client.chat(user("Call read_file with path README.md. Do not answer in text."), req).await {
-                Err(e) if c.auto && matches!(e.status(), Some(400 | 422)) => {
+    let layer = f.layer.clone();
+    let futs = modes.iter().map(|&streaming| {
+        let c = ctx.isolated();
+        let layer = layer.clone();
+        async move {
+            let mut local = Findings::new(&layer);
+            let client = c.client.clone();
+            let fut = Box::pin(async move {
+                let mt = c.profile.max_tokens().min(1024);
+                let req = opts(&[
+                    ("stream", json!(streaming)),
+                    ("tools", tools()),
+                    ("tool_choice", json!(TOOL_CHOICE)),
+                    ("max_tokens", json!(mt)),
+                ]);
+                let r = match c
+                    .client
+                    .chat(user("Call read_file with path README.md. Do not answer in text."), req)
+                    .await
+                {
+                    Err(e) if c.auto && matches!(e.status(), Some(400 | 422)) => {
+                        return Ok(Probe::new(
+                            Status::Skip,
+                            format!("tool calling not enabled on this server ({e})"),
+                            Value::Null,
+                        ));
+                    }
+                    other => other?,
+                };
+                c.note_reasoning(&r);
+                let ok = valid_tools(&r);
+                let detail = "Structured read_file arguments, id and tool_calls finish required";
+                if !ok && c.auto {
                     return Ok(Probe::new(
-                        Status::Skip,
-                        format!("tool calling not enabled on this server ({e})"),
-                        Value::Null,
+                        c.soft(),
+                        format!("{detail}: tools accepted but no valid structured call came back"),
+                        r.metrics(),
                     ));
                 }
-                other => other?,
-            };
-            c.note_reasoning(&r);
-            let ok = valid_tools(&r);
-            let detail = "Structured read_file arguments, id and tool_calls finish required";
-            if !ok && c.auto {
-                return Ok(Probe::new(
-                    c.soft(),
-                    format!("{detail}: tools accepted but no valid structured call came back"),
-                    r.metrics(),
-                ));
-            }
-            Ok(Probe::ok(ok, detail, r.metrics()))
-        });
-        let id = if streaming { "tools-stream" } else { "tools-json" };
-        run_probe(
-            f,
-            &ctx.client,
-            id,
-            "N08",
-            "Use the checkpoint template's tool parser and enable automatic tool choice.",
-            fut,
-        )
-        .await;
+                Ok(Probe::ok(ok, detail, r.metrics()))
+            });
+            let id = if streaming { "tools-stream" } else { "tools-json" };
+            run_probe(
+                &mut local,
+                &client,
+                id,
+                "N08",
+                "Use the checkpoint template's tool parser and enable automatic tool choice.",
+                fut,
+            )
+            .await;
+            local.items
+        }
+    });
+    for items in futures_util::future::join_all(futs).await {
+        f.extend(items);
     }
 }

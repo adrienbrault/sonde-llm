@@ -1,7 +1,7 @@
 //! `gate --only` against the mock: one row's own probe repeated, its per-repeat details, the replay budget and the
 //! first-answer-token margin, refusals, and a replay report that bench never takes as gate evidence.
 
-mod common;
+use super::common;
 
 use std::process::Command;
 

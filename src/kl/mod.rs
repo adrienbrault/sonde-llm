@@ -329,7 +329,7 @@ async fn score(ctx: &Ctx, text: &str, method: &str, k: u32) -> Result<Result<Vec
     Ok(Ok(ps))
 }
 
-/// Scores the default frozen corpus (`CorpusPreset::Standard`), one item at a time.
+/// Scores the default frozen corpus (`CorpusPreset::default()`, i.e. `Extended`), one item at a time.
 pub async fn record(
     ctx: &Ctx,
     k: u32,
@@ -337,7 +337,7 @@ pub async fn record(
     image_digest: Option<String>,
     prefer: Option<&str>,
 ) -> Result<Result<Record, String>, ApiError> {
-    record_preset(ctx, CorpusPreset::Standard, k, label, image_digest, prefer).await
+    record_preset(ctx, CorpusPreset::default(), k, label, image_digest, prefer).await
 }
 
 /// Scores a built-in frozen corpus preset (`standard` or `extended`), one item at a time. The first item decides the
@@ -567,6 +567,17 @@ pub struct LengthBucketStats {
     pub top1_agreement: f64,
 }
 
+/// KL grouped by 1-based scored token position within each item (`pos 1..5`, `pos 6..15`, `pos 16..50`, `pos 51+`),
+/// isolating startup-boundary / missing-BOS artifacts from steady-state divergence.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PositionBucketStats {
+    pub bucket: String,
+    pub positions: usize,
+    pub mean_kl: f64,
+    pub max_kl: f64,
+    pub top1_agreement: f64,
+}
+
 /// Token-length cutoff separating short items from thresholded prefill kernels (e.g. `M >= 128`).
 pub const LENGTH_BUCKET_CUTOFF: usize = 128;
 
@@ -634,6 +645,8 @@ pub struct Comparison {
     pub categories: Vec<CategoryStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub length_buckets: Vec<LengthBucketStats>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub position_buckets: Vec<PositionBucketStats>,
     pub worst: Vec<Worst>,
     pub thresholds: Thresholds,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -862,6 +875,8 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
     let mut cats: BTreeMap<String, (Vec<f64>, Vec<f64>, usize, usize)> = BTreeMap::new();
     let mut short_bucket: (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     let mut long_bucket: (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
+    // 1-based scored position within each item: 0=pos 1..5, 1=pos 6..15, 2=pos 16..50, 3=pos 51+.
+    let mut pos_buckets: [(Vec<f64>, Vec<f64>); 4] = Default::default();
     let mut ranked: Vec<(f64, usize, usize)> = Vec::new();
     let (mut uncovered, mut unverified) = (0usize, 0usize);
     for (ii, ri) in r.items.iter().enumerate() {
@@ -875,6 +890,7 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
                 ci.positions.len()
             ));
         }
+        let mut item_scored = 0usize;
         for (pi, (a, b)) in ri.positions.iter().zip(&ci.positions).enumerate() {
             match same_token(a, b) {
                 Some(false) => {
@@ -908,6 +924,7 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
                 uncovered += 1;
                 continue;
             };
+            item_scored += 1;
             let d = kl_divergence(&p, &q);
             let same1 = p.first().map(|x| &x.0) == q.first().map(|x| &x.0);
             let high_conf = p.first().is_some_and(|x| x.1 >= HIGH_CONF_THRESHOLD);
@@ -935,6 +952,14 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
             let bucket = if ri.positions.len() >= LENGTH_BUCKET_CUTOFF { &mut long_bucket } else { &mut short_bucket };
             bucket.0.push(d);
             bucket.1.push(f64::from(u8::from(same1)));
+            let pb = match item_scored {
+                1..=5 => &mut pos_buckets[0],
+                6..=15 => &mut pos_buckets[1],
+                16..=50 => &mut pos_buckets[2],
+                _ => &mut pos_buckets[3],
+            };
+            pb.0.push(d);
+            pb.1.push(f64::from(u8::from(same1)));
             ranked.push((d, ii, pi));
         }
     }
@@ -996,6 +1021,39 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
     }
     if t.max_kl.is_none() && t.min_top1.is_none() {
         notes.push("no --max-kl or --min-top1: measured, not judged".into());
+    }
+    // Only emit position buckets when items span at least two position ranges (otherwise a single `pos 1..5` bucket
+    // duplicates the overall summary on tiny fixtures).
+    let non_empty_pos = pos_buckets.iter().filter(|(d, _)| !d.is_empty()).count();
+    let position_buckets: Vec<PositionBucketStats> = if non_empty_pos >= 2 {
+        ["pos 1..5", "pos 6..15", "pos 16..50", "pos 51+"]
+            .into_iter()
+            .zip(pos_buckets)
+            .filter(|(_, (d, _))| !d.is_empty())
+            .map(|(bucket, (d, t1))| PositionBucketStats {
+                bucket: bucket.into(),
+                positions: d.len(),
+                mean_kl: mean(&d),
+                max_kl: d.iter().copied().fold(0.0, f64::max),
+                top1_agreement: mean(&t1),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if let (Some(early), Some(tail)) = (
+        position_buckets.iter().find(|b| b.bucket == "pos 1..5"),
+        position_buckets.iter().find(|b| b.bucket == "pos 51+"),
+    ) && early.mean_kl >= 0.10
+        && early.mean_kl >= 5.0 * tail.mean_kl.max(1e-6)
+    {
+        let ratio = early.mean_kl / tail.mean_kl.max(1e-6);
+        notes.push(format!(
+            "early positions (pos 1..5) mean KL {:.4} is {:.1}x higher than pos 51+ ({:.4}): likely a missing-BOS or \
+             startup-boundary artifact on raw /v1/completions prompts; prefer chat-templated `kl sample` corpora for \
+             models with add_bos_token=false",
+            early.mean_kl, ratio, tail.mean_kl
+        ));
     }
     let status = if !breaches.is_empty() {
         Status::Fail
@@ -1076,6 +1134,7 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         } else {
             Vec::new()
         },
+        position_buckets,
         worst,
         thresholds: t,
         breaches,
@@ -1147,6 +1206,16 @@ impl Comparison {
                 b.bucket,
                 b.positions,
                 b.mean_kl,
+                b.top1_agreement * 100.0
+            );
+        }
+        for b in &self.position_buckets {
+            s += &format!(
+                "  {:<11} {:>5} positions  mean KL {:.4}  max {:.4}  top-1 {:.2} %\n",
+                b.bucket,
+                b.positions,
+                b.mean_kl,
+                b.max_kl,
                 b.top1_agreement * 100.0
             );
         }
@@ -1529,5 +1598,55 @@ mod tests {
         assert!(position_kl(&r, &nan_q, 3).is_none());
         let inf_q = vec![alt("a", f64::INFINITY)];
         assert!(position_kl(&r, &inf_q, 3).is_none());
+    }
+
+    #[test]
+    fn compare_reports_position_buckets_and_flags_startup_boundary_spike() {
+        let mk_pos = |id: u64, shift: f64| Position {
+            id: Some(id),
+            text: Some(format!("t{id}")),
+            logprob: Some(-0.5),
+            top: alts(&[(id, 0.85 - shift), (id + 1000, 0.10 + shift), (id + 2000, 0.05)]),
+        };
+        let make_rec = |early_shift: f64, tail_shift: f64| Record {
+            schema: SCHEMA.into(),
+            tool: ToolInfo::default(),
+            created_utc: "2026-12-28T00:00:00Z".into(),
+            model: "m".into(),
+            label: None,
+            image_digest: None,
+            method: PROMPT_LOGPROBS.into(),
+            corpus_sha256: "sha256:pos-test".into(),
+            top_logprobs: 5,
+            items: vec![Item {
+                id: "item-0".into(),
+                category: "code".into(),
+                positions: std::iter::once(Position { id: Some(0), ..Default::default() })
+                    .chain((1..=70u64).map(|i| mk_pos(i, if i <= 5 { early_shift } else { tail_shift })))
+                    .collect(),
+            }],
+            producer: None,
+            text_tier: None,
+            unknown_fields: Vec::new(),
+        };
+        let r = make_rec(0.0, 0.0);
+        // Flat tiny shift across all positions: 4 buckets populated, no missing-BOS note.
+        let flat = make_rec(0.01, 0.01);
+        let cmp_flat = compare(&r, &flat, Thresholds::default()).unwrap();
+        let names: Vec<(&str, usize)> =
+            cmp_flat.position_buckets.iter().map(|b| (b.bucket.as_str(), b.positions)).collect();
+        assert_eq!(names, [("pos 1..5", 5), ("pos 6..15", 10), ("pos 16..50", 35), ("pos 51+", 20)]);
+        assert!(!cmp_flat.notes.iter().any(|n| n.contains("missing-BOS")), "{:?}", cmp_flat.notes);
+
+        // Large early spike (pos 1..5) with tiny pos 51+ tail triggers the startup-boundary note.
+        let spike = make_rec(0.60, 0.01);
+        let cmp_spike = compare(&r, &spike, Thresholds::default()).unwrap();
+        assert!(
+            cmp_spike.notes.iter().any(|n| n.contains("missing-BOS") && n.contains("kl sample")),
+            "{:?}",
+            cmp_spike.notes
+        );
+        let term = cmp_spike.terminal();
+        assert!(term.contains("pos 1..5") && term.contains("pos 51+"), "{term}");
     }
 }

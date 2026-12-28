@@ -1,7 +1,7 @@
 //! The client's safety contract against the mock: non-terminal answers never reach a probe as results, the key
 //! stays on the listener's origin, redirects are refused, and stuck or dripping streams end on time.
 
-mod common;
+use super::common;
 
 use std::time::{Duration, Instant};
 

@@ -1,7 +1,7 @@
 //! Bench against the mock: a qualify run measures every cell, failed requests stay visible as errors, and greedy
 //! determinism is judged by the strongest evidence the server returns.
 
-mod common;
+use super::common;
 
 use common::{MODEL, Mode as Mock, profile, start};
 use serde_json::{Value, json};
@@ -238,7 +238,7 @@ async fn determinism_uses_the_strongest_evidence() {
     let (d, row) = determinism(&[], None).await;
     assert_eq!((row.status, d.evidence.as_str(), d.repeat_identical), (Status::Warn, "text", true), "{}", row.detail);
     assert_eq!((row.layer.as_str(), row.id.as_str(), row.need.as_str()), ("bench", "determinism", "N12"));
-    let needs: Value = serde_json::from_str(include_str!("../needs.json")).unwrap();
+    let needs: Value = serde_json::from_str(include_str!("../../needs.json")).unwrap();
     let n12 = needs["needs"].as_array().unwrap().iter().find(|n| n["id"] == "N12").unwrap();
     assert!(n12["checks"]["bench"].as_array().unwrap().contains(&json!("determinism")));
 
@@ -261,7 +261,8 @@ async fn determinism_uses_the_strongest_evidence() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_profile_that_declares_determinism_advisory_gets_warn_and_a_publishable_receipt() {
     let why = "the engine's attention kernels are not batch-invariant";
-    let sample: Receipt = serde_json::from_str(include_str!("fixtures/sample_receipt.json")).expect("sample receipt");
+    let sample: Receipt =
+        serde_json::from_str(include_str!("../fixtures/sample_receipt.json")).expect("sample receipt");
     let withheld = |d: &Determinism| {
         let mut r = sample.clone();
         r.determinism = Some(d.clone());
@@ -305,7 +306,7 @@ async fn a_reference_of_other_evidence_is_not_comparable() {
         assert_eq!((row.status, d.matches_reference), (Status::Warn, None), "{faults:?}: {}", row.detail);
         assert!(row.detail.contains("not comparable"), "{}", row.detail);
         let mut receipt: Receipt =
-            serde_json::from_str(include_str!("fixtures/sample_receipt.json")).expect("sample receipt");
+            serde_json::from_str(include_str!("../fixtures/sample_receipt.json")).expect("sample receipt");
         receipt.determinism = Some(d);
         // Declared but not compared: the identity is unproven, so the receipt is withheld.
         assert!(receipt.unpublishable().iter().any(|w| w.contains("not compared")), "{:?}", receipt.unpublishable());

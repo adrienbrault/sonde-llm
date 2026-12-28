@@ -135,28 +135,30 @@ pub struct EngineArgs {
     pub withheld: Vec<String>,
 }
 
-/// vLLM prints its non-default arguments as a Python dict literal. It is parsed as Python (never evaluated): each key
-/// a string literal, each value kept as printed except that a string literal is unquoted and nested dicts/sequences
-/// have credential entries redacted. None when it does not parse.
+/// vLLM prints its non-default arguments as a Python dict literal. It is parsed inertly as Python (never evaluated):
+/// each top-level key a string literal, each value kept as printed except that a string literal is unquoted and nested
+/// dicts/sequences have credential entries redacted. None when it does not parse.
 pub fn engine_args(dict: &str) -> Option<EngineArgs> {
-    use ruff_python_ast::Expr;
-    let parsed = ruff_python_parser::parse_expression(dict).ok()?;
-    let Expr::Dict(d) = parsed.expr() else {
+    let mut p = PyParser::new(dict);
+    let PyExpr::Dict(items, _) = p.parse_expr(0)? else {
         return None;
     };
+    p.skip_ws();
+    if !p.eof() {
+        return None;
+    }
     let mut out = EngineArgs::default();
-    for item in &d.items {
-        let Some(Expr::StringLiteral(key)) = &item.key else {
+    for item in items {
+        let Some(PyExpr::Str(key, _)) = item.key else {
             return None;
         };
-        let key = key.value.to_str().to_string();
         if is_credential(&key) {
             out.withheld.push(key);
             continue;
         }
-        let value = match &item.value {
-            Expr::StringLiteral(v) => v.value.to_str().to_string(),
-            v => redact_expr(dict, v, &key, &mut out.withheld)?,
+        let value = match item.value {
+            PyExpr::Str(v, _) => v,
+            v => redact_expr(dict, &v, &key, &mut out.withheld)?,
         };
         out.args.insert(key, value);
     }
@@ -165,22 +167,545 @@ pub fn engine_args(dict: &str) -> Option<EngineArgs> {
     Some(out)
 }
 
+#[derive(Debug)]
+struct PyDictItem {
+    key: Option<PyExpr>,
+    value: PyExpr,
+}
+
+#[derive(Debug)]
+enum PyExpr {
+    Str(String, std::ops::Range<usize>),
+    Dict(Vec<PyDictItem>, std::ops::Range<usize>),
+    List(Vec<PyExpr>, std::ops::Range<usize>),
+    Tuple(Vec<PyExpr>, std::ops::Range<usize>),
+    Other(std::ops::Range<usize>),
+}
+
+impl PyExpr {
+    fn span(&self) -> std::ops::Range<usize> {
+        match self {
+            PyExpr::Str(_, r) | PyExpr::Dict(_, r) | PyExpr::List(_, r) | PyExpr::Tuple(_, r) | PyExpr::Other(r) => {
+                r.clone()
+            }
+        }
+    }
+}
+
+/// Minimal inert recursive-descent parser for Python dict/literal/call expressions printed by vLLM `non-default args`.
+struct PyParser<'a> {
+    src: &'a str,
+    b: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PyParser<'a> {
+    const MAX_DEPTH: usize = 64;
+
+    fn new(src: &'a str) -> Self {
+        Self { src, b: src.as_bytes(), pos: 0 }
+    }
+
+    fn eof(&self) -> bool {
+        self.pos >= self.b.len()
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.b.get(self.pos).copied()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(c) = self.peek() {
+            if c.is_ascii_whitespace() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_expr(&mut self, depth: usize) -> Option<PyExpr> {
+        if depth > Self::MAX_DEPTH {
+            return None;
+        }
+        self.skip_ws();
+        let start = self.pos;
+        // Unary prefix operators (`+`, `-`, `~`, `not`).
+        if matches!(self.peek(), Some(b'+' | b'-' | b'~')) {
+            self.pos += 1;
+            let inner = self.parse_expr(depth + 1)?;
+            return Some(PyExpr::Other(start..inner.span().end));
+        }
+        let mut expr = self.parse_primary(depth)?;
+        // Postfix `.attr`, `(...)`, `[...]`, and binary operators (e.g. `1 + 2`, `a | b`).
+        loop {
+            let save = self.pos;
+            self.skip_ws();
+            match self.peek() {
+                Some(b'.') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    self.eat_ident()?;
+                    expr = PyExpr::Other(start..self.pos);
+                }
+                Some(b'(') => {
+                    self.parse_call_args(depth + 1)?;
+                    expr = PyExpr::Other(start..self.pos);
+                }
+                Some(b'[') => {
+                    self.pos += 1;
+                    self.skip_ws();
+                    while self.peek() != Some(b']') {
+                        if self.peek() == Some(b':') {
+                            self.pos += 1;
+                        } else {
+                            self.parse_expr(depth + 1)?;
+                        }
+                        self.skip_ws();
+                        if self.peek() == Some(b',') {
+                            self.pos += 1;
+                            self.skip_ws();
+                        }
+                    }
+                    self.pos += 1;
+                    expr = PyExpr::Other(start..self.pos);
+                }
+                _ => {
+                    self.pos = save;
+                    break;
+                }
+            }
+        }
+        Some(expr)
+    }
+
+    fn parse_call_args(&mut self, depth: usize) -> Option<()> {
+        if self.peek() != Some(b'(') || depth > Self::MAX_DEPTH {
+            return None;
+        }
+        self.pos += 1;
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b')') {
+                self.pos += 1;
+                return Some(());
+            }
+            // Optional `*` or `**` unpacking.
+            while self.peek() == Some(b'*') {
+                self.pos += 1;
+            }
+            self.skip_ws();
+            // Optional keyword argument `name=expr`.
+            let save = self.pos;
+            if self.eat_ident().is_some() {
+                self.skip_ws();
+                if self.peek() == Some(b'=') && self.b.get(self.pos + 1) != Some(&b'=') {
+                    self.pos += 1;
+                } else {
+                    self.pos = save;
+                }
+            }
+            self.parse_expr(depth + 1)?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b')') => {
+                    self.pos += 1;
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_primary(&mut self, depth: usize) -> Option<PyExpr> {
+        self.skip_ws();
+        let start = self.pos;
+        match self.peek()? {
+            b'\'' | b'"' => self.parse_string_chain(),
+            b'{' => self.parse_brace(depth + 1),
+            b'[' => {
+                self.pos += 1;
+                let mut elts = Vec::new();
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.pos += 1;
+                        return Some(PyExpr::List(elts, start..self.pos));
+                    }
+                    elts.push(self.parse_expr(depth + 1)?);
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b']') => {
+                            self.pos += 1;
+                            return Some(PyExpr::List(elts, start..self.pos));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'(' => {
+                self.pos += 1;
+                self.skip_ws();
+                if self.peek() == Some(b')') {
+                    self.pos += 1;
+                    return Some(PyExpr::Tuple(Vec::new(), start..self.pos));
+                }
+                let first = self.parse_expr(depth + 1)?;
+                self.skip_ws();
+                if self.peek() == Some(b')') {
+                    self.pos += 1;
+                    return Some(first);
+                }
+                if self.peek() != Some(b',') {
+                    return None;
+                }
+                self.pos += 1;
+                let mut elts = vec![first];
+                loop {
+                    self.skip_ws();
+                    if self.peek() == Some(b')') {
+                        self.pos += 1;
+                        return Some(PyExpr::Tuple(elts, start..self.pos));
+                    }
+                    elts.push(self.parse_expr(depth + 1)?);
+                    self.skip_ws();
+                    match self.peek() {
+                        Some(b',') => self.pos += 1,
+                        Some(b')') => {
+                            self.pos += 1;
+                            return Some(PyExpr::Tuple(elts, start..self.pos));
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+            b'0'..=b'9' | b'.' => {
+                self.eat_number()?;
+                Some(PyExpr::Other(start..self.pos))
+            }
+            c if c.is_ascii_alphabetic() || c == b'_' => {
+                // String prefix (`r'...'`, `b'...'`, `u'...'`, `rb'...'`) before a quote.
+                let save = self.pos;
+                if let Some(s) = self.try_prefixed_string() {
+                    return Some(s);
+                }
+                self.pos = save;
+                let ident = self.eat_ident()?;
+                if ident == "not" {
+                    let inner = self.parse_expr(depth + 1)?;
+                    return Some(PyExpr::Other(start..inner.span().end));
+                }
+                Some(PyExpr::Other(start..self.pos))
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_brace(&mut self, depth: usize) -> Option<PyExpr> {
+        let start = self.pos;
+        self.pos += 1; // '{'
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(PyExpr::Dict(Vec::new(), start..self.pos));
+        }
+        // Distinguish dict `{k: v}` / `{**x}` from set `{a, b}`.
+        if self.b[self.pos..].starts_with(b"**") {
+            return self.parse_dict_rest(start, Vec::new(), depth);
+        }
+        let first = self.parse_expr(depth + 1)?;
+        self.skip_ws();
+        if self.peek() == Some(b':') {
+            self.pos += 1;
+            let val = self.parse_expr(depth + 1)?;
+            let items = vec![PyDictItem { key: Some(first), value: val }];
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.pos += 1;
+                    self.parse_dict_rest(start, items, depth)
+                }
+                Some(b'}') => {
+                    self.pos += 1;
+                    Some(PyExpr::Dict(items, start..self.pos))
+                }
+                _ => None,
+            }
+        } else {
+            // Set literal `{a, b}`.
+            loop {
+                match self.peek() {
+                    Some(b',') => {
+                        self.pos += 1;
+                        self.skip_ws();
+                        if self.peek() == Some(b'}') {
+                            self.pos += 1;
+                            return Some(PyExpr::Other(start..self.pos));
+                        }
+                        self.parse_expr(depth + 1)?;
+                        self.skip_ws();
+                    }
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Some(PyExpr::Other(start..self.pos));
+                    }
+                    _ => return None,
+                }
+            }
+        }
+    }
+
+    fn parse_dict_rest(&mut self, start: usize, mut items: Vec<PyDictItem>, depth: usize) -> Option<PyExpr> {
+        loop {
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Some(PyExpr::Dict(items, start..self.pos));
+            }
+            if self.b[self.pos..].starts_with(b"**") {
+                self.pos += 2;
+                let value = self.parse_expr(depth + 1)?;
+                items.push(PyDictItem { key: None, value });
+            } else {
+                let key = self.parse_expr(depth + 1)?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return None;
+                }
+                self.pos += 1;
+                let value = self.parse_expr(depth + 1)?;
+                items.push(PyDictItem { key: Some(key), value });
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Some(PyExpr::Dict(items, start..self.pos));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn try_prefixed_string(&mut self) -> Option<PyExpr> {
+        let start = self.pos;
+        let mut raw = false;
+        let mut bytes = false;
+        let mut count = 0usize;
+        while let Some(c) = self.peek() {
+            if matches!(c, b'r' | b'R') && !raw {
+                raw = true;
+            } else if matches!(c, b'b' | b'B') && !bytes {
+                bytes = true;
+            } else if matches!(c, b'u' | b'U') && count == 0 {
+                // `u'...'` prefix
+            } else {
+                break;
+            }
+            self.pos += 1;
+            count += 1;
+            if count == 2 {
+                break;
+            }
+        }
+        if count == 0 || !matches!(self.peek(), Some(b'\'' | b'"')) {
+            return None;
+        }
+        if bytes {
+            self.parse_one_string(raw)?;
+            return Some(PyExpr::Other(start..self.pos));
+        }
+        let mut s = self.parse_one_string(raw)?;
+        let mut end = self.pos;
+        loop {
+            let save = self.pos;
+            self.skip_ws();
+            if matches!(self.peek(), Some(b'\'' | b'"')) {
+                s.push_str(&self.parse_one_string(false)?);
+                end = self.pos;
+            } else {
+                self.pos = save;
+                break;
+            }
+        }
+        Some(PyExpr::Str(s, start..end))
+    }
+
+    fn parse_string_chain(&mut self) -> Option<PyExpr> {
+        let start = self.pos;
+        let mut out = self.parse_one_string(false)?;
+        let mut end = self.pos;
+        loop {
+            let save = self.pos;
+            self.skip_ws();
+            if matches!(self.peek(), Some(b'\'' | b'"')) {
+                out.push_str(&self.parse_one_string(false)?);
+                end = self.pos;
+            } else {
+                self.pos = save;
+                break;
+            }
+        }
+        Some(PyExpr::Str(out, start..end))
+    }
+
+    fn parse_one_string(&mut self, raw: bool) -> Option<String> {
+        let q = self.peek()?;
+        if q != b'\'' && q != b'"' {
+            return None;
+        }
+        let triple = self.b[self.pos..].starts_with(&[q, q, q]);
+        self.pos += if triple { 3 } else { 1 };
+        let mut out = String::new();
+        while !self.eof() {
+            if triple && self.b[self.pos..].starts_with(&[q, q, q]) {
+                self.pos += 3;
+                return Some(out);
+            }
+            if !triple && self.b[self.pos] == q {
+                self.pos += 1;
+                return Some(out);
+            }
+            if !triple && matches!(self.b[self.pos], b'\n' | b'\r') {
+                return None;
+            }
+            if self.b[self.pos] == b'\\' {
+                self.pos += 1;
+                if self.eof() {
+                    return None;
+                }
+                if raw {
+                    out.push('\\');
+                    let ch = self.src[self.pos..].chars().next()?;
+                    self.pos += ch.len_utf8();
+                    out.push(ch);
+                    continue;
+                }
+                let esc = self.b[self.pos];
+                self.pos += 1;
+                match esc {
+                    b'\\' => out.push('\\'),
+                    b'\'' => out.push('\''),
+                    b'"' => out.push('"'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'a' => out.push('\x07'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0c'),
+                    b'v' => out.push('\x0b'),
+                    b'\n' => {}
+                    b'x' => {
+                        let hex = self.src.get(self.pos..self.pos + 2)?;
+                        let v = u32::from_str_radix(hex, 16).ok()?;
+                        self.pos += 2;
+                        out.push(char::from_u32(v)?);
+                    }
+                    b'u' => {
+                        let hex = self.src.get(self.pos..self.pos + 4)?;
+                        let v = u32::from_str_radix(hex, 16).ok()?;
+                        self.pos += 4;
+                        out.push(char::from_u32(v)?);
+                    }
+                    b'U' => {
+                        let hex = self.src.get(self.pos..self.pos + 8)?;
+                        let v = u32::from_str_radix(hex, 16).ok()?;
+                        self.pos += 8;
+                        out.push(char::from_u32(v)?);
+                    }
+                    other => {
+                        out.push('\\');
+                        out.push(other as char);
+                    }
+                }
+            } else {
+                let ch = self.src[self.pos..].chars().next()?;
+                self.pos += ch.len_utf8();
+                out.push(ch);
+            }
+        }
+        None
+    }
+
+    fn eat_ident(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        let first = self.peek()?;
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return None;
+        }
+        self.pos += 1;
+        while let Some(c) = self.peek() {
+            if c.is_ascii_alphanumeric() || c == b'_' {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        Some(&self.src[start..self.pos])
+    }
+
+    fn eat_number(&mut self) -> Option<()> {
+        let start = self.pos;
+        if self.b[self.pos..].starts_with(b"0x") || self.b[self.pos..].starts_with(b"0X") {
+            self.pos += 2;
+            let digits = self.pos;
+            while self.peek().is_some_and(|c| c.is_ascii_hexdigit() || c == b'_') {
+                self.pos += 1;
+            }
+            return (self.pos > digits).then_some(());
+        }
+        let mut saw_digit = false;
+        while self.peek().is_some_and(|c| c.is_ascii_digit() || c == b'_') {
+            saw_digit |= self.b[self.pos].is_ascii_digit();
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while self.peek().is_some_and(|c| c.is_ascii_digit() || c == b'_') {
+                saw_digit |= self.b[self.pos].is_ascii_digit();
+                self.pos += 1;
+            }
+        }
+        if !saw_digit {
+            self.pos = start;
+            return None;
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            let exp_start = self.pos;
+            while self.peek().is_some_and(|c| c.is_ascii_digit() || c == b'_') {
+                self.pos += 1;
+            }
+            if self.pos == exp_start {
+                return None;
+            }
+        }
+        if matches!(self.peek(), Some(b'j' | b'J')) {
+            self.pos += 1;
+        }
+        Some(())
+    }
+}
+
 /// Renders a non-string Python literal while scrubbing any nested dict entries whose keys look like credentials.
-fn redact_expr(src: &str, expr: &ruff_python_ast::Expr, prefix: &str, withheld: &mut Vec<String>) -> Option<String> {
-    use ruff_python_ast::Expr;
-    use ruff_text_size::Ranged;
+fn redact_expr(src: &str, expr: &PyExpr, prefix: &str, withheld: &mut Vec<String>) -> Option<String> {
     match expr {
-        Expr::Dict(d) => {
+        PyExpr::Dict(items, span) => {
             let mut has_cred = false;
-            let mut parts = Vec::with_capacity(d.items.len());
-            for item in &d.items {
-                if let Some(Expr::StringLiteral(k)) = &item.key {
-                    let kstr = k.value.to_str();
+            let mut parts = Vec::with_capacity(items.len());
+            for item in items {
+                if let Some(PyExpr::Str(kstr, kspan)) = &item.key {
                     let full = format!("{prefix}.{kstr}");
                     if is_credential(kstr) {
                         withheld.push(full);
                         has_cred = true;
-                        let k_raw = src.get(k.range().to_std_range())?;
+                        let k_raw = src.get(kspan.clone())?;
                         parts.push(format!("{k_raw}: '<withheld>'"));
                         continue;
                     }
@@ -189,7 +714,7 @@ fn redact_expr(src: &str, expr: &ruff_python_ast::Expr, prefix: &str, withheld: 
                     if withheld.len() > before {
                         has_cred = true;
                     }
-                    let k_raw = src.get(k.range().to_std_range())?;
+                    let k_raw = src.get(kspan.clone())?;
                     parts.push(format!("{k_raw}: {v_redacted}"));
                 } else {
                     let before = withheld.len();
@@ -198,7 +723,7 @@ fn redact_expr(src: &str, expr: &ruff_python_ast::Expr, prefix: &str, withheld: 
                         has_cred = true;
                     }
                     let k_raw = match &item.key {
-                        Some(k) => src.get(k.range().to_std_range())?,
+                        Some(k) => src.get(k.span())?,
                         None => "**",
                     };
                     parts.push(if item.key.is_some() {
@@ -208,38 +733,34 @@ fn redact_expr(src: &str, expr: &ruff_python_ast::Expr, prefix: &str, withheld: 
                     });
                 }
             }
-            if has_cred {
-                Some(format!("{{{}}}", parts.join(", ")))
-            } else {
-                Some(src.get(expr.range().to_std_range())?.to_string())
-            }
+            if has_cred { Some(format!("{{{}}}", parts.join(", "))) } else { Some(src.get(span.clone())?.to_string()) }
         }
-        Expr::List(l) => {
+        PyExpr::List(elts, span) => {
             let before = withheld.len();
-            let mut parts = Vec::with_capacity(l.elts.len());
-            for e in &l.elts {
+            let mut parts = Vec::with_capacity(elts.len());
+            for e in elts {
                 parts.push(redact_expr(src, e, prefix, withheld)?);
             }
             if withheld.len() > before {
                 Some(format!("[{}]", parts.join(", ")))
             } else {
-                Some(src.get(expr.range().to_std_range())?.to_string())
+                Some(src.get(span.clone())?.to_string())
             }
         }
-        Expr::Tuple(t) => {
+        PyExpr::Tuple(elts, span) => {
             let before = withheld.len();
-            let mut parts = Vec::with_capacity(t.elts.len());
-            for e in &t.elts {
+            let mut parts = Vec::with_capacity(elts.len());
+            for e in elts {
                 parts.push(redact_expr(src, e, prefix, withheld)?);
             }
             if withheld.len() > before {
                 let inner = if parts.len() == 1 { format!("{},", parts[0]) } else { parts.join(", ") };
                 Some(format!("({inner})"))
             } else {
-                Some(src.get(expr.range().to_std_range())?.to_string())
+                Some(src.get(span.clone())?.to_string())
             }
         }
-        _ => Some(src.get(expr.range().to_std_range())?.to_string()),
+        PyExpr::Str(_, span) | PyExpr::Other(span) => Some(src.get(span.clone())?.to_string()),
     }
 }
 

@@ -1,7 +1,7 @@
 //! The boundary between the private session corpus and what may be shared: the hygiene marker rule, the
 //! private-directory writer and the summary's projection.
 
-mod common;
+use super::common;
 
 use std::path::Path;
 

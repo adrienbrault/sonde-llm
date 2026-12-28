@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::{CategoryStats, Comparison, Harness, Producer, corpus_sha256, io};
+use super::{CategoryStats, Comparison, CorpusPreset, Harness, Producer, io, preset_sha256};
 use crate::schema::{Status, ToolInfo};
 use crate::session::{Tier, is_raw};
 
@@ -378,7 +378,8 @@ fn short(digest: &str) -> &str {
 /// Groups the reports by reference, corpus and k, splits reference repeats from arms, and reads each arm's runs
 /// against the controls and the next arm.
 pub fn build(l: Loaded, arms: &Arms) -> Table {
-    let frozen = corpus_sha256();
+    let frozen_std = preset_sha256(CorpusPreset::Standard);
+    let frozen_ext = preset_sha256(CorpusPreset::Extended);
     let text_tier = l.text_tier;
     let reports = l.reports.len();
     let mut labels = BTreeSet::new();
@@ -427,7 +428,15 @@ pub fn build(l: Loaded, arms: &Arms) -> Table {
         }
     }
     let names = arm_names(groups.values().flat_map(|g| g.arms.keys()));
-    let corpus_name = |sha: &str| if sha == frozen { "frozen".to_string() } else { short(sha).to_string() };
+    let corpus_name = |sha: &str| {
+        if sha == frozen_std {
+            "frozen".to_string()
+        } else if sha == frozen_ext {
+            "frozen-extended".to_string()
+        } else {
+            short(sha).to_string()
+        }
+    };
 
     // Missing: per reference, every corpus it was measured on (controls included), for each arm without a run there.
     let mut missing = Vec::new();
@@ -818,6 +827,7 @@ pub fn to_markdown(t: &Table) -> String {
 mod tests {
     use serde_json::json;
 
+    use super::super::corpus_sha256;
     use super::*;
 
     const SAMPLED: &str = "sha256:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";

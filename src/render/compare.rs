@@ -1,22 +1,15 @@
 //! Multi-arm comparison of qualify receipts as a dark HTML report (interactive ECharts via CDN with offline fallback),
 //! dark PNG/SVG card, Markdown table, and JSON.
 //!
-//! Charts are built as `charming::Chart` ECharts options serialized deterministically into the HTML alongside a
+//! Charts are built as ECharts option JSON serialized deterministically into the HTML alongside a
 //! pure-HTML/CSS dark-mode comparison table so the report remains readable offline and without JavaScript. The same
 //! inputs always produce the same bytes.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-use charming::Chart;
-use charming::component::{Axis, Grid, Legend, LegendType, Title};
-use charming::element::{
-    AxisLabel, AxisLine, AxisPointer, AxisPointerType, AxisType, Color, ItemStyle, Label, LabelPosition, LineStyle,
-    NameLocation, SplitLine, TextStyle, Tooltip, Trigger,
-};
-use charming::series::{Bar, Line, Scatter};
 use serde::Serialize;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::{DARK, fmt_rate, kind_label};
 use crate::bench::receipt::{Cell, CellKind, Credit, Receipt, fmt_depth};
@@ -987,59 +980,67 @@ fn rows_with<'a>(rows: &'a [Row], prefix: &str) -> Vec<&'a Row> {
     rows.iter().filter(|r| r.id.starts_with(prefix)).collect()
 }
 
-fn base_chart(title: &str, subtitle: &str, legend_items: Vec<String>) -> Chart {
-    let palette: Vec<Color> = COLOURS.iter().map(|c| Color::Value((*c).into())).collect();
-    Chart::new()
-        .background_color(DARK.surface)
-        .color(palette)
-        .title(
-            Title::new()
-                .text(title)
-                .subtext(subtitle)
-                .left(16)
-                .top(14)
-                .text_style(TextStyle::new().color(DARK.ink).font_size(16))
-                .subtext_style(TextStyle::new().color(DARK.ink2).font_size(12)),
-        )
-        .legend(
-            Legend::new()
-                .type_(LegendType::Scroll)
-                .top(62)
-                .left(16)
-                .text_style(TextStyle::new().color(DARK.ink2).font_size(12))
-                .data(legend_items),
-        )
-        .grid(Grid::new().left("64").right("28").top("108").bottom("44").contain_label(true))
+fn base_chart(title: &str, subtitle: &str, legend_items: Vec<String>) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("backgroundColor".into(), json!(DARK.surface));
+    m.insert("color".into(), json!(COLOURS));
+    m.insert(
+        "title".into(),
+        json!({
+            "text": title,
+            "subtext": subtitle,
+            "left": 16,
+            "top": 14,
+            "textStyle": {"color": DARK.ink, "fontSize": 16},
+            "subtextStyle": {"color": DARK.ink2, "fontSize": 12},
+        }),
+    );
+    let legend_data: Vec<Value> = legend_items.into_iter().map(|name| json!({"name": name})).collect();
+    m.insert(
+        "legend".into(),
+        json!({
+            "type": "scroll",
+            "top": 62,
+            "left": 16,
+            "textStyle": {"color": DARK.ink2, "fontSize": 12},
+            "data": legend_data,
+        }),
+    );
+    m.insert("grid".into(), json!({"left": "64", "right": "28", "top": "108", "bottom": "44", "containLabel": true}));
+    m
 }
 
-fn axis_tooltip(pointer: AxisPointerType) -> Tooltip {
-    Tooltip::new()
-        .trigger(Trigger::Axis)
-        .background_color(DARK.page)
-        .border_color(DARK.border)
-        .axis_pointer(AxisPointer::new().type_(pointer))
+fn axis_tooltip(pointer: &str) -> Value {
+    json!({
+        "trigger": "axis",
+        "backgroundColor": DARK.page,
+        "borderColor": DARK.border,
+        "axisPointer": {"type": pointer},
+    })
 }
 
-fn category_axis(data: Vec<String>) -> Axis {
-    Axis::new()
-        .type_(AxisType::Category)
-        .data(data)
-        .axis_line(AxisLine::new().line_style((1.0, DARK.axis)))
-        .axis_label(AxisLabel::new().color(DARK.ink2))
+fn category_axis(data: Vec<String>) -> Value {
+    json!({
+        "type": "category",
+        "data": data,
+        "axisLine": {"lineStyle": {"width": 1.0, "color": DARK.axis}},
+        "axisLabel": {"color": DARK.ink2},
+    })
 }
 
-fn value_axis(name: &str) -> Axis {
-    Axis::new()
-        .type_(AxisType::Value)
-        .name(name)
-        .name_text_style(TextStyle::new().color(DARK.ink2).font_size(11))
-        .axis_line(AxisLine::new().line_style((1.0, DARK.axis)))
-        .axis_label(AxisLabel::new().color(DARK.ink2))
-        .split_line(SplitLine::new().line_style(LineStyle::new().color(DARK.grid)))
+fn value_axis(name: &str) -> Map<String, Value> {
+    let mut m = Map::new();
+    m.insert("type".into(), json!("value"));
+    m.insert("name".into(), json!(name));
+    m.insert("nameTextStyle".into(), json!({"color": DARK.ink2, "fontSize": 11}));
+    m.insert("axisLine".into(), json!({"lineStyle": {"width": 1.0, "color": DARK.axis}}));
+    m.insert("axisLabel".into(), json!({"color": DARK.ink2}));
+    m.insert("splitLine".into(), json!({"lineStyle": {"color": DARK.grid}}));
+    m
 }
 
-fn serialize_chart(id: &'static str, title: &'static str, chart: &Chart) -> ChartSpec {
-    let raw = serde_json::to_string(chart).expect("echarts option serializes to json");
+fn serialize_chart(id: &'static str, title: &'static str, chart: Map<String, Value>) -> ChartSpec {
+    let raw = serde_json::to_string(&Value::Object(chart)).expect("echarts option serializes to json");
     // Escape HTML-significant characters as JSON unicode escapes so raw tags never appear inside <script>.
     let option_json = raw.replace('&', "\\u0026").replace('<', "\\u003c").replace('>', "\\u003e");
     ChartSpec { id, title, option_json }
@@ -1058,17 +1059,26 @@ fn decode_chart(arms: &[Arm], rows: &[Row]) -> Option<ChartSpec> {
     let categories: Vec<String> =
         series_rows.iter().map(|r| r.id.rsplit('.').next().unwrap_or(r.label.as_str()).to_string()).collect();
     let arm_names: Vec<String> = arms.iter().map(|a| a.label.clone()).collect();
-    let mut chart = base_chart("Decode throughput", subtitle, arm_names)
-        .tooltip(axis_tooltip(AxisPointerType::Shadow))
-        .x_axis(category_axis(categories))
-        .y_axis(value_axis("tok/s"));
-    for (ai, arm) in arms.iter().enumerate() {
-        let data: Vec<Option<f64>> =
-            series_rows.iter().map(|r| r.cells.get(ai).and_then(|c| c.value).filter(|v| *v > 0.0)).collect();
-        chart =
-            chart.series(Bar::new().name(arm.label.clone()).item_style(ItemStyle::new().color(colour(ai))).data(data));
-    }
-    Some(serialize_chart("compare-decode", "Decode throughput", &chart))
+    let mut chart = base_chart("Decode throughput", subtitle, arm_names);
+    chart.insert("tooltip".into(), axis_tooltip("shadow"));
+    chart.insert("xAxis".into(), category_axis(categories));
+    chart.insert("yAxis".into(), Value::Object(value_axis("tok/s")));
+    let series: Vec<Value> = arms
+        .iter()
+        .enumerate()
+        .map(|(ai, arm)| {
+            let data: Vec<Option<f64>> =
+                series_rows.iter().map(|r| r.cells.get(ai).and_then(|c| c.value).filter(|v| *v > 0.0)).collect();
+            json!({
+                "type": "bar",
+                "name": arm.label,
+                "itemStyle": {"color": colour(ai)},
+                "data": data,
+            })
+        })
+        .collect();
+    chart.insert("series".into(), Value::Array(series));
+    Some(serialize_chart("compare-decode", "Decode throughput", chart))
 }
 
 fn prefill_chart(arms: &[Arm], rows: &[Row]) -> Option<ChartSpec> {
@@ -1078,22 +1088,27 @@ fn prefill_chart(arms: &[Arm], rows: &[Row]) -> Option<ChartSpec> {
     }
     let categories: Vec<String> = series_rows.iter().map(|r| prefill_tick(&r.id)).collect();
     let arm_names: Vec<String> = arms.iter().map(|a| a.label.clone()).collect();
-    let mut chart = base_chart("Prefill ramp", "Prefill tok/s by context depth", arm_names)
-        .tooltip(axis_tooltip(AxisPointerType::Line))
-        .x_axis(category_axis(categories))
-        .y_axis(value_axis("tok/s"));
-    for (ai, arm) in arms.iter().enumerate() {
-        let data: Vec<Option<f64>> = series_rows.iter().map(|r| r.cells.get(ai).and_then(|c| c.value)).collect();
-        chart = chart.series(
-            Line::new()
-                .name(arm.label.clone())
-                .symbol_size(7)
-                .line_style(LineStyle::new().width(2))
-                .item_style(ItemStyle::new().color(colour(ai)))
-                .data(data),
-        );
-    }
-    Some(serialize_chart("compare-prefill", "Prefill ramp", &chart))
+    let mut chart = base_chart("Prefill ramp", "Prefill tok/s by context depth", arm_names);
+    chart.insert("tooltip".into(), axis_tooltip("line"));
+    chart.insert("xAxis".into(), category_axis(categories));
+    chart.insert("yAxis".into(), Value::Object(value_axis("tok/s")));
+    let series: Vec<Value> = arms
+        .iter()
+        .enumerate()
+        .map(|(ai, arm)| {
+            let data: Vec<Option<f64>> = series_rows.iter().map(|r| r.cells.get(ai).and_then(|c| c.value)).collect();
+            json!({
+                "type": "line",
+                "name": arm.label,
+                "symbolSize": 7,
+                "lineStyle": {"width": 2},
+                "itemStyle": {"color": colour(ai)},
+                "data": data,
+            })
+        })
+        .collect();
+    chart.insert("series".into(), Value::Array(series));
+    Some(serialize_chart("compare-prefill", "Prefill ramp", chart))
 }
 
 struct ParetoPoint {
@@ -1119,26 +1134,29 @@ fn pareto_chart(arms: &[Arm]) -> Option<ChartSpec> {
     }
     let subtitle = format!("Decode tok/s versus {}", quality_title(&quality));
     let legend_names: Vec<String> = points.iter().map(|p| p.arm.clone()).collect();
-    let mut chart = base_chart("Decode speed and quality", &subtitle, legend_names)
-        .tooltip(Tooltip::new().trigger(Trigger::Item).background_color(DARK.page).border_color(DARK.border))
-        .x_axis(
-            value_axis("Decode tok/s")
-                .name_location(NameLocation::Middle)
-                .name_gap(28)
-                .split_line(SplitLine::new().line_style(LineStyle::new().color(DARK.grid))),
-        )
-        .y_axis(value_axis(quality_unit(&quality)));
-    for point in points {
-        chart = chart.series(
-            Scatter::new()
-                .name(point.arm.clone())
-                .symbol_size(12)
-                .item_style(ItemStyle::new().color(point.colour))
-                .label(Label::new().show(true).position(LabelPosition::Top).color(DARK.ink).formatter("{a}"))
-                .data(vec![vec![point.x, point.y]]),
-        );
-    }
-    Some(serialize_chart("compare-pareto", "Decode speed and quality", &chart))
+    let mut chart = base_chart("Decode speed and quality", &subtitle, legend_names);
+    chart
+        .insert("tooltip".into(), json!({"trigger": "item", "backgroundColor": DARK.page, "borderColor": DARK.border}));
+    let mut x_axis = value_axis("Decode tok/s");
+    x_axis.insert("nameLocation".into(), json!("middle"));
+    x_axis.insert("nameGap".into(), json!(28));
+    chart.insert("xAxis".into(), Value::Object(x_axis));
+    chart.insert("yAxis".into(), Value::Object(value_axis(quality_unit(&quality))));
+    let series: Vec<Value> = points
+        .into_iter()
+        .map(|point| {
+            json!({
+                "type": "scatter",
+                "name": point.arm,
+                "symbolSize": 12,
+                "itemStyle": {"color": point.colour},
+                "label": {"show": true, "position": "top", "color": DARK.ink, "formatter": "{a}"},
+                "data": [[point.x, point.y]],
+            })
+        })
+        .collect();
+    chart.insert("series".into(), Value::Array(series));
+    Some(serialize_chart("compare-pareto", "Decode speed and quality", chart))
 }
 
 fn quality_unit(quality: &Quality) -> &'static str {

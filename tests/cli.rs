@@ -950,7 +950,11 @@ async fn kl_records_compares_scores_and_travels_with_a_receipt() {
         assert!(r.out.contains("method prompt_logprobs, top-8"), "{r}");
     }
     let rec: Value = serde_json::from_str(&std::fs::read_to_string(&ref_rec).unwrap()).unwrap();
-    assert_eq!((rec["schema"].as_str(), rec["items"].as_array().unwrap().len()), (Some("sonde-llm/kl/v1"), 8));
+    assert_eq!((rec["schema"].as_str(), rec["items"].as_array().unwrap().len()), (Some("sonde-llm/kl/v1"), 16));
+    assert_eq!(
+        rec["corpus_sha256"].as_str(),
+        Some(sonde_llm::kl::preset_sha256(sonde_llm::kl::CorpusPreset::Extended).as_str())
+    );
     // Every scored position names its token (IDs from /tokenize), its logprob and eight alternatives.
     let p = &rec["items"][0]["positions"][1];
     assert!(p["id"].is_u64() && p["logprob"].is_f64() && p["top"].as_array().unwrap().len() == 8, "{p}");
@@ -1672,6 +1676,7 @@ async fn cli_aliases_workloads_exact_kl_server_log_and_roofline_end_to_end() {
         assert!(std::fs::read(&card).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
         let cmp_card = dir.path().join("compare.png");
         let cmp_json = dir.path().join("compare.json");
+        let cmp_md = dir.path().join("compare.md");
         let base_arg = format!("base={}", receipt.display());
         let cand_arg = format!("cand={}", receipt.display());
         let rc = run_async(&[
@@ -1682,12 +1687,15 @@ async fn cli_aliases_workloads_exact_kl_server_log_and_roofline_end_to_end() {
             &cand_arg,
             "--card",
             cmp_card.to_str().unwrap(),
+            "--markdown",
+            cmp_md.to_str().unwrap(),
             "--json-out",
             cmp_json.to_str().unwrap(),
         ])
         .await;
         assert_eq!(rc.code, 0, "{rc}");
         assert!(std::fs::read(&cmp_card).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(std::fs::read_to_string(&cmp_md).unwrap().contains("|"));
         let cj: Value = serde_json::from_str(&std::fs::read_to_string(&cmp_json).unwrap()).unwrap();
         assert!(!cj["fidelity"].as_array().unwrap().is_empty());
         let row_ids: Vec<&str> = cj["rows"].as_array().unwrap().iter().filter_map(|r| r["id"].as_str()).collect();
@@ -1695,4 +1703,147 @@ async fn cli_aliases_workloads_exact_kl_server_log_and_roofline_end_to_end() {
         assert!(row_ids.contains(&"kl.mean") && row_ids.contains(&"kl.hiconf_flips"), "{row_ids:?}");
         assert!(row_ids.contains(&"spec.tok_per_cycle") && row_ids.contains(&"hardware.roofline_pct"), "{row_ids:?}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kl_builtin_suite_dump_corpus_export_and_cli_ergonomics() {
+    let server = start(Mode::with(&["gen_token_ids"])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+
+    // 1. Offline --dump-prompts works without --base-url or --out and produces a valid kl-prompts/v1 manifest.
+    let dumped = path("suite.json");
+    let r = run_async(&["kl", "sample", "--dump-prompts", &dumped, "--no-thinking"]).await;
+    assert_eq!(r.code, 0, "{r}");
+    let manifest: Value = serde_json::from_str(&std::fs::read_to_string(&dumped).unwrap()).unwrap();
+    assert_eq!(manifest["schema"], "sonde-llm/kl-prompts/v1");
+    assert_eq!(manifest["prompts"].as_array().unwrap().len(), 14);
+    assert!(
+        manifest["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|p| p["extra_body"]["chat_template_kwargs"]["enable_thinking"] == false)
+    );
+
+    // 2. Default `kl sample` (no --prompts, no --depths) samples the 14-item built-in chat-templated suite.
+    let corpus = path("builtin.json.gz");
+    let r = run_async(&["kl", "sample", "--base-url", &server.base, "--max-tokens", "8", "--out", &corpus]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("sampled 14 items"), "{r}");
+    let loaded = sonde_llm::kl::sampled::load_corpus(Path::new(&corpus)).unwrap();
+    assert_eq!(loaded.schema, sonde_llm::kl::sampled::SAMPLED_CORPUS_SCHEMA);
+    assert_eq!(loaded.items.len(), 14);
+
+    // 3. Corpus-only `kl export --corpus <sampled> --out <bundle>` works without --ref.
+    let cexp = path("corpus-export.json");
+    let r = run_async(&["kl", "export", "--corpus", &corpus, "--out", &cexp]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("sonde-llm/kl-corpus-export/v1 -> sonde-llm/kl/v1"), "{r}");
+    let parsed: sonde_llm::kl::export::CorpusExport =
+        serde_json::from_str(&std::fs::read_to_string(&cexp).unwrap()).unwrap();
+    parsed.verify().unwrap();
+    assert_eq!((parsed.items.len(), parsed.corpus_sha256), (14, loaded.corpus_sha256));
+
+    // 4. `kl record --corpus-preset standard` keeps the legacy 8-item corpus and `kl score` auto-detects it.
+    let std_ref = path("std-ref.json");
+    let r = run_async(&[
+        "kl",
+        "record",
+        "--base-url",
+        &server.base,
+        "--corpus-preset",
+        "standard",
+        "--top-logprobs",
+        "5",
+        "--out",
+        &std_ref,
+    ])
+    .await;
+    assert_eq!(r.code, 0, "{r}");
+    let std_val: Value = serde_json::from_str(&std::fs::read_to_string(&std_ref).unwrap()).unwrap();
+    assert_eq!(std_val["items"].as_array().unwrap().len(), 8);
+    let r = run_async(&["kl", "score", "--ref", &std_ref, "--base-url", &server.base]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("pos 1..5"), "{r}");
+
+    // 5. CLI ergonomics: multi-path hygiene and positional preflight launcher.
+    let f1 = dir.path().join("clean1.txt");
+    let f2 = dir.path().join("clean2.txt");
+    std::fs::write(&f1, "hello world\n").unwrap();
+    std::fs::write(&f2, "all clean\n").unwrap();
+    let r = run_async(&["hygiene", f1.to_str().unwrap(), f2.to_str().unwrap()]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("HYGIENE_OK"), "{r}");
+
+    let launcher = dir.path().join("serve.sh");
+    std::fs::write(
+        &launcher,
+        "#!/usr/bin/env bash\nexec vllm serve demo --port 8000 --enable-prefix-caching --enable-prompt-tokens-details --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser deepseek_r1 --max-num-seqs 8\n",
+    )
+    .unwrap();
+    let r = run_async(&["preflight", launcher.to_str().unwrap(), "--no-profile"]).await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("PREFLIGHT_OK"), "{r}");
+}
+
+#[test]
+fn profile_what_if_cli_reports_overlap_starvation_and_perturbation_impact() {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("trace.json");
+    let out_json = dir.path().join("whatif.json");
+    let out_md = dir.path().join("whatif.md");
+    std::fs::write(
+        &trace,
+        serde_json::to_vec(&json!({
+            "traceEvents": [
+                {"name": "ProfilerStep#1", "cat": "user_annotation", "ph": "X", "ts": 0, "dur": 3000},
+                {"name": "cudaLaunchKernel", "cat": "cuda_runtime", "ph": "X", "ts": 100, "dur": 5, "args": {"correlation": 11}},
+                {"name": "fused_moe_kernel", "cat": "kernel", "ph": "X", "ts": 0, "dur": 2000, "args": {"device": 0, "stream": 7}},
+                {"name": "ncclDevKernel_AllReduce_Sum", "cat": "kernel", "ph": "X", "ts": 500, "dur": 600, "args": {"device": 0, "stream": 14, "correlation": 11}},
+                {"name": "rms_norm_kernel", "cat": "kernel", "ph": "X", "ts": 2002, "dur": 500, "args": {"device": 0, "stream": 7}}
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let r = run(vec![
+        "profile".into(),
+        "what-if".into(),
+        trace.to_str().unwrap().into(),
+        "--preset".into(),
+        "moe-sm80".into(),
+        "--scale".into(),
+        "nccl|allreduce=0.5".into(),
+        "--delta".into(),
+        "rms_norm=-100us".into(),
+        "--out".into(),
+        out_json.to_str().unwrap().into(),
+        "--markdown".into(),
+        out_md.to_str().unwrap().into(),
+    ]);
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("GPU Critical-Path & What-If"), "{r}");
+    assert!(r.out.contains("fused_moe_kernel"), "{r}");
+
+    let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    assert_eq!(parsed["schema"], sonde_llm::profile::what_if::PROFILE_WHAT_IF_SCHEMA);
+    // AllReduce [500, 1100] is 100% hidden under MoE [0, 2000] (saves 0 ms); rms_norm [2002, 2502] is 100% exposed
+    // (saves -0.1 ms), while naive sum predicts -0.3 + -0.1 = -0.4 ms (25% realization).
+    assert_eq!(parsed["model"]["naive_delta_ms"], json!(-0.4));
+    assert_eq!(parsed["model"]["modeled_delta_ms"], json!(-0.1));
+    assert_eq!(parsed["model"]["realization_pct"], json!(25.0));
+    assert_eq!(parsed["starvation"]["starved_events"], json!(1));
+    assert_eq!(parsed["starvation"]["rows"][0]["top_interferer"], "fused_moe_kernel");
+    assert!(std::fs::read_to_string(&out_md).unwrap().contains("What-If Perturbation Estimate"));
+
+    let bad = run(vec![
+        "profile".into(),
+        "what-if".into(),
+        trace.to_str().unwrap().into(),
+        "--scale".into(),
+        "bad_spec".into(),
+    ]);
+    assert_eq!(bad.code, 2, "{bad}");
 }

@@ -582,7 +582,16 @@ pub(super) fn run_render(a: RenderArgs) -> anyhow::Result<i32> {
         println!("{}", path.display());
     }
     match readme_plan {
-        Some((path, plan)) => apply_readme(path, &plan),
+        Some((path, mut plan)) => {
+            let chart_refs: Vec<(&str, &[u8])> =
+                artefacts.iter().map(|a| (a.file_name.as_str(), a.bytes.as_slice())).collect();
+            let stamped = render::readme::stamp_chart_cache_busters(&plan.readme, path, &out, &chart_refs);
+            if stamped != plan.readme {
+                plan.readme = stamped;
+                plan.report.push("charts: updated README chart cache-busters".into());
+            }
+            apply_readme(path, &plan)
+        }
         None => Ok(0),
     }
 }

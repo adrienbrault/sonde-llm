@@ -464,7 +464,7 @@ pub(super) fn run_boot_audit(a: BootAuditArgs) -> anyhow::Result<i32> {
     Ok(if a.strict && report.status != Status::Pass { 1 } else { 0 })
 }
 
-pub(super) fn run_hygiene(root: PathBuf, deny_file: Option<PathBuf>, git_history: bool) -> anyhow::Result<i32> {
+pub(super) fn run_hygiene(paths: Vec<PathBuf>, deny_file: Option<PathBuf>, git_history: bool) -> anyhow::Result<i32> {
     let deny = match &deny_file {
         Some(p) => Some(
             std::fs::read_to_string(p).map_err(|e| sonde_llm::schema::config_err(format!("{}: {e}", p.display())))?,
@@ -482,18 +482,22 @@ pub(super) fn run_hygiene(root: PathBuf, deny_file: Option<PathBuf>, git_history
         hygiene::rules(deny.as_deref()).map_err(|e| sonde_llm::schema::config_err(format!("deny file: {e}")))?;
     let acknowledged = hygiene::acknowledged_commits(deny.as_deref())
         .map_err(|e| sonde_llm::schema::config_err(format!("deny file: {e}")))?;
-    let mut hits = hygiene::scan(&root, &rules)?;
-    if git_history {
-        let history = hygiene::scan_history(&root, &rules, &acknowledged)?;
-        for h in &history.acknowledged {
-            println!(
-                "acknowledged: {}:{}: {} (reword before the history is published)",
-                h.path.display(),
-                h.line,
-                h.label
-            );
+    let roots = if paths.is_empty() { vec![PathBuf::from(".")] } else { paths };
+    let mut hits = Vec::new();
+    for root in &roots {
+        hits.extend(hygiene::scan(root, &rules)?);
+        if git_history {
+            let history = hygiene::scan_history(root, &rules, &acknowledged)?;
+            for h in &history.acknowledged {
+                println!(
+                    "acknowledged: {}:{}: {} (reword before the history is published)",
+                    h.path.display(),
+                    h.line,
+                    h.label
+                );
+            }
+            hits.extend(history.hits);
         }
-        hits.extend(history.hits);
     }
     for h in &hits {
         println!("{}:{}: {}", h.path.display(), h.line, h.label);

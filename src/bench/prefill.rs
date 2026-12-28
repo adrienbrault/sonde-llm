@@ -105,14 +105,20 @@ pub(crate) struct PrefillRun {
     pub cached_prefix: Option<CachedRampPrefix>,
 }
 
-/// Runs the prefill ramp (or the legacy single-length cold cell when `bench.prefill_ramp` is `[]`).
-pub(crate) async fn prefill_cells(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) -> PrefillRun {
+/// Runs the prefill ramp (or the legacy single-length cold cell when `bench.prefill_ramp` is `[]`), invoking
+/// `on_cell` after each rung completes. Returning `false` from `on_cell` stops the ramp early (e.g. `--fail-fast-delta`).
+pub(crate) async fn prefill_cells_with<F>(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>, mut on_cell: F) -> PrefillRun
+where
+    F: FnMut(&Cell) -> bool,
+{
     let cfg = &ctx.profile.bench;
     let rungs = ramp_targets(cliff::window(ctx), cfg.prefill_tokens, cfg.prefill_ramp.as_deref());
     if rungs.is_empty() {
-        return PrefillRun { cells: vec![legacy_cold_prefill(ctx, plan, notes).await], cached_prefix: None };
+        let cell = legacy_cold_prefill(ctx, plan, notes).await;
+        let _ = on_cell(&cell);
+        return PrefillRun { cells: vec![cell], cached_prefix: None };
     }
-    run_ramp(ctx, plan, &rungs, notes).await
+    run_ramp(ctx, plan, &rungs, notes, on_cell).await
 }
 
 /// The legacy cold prefill's prompt tokens: `bench.prefill_tokens`, capped inside the served window.
@@ -134,7 +140,10 @@ async fn legacy_cold_prefill(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) ->
     cell
 }
 
-async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>) -> PrefillRun {
+async fn run_ramp<F>(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>, mut on_cell: F) -> PrefillRun
+where
+    F: FnMut(&Cell) -> bool,
+{
     let ramp_seed = format!("{}-prefill-ramp", plan.seed);
     let max_tokens = ctx.profile.bench.prefill_decode_tokens.max(1);
     let extra = qualify_request(ctx, max_tokens);
@@ -151,7 +160,9 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
         let id = rung_id(target, &mut seen_ids);
         if ctx.client.deadline.left().is_err() {
             notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: time budget exhausted (x1)"));
-            cells.push(failed_cell(&id, target, max_tokens, 0.0));
+            let cell = failed_cell(&id, target, max_tokens, 0.0);
+            let _ = on_cell(&cell);
+            cells.push(cell);
             break;
         }
         let words = cliff::words_for(target, plan.tokens_per_word).max(prev_words.saturating_add(1));
@@ -197,7 +208,11 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
                 }
                 let cell = Cell { pressure, ..cell };
                 let had_error = cell.errors > 0;
+                let keep_going = on_cell(&cell);
                 cells.push(cell);
+                if !keep_going {
+                    break;
+                }
                 if let Some(p) = measured_prompt {
                     prev_prompt = Some(p);
                     prev_words = words;
@@ -207,7 +222,9 @@ async fn run_ramp(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>
             }
             Err(e) => {
                 notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: {e} (x1)"));
-                cells.push(Cell { pressure, ..failed_cell(&id, target, max_tokens, wall_s) });
+                let cell = Cell { pressure, ..failed_cell(&id, target, max_tokens, wall_s) };
+                let _ = on_cell(&cell);
+                cells.push(cell);
                 break;
             }
         }
