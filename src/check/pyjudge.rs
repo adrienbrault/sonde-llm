@@ -113,7 +113,8 @@ fn spawn_judged(source: String, name: String, inputs: Vec<i64>, timeout_s: f64) 
 #[cfg(unix)]
 fn apply_worker_memory_limit() {
     const CAP_BYTES: libc::rlim_t = 512 * 1024 * 1024;
-    let clamp = |resource: libc::c_int| {
+    // Leave `resource` inferred so this compiles across macOS/musl (`c_int`) and Linux glibc (`__rlimit_resource_t`).
+    let clamp = |resource| {
         let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
         // SAFETY: `getrlimit` / `setrlimit` operate on a valid stack `rlimit` struct for the current worker process.
         unsafe {
