@@ -143,3 +143,10 @@ band-aid
 bandaid
 footgun
 foot-gun
+lossless
+near-lossless
+near lossless
+zero quality loss
+no quality loss
+zero degradation
+no degradation

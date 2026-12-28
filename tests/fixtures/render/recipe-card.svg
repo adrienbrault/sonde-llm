@@ -10,24 +10,34 @@
 <text fill="#191919" font-size="60" x="104" y="140">Example 27B on two GPUs</text>
 <text fill="#666666" font-size="30" x="104" y="196">example/Model-27B · vllm-0.31.0</text>
 <line stroke="#e7e7e7" stroke-width="2" x1="104" x2="1496" y1="244" y2="244"/>
-<text fill="#666666" font-size="26" x="104" y="316">Ceiling · 1 stream</text>
-<text fill="#191919" font-size="104" x="104" y="426">171.2</text>
-<text fill="#666666" font-size="26" x="104" y="476">tok/s per stream</text>
-<line stroke="#e7e7e7" stroke-width="2" x1="452" x2="452" y1="284" y2="496"/>
-<text fill="#666666" font-size="26" x="492" y="316">Ceiling · 8 streams</text>
-<text fill="#191919" font-size="99" x="492" y="426">561.0</text>
-<text fill="#666666" font-size="23" x="492" y="476">tok/s decode aggregate</text>
-<line stroke="#e7e7e7" stroke-width="2" x1="800" x2="800" y1="284" y2="496"/>
-<text fill="#666666" font-size="26" x="840" y="316">Floor · 8 streams</text>
-<text fill="#191919" font-size="99" x="840" y="426">331.7</text>
-<text fill="#666666" font-size="23" x="840" y="476">tok/s decode aggregate</text>
-<line stroke="#e7e7e7" stroke-width="2" x1="1148" x2="1148" y1="284" y2="496"/>
-<text fill="#666666" font-size="26" x="1188" y="316">Cold prefill</text>
-<text fill="#191919" font-size="99" x="1188" y="426">9,090</text>
-<text fill="#666666" font-size="26" x="1188" y="476">tok/s input</text>
-<line stroke="#e7e7e7" stroke-width="2" x1="104" x2="1496" y1="548" y2="548"/>
-<text fill="#666666" font-size="22" x="104" y="604">Hardware</text>
-<text fill="#191919" font-size="30" x="104" y="650">2 × Example GPU 32GB (32,607 MiB, 575 W) · PCIe 5.0 x8/x8</text>
-<text fill="#666666" font-size="26" x="104" y="800">Measured 2026-12-03</text>
-<text fill="#666666" font-size="26" text-anchor="end" x="1496" y="800">sonde-llm 0.1.0 · qualify run</text>
+<text fill="#666666" font-size="25" x="104" y="304">Ceiling · 1 stream</text>
+<text fill="#191919" font-size="100" x="104" y="404">171.2</text>
+<text fill="#666666" font-size="24" x="104" y="450">tok/s per stream</text>
+<line stroke="#e7e7e7" stroke-width="2" x1="452" x2="452" y1="276" y2="458"/>
+<text fill="#666666" font-size="25" x="492" y="304">Ceiling · 8 streams</text>
+<text fill="#191919" font-size="99" x="492" y="404">561.0</text>
+<text fill="#666666" font-size="23" x="492" y="450">tok/s decode aggregate</text>
+<line stroke="#e7e7e7" stroke-width="2" x1="800" x2="800" y1="276" y2="458"/>
+<text fill="#666666" font-size="25" x="840" y="304">Floor · 8 streams</text>
+<text fill="#191919" font-size="99" x="840" y="404">331.7</text>
+<text fill="#666666" font-size="23" x="840" y="450">tok/s decode aggregate</text>
+<line stroke="#e7e7e7" stroke-width="2" x1="1148" x2="1148" y1="276" y2="458"/>
+<text fill="#666666" font-size="25" x="1188" y="304">Cold prefill</text>
+<text fill="#191919" font-size="99" x="1188" y="404">9,090</text>
+<text fill="#666666" font-size="24" x="1188" y="450">tok/s input</text>
+<g>
+<rect fill="#666666" fill-opacity="0.1" height="36" rx="18" ry="18" stroke="#0b0b0b" stroke-opacity="0.1" stroke-width="1.2" width="181.3" x="104" y="482"/>
+<text fill="#191919" font-size="18" x="118" y="506.1">Ctx 64K · Gen 8K</text>
+<rect fill="#666666" fill-opacity="0.1" height="36" rx="18" ry="18" stroke="#0b0b0b" stroke-opacity="0.1" stroke-width="1.2" width="196.8" x="297.3" y="482"/>
+<text fill="#191919" font-size="18" x="311.3" y="506.1">Spec 3.02 tok/step</text>
+<rect fill="#666666" fill-opacity="0.1" height="36" rx="18" ry="18" stroke="#0b0b0b" stroke-opacity="0.1" stroke-width="1.2" width="155.6" x="506.1" y="482"/>
+<text fill="#191919" font-size="18" x="520.1" y="506.1">Reasoning ON</text>
+<rect fill="#666666" fill-opacity="0.06" height="36" rx="18" ry="18" stroke="#0b0b0b" stroke-opacity="0.1" stroke-width="1.2" width="168.7" x="673.7" y="482"/>
+<text fill="#666666" font-size="18" x="687.7" y="506.1">KL unmeasured</text>
+</g>
+<line stroke="#e7e7e7" stroke-width="2" x1="104" x2="1496" y1="538" y2="538"/>
+<text fill="#666666" font-size="22" x="104" y="598">Hardware</text>
+<text fill="#191919" font-size="30" x="104" y="640">2 × Example GPU 32GB (32,607 MiB, 575 W) · PCIe 5.0 x8/x8</text>
+<text fill="#666666" font-size="26" x="104" y="812">Measured 2026-12-03</text>
+<text fill="#666666" font-size="26" text-anchor="end" x="1496" y="812">sonde-llm 0.1.0 · qualify run</text>
 </svg>

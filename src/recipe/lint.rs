@@ -1363,4 +1363,19 @@ mod tests {
         );
         assert!(readme_editorial(&changes_bloat, &[]).iter().any(|f| f.rule == "section bloat"));
     }
+
+    #[test]
+    fn prose_flags_unbacked_lossless_claims() {
+        for bad in [
+            "The FP4 quant is lossless across coding tasks.",
+            "This build is near-lossless on every benchmark.",
+            "Expect zero quality loss versus BF16.",
+            "Measured no degradation after quantizing KV cache.",
+        ] {
+            let found = prose("README.md", bad);
+            assert!(found.iter().any(|f| f.rule == "mannered word"), "expected finding for {bad:?}, got {found:?}");
+        }
+        // Quoting actual measured KL stays clean.
+        assert!(prose("README.md", "Mean KL is 0.0182 nats (97.9% top-1, 0/1,000 high-confidence flips).").is_empty());
+    }
 }
