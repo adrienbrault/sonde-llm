@@ -19,11 +19,12 @@ pub const PLACEHOLDER: &str = "_To write";
 /// A line carrying this keeps a flagged word (a quoted error string, a proper name).
 const PROSE_OK: &str = "prose-ok:";
 const CARD_DIR: &str = "docs/img";
-/// Editorial budgets for a public recipe `README.md`, calibrated against the DeepSeek reference bar so incremental
-/// releases rewrite in place instead of turning the landing page into an append-only lab diary.
-const README_BODY_MAX_BYTES: usize = 32_000;
+/// Editorial budgets for a public recipe `README.md`, calibrated against the ~18 KB DeepSeek visual-showcase bar so
+/// incremental releases rewrite in place instead of turning the landing page into an append-only lab diary.
+const README_BODY_MAX_BYTES: usize = 24_000;
 const README_LINE_MAX_WORDS: usize = 95;
 const HOW_IT_FITS_MAX_BULLETS: usize = 7;
+const CHANGES_MAX_BULLETS: usize = 6;
 const METHOD_CAVEATS_MAX_BULLETS: usize = 6;
 const TABLE_CELL_MAX_PCTS: usize = 3;
 
@@ -242,6 +243,7 @@ pub fn readme_editorial(readme: &str, private: &[Rule]) -> Vec<Finding> {
     let mut body_bytes = 0usize;
     let mut section = String::new();
     let mut how_bullets = (0usize, 0usize); // (count, section_line)
+    let mut changes_bullets = (0usize, 0usize);
     let mut method_bullets = (0usize, 0usize);
 
     for (i, line) in readme.lines().enumerate() {
@@ -262,6 +264,8 @@ pub fn readme_editorial(readme: &str, private: &[Rule]) -> Vec<Finding> {
             section = heading.trim().to_ascii_lowercase();
             if section.starts_with("how the configuration fits") {
                 how_bullets.1 = lineno;
+            } else if section == "changes" || section.starts_with("changes,") || section.starts_with("recent changes") {
+                changes_bullets.1 = lineno;
             } else if section.starts_with("method, caveats") || section.starts_with("method and caveats") {
                 method_bullets.1 = lineno;
             }
@@ -270,6 +274,8 @@ pub fn readme_editorial(readme: &str, private: &[Rule]) -> Vec<Finding> {
         if line.starts_with("- ") {
             if section.starts_with("how the configuration fits") {
                 how_bullets.0 += 1;
+            } else if section == "changes" || section.starts_with("changes,") || section.starts_with("recent changes") {
+                changes_bullets.0 += 1;
             } else if section.starts_with("method, caveats") || section.starts_with("method and caveats") {
                 method_bullets.0 += 1;
             }
@@ -346,6 +352,18 @@ pub fn readme_editorial(readme: &str, private: &[Rule]) -> Vec<Finding> {
             detail: format!(
                 "{} top-level bullets in 'How the configuration fits…' (max {HOW_IT_FITS_MAX_BULLETS}): group by mechanism, not per release",
                 how_bullets.0
+            ),
+            text: String::new(),
+        });
+    }
+    if changes_bullets.0 > CHANGES_MAX_BULLETS {
+        out.push(Finding {
+            file: "README.md".into(),
+            line: changes_bullets.1,
+            rule: "section bloat",
+            detail: format!(
+                "{} top-level bullets in 'Changes…' (max {CHANGES_MAX_BULLETS}): keep the latest milestones and move older waves to docs/HISTORY.md",
+                changes_bullets.0
             ),
             text: String::new(),
         });
@@ -1338,5 +1356,11 @@ mod tests {
             (0..HOW_IT_FITS_MAX_BULLETS + 1).map(|i| format!("- **Item {i}**")).collect::<Vec<_>>().join("\n")
         );
         assert!(readme_editorial(&bloat, &[]).iter().any(|f| f.rule == "section bloat"));
+
+        let changes_bloat = format!(
+            "## Changes, configs, and patches applied\n{}\n",
+            (0..CHANGES_MAX_BULLETS + 1).map(|i| format!("- **Release {i}**")).collect::<Vec<_>>().join("\n")
+        );
+        assert!(readme_editorial(&changes_bloat, &[]).iter().any(|f| f.rule == "section bloat"));
     }
 }

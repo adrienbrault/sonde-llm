@@ -15,7 +15,7 @@ use crate::bench::receipt::Receipt;
 use crate::recipe::{blocks, lint};
 use crate::release::waiver::{self, Waiver};
 use crate::render::history::{self};
-use crate::render::{self, ThemeChoice, card, card_data, charts, readme};
+use crate::render::{self, ThemeChoice, card, card_data, charts, kl_card, readme};
 use crate::schema::TOOL_BUILD;
 
 const HISTORY_CHARTS: [&str; 3] = ["release-history.svg", "release-history-wide.svg", "release-history-wide.png"];
@@ -234,7 +234,13 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         build_stage_overlay(&results, spec.as_deref(), stage_plan.as_ref())?;
 
     let noise_bands = load_noise_bands(effective_spec.as_deref());
-    let charts = decode_prefill(&receipt, &bytes, theme, &noise_bands);
+    let mut charts = decode_prefill(&receipt, &bytes, theme, &noise_bands);
+    if let Some(kl_val) = staged_kl_value.as_ref()
+        && let Ok(cmp) = serde_json::from_value::<crate::kl::Comparison>(kl_val.clone())
+    {
+        let png = kl_card::png(&cmp).map_err(|e| format!("kl card: {e}"))?;
+        charts.push(("kl.png".into(), png));
+    }
     let current = std::fs::read_to_string(&readme_path).map_err(|e| format!("{}: {e}", readme_path.display()))?;
     let (has_numbers, has_progression) = check_managed_blocks(&current)?;
     let scanned_history = if has_progression && effective_results.is_dir() {
@@ -401,6 +407,17 @@ pub fn ship(opts: &Options) -> Result<Summary, String> {
         }
     }
 
+    let chart_dir_rel = chart_out
+        .strip_prefix(&opts.repo)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| "docs/img".into());
+    let stamped = stamp_chart_cache_busters(&plan.readme, &chart_dir_rel, &charts, history_files.as_deref());
+    if stamped != plan.readme {
+        plan.readme = stamped;
+        lines.push("[charts] updated README chart cache-busters".into());
+    }
+
     if !charts.is_empty() || history_files.is_some() {
         std::fs::create_dir_all(&chart_out).map_err(|e| format!("{}: {e}", chart_out.display()))?;
     }
@@ -531,6 +548,16 @@ fn check_up_to_date(
         }
     }
 
+    let chart_dir_rel = chart_out
+        .strip_prefix(&opts.repo)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|| "docs/img".into());
+    let stamped = stamp_chart_cache_busters(&plan.readme, &chart_dir_rel, charts, history_files);
+    if stamped != plan.readme {
+        plan.readme = stamped;
+    }
+
     if current_readme.as_bytes() != plan.readme.as_bytes() {
         stale.push(readme_path.to_path_buf());
     }
@@ -569,6 +596,29 @@ fn check_up_to_date(
         lines.push("[ship] check failed".into());
         Ok(Summary { lines, code: 1 })
     }
+}
+
+fn stamp_chart_cache_busters(
+    readme: &str,
+    chart_dir_rel: &str,
+    charts: &[ChartFile],
+    history: Option<&[ChartFile]>,
+) -> String {
+    let mut out = readme.to_string();
+    let dir = chart_dir_rel.trim_matches('/');
+    let all = charts.iter().chain(history.into_iter().flatten());
+    for (name, bytes) in all {
+        if name.starts_with("recipe-card-") || !(name.ends_with(".svg") || name.ends_with(".png")) {
+            continue;
+        }
+        let sha8 = &hex::encode(Sha256::digest(bytes))[..8];
+        let rel = if dir.is_empty() { name.clone() } else { format!("{dir}/{name}") };
+        let pat = format!(r#"({})(?:\?v=[0-9a-f]{{8}})?(["')>]|\s+["'])"#, regex::escape(&rel));
+        if let Ok(re) = Regex::new(&pat) {
+            out = re.replace_all(&out, format!("${{1}}?v={sha8}${{2}}")).into_owned();
+        }
+    }
+    out
 }
 
 fn bytes_match(path: &Path, expected: &[u8]) -> Result<bool, String> {
@@ -1174,11 +1224,24 @@ mod tests {
         assert!(readme.contains("variant=base"));
         assert!(readme.contains("receipt=bench/receipt.json"));
         assert!(readme.contains(&format!("receipt sha256 `{}`", &sha[..8])), "{readme}");
+        let decode_sha8 = &hex::encode(Sha256::digest(svg.as_bytes()))[..8];
+        assert!(readme.contains(&format!("docs/img/decode.svg?v={decode_sha8})")), "{readme}");
         assert!(!readme.contains("Kept until ship"));
         let again = ship(&opts).unwrap();
         assert_eq!(again.code, 0, "{}", joined(&again));
         assert_eq!(std::fs::read(img.join("decode.svg")).unwrap(), svg.into_bytes());
         assert_eq!(std::fs::read_to_string(opts.repo.join("README.md")).unwrap(), readme);
+
+        // --check passes when cache-busters match, and flags README.md as stale when ?v= drifts.
+        let mut check_opts = opts.clone();
+        check_opts.check = true;
+        let ok = ship(&check_opts).unwrap();
+        assert_eq!(ok.code, 0, "{}", joined(&ok));
+        let stale_readme = readme.replace(&format!("?v={decode_sha8}"), "?v=00000000");
+        std::fs::write(opts.repo.join("README.md"), stale_readme).unwrap();
+        let bad = ship(&check_opts).unwrap();
+        assert_eq!(bad.code, 1, "{}", joined(&bad));
+        assert!(joined(&bad).contains("[check] stale") && joined(&bad).contains("README.md"), "{}", joined(&bad));
     }
 
     #[test]
@@ -1651,5 +1714,75 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn ship_renders_and_cache_busts_kl_png_from_comparison_report() {
+        let (_tmp, mut opts) = fixture(false);
+        let readme_path = opts.repo.join("README.md");
+        let existing = std::fs::read_to_string(&readme_path).unwrap();
+        std::fs::write(&readme_path, format!("{existing}\n![KL card](docs/img/kl.png)\n")).unwrap();
+
+        let kl_path = opts.receipt.with_file_name("kl.json");
+        let cmp = crate::kl::Comparison {
+            schema: "sonde-llm/kl-compare/v1".into(),
+            need: "N12".into(),
+            status: crate::schema::Status::Pass,
+            reference_model: "org/ref".into(),
+            reference_label: Some("ref".into()),
+            reference_image_digest: None,
+            candidate_model: "org/cand".into(),
+            candidate_label: Some("cand".into()),
+            candidate_image_digest: None,
+            reference_producer: None,
+            candidate_producer: None,
+            corpus_sha256: "sha256:0123456789abcdef".into(),
+            text_tier: None,
+            methods: ["prompt_logprobs".into(), "prompt_logprobs".into()],
+            top_logprobs: 20,
+            matched_by: "token_id".into(),
+            positions: 100,
+            uncovered: 0,
+            mean_kl: 0.015,
+            p95_kl: 0.045,
+            max_kl: 0.25,
+            top1_agreement: 0.96,
+            top5_agreement: 0.99,
+            high_conf_positions: Some(60),
+            high_conf_flips: Some(0),
+            high_conf_flip_rate: Some(0.0),
+            reference_ppl: Some(2.0),
+            candidate_ppl: Some(2.01),
+            delta_ppl_pct: Some(0.5),
+            mean_abs_delta_logprob: Some(0.05),
+            delta_positions: 100,
+            categories: vec![crate::kl::CategoryStats {
+                category: "code".into(),
+                positions: 100,
+                mean_kl: 0.015,
+                top1_agreement: 0.96,
+                high_conf_positions: Some(60),
+                high_conf_flips: Some(0),
+            }],
+            length_buckets: Vec::new(),
+            worst: Vec::new(),
+            thresholds: crate::kl::Thresholds::default(),
+            breaches: Vec::new(),
+            notes: Vec::new(),
+        };
+        std::fs::write(&kl_path, serde_json::to_vec_pretty(&cmp).unwrap()).unwrap();
+        opts.kl_report = Some(kl_path);
+
+        let res = ship(&opts).unwrap();
+        assert_eq!(res.code, 0, "{}", joined(&res));
+        let kl_png = opts.repo.join("docs/img/kl.png");
+        assert!(kl_png.is_file(), "expected docs/img/kl.png to be rendered");
+        let kl_sha = &hex::encode(Sha256::digest(std::fs::read(&kl_png).unwrap()))[..8];
+        let readme = std::fs::read_to_string(&readme_path).unwrap();
+        assert!(readme.contains(&format!("docs/img/kl.png?v={kl_sha}")), "{readme}");
+
+        opts.check = true;
+        let check = ship(&opts).unwrap();
+        assert_eq!(check.code, 0, "{}", joined(&check));
     }
 }
