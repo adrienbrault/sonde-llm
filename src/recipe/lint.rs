@@ -103,25 +103,50 @@ pub fn default_files(root: &Path) -> Vec<PathBuf> {
     files.into_iter().filter(|p| p.is_file()).collect()
 }
 
-/// Prose and placeholder findings in one Markdown text. Lines inside code fences (a line starting with three
-/// backticks toggles one), lines carrying `prose-ok:`, reference link definitions and SPDX headers are not read for
+/// Shared CommonMark fenced-code-block tracker (0–3 spaces indent, `>= 3` backticks or tildes, matched closing fence
+/// of length `>= opening`).
+#[derive(Default)]
+struct FenceState(Option<(char, usize)>);
+
+impl FenceState {
+    /// Advance by one line. Returns `true` when `line` is an opening/closing fence or sits inside a fenced block.
+    fn step(&mut self, line: &str) -> bool {
+        let width = indent(line);
+        let t = line.trim_start_matches([' ', '\t']);
+        let run = |c: char| t.chars().take_while(|x| *x == c).count();
+        if let Some((ch, open_len)) = self.0 {
+            if width < 4 && run(ch) >= open_len && t[run(ch)..].trim().is_empty() {
+                self.0 = None;
+            }
+            return true;
+        }
+        if let Some(ch) = t.chars().next().filter(|c| width < 4 && matches!(c, '`' | '~')) {
+            let n = run(ch);
+            if n >= 3 && !(ch == '`' && t[n..].contains('`')) {
+                self.0 = Some((ch, n));
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Prose and placeholder findings in one Markdown text. Lines inside fenced code blocks (` ``` ` or `~~~`, up to
+/// three spaces indent), lines carrying `prose-ok:`, reference link definitions and SPDX headers are not read for
 /// prose.
 pub fn prose(file: &str, text: &str) -> Vec<Finding> {
     let rules = &*RULES;
     let mut out = Vec::new();
-    let mut fence = false;
+    let mut fence = FenceState::default();
     for (i, line) in text.lines().enumerate() {
         let finding =
             |rule, detail: String| Finding { file: file.into(), line: i + 1, rule, detail, text: line.into() };
-        if line.starts_with("```") {
-            fence = !fence;
-            continue;
-        }
+        let in_fence = fence.step(line);
         if line.contains(PLACEHOLDER) {
             out.push(finding("placeholder", "scaffold text still to write".into()));
         }
         // Managed-block markers and SPDX headers are syntax (often an HTML comment, `<!--`), checked elsewhere.
-        if fence
+        if in_fence
             || line.contains(PROSE_OK)
             || spdx::is_header_line(line)
             || rules.link_definition.is_match(line)
@@ -155,24 +180,10 @@ pub fn cards_and_blocks(root: &Path, readme: &str) -> Vec<Finding> {
     let rules = &*RULES;
     let mut out = Vec::new();
     let mut linked = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence = FenceState::default();
     for (i, line) in readme.lines().enumerate() {
-        let trimmed = line.trim_start();
-        if let Some((ch, open_len)) = fence {
-            let run = trimmed.chars().take_while(|&c| c == ch).count();
-            if run >= open_len && trimmed[run * ch.len_utf8()..].trim().is_empty() {
-                fence = None;
-            }
+        if fence.step(line) {
             continue;
-        }
-        let first = trimmed.chars().next();
-        if matches!(first, Some('`' | '~')) {
-            let ch = first.unwrap();
-            let run = trimmed.chars().take_while(|&c| c == ch).count();
-            if run >= 3 {
-                fence = Some((ch, run));
-                continue;
-            }
         }
         for c in rules.card_ref.captures_iter(line) {
             let name = format!("recipe-card-{}.png", &c[1]);
@@ -239,7 +250,7 @@ pub fn cards_and_blocks(root: &Path, readme: &str) -> Vec<Finding> {
 pub fn readme_editorial(readme: &str, private: &[Rule]) -> Vec<Finding> {
     let rules = &*RULES;
     let mut out = Vec::new();
-    let mut fence = false;
+    let mut fence = FenceState::default();
     let mut body_bytes = 0usize;
     let mut section = String::new();
     let mut how_bullets = (0usize, 0usize); // (count, section_line)
@@ -248,8 +259,7 @@ pub fn readme_editorial(readme: &str, private: &[Rule]) -> Vec<Finding> {
 
     for (i, line) in readme.lines().enumerate() {
         let lineno = i + 1;
-        if line.starts_with("```") {
-            fence = !fence;
+        if fence.step(line) {
             body_bytes += line.len() + 1;
             continue;
         }
@@ -257,7 +267,7 @@ pub fn readme_editorial(readme: &str, private: &[Rule]) -> Vec<Finding> {
             continue;
         }
         body_bytes += line.len() + 1;
-        if fence || line.contains(PROSE_OK) || blocks::is_marker(line) || spdx::is_header_line(line) {
+        if line.contains(PROSE_OK) || blocks::is_marker(line) || spdx::is_header_line(line) {
             continue;
         }
         if let Some(heading) = line.strip_prefix("## ") {
@@ -511,27 +521,16 @@ fn is_list_item(t: &str) -> bool {
 /// outside indented code blocks, which start after a blank line outside a list.
 fn text_lines(text: &str) -> Vec<(usize, &str)> {
     let mut out = Vec::new();
-    let mut fence: Option<(char, usize)> = None;
+    let mut fence = FenceState::default();
     let (mut blank_before, mut indented, mut in_list) = (true, false, false);
     for (i, line) in text.lines().enumerate() {
-        let (width, t) = (indent(line), line.trim_start_matches([' ', '\t']));
-        let run = |c: char| t.chars().take_while(|x| *x == c).count();
-        if let Some((c, n)) = fence {
-            if width < 4 && run(c) >= n && t[run(c)..].trim().is_empty() {
-                fence = None;
-            }
+        if fence.step(line) {
+            (blank_before, indented) = (false, false);
             continue;
         }
+        let (width, t) = (indent(line), line.trim_start_matches([' ', '\t']));
         if t.is_empty() {
             blank_before = true;
-            continue;
-        }
-        if let Some(c) = t.chars().next().filter(|c| width < 4 && matches!(c, '`' | '~'))
-            && run(c) >= 3
-            && !(c == '`' && t[run(c)..].contains('`'))
-        {
-            fence = Some((c, run(c)));
-            (blank_before, indented) = (false, false);
             continue;
         }
         if width >= 4 && !in_list && (blank_before || indented) {
@@ -924,16 +923,12 @@ fn trace_numbers(
     let evidence = evidence_lines(root, readme);
     let (mut traced, mut untraced) = (0usize, 0usize);
     let mut out = Vec::new();
-    let mut fence = false;
+    let mut fence = FenceState::default();
     for (i, line) in readme.lines().enumerate() {
         if i >= start {
             break;
         }
-        if line.trim_start().starts_with("```") {
-            fence = !fence;
-            continue;
-        }
-        if fence || !is_bullet(line) || line.contains(PROSE_OK) || evidence.contains(&(i + 1)) {
+        if fence.step(line) || !is_bullet(line) || line.contains(PROSE_OK) || evidence.contains(&(i + 1)) {
             continue;
         }
         let lower = line.to_ascii_lowercase();
@@ -1377,5 +1372,25 @@ mod tests {
         }
         // Quoting actual measured KL stays clean.
         assert!(prose("README.md", "Mean KL is 0.0182 nats (97.9% top-1, 0/1,000 high-confidence flips).").is_empty());
+    }
+
+    #[test]
+    fn prose_respects_tilde_indented_and_nested_code_fences() {
+        let md = "\
+~~~bash
+echo \"lossless! Why?\"
+~~~
+
+  ```text
+  indented fence with lossless!
+  ```
+
+````markdown
+```bash
+nested fence with lossless!
+```
+````
+";
+        assert!(prose("README.md", md).is_empty(), "{:?}", prose("README.md", md));
     }
 }

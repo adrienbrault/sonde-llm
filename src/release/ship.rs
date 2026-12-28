@@ -953,32 +953,60 @@ fn run_card_cmd_with_timeout(
     };
     let raw_out = src_path.to_string_lossy();
     let expanded = expand_card_cmd(cmd);
-    let mut child = Command::new("sh")
+    let mut cmd_builder = Command::new("sh");
+    cmd_builder
         .arg("-c")
         .arg(&expanded)
         .env("SONDE_CARD_OUT", raw_out.as_ref())
         .current_dir(repo)
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("--card-cmd: {e}"))?;
+        .stderr(std::process::Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        // Isolate in its own process group so timeout cleanup terminates grandchildren too (e.g. headless browsers).
+        cmd_builder.process_group(0);
+    }
+    let mut child = cmd_builder.spawn().map_err(|e| format!("--card-cmd: {e}"))?;
+    // Drain stderr concurrently so noisy commands (>64 KiB) never deadlock on a full OS pipe buffer.
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        std::thread::spawn(move || {
+            use std::io::Read as _;
+            let mut kept = Vec::new();
+            let _ = (&mut err).take(64 * 1024).read_to_end(&mut kept);
+            let _ = std::io::copy(&mut err, &mut std::io::sink());
+            String::from_utf8_lossy(&kept).into_owned()
+        })
+    });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait().map_err(|e| format!("--card-cmd: {e}"))? {
             Some(status) => break status,
             None if std::time::Instant::now() >= deadline => {
+                #[cfg(unix)]
+                {
+                    let pgid = child.id() as libc::pid_t;
+                    // SAFETY: `child` was spawned with `process_group(0)` and has not been reaped yet; guarding
+                    // `pgid > 1 && pgid != own` guarantees we never signal init or our own process group.
+                    unsafe {
+                        let own = libc::getpgrp();
+                        if pgid > 1 && pgid != own {
+                            libc::kill(-pgid, libc::SIGKILL);
+                        }
+                    }
+                }
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
                 return Err(format!("--card-cmd timed out after {} s", timeout.as_secs_f64()));
             }
             None => std::thread::sleep(std::time::Duration::from_millis(20)),
         }
     };
+    let stderr = stderr_handle.and_then(|h| h.join().ok()).unwrap_or_default();
     if !status.success() {
-        let mut stderr = String::new();
-        if let Some(mut err) = child.stderr.take() {
-            let _ = std::io::Read::read_to_string(&mut err, &mut stderr);
-        }
         return Err(format!("--card-cmd exited with {status}: {}", stderr.trim()));
     }
     let png = std::fs::read(&src_path).map_err(|e| format!("--card-cmd output {}: {e}", src_path.display()))?;
@@ -1685,6 +1713,13 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("timed out"), "{err}");
+
+        // Commands emitting >128 KiB on stderr must not deadlock on a full OS pipe buffer.
+        let out_png = opts.repo.join("noisy.png");
+        let cmd = "python3 -c 'import sys; sys.stderr.write(\"x\" * 200000)' && printf '\\211PNG\\r\\n\\032\\nfake' > \"$SONDE_CARD_OUT\"";
+        let png =
+            run_card_cmd_with_timeout(&opts.repo, cmd, Some(&out_png), std::time::Duration::from_secs(5)).unwrap();
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 
     #[test]

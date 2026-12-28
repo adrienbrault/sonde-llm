@@ -685,8 +685,12 @@ fn distribution(alts: &[Alt], k: usize, by_id: bool) -> Option<Vec<(Key, f64)>> 
 
 /// Forward KL(P || Q) over P's top-k and one bucket for the rest of each distribution. A P token missing from Q's top-k
 /// gets at most Q's k-th probability, and at most an even share of the mass Q left outside its top-k; the remainder is
-/// Q's tail bucket. Both bucketings sum to one, so the result is a proper divergence (never below zero).
-fn kl_divergence(p: &[(Key, f64)], q: &[(Key, f64)]) -> f64 {
+/// Q's tail bucket. Both bucketings sum to one, so the result is a proper divergence (never below zero). Returns
+/// `None` if any probability or the resulting divergence is non-finite rather than silently collapsing NaN to `0.0`.
+fn kl_divergence(p: &[(Key, f64)], q: &[(Key, f64)]) -> Option<f64> {
+    if p.iter().any(|x| !x.1.is_finite() || x.1 < 0.0) || q.iter().any(|x| !x.1.is_finite() || x.1 < 0.0) {
+        return None;
+    }
     let p_sum: f64 = p.iter().map(|x| x.1).sum();
     let scale = if p_sum > 1.0 { 1.0 / p_sum } else { 1.0 };
     let p_tail = (1.0 - p_sum * scale).max(0.0);
@@ -710,7 +714,7 @@ fn kl_divergence(p: &[(Key, f64)], q: &[(Key, f64)]) -> f64 {
     if p_tail > 0.0 {
         kl += p_tail * (p_tail / (1.0 - covered).max(FLOOR)).ln();
     }
-    if kl.is_nan() { 0.0 } else { kl.max(0.0) }
+    kl.is_finite().then(|| kl.max(0.0))
 }
 
 /// `<engine> <version> via <execution>` of a record, for the provenance note.
@@ -753,7 +757,7 @@ pub fn position_kl(reference: &[Alt], candidate: &[Alt], k: usize) -> Option<f64
     let use_ids = reference.iter().all(|a| a.id.is_some()) && candidate.iter().all(|a| a.id.is_some());
     let p = distribution(reference, k, use_ids)?;
     let q = distribution(candidate, k, use_ids)?;
-    Some(kl_divergence(&p, &q))
+    kl_divergence(&p, &q)
 }
 
 /// Fast KL canary: scores only enough built-in corpus items to cover `max_positions` scored positions against a
@@ -924,8 +928,11 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
                 uncovered += 1;
                 continue;
             };
+            let Some(d) = kl_divergence(&p, &q) else {
+                uncovered += 1;
+                continue;
+            };
             item_scored += 1;
-            let d = kl_divergence(&p, &q);
             let same1 = p.first().map(|x| &x.0) == q.first().map(|x| &x.0);
             let high_conf = p.first().is_some_and(|x| x.1 >= HIGH_CONF_THRESHOLD);
             let flipped_hc = high_conf && !same1;
@@ -1352,11 +1359,13 @@ mod tests {
     #[test]
     fn divergence_is_zero_on_itself_and_exact_when_the_top_k_covers_everything() {
         let p = dist(&[(1, 0.5), (2, 0.3), (3, 0.2)]);
-        assert!(kl_divergence(&p, &p).abs() < 1e-12);
+        assert!(kl_divergence(&p, &p).unwrap().abs() < 1e-12);
         // Both top-ks cover all the mass: the textbook value.
         let q = dist(&[(1, 0.3), (2, 0.5), (3, 0.2)]);
         let exact = 0.5 * (0.5f64 / 0.3).ln() + 0.3 * (0.3f64 / 0.5).ln();
-        assert!((kl_divergence(&p, &q) - exact).abs() < 1e-12);
+        assert!((kl_divergence(&p, &q).unwrap() - exact).abs() < 1e-12);
+        // Non-finite input returns None instead of silently collapsing to 0.0.
+        assert!(kl_divergence(&[(Key::Id(1), f64::NAN)], &q).is_none());
     }
 
     #[test]
@@ -1364,14 +1373,14 @@ mod tests {
         // Q's top-2 left 0.2 outside it; token 3 gets at most Q's 2nd probability and an even share of that mass.
         let p = dist(&[(1, 0.5), (2, 0.3), (3, 0.15)]);
         let q = dist(&[(1, 0.5), (2, 0.3)]);
-        let d = kl_divergence(&p, &q);
+        let d = kl_divergence(&p, &q).unwrap();
         let unseen = 0.2 / 2.0;
         let tail_q = 1.0 - (0.5 + 0.3 + unseen);
         let expect = 0.15 * (0.15f64 / unseen).ln() + 0.05 * (0.05f64 / tail_q).ln();
         assert!((d - expect).abs() < 1e-12, "{d} vs {expect}");
         // A candidate that gives the reference's top token nothing: large, still finite.
         let q = dist(&[(7, 0.6), (8, 0.399_999_999_99)]);
-        let d = kl_divergence(&p, &q);
+        let d = kl_divergence(&p, &q).unwrap();
         assert!(d.is_finite() && d > 5.0, "{d}");
     }
 

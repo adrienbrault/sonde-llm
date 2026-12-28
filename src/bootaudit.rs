@@ -106,8 +106,10 @@ pub const CREDENTIAL_WORDS: [&str; 9] =
 pub const CREDENTIAL_ARGS: [&str; 1] = ["model_loader_extra_config"];
 /// Serving flags whose names hold one of those words but that count tokens or name the tokenizer: exact names, so
 /// that every other name with such a word stays out. They bind the qualified configuration as much as any flag.
-pub const NOT_CREDENTIALS: [&str; 10] = [
+pub const NOT_CREDENTIALS: [&str; 12] = [
     "max_num_batched_tokens",
+    "max_tokens",
+    "stop_token_ids",
     "long_prefill_token_threshold",
     "num_speculative_tokens",
     "tokenizer",

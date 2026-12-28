@@ -61,6 +61,7 @@ pub fn judge_in_process(source: &str, name: &str, inputs: &[i64], timeout_s: f64
     let limits = ResourceLimits {
         max_feed_duration: Some(Duration::from_secs_f64(timeout_s.clamp(0.1, 5.0))),
         max_turn_duration: Some(Duration::from_secs_f64(timeout_s.clamp(0.1, 5.0))),
+        max_memory: Some(64 << 20),
         max_recursion_depth: 200,
         ..ResourceLimits::default()
     };
@@ -107,8 +108,33 @@ fn spawn_judged(source: String, name: String, inputs: Vec<i64>, timeout_s: f64) 
     Err("could not spawn judge thread".into())
 }
 
+/// Best-effort OS memory ceiling applied inside the isolated `__judge-python` worker subprocess so a corrupted
+/// model output (e.g. `1 << (10**9)`) cannot spike multi-GB host RAM before the wall-clock timeout kills the child.
+#[cfg(unix)]
+fn apply_worker_memory_limit() {
+    const CAP_BYTES: libc::rlim_t = 512 * 1024 * 1024;
+    let clamp = |resource: libc::c_int| {
+        let mut cur = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: `getrlimit` / `setrlimit` operate on a valid stack `rlimit` struct for the current worker process.
+        unsafe {
+            if libc::getrlimit(resource, &mut cur) == 0 {
+                let target = CAP_BYTES.min(cur.rlim_max);
+                if cur.rlim_cur > target {
+                    cur.rlim_cur = target;
+                    let _ = libc::setrlimit(resource, &cur);
+                }
+            }
+        }
+    };
+    clamp(libc::RLIMIT_DATA);
+    #[cfg(target_os = "linux")]
+    clamp(libc::RLIMIT_AS);
+}
+
 /// Worker entry point: source on stdin, one JSON reply on stdout.
 pub fn worker_main(name: &str, inputs: &[i64], timeout_s: f64) -> i32 {
+    #[cfg(unix)]
+    apply_worker_memory_limit();
     let mut source = String::new();
     if std::io::Read::read_to_string(&mut std::io::stdin().take_limit(1 << 20), &mut source).is_err() {
         return 2;

@@ -701,7 +701,11 @@ pub fn reduce_files(
         Vec::new()
     };
 
-    let steps = steps_override.or_else(|| (detected_steps > 0).then_some(detected_steps));
+    // `--steps` specifies steps per trace/rank (matching `detected_steps` and `per_trace`, which divide each rank by
+    // `steps_override`).
+    let steps = steps_override
+        .map(|s| s.saturating_mul(expanded.len() as u64))
+        .or_else(|| (detected_steps > 0).then_some(detected_steps));
     let total_us: f64 = kernels.values().map(|(_, us)| *us).sum();
     let total_gpu_ms = total_us / 1000.0;
     let step_ms = steps.filter(|&s| s > 0).map(|s| round3(total_gpu_ms / s as f64));
@@ -1345,10 +1349,14 @@ mod tests {
         let r1 = dir.path().join("rank1.json");
         std::fs::write(&r0, serde_json::to_vec(&make_trace(4000, 1000)).unwrap()).unwrap();
         std::fs::write(&r1, serde_json::to_vec(&make_trace(6000, 1000)).unwrap()).unwrap();
-        let base_report = reduce_files(&[r0, r1], &preset_rules("moe-sm80").unwrap(), None).unwrap();
+        let base_report = reduce_files(&[r0.clone(), r1.clone()], &preset_rules("moe-sm80").unwrap(), None).unwrap();
         assert_eq!(base_report.per_trace.len(), 2);
         assert_eq!(base_report.per_trace[0].skew_vs_min_pct, Some(0.0));
         assert_eq!(base_report.per_trace[1].skew_vs_min_pct, Some(40.0));
+        // Passing `--steps 2` on 2 rank traces must match auto-detected 2 steps/rank (4 total rank-steps), not 2x.
+        let override_report = reduce_files(&[r0, r1], &preset_rules("moe-sm80").unwrap(), Some(2)).unwrap();
+        assert_eq!(override_report.steps, base_report.steps);
+        assert_eq!(override_report.step_ms, base_report.step_ms);
         let md = base_report.markdown();
         assert!(md.contains("### Per-Trace / Rank Skew") && md.contains("+40.0%"), "{md}");
 
