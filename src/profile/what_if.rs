@@ -23,10 +23,13 @@ use super::{
 };
 
 pub const PROFILE_WHAT_IF_SCHEMA: &str = "sonde-llm/profile-what-if/v1";
+pub const PROFILE_TARGETS_SCHEMA: &str = "sonde-llm/profile-targets/v1";
 /// Default threshold (microseconds) for flagging unexplained cross-stream launch-queue waits.
 pub const DEFAULT_STARVATION_US: f64 = 100.0;
 /// Maximum gap (microseconds) treated as a tight cross-stream join dependency during replay.
 const CROSS_STREAM_JOIN_US: f64 = 50.0;
+/// Kernels with mean duration under this threshold (us) and high call count are launch/fusion bound.
+const LAUNCH_BOUND_MEAN_US: f64 = 15.0;
 
 /// One kernel duration perturbation applied during `profile what-if` replay.
 #[derive(Debug, Clone)]
@@ -219,6 +222,54 @@ pub struct ModelSummary {
     pub perturbations: Vec<PerturbationImpact>,
 }
 
+/// Ranked Amdahl + Kineto Speed-of-Light (SOL) optimization target (AutoKernel / Atrex-Bench style) telling
+/// engineers and coding agents which exposed kernels move serving wall time vs which are hidden or launch-bound.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct OptTarget {
+    pub rank: usize,
+    pub name: String,
+    pub bucket: String,
+    pub calls: u64,
+    pub mean_call_us: f64,
+    pub total_ms: f64,
+    pub exposed_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub per_step_exposed_ms: Option<f64>,
+    pub exposed_pct: f64,
+    pub active_share_pct: f64,
+    /// Exact Amdahl's Law maximum serving speedup (`active / (active - exposed)`) if this kernel became infinitely fast.
+    pub amdahl_max_speedup_x: f64,
+    /// Estimated serving wall-time gain (%) if this kernel sped up 2x (`0.5 * exposed / active * 100`).
+    pub amdahl_at_2x_gain_pct: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub achieved_occupancy_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub block: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registers_per_thread: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shared_mem_bytes: Option<u64>,
+    /// `primary_target`, `secondary_target`, `launch_bound_fuse`, or `overlapped_skip`.
+    pub action: String,
+    pub reason: String,
+}
+
+/// Compact agent-ready manifest written by `profile what-if --targets-out` (`sonde-llm/profile-targets/v1`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TargetsManifest {
+    pub schema: String,
+    pub traces: usize,
+    pub active_gpu_ms: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_gpu_per_step_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u64>,
+    pub overlap_ratio: f64,
+    pub targets: Vec<OptTarget>,
+}
+
 /// Complete `sonde-llm/profile-what-if/v1` report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WhatIfReport {
@@ -238,8 +289,13 @@ pub struct WhatIfReport {
     pub sum_kernel_per_step_ms: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_gpu_per_step_ms: Option<f64>,
+    /// Explicit cross-stream `cudaEventRecord` -> `cudaStreamWaitEvent` causal edges applied during replay.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub explicit_event_edges: u64,
     pub buckets: Vec<BucketOverlap>,
     pub top_kernels: Vec<KernelOverlap>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<OptTarget>,
     pub starvation: StarvationSummary,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelSummary>,
@@ -253,6 +309,18 @@ struct RawKernel {
     dur: f64,
     end: f64,
     correlation: Option<u64>,
+    occupancy_pct: Option<f64>,
+    grid: Option<String>,
+    block: Option<String>,
+    registers_per_thread: Option<u64>,
+    shared_mem_bytes: Option<u64>,
+}
+
+struct RuntimeEventSync {
+    is_record: bool,
+    event_id: String,
+    stream: String,
+    ts: f64,
 }
 
 fn value_id_str(v: Option<&Value>) -> Option<String> {
@@ -279,8 +347,102 @@ fn is_stream_wait_event(ev: &Value) -> bool {
     name.contains("streamwaitevent")
 }
 
+fn is_event_record(ev: &Value) -> bool {
+    if !is_runtime_launch(ev) {
+        return false;
+    }
+    let name = ev.get("name").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
+    name.contains("eventrecord")
+}
+
+fn event_sync_of(ev: &Value, ts_origin: f64) -> Option<RuntimeEventSync> {
+    let is_record = if is_event_record(ev) {
+        true
+    } else if is_stream_wait_event(ev) {
+        false
+    } else {
+        return None;
+    };
+    let ts = ev.get("ts").and_then(Value::as_f64).filter(|t| t.is_finite())?;
+    let dur = ev.get("dur").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
+    let event_id = value_id_str(ev.pointer("/args/event"))
+        .or_else(|| value_id_str(ev.pointer("/args/event_id")))
+        .or_else(|| value_id_str(ev.pointer("/args/ev")))?;
+    let stream = value_id_str(ev.pointer("/args/stream"))?;
+    Some(RuntimeEventSync { is_record, event_id, stream, ts: (ts - ts_origin) + dur })
+}
+
+fn shape_dim_str(v: Option<&Value>) -> Option<String> {
+    match v? {
+        Value::Array(arr) if !arr.is_empty() => {
+            let parts: Vec<String> = arr
+                .iter()
+                .filter_map(|x| match x {
+                    Value::Number(n) => Some(n.to_string()),
+                    Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                    _ => None,
+                })
+                .collect();
+            (!parts.is_empty()).then(|| format!("[{}]", parts.join(",")))
+        }
+        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        _ => None,
+    }
+}
+
 fn correlation_id(ev: &Value) -> Option<u64> {
     ev.pointer("/args/correlation").and_then(Value::as_u64)
+}
+
+/// Resolve explicit `cudaEventRecord(event, stream_A)` -> `cudaStreamWaitEvent(stream_B, event)` pairs into
+/// kernel-index causal edges `(producer_kernel_idx, consumer_kernel_idx)` on one device.
+fn resolve_event_edges(
+    kernels: &[RawKernel],
+    launches: &BTreeMap<u64, f64>,
+    syncs: &[RuntimeEventSync],
+) -> Vec<(usize, usize)> {
+    if kernels.is_empty() || syncs.is_empty() {
+        return Vec::new();
+    }
+    // Group kernel indices by stream, ordered by CPU launch time (when correlated) else GPU ts.
+    let mut by_stream: BTreeMap<&str, Vec<(f64, usize)>> = BTreeMap::new();
+    for (idx, k) in kernels.iter().enumerate() {
+        let launch_t = k.correlation.and_then(|c| launches.get(&c).copied()).unwrap_or(k.ts);
+        by_stream.entry(k.stream.as_str()).or_default().push((launch_t, idx));
+    }
+    for list in by_stream.values_mut() {
+        list.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    }
+
+    let mut ordered_syncs: Vec<&RuntimeEventSync> = syncs.iter().collect();
+    ordered_syncs.sort_by(|a, b| a.ts.total_cmp(&b.ts));
+
+    // Latest EventRecord per event_id -> (stream, producer_kernel_idx).
+    let mut recorded: BTreeMap<&str, (&str, usize)> = BTreeMap::new();
+    let mut edges: BTreeSet<(usize, usize)> = BTreeSet::new();
+    for s in ordered_syncs {
+        if s.is_record {
+            if let Some(list) = by_stream.get(s.stream.as_str()) {
+                // Last kernel launched on `s.stream` at or before `s.ts`.
+                let pos = list.partition_point(|&(t, _)| t <= s.ts);
+                if pos > 0 {
+                    recorded.insert(s.event_id.as_str(), (s.stream.as_str(), list[pos - 1].1));
+                }
+            }
+        } else if let Some(&(rec_stream, prod_idx)) = recorded.get(s.event_id.as_str())
+            && rec_stream != s.stream.as_str()
+            && let Some(list) = by_stream.get(s.stream.as_str())
+        {
+            // First kernel launched on `s.stream` at or after `s.ts`.
+            let pos = list.partition_point(|&(t, _)| t < s.ts);
+            if let Some(&(_, cons_idx)) = list.get(pos)
+                && prod_idx != cons_idx
+            {
+                edges.insert((prod_idx, cons_idx));
+            }
+        }
+    }
+    edges.into_iter().collect()
 }
 
 /// Compute exact exposed (active_count == 1) and active-union durations via an O(N log N) sweep-line.
@@ -338,9 +500,10 @@ fn sweep_exposed(kernels: &[RawKernel]) -> (Vec<f64>, f64, f64, f64) {
     (exposed, active_union, overlap_union, wall_span)
 }
 
-/// Replay a multi-stream device timeline with perturbed kernel durations, preserving same-stream ordering/gaps and
-/// tight cross-stream join dependencies (`<= CROSS_STREAM_JOIN_US`). Returns modeled active-union microseconds.
-fn replay_device_active_us(kernels: &[RawKernel], new_durs: &[f64]) -> f64 {
+/// Replay a multi-stream device timeline with perturbed kernel durations, preserving same-stream ordering/gaps,
+/// explicit `cudaEventRecord` -> `cudaStreamWaitEvent` causal edges, and tight cross-stream join dependencies
+/// (`<= CROSS_STREAM_JOIN_US`). Returns modeled active-union microseconds.
+fn replay_device_active_us(kernels: &[RawKernel], new_durs: &[f64], explicit_edges: &[(usize, usize)]) -> f64 {
     let n = kernels.len();
     if n == 0 {
         return 0.0;
@@ -353,6 +516,13 @@ fn replay_device_active_us(kernels: &[RawKernel], new_durs: &[f64]) -> f64 {
             .then_with(|| kernels[a].end.total_cmp(&kernels[b].end))
             .then_with(|| a.cmp(&b))
     });
+
+    // Map consumer kernel index -> explicit producer kernel indices from CUDA EventRecord/StreamWaitEvent.
+    let mut explicit_preds: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for &(prod, cons) in explicit_edges {
+        explicit_preds.entry(cons).or_default().push(prod);
+    }
+    let mut new_end_by_idx: Vec<Option<f64>> = vec![None; n];
 
     // Map stream name -> compact index for O(streams) cross-stream predecessor lookup.
     let mut stream_ids: BTreeMap<&str, usize> = BTreeMap::new();
@@ -377,7 +547,18 @@ fn replay_device_active_us(kernels: &[RawKernel], new_durs: &[f64]) -> f64 {
             constrained = Some(prev_new_end + gap);
         }
 
-        // 2. Tight cross-stream predecessors (likely cudaStreamWaitEvent / fork-join barriers).
+        // 2. Explicit `cudaEventRecord` -> `cudaStreamWaitEvent` causal edges (even across gaps > CROSS_STREAM_JOIN_US).
+        if let Some(preds) = explicit_preds.get(&idx) {
+            for &p_idx in preds {
+                if let Some(p_new_end) = new_end_by_idx[p_idx] {
+                    let cross_gap = (k.ts - kernels[p_idx].end).max(0.0);
+                    let cand = p_new_end + cross_gap;
+                    constrained = Some(constrained.map_or(cand, |c| c.max(cand)));
+                }
+            }
+        }
+
+        // 3. Heuristic tight cross-stream predecessors when explicit event IDs are absent from the trace.
         for (other_sid, hist) in history.iter().enumerate() {
             if other_sid == sid {
                 continue;
@@ -394,6 +575,7 @@ fn replay_device_active_us(kernels: &[RawKernel], new_durs: &[f64]) -> f64 {
         let new_ts = constrained.unwrap_or(k.ts);
         let dur = new_durs[idx].max(0.0);
         let new_end = new_ts + dur;
+        new_end_by_idx[idx] = Some(new_end);
         history[sid].push((k.end, new_end));
         if dur > 0.0 {
             intervals.push((new_ts, new_end));
@@ -527,11 +709,22 @@ pub fn analyze_files(
     let mut active_gpu_us = 0.0_f64;
     let mut overlap_us = 0.0_f64;
     let mut wall_span_us = 0.0_f64;
+    let mut explicit_event_edges: u64 = 0;
 
     // bucket -> (calls, total_us, exposed_us)
     let mut bucket_acc: BTreeMap<String, (u64, f64, f64)> = BTreeMap::new();
     // (name, bucket) -> (calls, total_us, exposed_us)
     let mut kernel_acc: BTreeMap<(String, String), (u64, f64, f64)> = BTreeMap::new();
+    #[derive(Default)]
+    struct KernelMetaAcc {
+        occ_weighted_sum: f64,
+        occ_weight_us: f64,
+        grids: BTreeMap<String, u64>,
+        blocks: BTreeMap<String, u64>,
+        regs: Option<u64>,
+        smem: Option<u64>,
+    }
+    let mut meta_acc: BTreeMap<(String, String), KernelMetaAcc> = BTreeMap::new();
 
     // Starvation tracking across all traces & devices.
     let mut correlated_kernels: u64 = 0;
@@ -566,10 +759,11 @@ pub fn analyze_files(
             .fold(f64::INFINITY, f64::min);
         let ts_origin = if min_ts.is_finite() { min_ts } else { 0.0 };
 
-        // Collect CPU runtime launches (correlation -> launch end timestamp), explicit stream wait events, and GPU
-        // kernels grouped by device.
+        // Collect CPU runtime launches (correlation -> launch end timestamp), explicit stream wait / record events,
+        // and GPU kernels grouped by device.
         let mut launches: BTreeMap<u64, f64> = BTreeMap::new();
         let mut wait_events: Vec<f64> = Vec::new();
+        let mut sync_events: Vec<RuntimeEventSync> = Vec::new();
         let mut by_device: BTreeMap<String, Vec<RawKernel>> = BTreeMap::new();
 
         for ev in events {
@@ -578,6 +772,9 @@ pub fn analyze_files(
                 continue;
             }
             if is_runtime_launch(ev) {
+                if let Some(sync) = event_sync_of(ev, ts_origin) {
+                    sync_events.push(sync);
+                }
                 if let Some(ts) = ev.get("ts").and_then(Value::as_f64).filter(|t| t.is_finite()) {
                     let dur = ev.get("dur").and_then(Value::as_f64).unwrap_or(0.0).max(0.0);
                     if dur.is_finite() {
@@ -614,6 +811,15 @@ pub fn analyze_files(
                 .unwrap_or_else(|| "default".to_string());
             all_streams.insert(format!("t{trace_idx}:d{device}:s{stream}"));
             let bucket = classify(&compiled, name, unmatched).to_string();
+            let occupancy_pct = ev
+                .pointer("/args/est. achieved occupancy %")
+                .or_else(|| ev.pointer("/args/achieved occupancy %"))
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite() && *v >= 0.0);
+            let grid = shape_dim_str(ev.pointer("/args/grid"));
+            let block = shape_dim_str(ev.pointer("/args/block"));
+            let registers_per_thread = ev.pointer("/args/registers per thread").and_then(Value::as_u64);
+            let shared_mem_bytes = ev.pointer("/args/shared memory").and_then(Value::as_u64);
             by_device.entry(device).or_default().push(RawKernel {
                 name: name.to_string(),
                 bucket,
@@ -622,6 +828,11 @@ pub fn analyze_files(
                 dur,
                 end: rel_ts + dur,
                 correlation: correlation_id(ev),
+                occupancy_pct,
+                grid,
+                block,
+                registers_per_thread,
+                shared_mem_bytes,
             });
         }
         wait_events.sort_by(f64::total_cmp);
@@ -635,6 +846,8 @@ pub fn analyze_files(
             active_gpu_us += active;
             overlap_us += overlap;
             wall_span_us += wall;
+            let dev_edges = resolve_event_edges(kernels, &launches, &sync_events);
+            explicit_event_edges += dev_edges.len() as u64;
 
             detect_starvation(
                 kernels,
@@ -655,10 +868,29 @@ pub fn analyze_files(
                 b.1 += k.dur;
                 b.2 += exp;
 
-                let ke = kernel_acc.entry((k.name.clone(), k.bucket.clone())).or_insert((0, 0.0, 0.0));
+                let key = (k.name.clone(), k.bucket.clone());
+                let ke = kernel_acc.entry(key.clone()).or_insert((0, 0.0, 0.0));
                 ke.0 += 1;
                 ke.1 += k.dur;
                 ke.2 += exp;
+
+                let meta = meta_acc.entry(key).or_default();
+                if let Some(occ) = k.occupancy_pct {
+                    meta.occ_weighted_sum += occ * k.dur;
+                    meta.occ_weight_us += k.dur;
+                }
+                if let Some(ref g) = k.grid {
+                    *meta.grids.entry(g.clone()).or_insert(0) += 1;
+                }
+                if let Some(ref bl) = k.block {
+                    *meta.blocks.entry(bl.clone()).or_insert(0) += 1;
+                }
+                if let Some(r) = k.registers_per_thread {
+                    meta.regs = Some(meta.regs.map_or(r, |cur| cur.max(r)));
+                }
+                if let Some(sm) = k.shared_mem_bytes {
+                    meta.smem = Some(meta.smem.map_or(sm, |cur| cur.max(sm)));
+                }
 
                 if has_model {
                     let mut cur_dur = k.dur;
@@ -692,7 +924,7 @@ pub fn analyze_files(
             }
 
             if has_model {
-                modeled_active_us += replay_device_active_us(kernels, &new_durs);
+                modeled_active_us += replay_device_active_us(kernels, &new_durs, &dev_edges);
             }
         }
     }
@@ -751,6 +983,83 @@ pub fn analyze_files(
             .then_with(|| a.name.cmp(&b.name))
     });
     top_kernels.truncate(TOP_KERNELS);
+
+    let mode_of = |m: &BTreeMap<String, u64>| -> Option<String> {
+        m.iter().max_by(|a, b| a.1.cmp(b.1).then_with(|| b.0.cmp(a.0))).map(|(k, _)| k.clone())
+    };
+    let targets: Vec<OptTarget> = top_kernels
+        .iter()
+        .enumerate()
+        .map(|(i, k)| {
+            let mean_call_us = if k.calls > 0 { round3(k.total_us / k.calls as f64) } else { 0.0 };
+            let active_share_pct = pct_of(k.exposed_us, active_gpu_us);
+            let rem = (active_gpu_us - k.exposed_us).max(1e-6);
+            let amdahl_max_speedup_x =
+                if active_gpu_us > 0.0 { round3((active_gpu_us / rem).min(100.0)) } else { 1.0 };
+            let amdahl_at_2x_gain_pct =
+                if active_gpu_us > 0.0 { round3(0.5 * k.exposed_us * 100.0 / active_gpu_us) } else { 0.0 };
+            let meta = meta_acc.get(&(k.name.clone(), k.bucket.clone()));
+            let achieved_occupancy_pct = meta
+                .filter(|m| m.occ_weight_us > 0.0)
+                .map(|m| round3(m.occ_weighted_sum / m.occ_weight_us));
+            let grid = meta.and_then(|m| mode_of(&m.grids));
+            let block = meta.and_then(|m| mode_of(&m.blocks));
+            let registers_per_thread = meta.and_then(|m| m.regs);
+            let shared_mem_bytes = meta.and_then(|m| m.smem);
+
+            let (action, reason) = if k.exposed_pct < 25.0 {
+                (
+                    "overlapped_skip".to_string(),
+                    format!("only {:.1}% exposed (hidden behind sibling stream); do not optimize in isolation", k.exposed_pct),
+                )
+            } else if mean_call_us < LAUNCH_BOUND_MEAN_US && k.calls >= 8 {
+                (
+                    "launch_bound_fuse".to_string(),
+                    format!(
+                        "{} calls averaging {mean_call_us:.1} us ({active_share_pct:.1}% active share); fuse or capture in CUDA graph",
+                        k.calls
+                    ),
+                )
+            } else if active_share_pct >= 5.0 && k.exposed_pct >= 50.0 {
+                let occ_note = achieved_occupancy_pct
+                    .filter(|&o| o < 50.0)
+                    .map_or_else(String::new, |o| format!(", low occupancy {o:.0}%"));
+                (
+                    "primary_target".to_string(),
+                    format!(
+                        "{active_share_pct:.1}% exposed active share (Amdahl 2x gain +{amdahl_at_2x_gain_pct:.1}%, ceiling {amdahl_max_speedup_x:.2}x{occ_note})"
+                    ),
+                )
+            } else {
+                (
+                    "secondary_target".to_string(),
+                    format!("{active_share_pct:.1}% exposed share (Amdahl 2x gain +{amdahl_at_2x_gain_pct:.1}%)"),
+                )
+            };
+
+            OptTarget {
+                rank: i + 1,
+                name: k.name.clone(),
+                bucket: k.bucket.clone(),
+                calls: k.calls,
+                mean_call_us,
+                total_ms: k.total_ms,
+                exposed_ms: k.exposed_ms,
+                per_step_exposed_ms: k.per_step_exposed_ms,
+                exposed_pct: k.exposed_pct,
+                active_share_pct,
+                amdahl_max_speedup_x,
+                amdahl_at_2x_gain_pct,
+                achieved_occupancy_pct,
+                grid,
+                block,
+                registers_per_thread,
+                shared_mem_bytes,
+                action,
+                reason,
+            }
+        })
+        .collect();
 
     let mut starved_events = 0u64;
     let mut total_starve_us = 0.0_f64;
@@ -840,14 +1149,29 @@ pub fn analyze_files(
         idle_gap_ms: round3(idle_gap_us / 1000.0),
         sum_kernel_per_step_ms: per_step(sum_kernel_us),
         active_gpu_per_step_ms: per_step(active_gpu_us),
+        explicit_event_edges,
         buckets,
         top_kernels,
+        targets,
         starvation,
         model,
     })
 }
 
 impl WhatIfReport {
+    /// Export the ranked Amdahl optimization target queue as a standalone `sonde-llm/profile-targets/v1` manifest.
+    pub fn targets_manifest(&self) -> TargetsManifest {
+        TargetsManifest {
+            schema: PROFILE_TARGETS_SCHEMA.into(),
+            traces: self.traces,
+            active_gpu_ms: self.active_gpu_ms,
+            active_gpu_per_step_ms: self.active_gpu_per_step_ms,
+            steps: self.steps,
+            overlap_ratio: self.overlap_ratio,
+            targets: self.targets.clone(),
+        }
+    }
+
     pub fn markdown(&self) -> String {
         let mut out = String::new();
         let step_str = match (self.steps, self.active_gpu_per_step_ms) {
@@ -953,6 +1277,33 @@ impl WhatIfReport {
                 "| `{name}` | {} | {} | {:.3} | {:.3} | {:.1}% |",
                 k.bucket, k.calls, k.total_ms, k.exposed_ms, k.exposed_pct
             );
+        }
+
+        if !self.targets.is_empty() {
+            let _ = writeln!(out, "\n### Amdahl Optimization Priority Queue\n");
+            let _ =
+                writeln!(out, "| # | Action | Kernel | Active % | 2x Gain | Amdahl Max | Mean us | Occ % | Shape |");
+            let _ = writeln!(out, "|---:|---|---|---:|---:|---:|---:|---:|---|");
+            for t in &self.targets {
+                let name = t.name.replace('|', "\\|");
+                let occ = t.achieved_occupancy_pct.map_or_else(|| "—".into(), |v| format!("{v:.0}%"));
+                let shape = match (&t.grid, &t.block) {
+                    (Some(g), Some(b)) => format!("g={g} b={b}"),
+                    (Some(g), None) => format!("g={g}"),
+                    (None, Some(b)) => format!("b={b}"),
+                    (None, None) => "—".into(),
+                };
+                let _ = writeln!(
+                    out,
+                    "| {} | `{}` | `{name}` | {:.1}% | +{:.1}% | {:.2}x | {:.1} | {occ} | {shape} |",
+                    t.rank,
+                    t.action,
+                    t.active_share_pct,
+                    t.amdahl_at_2x_gain_pct,
+                    t.amdahl_max_speedup_x,
+                    t.mean_call_us
+                );
+            }
         }
 
         let _ = writeln!(out, "\n### Multi-Stream Launch-Queue / SM Starvation\n");
@@ -1186,5 +1537,55 @@ mod tests {
         let r2 = analyze_files(&[p1, p2], &preset_rules("default").unwrap(), Some(2), &[], 100.0).unwrap();
         assert_eq!(r2.steps, Some(4));
         assert!((r2.active_gpu_per_step_ms.unwrap() - 0.75).abs() < 0.01, "{r2:?}");
+    }
+
+    #[test]
+    fn explicit_event_edges_and_amdahl_targets_classify_primary_fuse_and_overlapped() {
+        let dir = tempfile::tempdir().unwrap();
+        // Stream 7 launches prod_gemm [0, 1000] (60% occupancy, grid [64,1,1], block [256,1,1]), then records event 99.
+        // Stream 14 waits on event 99 and launches cons_norm [1200, 1700] — original gap is 200 us (> 50 us heuristic!),
+        // so only an explicit EventRecord -> StreamWaitEvent edge propagates prod_gemm's delay (+500 us) into cons_norm!
+        // Also include an overlapped hidden_copy [100, 600] on stream 21 and 10 tiny 5 us launch-bound elementwise calls.
+        let mut evs = vec![
+            json!({"name": "cudaLaunchKernel", "cat": "cuda_runtime", "ph": "X", "ts": 0, "dur": 2, "args": {"correlation": 1}}),
+            json!({"name": "cudaEventRecord", "cat": "cuda_runtime", "ph": "X", "ts": 5, "dur": 1, "args": {"event": 99, "stream": 7}}),
+            json!({"name": "cudaStreamWaitEvent", "cat": "cuda_runtime", "ph": "X", "ts": 10, "dur": 1, "args": {"event": 99, "stream": 14}}),
+            json!({"name": "cudaLaunchKernel", "cat": "cuda_runtime", "ph": "X", "ts": 15, "dur": 2, "args": {"correlation": 2}}),
+            json!({"name": "fused_moe_kernel", "cat": "kernel", "ph": "X", "ts": 0, "dur": 1000, "args": {"device": 0, "stream": 7, "correlation": 1, "est. achieved occupancy %": 38.0, "grid": [64, 1, 1], "block": [256, 1, 1], "registers per thread": 96, "shared memory": 32768}}),
+            json!({"name": "hidden_copy_kernel", "cat": "kernel", "ph": "X", "ts": 100, "dur": 500, "args": {"device": 0, "stream": 21}}),
+            json!({"name": "cons_norm_kernel", "cat": "kernel", "ph": "X", "ts": 1200, "dur": 500, "args": {"device": 0, "stream": 14, "correlation": 2}}),
+        ];
+        for i in 0..10 {
+            evs.push(json!({"name": "tiny_cast_kernel", "cat": "kernel", "ph": "X", "ts": 2000 + i * 10, "dur": 5, "args": {"device": 0, "stream": 7}}));
+        }
+        let p = write_trace(&dir, "dag_and_targets.json", Value::Array(evs));
+        let pert = Perturbation::parse_delta("fused_moe=+500us").unwrap();
+        let report = analyze_files(&[p], &preset_rules("moe-sm80").unwrap(), Some(1), &[pert], 100.0).unwrap();
+
+        assert_eq!(report.explicit_event_edges, 1);
+        // Active baseline = 1000 + 500 + 50 = 1550 us (1.55 ms). Adding +500 us to fused_moe pushes cons_norm right
+        // along the explicit event edge so active increases by full +0.5 ms to 2.05 ms!
+        let m = report.model.as_ref().unwrap();
+        assert_eq!(m.baseline_active_ms, 1.55);
+        assert_eq!(m.modeled_active_ms, 2.05);
+        assert_eq!(m.modeled_delta_ms, 0.5);
+
+        let t_moe = report.targets.iter().find(|t| t.name == "fused_moe_kernel").unwrap();
+        assert_eq!(t_moe.action, "primary_target");
+        assert_eq!(t_moe.achieved_occupancy_pct, Some(38.0));
+        assert_eq!(t_moe.grid.as_deref(), Some("[64,1,1]"));
+        assert_eq!(t_moe.block.as_deref(), Some("[256,1,1]"));
+        assert_eq!(t_moe.registers_per_thread, Some(96));
+        assert_eq!(t_moe.shared_mem_bytes, Some(32768));
+
+        let t_hidden = report.targets.iter().find(|t| t.name == "hidden_copy_kernel").unwrap();
+        assert_eq!(t_hidden.action, "overlapped_skip");
+
+        let t_tiny = report.targets.iter().find(|t| t.name == "tiny_cast_kernel").unwrap();
+        assert_eq!(t_tiny.action, "launch_bound_fuse");
+
+        let manifest = report.targets_manifest();
+        assert_eq!(manifest.schema, PROFILE_TARGETS_SCHEMA);
+        assert!(report.markdown().contains("Amdahl Optimization Priority Queue"));
     }
 }

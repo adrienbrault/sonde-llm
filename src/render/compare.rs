@@ -165,6 +165,7 @@ pub struct Report {
     pub arms: Vec<String>,
     pub rows: Vec<Row>,
     pub fidelity: Vec<FidelitySummary>,
+    pub reliability: Option<crate::stats::gtheory::GStudy>,
     pub credits: Vec<Credit>,
     pub html: String,
     pub markdown: String,
@@ -179,6 +180,8 @@ struct JsonOut<'a> {
     rows: &'a [Row],
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     fidelity: &'a [FidelitySummary],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reliability: Option<&'a crate::stats::gtheory::GStudy>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     credits: &'a [Credit],
 }
@@ -192,6 +195,7 @@ impl Report {
             arms: &self.arms,
             rows: &self.rows,
             fidelity: &self.fidelity,
+            reliability: self.reliability.as_ref(),
             credits: &self.credits,
         })
         .expect("compare report is json")
@@ -468,10 +472,44 @@ pub fn build(input: &Input) -> Result<Report, String> {
         })
         .collect();
     let rows = metric_rows(&arms_resolved);
+    let reliability = compare_reliability(&arms, &rows);
     let charts = charts_echarts(&arms_resolved, &rows);
     let html = page(&title, &arms, &rows, &charts, &fidelity, &credits);
-    let markdown = markdown(&title, &arms[0], &arms, &rows, &credits);
-    Ok(Report { schema: SCHEMA, title, baseline: arms[0].clone(), arms, rows, fidelity, credits, html, markdown })
+    let markdown = markdown(&title, &arms[0], &arms, &rows, reliability.as_ref(), &credits);
+    Ok(Report {
+        schema: SCHEMA,
+        title,
+        baseline: arms[0].clone(),
+        arms,
+        rows,
+        fidelity,
+        reliability,
+        credits,
+        html,
+        markdown,
+    })
+}
+
+/// Two-way crossed G-theory reliability over shared positive log-throughput (`tok/s`) cells across all arms.
+fn compare_reliability(arms: &[String], rows: &[Row]) -> Option<crate::stats::gtheory::GStudy> {
+    if arms.len() < 2 {
+        return None;
+    }
+    let usable: Vec<&Row> = rows
+        .iter()
+        .filter(|r| {
+            r.unit == "tok/s"
+                && r.cells.len() == arms.len()
+                && r.cells.iter().all(|c| c.value.is_some_and(|v| v.is_finite() && v > 0.0))
+        })
+        .collect();
+    if usable.len() < 2 {
+        return None;
+    }
+    let matrix: Vec<Vec<f64>> = (0..arms.len())
+        .map(|a| usable.iter().map(|r| r.cells[a].value.expect("checked positive").ln()).collect())
+        .collect();
+    crate::stats::gtheory::g_study(&matrix)
 }
 
 /// Mean KL, p95 KL, top-1/decode agreement, high-confidence flips and ΔNLL from the first matching number in
@@ -1320,7 +1358,14 @@ fn html_cell(cell: &CellValue, unit: &str) -> String {
     format!("<td{class}{attrs}>{body}</td>")
 }
 
-fn markdown(title: &str, baseline: &str, arms: &[String], rows: &[Row], credits: &[Credit]) -> String {
+fn markdown(
+    title: &str,
+    baseline: &str,
+    arms: &[String],
+    rows: &[Row],
+    reliability: Option<&crate::stats::gtheory::GStudy>,
+    credits: &[Credit],
+) -> String {
     let mut lines = vec![
         format!("# {title}"),
         String::new(),
@@ -1339,6 +1384,15 @@ fn markdown(title: &str, baseline: &str, arms: &[String], rows: &[Row], credits:
             cells.push(md_cell(cell, &row.unit));
         }
         lines.push(md_row(&cells));
+    }
+    if let Some(rel) = reliability {
+        lines.push(String::new());
+        lines.push(format!(
+            "Reliability (G-theory across {} arms × {} throughput cells): {}.",
+            rel.arms,
+            rel.items,
+            rel.summary()
+        ));
     }
     if !credits.is_empty() {
         lines.push(String::new());
@@ -1818,5 +1872,29 @@ mod tests {
         let km = KlMetrics::from_summary(&zero_summary);
         assert_eq!((km.p95_kl, km.top1_agreement), (Some(0.0), Some(0.0)));
         assert!(r.html.contains("fidelity-strip") && r.html.contains("hc-flips 0/412"));
+    }
+
+    #[test]
+    fn compare_computes_g_theory_reliability_across_throughput_cells() {
+        let base = arm("base", 100.0);
+        let mut mid = arm("mid", 120.0);
+        let mut fast = arm("fast", 150.0);
+        for (a, scale) in [(&mut mid, 1.2_f64), (&mut fast, 1.5_f64)] {
+            for c in &mut a.receipt.cells {
+                if let Some(v) = c.decode_aggregate_tok_s.as_mut() {
+                    *v *= scale;
+                }
+                if let Some(v) = c.prefill_tok_s.as_mut() {
+                    *v *= scale;
+                }
+            }
+        }
+        let r = build(&Input { title: Some("Speed scaling".into()), arms: vec![base, mid, fast] }).unwrap();
+        let rel = r.reliability.as_ref().expect("reliability over >=2 shared throughput cells");
+        assert_eq!(rel.arms, 3);
+        assert!(rel.items >= 2);
+        assert!(rel.g_relative > 0.90, "{rel:?}");
+        assert!(r.markdown.contains("Reliability (G-theory across 3 arms"), "{}", r.markdown);
+        assert!(r.to_json()["reliability"]["g_relative"].as_f64().unwrap() > 0.90);
     }
 }

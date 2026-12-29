@@ -1099,10 +1099,28 @@ fn distinct(digests: &[String]) -> usize {
     seen.len()
 }
 
-/// The determinism prompt; `i > 0` is a distractor of another length, fixed for the run.
+/// The determinism prompt (`i == 0`), or a mixed-length / mixed-entropy distractor (`i > 0`) fixed for the run.
+/// Varying prompt length and compressibility across slots intentionally triggers ragged per-step acceptance lengths
+/// under batched speculative decoding / MTP (arXiv:2510.22876), catching position-ID / KV-slot desync while keeping
+/// every prompt compact enough for small test windows.
 fn repeat_prompt(i: u32) -> Value {
-    let content =
-        if i == 0 { determinism::PROMPT.to_string() } else { format!("{} (distractor {i})", determinism::PROMPT) };
+    let content = if i == 0 {
+        determinism::PROMPT.to_string()
+    } else {
+        match i % 3 {
+            // Short, highly predictable counting prompt -> high draft acceptance length.
+            1 => format!("Count from 1 to 30 separated by spaces, digits only. (slot {i})"),
+            // Medium varied-vocabulary filler -> lower draft acceptance length & distinct prefill depth.
+            2 => format!(
+                "{}\n\nSummarize the three main terms above in one short sentence. (slot {i})",
+                filler(32 + (i as usize % 4) * 6, &format!("ragged-{i}"))
+            ),
+            // Compact structured JSON prompt -> mid-length prefix distinct from slots 0, 1, 2.
+            _ => format!(
+                "Return JSON with keys slot={i}, items=[1,2,3], status=\"ok\", and a 5-word note about TCP congestion."
+            ),
+        }
+    };
     json!([{"role": "user", "content": content}])
 }
 
@@ -1313,6 +1331,7 @@ pub async fn run_repeat(ctx: &Ctx, f: &mut Findings) {
         let metrics = json!({
             "rounds": cfg.rounds, "streams": cfg.streams, "min_identical": cfg.min_identical,
             "evidence": evidence,
+            "ragged_batch": true,
             "alone": {"concurrency": 1, "digests": alone_digests, "distinct": alone_distinct,
                       "identical": alone_identical},
             "loaded": {"concurrency": cfg.streams, "digests": loaded_digests, "distinct": loaded_distinct,
@@ -1466,5 +1485,16 @@ mod tests {
                 !s.isolates() && s.caveat().ends_with("the c1 control may have read what the concurrent run cached")
             );
         }
+    }
+
+    #[test]
+    fn ragged_repeat_distractors_keep_slot0_and_vary_lengths() {
+        let text = |i| repeat_prompt(i)[0]["content"].as_str().unwrap().to_string();
+        assert_eq!(text(0), determinism::PROMPT);
+        let lens: Vec<usize> = (0..4).map(|i| text(i).len()).collect();
+        let unique: std::collections::BTreeSet<usize> = lens.iter().copied().collect();
+        assert_eq!(unique.len(), 4, "expected 4 distinct ragged prompt lengths: {lens:?}");
+        // Keep every distractor compact so 200-token window tests still fit comfortably.
+        assert!(lens.iter().all(|&l| l < 500), "distractor unexpectedly long: {lens:?}");
     }
 }

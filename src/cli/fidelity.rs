@@ -251,6 +251,14 @@ pub(crate) enum KlCmd {
         credit: Vec<String>,
         #[arg(long)]
         strict: bool,
+        /// Abort scoring early as `FAIL` once either a deterministic full-corpus bound is breached or an
+        /// anytime-valid empirical-Bernstein e-process rejects at `--early-stop-alpha` (requires `--max-kl` or
+        /// `--min-top1`). Healthy candidates still score the full corpus.
+        #[arg(long)]
+        early_stop: bool,
+        /// Anytime-valid Type-I error budget alpha in `(0, 0.5]` for `--early-stop` (default: 0.05).
+        #[arg(long, default_value_t = sonde_llm::stats::eprocess::DEFAULT_ALPHA)]
+        early_stop_alpha: f64,
         /// Hard wall-clock seconds for the whole command.
         #[arg(long)]
         budget: Option<f64>,
@@ -293,6 +301,39 @@ pub(crate) enum KlCmd {
         /// Also write the diff as JSON (`sonde-llm/kl-diff/v1`; gzip when the path ends in `.gz`).
         #[arg(long)]
         json_out: Option<PathBuf>,
+    },
+    /// Offline: G-theory reliability decomposition and signal-informed corpus pruning across a reference and 2+
+    /// candidate `kl record`s on the same corpus. Ranks items by leave-one-out arm signal vs noise, compares
+    /// selected-subset $G$ against random subsampling at the same budget, and optionally writes a SHA-verified pruned
+    /// `SampledCorpus` (`--corpus` + `--corpus-out`) for fast inner-loop KL screening.
+    Select {
+        /// Reference `kl record` JSON (plain or gzip).
+        #[arg(long = "ref")]
+        reference: PathBuf,
+        /// Two or more candidate `kl record` JSON files (plain or gzip) scored on the same corpus as `--ref`.
+        #[arg(required = true, num_args = 2..)]
+        candidates: Vec<PathBuf>,
+        /// Exact number of items to select (at least 2; conflicts with `--fraction`).
+        #[arg(long, conflicts_with = "fraction")]
+        top: Option<usize>,
+        /// Fraction of items to select in `(0, 1]` (default: 0.25, clamped to >= 2 items).
+        #[arg(long, conflicts_with = "top")]
+        fraction: Option<f64>,
+        /// Cover at least one highest-signal item per category before filling remaining slots globally.
+        #[arg(long)]
+        stratified: bool,
+        /// Optional sampled corpus JSON (plain or gzip) to prune down to the selected items.
+        #[arg(long, requires = "corpus_out")]
+        corpus: Option<PathBuf>,
+        /// Write the pruned, SHA-verified `SampledCorpus` JSON here (gzip when ending in `.gz`).
+        #[arg(long, requires = "corpus")]
+        corpus_out: Option<PathBuf>,
+        /// Also write the structured report (`sonde-llm/kl-select/v1`) as JSON (`--out` is the same flag).
+        #[arg(long, alias = "out")]
+        json_out: Option<PathBuf>,
+        /// Also write the Markdown summary here (`--markdown` is the same flag).
+        #[arg(long, alias = "markdown")]
+        markdown_out: Option<PathBuf>,
     },
 }
 
@@ -881,6 +922,8 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             card_out,
             credit,
             strict,
+            early_stop,
+            early_stop_alpha,
             budget,
         } => {
             let profile_path = resolve_profile_path(&target.profile).map(|(p, _)| p);
@@ -927,6 +970,70 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             let t: Thresholds = limits.into();
             t.validate().map_err(config_err)?;
             let preset = detected_preset.unwrap_or_default();
+            if early_stop {
+                if t.max_kl.is_none() && t.min_top1.is_none() {
+                    return Err(config_err("--early-stop requires --max-kl or --min-top1"));
+                }
+                if !(early_stop_alpha.is_finite() && early_stop_alpha > 0.0 && early_stop_alpha <= 0.5) {
+                    return Err(config_err(format!("--early-stop-alpha must be in (0, 0.5], got {early_stop_alpha}")));
+                }
+                let KlTags { label, image_digest, checkpoint_id } = tags;
+                if let Some(d) = image_digest.as_deref().filter(|d| !sonde_llm::release::is_digest(d)) {
+                    return Err(config_err(format!("--image-digest {d} is not sha256:<64 hex>")));
+                }
+                let started = Instant::now();
+                let default_budget = if loaded.is_some() { 1800.0 } else { 600.0 };
+                let (ctx, discovery) =
+                    context(&target, profile, Deadline::after(budget.unwrap_or(default_budget))).await?;
+                let Some(ctx) = ctx else {
+                    let report =
+                        GateReport::new("kl score", vec![discovery], started.elapsed().as_secs_f64(), false, None);
+                    print!("{}", report.terminal());
+                    return Ok(1);
+                };
+                let cfg = sonde_llm::kl::EarlyStopConfig { alpha: early_stop_alpha, ..Default::default() };
+                let mut outcome = match sonde_llm::kl::score_early_stop(
+                    &ctx,
+                    &r,
+                    loaded.as_ref(),
+                    preset,
+                    label,
+                    image_digest,
+                    t,
+                    cfg,
+                )
+                .await?
+                {
+                    Ok(o) => o,
+                    Err(reason) => {
+                        eprintln!("FAIL: kl score: {reason}");
+                        return Ok(1);
+                    }
+                };
+                if checkpoint_id.is_some() {
+                    outcome.record.producer.get_or_insert_default().checkpoint = checkpoint_id.clone();
+                    outcome.comparison.candidate_producer = outcome.record.producer.clone();
+                }
+                if let Some(path) = out {
+                    if outcome.stopped_early {
+                        eprintln!(
+                            "note: early-stopped after {}/{} items; omitting partial --out record",
+                            outcome.items_scored, outcome.total_items
+                        );
+                    } else {
+                        write(&path, &outcome.record)?;
+                    }
+                }
+                return kl_finish(
+                    &outcome.comparison,
+                    json_out,
+                    #[cfg(feature = "render")]
+                    card_out,
+                    #[cfg(feature = "render")]
+                    &credits,
+                    strict,
+                );
+            }
             let c = match kl_record(&target, loaded.as_ref(), preset, r.top_logprobs, tags, budget, Some(&r.method))
                 .await?
             {
@@ -984,6 +1091,73 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                 write(&path, &d)?;
             }
             Ok(i32::from(d.status == Status::Fail))
+        }
+        KlCmd::Select {
+            reference,
+            candidates,
+            top,
+            fraction,
+            stratified,
+            corpus,
+            corpus_out,
+            json_out,
+            markdown_out,
+        } => {
+            let r = read_record(&reference).map_err(config_err)?;
+            let mut cands = Vec::with_capacity(candidates.len());
+            for path in &candidates {
+                let rec = read_record(path).map_err(config_err)?;
+                let label = path.file_stem().and_then(|s| s.to_str()).unwrap_or("cand").to_string();
+                cands.push((label, rec));
+            }
+            let report = sonde_llm::kl::select::select_from_records(&r, &cands, top, fraction, stratified)
+                .map_err(config_err)?;
+            kl_private_outputs(
+                report.text_tier,
+                &[
+                    ("--corpus-out", corpus_out.as_deref()),
+                    ("--json-out", json_out.as_deref()),
+                    ("--markdown-out", markdown_out.as_deref()),
+                ],
+            )?;
+            let pruned = if let Some(ref cpath) = corpus {
+                let loaded = sampled::load_corpus(cpath).map_err(config_err)?;
+                let _ = sonde_llm::kl::same_tier(report.text_tier, loaded.text_tier, "--corpus").map_err(config_err)?;
+                if loaded.corpus_sha256 != r.corpus_sha256 {
+                    return Err(config_err(format!(
+                        "{}: corpus {} does not match reference {}",
+                        cpath.display(),
+                        loaded.corpus_sha256,
+                        r.corpus_sha256
+                    )));
+                }
+                Some(sonde_llm::kl::select::prune_corpus(&loaded, &report.selected_ids).map_err(config_err)?)
+            } else {
+                None
+            };
+            let md = report.markdown();
+            if sonde_llm::session::is_raw(report.text_tier) {
+                println!(
+                    "kl select: {}/{} items selected (G={:.3} vs random {:.3}), raw tier: report goes only to output files",
+                    report.selected_items, report.total_items, report.selected.g_relative, report.random_g_at_k
+                );
+            } else {
+                print!("{md}");
+            }
+            if let (Some(pruned), Some(path)) = (pruned, corpus_out) {
+                write(&path, &pruned)?;
+                println!("pruned corpus: {} ({})", path.display(), pruned.corpus_sha256);
+            }
+            if let Some(path) = markdown_out {
+                if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                std::fs::write(path, &md)?;
+            }
+            if let Some(path) = json_out {
+                write(&path, &report)?;
+            }
+            Ok(0)
         }
     }
 }

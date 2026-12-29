@@ -1792,6 +1792,7 @@ fn profile_what_if_cli_reports_overlap_starvation_and_perturbation_impact() {
     let dir = tempfile::tempdir().unwrap();
     let trace = dir.path().join("trace.json");
     let out_json = dir.path().join("whatif.json");
+    let out_targets = dir.path().join("targets.json");
     let out_md = dir.path().join("whatif.md");
     std::fs::write(
         &trace,
@@ -1820,11 +1821,14 @@ fn profile_what_if_cli_reports_overlap_starvation_and_perturbation_impact() {
         "rms_norm=-100us".into(),
         "--out".into(),
         out_json.to_str().unwrap().into(),
+        "--targets-out".into(),
+        out_targets.to_str().unwrap().into(),
         "--markdown".into(),
         out_md.to_str().unwrap().into(),
     ]);
     assert_eq!(r.code, 0, "{r}");
     assert!(r.out.contains("GPU Critical-Path & What-If"), "{r}");
+    assert!(r.out.contains("Amdahl Optimization Priority Queue"), "{r}");
     assert!(r.out.contains("fused_moe_kernel"), "{r}");
 
     let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
@@ -1837,6 +1841,10 @@ fn profile_what_if_cli_reports_overlap_starvation_and_perturbation_impact() {
     assert_eq!(parsed["starvation"]["starved_events"], json!(1));
     assert_eq!(parsed["starvation"]["rows"][0]["top_interferer"], "fused_moe_kernel");
     assert!(std::fs::read_to_string(&out_md).unwrap().contains("What-If Perturbation Estimate"));
+    let targets: Value = serde_json::from_str(&std::fs::read_to_string(&out_targets).unwrap()).unwrap();
+    assert_eq!(targets["schema"], sonde_llm::profile::what_if::PROFILE_TARGETS_SCHEMA);
+    assert_eq!(targets["targets"][0]["name"], "fused_moe_kernel");
+    assert_eq!(targets["targets"][0]["action"], "primary_target");
 
     let bad = run(vec![
         "profile".into(),
@@ -1846,4 +1854,206 @@ fn profile_what_if_cli_reports_overlap_starvation_and_perturbation_impact() {
         "bad_spec".into(),
     ]);
     assert_eq!(bad.code, 2, "{bad}");
+}
+
+#[test]
+fn kl_select_cli_ranks_items_and_prunes_sampled_corpus() {
+    use sonde_llm::kl::sampled::{SAMPLED_CORPUS_SCHEMA, SampledCorpus, SampledItem, load_corpus, prompt_sha256};
+    use sonde_llm::kl::{Alt, Item, PROMPT_LOGPROBS, Position, Record, SCHEMA};
+    use sonde_llm::schema::ToolInfo;
+
+    let dir = tempfile::tempdir().unwrap();
+    let specs = [("s0", "code"), ("s1", "math"), ("n0", "prose"), ("n1", "prose"), ("n2", "tools"), ("n3", "code")];
+    let mut corpus = SampledCorpus {
+        schema: SAMPLED_CORPUS_SCHEMA.into(),
+        created_utc: "2026-01-01T00:00:00Z".into(),
+        model: "demo".into(),
+        max_tokens: Some(8),
+        corpus_sha256: String::new(),
+        items: specs
+            .iter()
+            .enumerate()
+            .map(|(i, (id, cat))| {
+                let mut item = SampledItem {
+                    id: (*id).into(),
+                    category: (*cat).into(),
+                    thinking: false,
+                    seed: Some(2000 + i as u64),
+                    depth_target: None,
+                    messages: Some(json!([{"role": "user", "content": format!("item {id}")}])),
+                    tools: None,
+                    extra_body: None,
+                    prompt_sha256: None,
+                    prompt_token_ids: vec![1, 2, 3],
+                    completion_token_ids: vec![10 + i as u64, 20, 30, 40],
+                    finish_reason: Some("stop".into()),
+                };
+                item.prompt_sha256 = Some(prompt_sha256(&item.prompt()));
+                item
+            })
+            .collect(),
+        text_tier: None,
+    };
+    corpus.corpus_sha256 = corpus.expected_sha256();
+    let corpus_path = dir.path().join("corpus.json.gz");
+    sonde_llm::kl::io::write(&corpus_path, &corpus).unwrap();
+
+    let pos = |p0: f64| {
+        let p0 = p0.clamp(1e-6, 1.0 - 1e-6);
+        Position {
+            id: Some(1),
+            text: Some("a".into()),
+            logprob: Some(p0.ln()),
+            top: vec![
+                Alt { id: Some(1), text: Some("a".into()), logprob: p0.ln() },
+                Alt { id: Some(2), text: Some("b".into()), logprob: (1.0 - p0).ln() },
+                Alt { id: Some(3), text: Some("c".into()), logprob: -20.0 },
+                Alt { id: Some(4), text: Some("d".into()), logprob: -21.0 },
+                Alt { id: Some(5), text: Some("e".into()), logprob: -22.0 },
+            ],
+        }
+    };
+    let make_rec = |label: &str, probs: [f64; 6]| Record {
+        schema: SCHEMA.into(),
+        tool: ToolInfo::default(),
+        created_utc: "2026-01-01T00:00:00Z".into(),
+        model: "demo".into(),
+        label: Some(label.into()),
+        image_digest: None,
+        method: PROMPT_LOGPROBS.into(),
+        corpus_sha256: corpus.corpus_sha256.clone(),
+        top_logprobs: 5,
+        items: specs
+            .iter()
+            .zip(probs)
+            .map(|((id, cat), p)| Item { id: (*id).into(), category: (*cat).into(), positions: vec![pos(p); 4] })
+            .collect(),
+        producer: None,
+        text_tier: None,
+        unknown_fields: Vec::new(),
+    };
+
+    let ref_path = dir.path().join("ref.json");
+    let c0_path = dir.path().join("fp8.json");
+    let c1_path = dir.path().join("fitq.json");
+    let c2_path = dir.path().join("int4.json");
+    sonde_llm::kl::io::write(&ref_path, &make_rec("ref", [0.90; 6])).unwrap();
+    sonde_llm::kl::io::write(&c0_path, &make_rec("fp8", [0.88, 0.87, 0.55, 0.88, 0.60, 0.87])).unwrap();
+    sonde_llm::kl::io::write(&c1_path, &make_rec("fitq", [0.75, 0.74, 0.87, 0.58, 0.85, 0.60])).unwrap();
+    sonde_llm::kl::io::write(&c2_path, &make_rec("int4", [0.48, 0.45, 0.74, 0.76, 0.72, 0.78])).unwrap();
+
+    let out_json = dir.path().join("select.json");
+    let out_md = dir.path().join("select.md");
+    let out_corpus = dir.path().join("pruned.json.gz");
+
+    let r = run(vec![
+        "kl".into(),
+        "select".into(),
+        "--ref".into(),
+        ref_path.to_str().unwrap().into(),
+        c0_path.to_str().unwrap().into(),
+        c1_path.to_str().unwrap().into(),
+        c2_path.to_str().unwrap().into(),
+        "--top".into(),
+        "2".into(),
+        "--corpus".into(),
+        corpus_path.to_str().unwrap().into(),
+        "--corpus-out".into(),
+        out_corpus.to_str().unwrap().into(),
+        "--out".into(),
+        out_json.to_str().unwrap().into(),
+        "--markdown".into(),
+        out_md.to_str().unwrap().into(),
+    ]);
+    assert_eq!(r.code, 0, "{r}");
+    assert!(r.out.contains("KL Signal-Informed Selection (2/6 items"), "{r}");
+
+    let doc: Value = serde_json::from_str(&std::fs::read_to_string(&out_json).unwrap()).unwrap();
+    assert_eq!(doc["schema"], "sonde-llm/kl-select/v1");
+    assert_eq!(doc["selected_items"], json!(2));
+    assert!(doc["selected"]["g_relative"].as_f64().unwrap() > doc["random_g_at_k"].as_f64().unwrap());
+    let mut ids: Vec<&str> = doc["selected_ids"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec!["s0", "s1"]);
+    assert!(std::fs::read_to_string(&out_md).unwrap().contains("Arm-mean correlation"));
+
+    let pruned = load_corpus(&out_corpus).unwrap();
+    assert_eq!(pruned.items.len(), 2);
+    assert_eq!(pruned.corpus_sha256, pruned.expected_sha256());
+
+    let bad = run(vec![
+        "kl".into(),
+        "select".into(),
+        "--ref".into(),
+        ref_path.to_str().unwrap().into(),
+        c0_path.to_str().unwrap().into(),
+        c1_path.to_str().unwrap().into(),
+        "--fraction".into(),
+        "0".into(),
+    ]);
+    assert_eq!(bad.code, 2, "{bad}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kl_score_early_stop_aborts_broken_candidate_and_completes_healthy_one() {
+    let (reference, shifted) =
+        (start(Mode::default()).await, start(Mode { faults: vec!["kl_shift"], ..Default::default() }).await);
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+    let ref_rec = path("ref.json");
+    let r = run_async(&["kl", "record", "--base-url", &reference.base, "--top-logprobs", "8", "--out", &ref_rec]).await;
+    assert_eq!(r.code, 0, "{r}");
+
+    // Missing threshold with --early-stop is invalid input (exit 2).
+    let bad = run_async(&["kl", "score", "--ref", &ref_rec, "--base-url", &shifted.base, "--early-stop"]).await;
+    assert_eq!(bad.code, 2, "{bad}");
+
+    // Shifted candidate (~75% top-1) against --min-top1 0.95 aborts early as FAIL before all 16 items finish,
+    // and refuses to write a partial candidate record to --out.
+    let partial_out = dir.path().join("partial.json");
+    let fail_json = path("fail.json");
+    let r = run_async(&[
+        "kl",
+        "score",
+        "--ref",
+        &ref_rec,
+        "--base-url",
+        &shifted.base,
+        "--min-top1",
+        "0.95",
+        "--early-stop",
+        "--out",
+        partial_out.to_str().unwrap(),
+        "--json-out",
+        &fail_json,
+    ])
+    .await;
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("early-stopped FAIL after"), "{r}");
+    assert!(!partial_out.exists(), "partial --out record must not be written on early-stop");
+    let fj: Value = serde_json::from_str(&std::fs::read_to_string(&fail_json).unwrap()).unwrap();
+    assert_eq!(fj["status"], "FAIL");
+
+    // Healthy candidate scores the full corpus (all 16 items), writes --out, and passes.
+    let ok_out = dir.path().join("healthy.json");
+    let r = run_async(&[
+        "kl",
+        "score",
+        "--ref",
+        &ref_rec,
+        "--base-url",
+        &reference.base,
+        "--max-kl",
+        "0.01",
+        "--min-top1",
+        "0.99",
+        "--early-stop",
+        "--out",
+        ok_out.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(r.code, 0, "{r}");
+    assert!(ok_out.exists(), "full healthy record should be written");
+    let ok_rec: Value = serde_json::from_str(&std::fs::read_to_string(&ok_out).unwrap()).unwrap();
+    assert_eq!(ok_rec["items"].as_array().unwrap().len(), 16);
 }

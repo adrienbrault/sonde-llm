@@ -433,6 +433,7 @@ mod tests {
                 },
             ],
             position_buckets: Vec::new(),
+            hesitation: None,
             worst: vec![Worst {
                 item: "prose-story".into(),
                 category: "prose".into(),

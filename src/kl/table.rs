@@ -308,6 +308,10 @@ pub struct Group {
     pub arms: Vec<Arm>,
     /// Each arm against the next.
     pub order: Vec<Order>,
+    /// Generalizability Theory (G-theory) reliability across `arms × shared categories` when >=2 arms and >=2 shared
+    /// categories exist.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reliability: Option<crate::stats::gtheory::GStudy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -478,6 +482,7 @@ pub fn build(l: Loaded, arms: &Arms) -> Table {
                 .map(|a| (a.mean_kl.max - a.mean_kl.min, a.arm.as_str()))
                 .max_by(|x, y| x.0.total_cmp(&y.0));
             let order = arms.windows(2).map(|w| order(&w[0], &w[1], &g.controls, rh, widest)).collect();
+            let reliability = group_reliability(&arms);
             Group {
                 corpus: corpus_name(&corpus_sha256),
                 reference,
@@ -488,6 +493,7 @@ pub fn build(l: Loaded, arms: &Arms) -> Table {
                 control_spread,
                 arms,
                 order,
+                reliability,
             }
         })
         .collect::<Vec<Group>>();
@@ -511,6 +517,32 @@ pub fn build(l: Loaded, arms: &Arms) -> Table {
         groups,
         missing,
     }
+}
+
+/// Two-way G-study across `arms × shared categories` (using each arm's mean KL per category across its runs).
+fn group_reliability(arms: &[Arm]) -> Option<crate::stats::gtheory::GStudy> {
+    if arms.len() < 2 {
+        return None;
+    }
+    let arm_cat_means: Vec<BTreeMap<&str, f64>> = arms
+        .iter()
+        .map(|a| {
+            let mut sums: BTreeMap<&str, (f64, usize)> = BTreeMap::new();
+            for c in a.runs.iter().flat_map(|r| &r.categories) {
+                let e = sums.entry(c.category.as_str()).or_insert((0.0, 0));
+                e.0 += c.mean_kl;
+                e.1 += 1;
+            }
+            sums.into_iter().map(|(k, (s, n))| (k, s / n as f64)).collect()
+        })
+        .collect();
+    let shared: Vec<&str> =
+        arm_cat_means[0].keys().copied().filter(|cat| arm_cat_means[1..].iter().all(|m| m.contains_key(cat))).collect();
+    if shared.len() < 2 {
+        return None;
+    }
+    let matrix: Vec<Vec<f64>> = arm_cat_means.iter().map(|m| shared.iter().map(|cat| m[cat]).collect()).collect();
+    crate::stats::gtheory::g_study(&matrix)
 }
 
 /// The identity alone, or with what tells it apart from another arm of the same identity.
@@ -787,6 +819,14 @@ pub fn to_markdown(t: &Table) -> String {
                 let verdict = if o.resolved { "resolved" } else { "not resolved" };
                 s += &format!("- {} below {}: {verdict}, {}\n", cell(&o.lower), cell(&o.higher), o.reason);
             }
+        }
+        if let Some(ref rel) = g.reliability {
+            s += &format!(
+                "\nReliability (G-theory, {} arms × {} categories): {}.\n",
+                rel.arms,
+                rel.items,
+                rel.summary()
+            );
         }
         let notes: Vec<String> =
             g.arms.iter().flat_map(|a| a.notes.iter().map(move |n| format!("{}: {n}", cell(&a.arm)))).collect();

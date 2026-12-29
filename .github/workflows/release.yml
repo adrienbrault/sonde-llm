@@ -29,8 +29,9 @@ jobs:
           # Static musl binaries, built in the same Alpine toolchain as the Docker image, on native runners.
           - { name: x86_64-unknown-linux-musl, os: ubuntu-24.04, kind: musl, targets: x86_64-unknown-linux-musl }
           - { name: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, kind: musl, targets: aarch64-unknown-linux-musl }
-          # Build both macOS architectures on a single arm64 runner to avoid competing for two macOS runners in parallel.
-          - { name: apple-darwin, os: macos-15, kind: macos, targets: "aarch64-apple-darwin x86_64-apple-darwin", rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+          # Build both macOS architectures on macos-15-intel (universal Xcode SDK cross-compiles arm64 cleanly and
+          # avoids GitHub's congested hosted macOS arm64 runner queue).
+          - { name: apple-darwin, os: macos-15-intel, kind: macos, targets: "aarch64-apple-darwin x86_64-apple-darwin", rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
     steps:
       - uses: actions/checkout@v4
 
@@ -108,11 +109,25 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          host_arch=$(uname -m)
           for target in ${{ matrix.targets }}; do
             bin="target/${target}/release/sonde-llm"
             file "$bin"
             case "$target" in
-              x86_64-apple-darwin) [[ "$(lipo -archs "$bin")" == x86_64 ]] ;;
+              x86_64-apple-darwin)
+                if [[ "$host_arch" == x86_64 ]]; then
+                  "$bin" --version | tee /dev/stderr | grep -q "($SONDE_LLM_BUILD)"
+                else
+                  [[ "$(lipo -archs "$bin")" == x86_64 ]]
+                fi
+                ;;
+              aarch64-apple-darwin)
+                if [[ "$host_arch" == arm64 || "$host_arch" == aarch64 ]]; then
+                  "$bin" --version | tee /dev/stderr | grep -q "($SONDE_LLM_BUILD)"
+                else
+                  [[ "$(lipo -archs "$bin")" == arm64 ]]
+                fi
+                ;;
               *) "$bin" --version | tee /dev/stderr | grep -q "($SONDE_LLM_BUILD)" ;;
             esac
           done

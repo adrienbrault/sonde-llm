@@ -14,6 +14,7 @@ pub mod diff;
 pub mod export;
 pub mod io;
 pub mod sampled;
+pub mod select;
 pub mod table;
 
 use std::collections::{BTreeMap, HashMap};
@@ -409,6 +410,62 @@ pub async fn record_preset(
     }))
 }
 
+/// Scores one item from a sampled corpus by teacher-forcing `[prompt_token_ids..., completion_token_ids...]` through
+/// `/v1/completions` with `prompt_logprobs = k` and keeping only the completion positions.
+async fn score_sampled_item(ctx: &Ctx, it: &sampled::SampledItem, k: u32) -> Result<Result<Item, String>, ApiError> {
+    let mut full_ids = Vec::with_capacity(it.prompt_token_ids.len() + it.completion_token_ids.len());
+    full_ids.extend_from_slice(&it.prompt_token_ids);
+    full_ids.extend_from_slice(&it.completion_token_ids);
+    let req = json!({
+        "model": ctx.client.model,
+        "prompt": full_ids,
+        "max_tokens": 1,
+        "temperature": 0,
+        "stream": false,
+        "prompt_logprobs": k,
+    });
+    let body = match ctx.client.post_json("/completions", &req).await {
+        Ok(b) => b,
+        Err(e) if matches!(e.status(), Some(404 | 405 | 501)) => {
+            return Ok(Err(format!(
+                "the server has no /v1/completions route (HTTP {}): teacher-forced KL needs /v1/completions with \
+                 prompt_logprobs",
+                e.status().unwrap_or_default()
+            )));
+        }
+        Err(e) if matches!(e.status(), Some(400 | 422)) => {
+            return Ok(Err(format!("{}: /v1/completions refused token-ID prompt_logprobs ({e})", it.id)));
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(all_pos) = parse_prompt_logprobs(&body, k, Some(&full_ids)) else {
+        return Ok(Err(format!("{}: prompt_logprobs missing or malformed in response", it.id)));
+    };
+    if all_pos.len() != full_ids.len() {
+        return Ok(Err(format!(
+            "{}: expected {} prompt_logprobs positions, got {}",
+            it.id,
+            full_ids.len(),
+            all_pos.len()
+        )));
+    }
+    let comp_pos: Vec<Position> = all_pos.into_iter().skip(it.prompt_token_ids.len()).collect();
+    let unplaced = comp_pos.iter().filter(|p| p.top.is_empty() || p.logprob.is_none()).count();
+    if unplaced > 0 {
+        return Ok(Err(format!(
+            "{}: {unplaced} of {} completion positions lacked their own logprob or top-k",
+            it.id,
+            comp_pos.len()
+        )));
+    }
+    let category = if it.thinking && !it.category.ends_with("-think") {
+        format!("{}-think", it.category)
+    } else {
+        it.category.clone()
+    };
+    Ok(Ok(Item { id: it.id.clone(), category, positions: comp_pos }))
+}
+
 /// Scores a sampled corpus (from `kl sample` or compatible tools) by teacher-forcing `[prompt_token_ids...,
 /// completion_token_ids...]` through `/v1/completions` with `prompt_logprobs = k` and keeping only the completion
 /// positions. Every server sees identical token IDs at the same depth.
@@ -421,57 +478,10 @@ pub async fn record_sampled(
 ) -> Result<Result<Record, String>, ApiError> {
     let mut items = Vec::with_capacity(corpus.items.len());
     for it in &corpus.items {
-        let mut full_ids = Vec::with_capacity(it.prompt_token_ids.len() + it.completion_token_ids.len());
-        full_ids.extend_from_slice(&it.prompt_token_ids);
-        full_ids.extend_from_slice(&it.completion_token_ids);
-        let req = json!({
-            "model": ctx.client.model,
-            "prompt": full_ids,
-            "max_tokens": 1,
-            "temperature": 0,
-            "stream": false,
-            "prompt_logprobs": k,
-        });
-        let body = match ctx.client.post_json("/completions", &req).await {
-            Ok(b) => b,
-            Err(e) if matches!(e.status(), Some(404 | 405 | 501)) => {
-                return Ok(Err(format!(
-                    "the server has no /v1/completions route (HTTP {}): teacher-forced KL needs /v1/completions with \
-                     prompt_logprobs",
-                    e.status().unwrap_or_default()
-                )));
-            }
-            Err(e) if matches!(e.status(), Some(400 | 422)) => {
-                return Ok(Err(format!("{}: /v1/completions refused token-ID prompt_logprobs ({e})", it.id)));
-            }
-            Err(e) => return Err(e),
-        };
-        let Some(all_pos) = parse_prompt_logprobs(&body, k, Some(&full_ids)) else {
-            return Ok(Err(format!("{}: prompt_logprobs missing or malformed in response", it.id)));
-        };
-        if all_pos.len() != full_ids.len() {
-            return Ok(Err(format!(
-                "{}: expected {} prompt_logprobs positions, got {}",
-                it.id,
-                full_ids.len(),
-                all_pos.len()
-            )));
+        match score_sampled_item(ctx, it, k).await? {
+            Ok(item) => items.push(item),
+            Err(reason) => return Ok(Err(reason)),
         }
-        let comp_pos: Vec<Position> = all_pos.into_iter().skip(it.prompt_token_ids.len()).collect();
-        let unplaced = comp_pos.iter().filter(|p| p.top.is_empty() || p.logprob.is_none()).count();
-        if unplaced > 0 {
-            return Ok(Err(format!(
-                "{}: {unplaced} of {} completion positions lacked their own logprob or top-k",
-                it.id,
-                comp_pos.len()
-            )));
-        }
-        let category = if it.thinking && !it.category.ends_with("-think") {
-            format!("{}-think", it.category)
-        } else {
-            it.category.clone()
-        };
-        items.push(Item { id: it.id.clone(), category, positions: comp_pos });
     }
     Ok(Ok(Record {
         schema: SCHEMA.into(),
@@ -488,6 +498,263 @@ pub async fn record_sampled(
         text_tier: corpus.text_tier,
         unknown_fields: Vec::new(),
     }))
+}
+
+/// Configuration for anytime-valid early stopping during `kl score --early-stop`.
+#[derive(Debug, Clone, Copy)]
+pub struct EarlyStopConfig {
+    /// Anytime-valid Type-I error budget $\alpha \in (0, 0.5]$ for the betting e-process.
+    pub alpha: f64,
+    /// Minimum items scored before an e-process rejection can abort (deterministic impossibility can abort at item 1).
+    pub min_items: usize,
+}
+
+impl Default for EarlyStopConfig {
+    fn default() -> Self {
+        Self { alpha: crate::stats::eprocess::DEFAULT_ALPHA, min_items: crate::stats::eprocess::DEFAULT_MIN_ITEMS }
+    }
+}
+
+/// Result of [`score_early_stop`]: the scored candidate record (full or partial), its comparison, and stop details.
+#[derive(Debug, Clone)]
+pub struct EarlyStopOutcome {
+    pub record: Record,
+    pub comparison: Comparison,
+    pub stopped_early: bool,
+    pub items_scored: usize,
+    pub total_items: usize,
+    pub stop_reason: Option<String>,
+}
+
+/// Score a server against `reference` item-by-item with exact deterministic fail-fast bounds plus an anytime-valid
+/// empirical-Bernstein betting e-process (`src/stats/eprocess.rs`). Never certifies `PASS` early on incomplete
+/// coverage: healthy candidates always score the full corpus, while broken quant/kernel candidates abort as `FAIL`
+/// after only a few items.
+#[allow(clippy::too_many_arguments)]
+pub async fn score_early_stop(
+    ctx: &Ctx,
+    reference: &Record,
+    corpus: Option<&sampled::SampledCorpus>,
+    preset: CorpusPreset,
+    label: Option<String>,
+    image_digest: Option<String>,
+    thresholds: Thresholds,
+    cfg: EarlyStopConfig,
+) -> Result<Result<EarlyStopOutcome, String>, ApiError> {
+    use crate::stats::eprocess::BettingEProcess;
+
+    if let Err(e) = thresholds.validate() {
+        return Ok(Err(e));
+    }
+    if thresholds.max_kl.is_none() && thresholds.min_top1.is_none() {
+        return Ok(Err("--early-stop requires --max-kl or --min-top1".into()));
+    }
+    if !(cfg.alpha.is_finite() && cfg.alpha > 0.0 && cfg.alpha <= 0.5) {
+        return Ok(Err(format!("--early-stop-alpha must be in (0, 0.5], got {}", cfg.alpha)));
+    }
+
+    let k = reference.top_logprobs.max(MIN_TOP_LOGPROBS);
+    let total_items = match corpus {
+        Some(c) => c.items.len(),
+        None => preset_items(preset).len(),
+    };
+    let total_ref_positions: usize =
+        reference.items.iter().flat_map(|it| &it.positions).filter(|p| !p.top.is_empty()).count();
+
+    let mut kl_ep = thresholds.max_kl.and_then(|m| BettingEProcess::upper_kl(m, cfg.alpha, cfg.min_items));
+    let mut t1_ep = thresholds.min_top1.and_then(|m| BettingEProcess::lower_rate(m, cfg.alpha, cfg.min_items));
+
+    let mut kl_sum_total = 0.0_f64;
+    let mut top1_misses_total = 0usize;
+    let mut scored_items: Vec<Item> = Vec::with_capacity(total_items);
+    let mut stop_reason: Option<String> = None;
+    let mut chosen_method = PROMPT_LOGPROBS.to_string();
+
+    let preset_list = preset_items(preset);
+    for idx in 0..total_items {
+        let cand_item = match corpus {
+            Some(c) => match score_sampled_item(ctx, &c.items[idx], k).await? {
+                Ok(it) => it,
+                Err(reason) => return Ok(Err(reason)),
+            },
+            None => {
+                let (id, cat, text) = preset_list[idx];
+                if idx == 0 {
+                    let mut methods = vec![PROMPT_LOGPROBS, ECHO];
+                    if reference.method == ECHO {
+                        methods = vec![ECHO, PROMPT_LOGPROBS];
+                    }
+                    let mut tried = Vec::new();
+                    let mut got = None;
+                    for m in methods {
+                        match score(ctx, text, m, k).await {
+                            Ok(Ok(ps)) => {
+                                chosen_method = m.into();
+                                got = Some(ps);
+                                break;
+                            }
+                            Ok(Err(reason)) => tried.push(reason),
+                            Err(e) if matches!(e.status(), Some(404 | 405 | 501)) => {
+                                return Ok(Err(format!(
+                                    "the server has no /v1/completions route (HTTP {}): teacher-forced KL needs \
+                                     /v1/completions with prompt_logprobs",
+                                    e.status().unwrap_or_default()
+                                )));
+                            }
+                            Err(e) if matches!(e.status(), Some(400 | 422)) => {
+                                tried.push(format!("{m}: refused ({e})"));
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    let Some(positions) = got else {
+                        return Ok(Err(format!("no teacher-forced prompt logprobs ({})", tried.join("; "))));
+                    };
+                    Item { id: id.into(), category: cat.into(), positions }
+                } else {
+                    match score(ctx, text, &chosen_method, k).await? {
+                        Ok(positions) => Item { id: id.into(), category: cat.into(), positions },
+                        Err(reason) => return Ok(Err(format!("{id}: {reason}"))),
+                    }
+                }
+            }
+        };
+
+        // Score this item immediately against its matching reference item.
+        if let Some(ri) = reference.items.iter().find(|r| r.id == cand_item.id)
+            && ri.positions.len() == cand_item.positions.len()
+        {
+            let use_ids = ri.positions.iter().flat_map(|p| &p.top).all(|a| a.id.is_some())
+                && cand_item.positions.iter().flat_map(|p| &p.top).all(|a| a.id.is_some());
+            let mut item_kl_sum = 0.0_f64;
+            let mut item_t1_miss = 0usize;
+            let mut item_scored = 0usize;
+            for (a, b) in ri.positions.iter().zip(&cand_item.positions) {
+                if a.top.is_empty() || b.top.is_empty() {
+                    continue;
+                }
+                let (Some(p), Some(q)) =
+                    (distribution(&a.top, k as usize, use_ids), distribution(&b.top, k as usize, use_ids))
+                else {
+                    continue;
+                };
+                let Some(d) = kl_divergence(&p, &q) else { continue };
+                let same1 = p.first().map(|x| &x.0) == q.first().map(|x| &x.0);
+                item_kl_sum += d;
+                if !same1 {
+                    item_t1_miss += 1;
+                }
+                item_scored += 1;
+            }
+            if item_scored > 0 {
+                kl_sum_total += item_kl_sum;
+                top1_misses_total += item_t1_miss;
+                let item_mean_kl = item_kl_sum / item_scored as f64;
+                let item_top1 = 1.0 - item_t1_miss as f64 / item_scored as f64;
+                let e_kl = kl_ep.as_mut().map(|ep| ep.observe(item_mean_kl));
+                let e_t1 = t1_ep.as_mut().map(|ep| ep.observe(item_top1));
+                let e_tag = match (e_kl, e_t1) {
+                    (Some(a), Some(b)) => format!("  e_kl={a:.1}  e_top1={b:.1}"),
+                    (Some(a), None) => format!("  e_kl={a:.1}"),
+                    (None, Some(b)) => format!("  e_top1={b:.1}"),
+                    (None, None) => String::new(),
+                };
+                eprintln!(
+                    "[kl {}/{}] {}  mean_kl={item_mean_kl:.4}  top1={:.1}%{e_tag}",
+                    idx + 1,
+                    total_items,
+                    cand_item.id,
+                    item_top1 * 100.0
+                );
+
+                let done = idx + 1;
+                if done < total_items {
+                    if let Some(max_kl) = thresholds.max_kl
+                        && total_ref_positions > 0
+                        && kl_sum_total > max_kl * total_ref_positions as f64
+                    {
+                        let min_possible = kl_sum_total / total_ref_positions as f64;
+                        stop_reason = Some(format!(
+                            "early-stopped FAIL after {done}/{total_items} items (deterministic): cumulative KL \
+                             already guarantees full-corpus mean KL >= {min_possible:.4} > --max-kl {max_kl}"
+                        ));
+                    } else if let Some(min_top1) = thresholds.min_top1
+                        && total_ref_positions > 0
+                        && (top1_misses_total as f64) > (1.0 - min_top1) * total_ref_positions as f64
+                    {
+                        let max_possible = 1.0 - top1_misses_total as f64 / total_ref_positions as f64;
+                        stop_reason = Some(format!(
+                            "early-stopped FAIL after {done}/{total_items} items (deterministic): {top1_misses_total} \
+                             top-1 misses already cap full-corpus top-1 <= {:.2} % < --min-top1 {min_top1}",
+                            max_possible * 100.0
+                        ));
+                    } else if let Some(ref ep) = kl_ep
+                        && ep.rejected()
+                    {
+                        stop_reason = Some(format!(
+                            "early-stopped FAIL after {done}/{total_items} items (anytime-valid e-process: \
+                             E={:.1} >= {:.1} at alpha={}, mean KL exceeds --max-kl {})",
+                            ep.e_value(),
+                            ep.rejection_level(),
+                            ep.alpha(),
+                            ep.threshold()
+                        ));
+                    } else if let Some(ref ep) = t1_ep
+                        && ep.rejected()
+                    {
+                        stop_reason = Some(format!(
+                            "early-stopped FAIL after {done}/{total_items} items (anytime-valid e-process: \
+                             E={:.1} >= {:.1} at alpha={}, top-1 below --min-top1 {})",
+                            ep.e_value(),
+                            ep.rejection_level(),
+                            ep.alpha(),
+                            ep.threshold()
+                        ));
+                    }
+                }
+            }
+        }
+
+        scored_items.push(cand_item);
+        if stop_reason.is_some() {
+            break;
+        }
+    }
+
+    let items_scored = scored_items.len();
+    let stopped_early = stop_reason.is_some();
+    let record = Record {
+        schema: SCHEMA.into(),
+        tool: ToolInfo::default(),
+        created_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        model: ctx.client.model.clone(),
+        label,
+        image_digest,
+        method: chosen_method.clone(),
+        corpus_sha256: reference.corpus_sha256.clone(),
+        top_logprobs: k,
+        items: scored_items,
+        producer: Some(producer(ctx, &chosen_method).await),
+        text_tier: reference.text_tier,
+        unknown_fields: Vec::new(),
+    };
+    let mut ref_used = reference.clone();
+    if stopped_early {
+        let kept_ids: std::collections::BTreeSet<&str> = record.items.iter().map(|it| it.id.as_str()).collect();
+        ref_used.items.retain(|it| kept_ids.contains(it.id.as_str()));
+    }
+    let mut comparison = match compare(&ref_used, &record, thresholds) {
+        Ok(c) => c,
+        Err(e) => return Ok(Err(e)),
+    };
+    if let Some(ref why) = stop_reason {
+        comparison.status = Status::Fail;
+        comparison.notes.push(why.clone());
+        if comparison.breaches.is_empty() {
+            comparison.breaches.push(why.clone());
+        }
+    }
+    Ok(Ok(EarlyStopOutcome { record, comparison, stopped_early, items_scored, total_items, stop_reason }))
 }
 
 /// `kl compare` limits; each one absent is not judged.
@@ -578,6 +845,31 @@ pub struct PositionBucketStats {
     pub top1_agreement: f64,
 }
 
+/// Hesitation / backtracking discourse-marker drift (Lotfi et al., arXiv:2606.00206): quantized reasoning models
+/// tend to shift probability mass onto hesitation tokens ("wait", "but", "alternatively", ...) at high-entropy
+/// positions, inflating chain-of-thought length while degrading accuracy.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HesitationStats {
+    pub positions: usize,
+    pub mean_kl: f64,
+    pub ref_mass: f64,
+    pub cand_mass: f64,
+    pub delta_mass: f64,
+    pub mass_ratio: f64,
+}
+
+/// Normalized hesitation / backtracking markers linked to quantized reasoning overthinking (Lotfi et al., 2026).
+const HESITATION_MARKERS: [&str; 10] =
+    ["wait", "but", "however", "actually", "alternatively", "hmm", "instead", "hold", "recheck", "oops"];
+
+/// Returns `true` when `raw` (a single subword token string) normalizes to one of [`HESITATION_MARKERS`].
+pub fn is_hesitation_token(raw: &str) -> bool {
+    let trimmed = raw
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{2581}' || c == '\u{0120}' || c.is_ascii_punctuation())
+        .to_ascii_lowercase();
+    HESITATION_MARKERS.contains(&trimmed.as_str())
+}
+
 /// Token-length cutoff separating short items from thresholded prefill kernels (e.g. `M >= 128`).
 pub const LENGTH_BUCKET_CUTOFF: usize = 128;
 
@@ -647,6 +939,8 @@ pub struct Comparison {
     pub length_buckets: Vec<LengthBucketStats>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub position_buckets: Vec<PositionBucketStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hesitation: Option<HesitationStats>,
     pub worst: Vec<Worst>,
     pub thresholds: Thresholds,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -881,6 +1175,8 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
     let mut long_bucket: (Vec<f64>, Vec<f64>) = (Vec::new(), Vec::new());
     // 1-based scored position within each item: 0=pos 1..5, 1=pos 6..15, 2=pos 16..50, 3=pos 51+.
     let mut pos_buckets: [(Vec<f64>, Vec<f64>); 4] = Default::default();
+    let mut hes_kls: Vec<f64> = Vec::new();
+    let (mut hes_ref_mass_sum, mut hes_cand_mass_sum) = (0.0_f64, 0.0_f64);
     let mut ranked: Vec<(f64, usize, usize)> = Vec::new();
     let (mut uncovered, mut unverified) = (0usize, 0usize);
     for (ii, ri) in r.items.iter().enumerate() {
@@ -967,6 +1263,25 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
             };
             pb.0.push(d);
             pb.1.push(f64::from(u8::from(same1)));
+            // Track probability mass shift onto hesitation/backtracking markers (arXiv:2606.00206).
+            if a.top.iter().take(k).any(|alt| alt.text.as_deref().is_some_and(is_hesitation_token)) {
+                let mass_of = |alts: &[Alt]| -> f64 {
+                    let raw_sum: f64 =
+                        alts.iter().take(k).filter(|x| x.logprob.is_finite()).map(|x| x.logprob.exp()).sum();
+                    let sc = if raw_sum > 1.0 { 1.0 / raw_sum } else { 1.0 };
+                    alts.iter()
+                        .take(k)
+                        .filter(|x| x.text.as_deref().is_some_and(is_hesitation_token) && x.logprob.is_finite())
+                        .map(|x| x.logprob.exp() * sc)
+                        .sum()
+                };
+                let rm = mass_of(&a.top);
+                if rm > 0.0 {
+                    hes_kls.push(d);
+                    hes_ref_mass_sum += rm;
+                    hes_cand_mass_sum += mass_of(&b.top);
+                }
+            }
             ranked.push((d, ii, pi));
         }
     }
@@ -1062,6 +1377,32 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
             early.mean_kl, ratio, tail.mean_kl
         ));
     }
+    let hesitation = if !hes_kls.is_empty() && hes_ref_mass_sum > 0.0 {
+        let n_h = hes_kls.len() as f64;
+        let ref_mass = hes_ref_mass_sum / n_h;
+        let cand_mass = hes_cand_mass_sum / n_h;
+        let delta_mass = cand_mass - ref_mass;
+        let mass_ratio = cand_mass / ref_mass;
+        if hes_kls.len() >= 5 && delta_mass >= 0.02 && mass_ratio >= 1.15 {
+            notes.push(format!(
+                "hesitation-token probability mass rose from {:.1}% to {:.1}% ({mass_ratio:.2}x across {} positions): \
+                 quantization may inflate reasoning/CoT length via overthinking markers (arXiv:2606.00206)",
+                ref_mass * 100.0,
+                cand_mass * 100.0,
+                hes_kls.len()
+            ));
+        }
+        Some(HesitationStats {
+            positions: hes_kls.len(),
+            mean_kl: mean(&hes_kls),
+            ref_mass,
+            cand_mass,
+            delta_mass,
+            mass_ratio,
+        })
+    } else {
+        None
+    };
     let status = if !breaches.is_empty() {
         Status::Fail
     } else if kls.is_empty() || uncovered > 0 {
@@ -1142,6 +1483,7 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
             Vec::new()
         },
         position_buckets,
+        hesitation,
         worst,
         thresholds: t,
         breaches,
@@ -1224,6 +1566,17 @@ impl Comparison {
                 b.mean_kl,
                 b.max_kl,
                 b.top1_agreement * 100.0
+            );
+        }
+        if let Some(ref h) = self.hesitation {
+            s += &format!(
+                "hesitation: {} positions  mean KL {:.4}  mass ref {:.1}% -> cand {:.1}% (Δ {:+.1}%, {:.2}x)\n",
+                h.positions,
+                h.mean_kl,
+                h.ref_mass * 100.0,
+                h.cand_mass * 100.0,
+                h.delta_mass * 100.0,
+                h.mass_ratio
             );
         }
         let list =
@@ -1657,5 +2010,50 @@ mod tests {
         );
         let term = cmp_spike.terminal();
         assert!(term.contains("pos 1..5") && term.contains("pos 51+"), "{term}");
+    }
+
+    #[test]
+    fn compare_tracks_hesitation_token_drift_and_flags_overthinking() {
+        let pos_h = |p_wait: f64| Position {
+            id: Some(1),
+            text: Some("So".into()),
+            logprob: Some((1.0 - p_wait).ln()),
+            top: vec![
+                Alt { id: Some(1), text: Some("So".into()), logprob: (1.0 - p_wait).ln() },
+                Alt { id: Some(2), text: Some("▁Wait".into()), logprob: p_wait.ln() },
+                Alt { id: Some(3), text: Some("x".into()), logprob: -20.0 },
+                Alt { id: Some(4), text: Some("y".into()), logprob: -21.0 },
+                Alt { id: Some(5), text: Some("z".into()), logprob: -22.0 },
+            ],
+        };
+        let make = |p_wait: f64| Record {
+            schema: SCHEMA.into(),
+            tool: ToolInfo::default(),
+            created_utc: "2026-12-28T00:00:00Z".into(),
+            model: "m".into(),
+            label: None,
+            image_digest: None,
+            method: PROMPT_LOGPROBS.into(),
+            corpus_sha256: "sha256:hes-test".into(),
+            top_logprobs: 5,
+            items: vec![Item {
+                id: "think-0".into(),
+                category: "math".into(),
+                positions: std::iter::once(Position { id: Some(0), ..Default::default() })
+                    .chain((0..6).map(|_| pos_h(p_wait)))
+                    .collect(),
+            }],
+            producer: None,
+            text_tier: None,
+            unknown_fields: Vec::new(),
+        };
+        // Reference puts 10% on "▁Wait", quantized candidate shifts it up to 35% (3.5x -> CoT overthinking risk!).
+        let cmp = compare(&make(0.10), &make(0.35), Thresholds::default()).unwrap();
+        let h = cmp.hesitation.as_ref().expect("hesitation stats populated");
+        assert_eq!(h.positions, 6);
+        assert!((h.ref_mass - 0.10).abs() < 1e-6 && (h.cand_mass - 0.35).abs() < 1e-6, "{h:?}");
+        assert!(h.mass_ratio > 3.0, "{h:?}");
+        assert!(cmp.notes.iter().any(|n| n.contains("2606.00206")), "{:?}", cmp.notes);
+        assert!(cmp.terminal().contains("hesitation: 6 positions"), "{}", cmp.terminal());
     }
 }

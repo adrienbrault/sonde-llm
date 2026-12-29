@@ -1,5 +1,8 @@
-//! Small, explicit statistics (no interpolation surprises), and the paired rule a speed verdict applies ([`rule`]).
+//! Small, explicit statistics (no interpolation surprises), paired sequential rules ([`rule`]), and G-theory
+//! benchmark reliability & signal-informed item selection ([`gtheory`]).
 
+pub mod eprocess;
+pub mod gtheory;
 pub mod rule;
 
 pub fn median(xs: &[f64]) -> Option<f64> {

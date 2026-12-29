@@ -1772,6 +1772,7 @@ mod tests {
             }],
             length_buckets: Vec::new(),
             position_buckets: Vec::new(),
+            hesitation: None,
             worst: Vec::new(),
             thresholds: crate::kl::Thresholds::default(),
             breaches: Vec::new(),

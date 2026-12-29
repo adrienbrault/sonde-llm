@@ -508,6 +508,9 @@ pub(crate) enum ProfileCmd {
         /// Also write the structured report (`sonde-llm/profile-what-if/v1`) as JSON (`--out` is the same flag).
         #[arg(long, alias = "out", value_name = "FILE")]
         json_out: Option<PathBuf>,
+        /// Also write the ranked Amdahl optimization target queue (`sonde-llm/profile-targets/v1`) as JSON.
+        #[arg(long, value_name = "FILE")]
+        targets_out: Option<PathBuf>,
         /// Also write the Markdown summary here (`--markdown` is the same flag).
         #[arg(long, alias = "markdown", value_name = "FILE")]
         markdown_out: Option<PathBuf>,
@@ -570,6 +573,7 @@ pub(super) fn run_profile(cmd: ProfileCmd) -> anyhow::Result<i32> {
             steps,
             starvation_us,
             json_out,
+            targets_out,
             markdown_out,
         } => {
             let specs = if let Some(path) = buckets {
@@ -604,6 +608,9 @@ pub(super) fn run_profile(cmd: ProfileCmd) -> anyhow::Result<i32> {
             }
             if let Some(out) = json_out {
                 write_json(&out, &report)?;
+            }
+            if let Some(out) = targets_out {
+                write_json(&out, &report.targets_manifest())?;
             }
             Ok(0)
         }

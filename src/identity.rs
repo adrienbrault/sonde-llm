@@ -209,6 +209,20 @@ pub struct PromptResult {
     pub divergence: Option<Divergence>,
 }
 
+/// Reasoning-length & hesitation-marker drift across compared prompts that carried `reasoning_content`
+/// (Lotfi et al., arXiv:2606.00206: quantized reasoning models often inflate CoT length via overthinking markers).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ReasoningDrift {
+    pub prompts: usize,
+    pub base_reasoning_chars: usize,
+    pub cand_reasoning_chars: usize,
+    /// `cand_reasoning_chars / base_reasoning_chars` (1.0 when equal; absent when base had 0 reasoning chars).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_ratio: Option<f64>,
+    pub base_hesitations: usize,
+    pub cand_hesitations: usize,
+}
+
 /// `identity compare` output.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Comparison {
@@ -221,6 +235,8 @@ pub struct Comparison {
     pub diverged: usize,
     pub missing: usize,
     pub results: Vec<PromptResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_drift: Option<ReasoningDrift>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
@@ -327,9 +343,19 @@ pub fn compare(base: &Record, cand: &Record) -> Result<Comparison, String> {
         notes.push(format!("request fields differ: {}", differ.join(", ")));
     }
     let mut results = Vec::new();
+    let (mut r_prompts, mut base_r_chars, mut cand_r_chars, mut base_hes, mut cand_hes) = (0usize, 0, 0, 0, 0);
     for b in &base.entries {
         match cand.entries.iter().find(|c| c.name == b.name) {
-            Some(c) => results.push(compare_entry(b, c)),
+            Some(c) => {
+                if !b.reasoning.is_empty() || !c.reasoning.is_empty() {
+                    r_prompts += 1;
+                    base_r_chars += b.reasoning.chars().count();
+                    cand_r_chars += c.reasoning.chars().count();
+                    base_hes += count_hesitations(&b.reasoning);
+                    cand_hes += count_hesitations(&c.reasoning);
+                }
+                results.push(compare_entry(b, c));
+            }
             None => results.push(PromptResult {
                 name: b.name.clone(),
                 result: "missing".into(),
@@ -339,6 +365,29 @@ pub fn compare(base: &Record, cand: &Record) -> Result<Comparison, String> {
             }),
         }
     }
+    let reasoning_drift = (r_prompts > 0).then(|| {
+        let length_ratio = (base_r_chars > 0).then(|| crate::http::round3(cand_r_chars as f64 / base_r_chars as f64));
+        if base_r_chars >= 40 && length_ratio.is_some_and(|r| r >= 1.25) {
+            notes.push(format!(
+                "reasoning length inflated {:.2}x ({base_r_chars} -> {cand_r_chars} chars, hesitations {base_hes} -> \
+                 {cand_hes} across {r_prompts} prompt(s)): possible quantized overthinking (arXiv:2606.00206)",
+                length_ratio.unwrap_or(1.0)
+            ));
+        } else if cand_hes > base_hes + 2 {
+            notes.push(format!(
+                "reasoning hesitation markers rose from {base_hes} to {cand_hes} across {r_prompts} prompt(s) \
+                 (arXiv:2606.00206)"
+            ));
+        }
+        ReasoningDrift {
+            prompts: r_prompts,
+            base_reasoning_chars: base_r_chars,
+            cand_reasoning_chars: cand_r_chars,
+            length_ratio,
+            base_hesitations: base_hes,
+            cand_hesitations: cand_hes,
+        }
+    });
     let count = |r: &str| results.iter().filter(|p| p.result == r).count();
     let (identical, diverged, missing) = (count("identical"), count("diverged"), count("missing"));
     let identical_on =
@@ -372,8 +421,13 @@ pub fn compare(base: &Record, cand: &Record) -> Result<Comparison, String> {
         diverged,
         missing,
         results,
+        reasoning_drift,
         notes,
     })
+}
+
+fn count_hesitations(text: &str) -> usize {
+    text.split_whitespace().filter(|w| crate::kl::is_hesitation_token(w)).count()
 }
 
 fn quote(v: &Option<String>) -> String {
@@ -408,6 +462,13 @@ impl Comparison {
                     }
                 }
             }
+        }
+        if let Some(ref rd) = self.reasoning_drift {
+            let ratio = rd.length_ratio.map_or_else(|| "n/a".into(), |r| format!("{r:.2}x"));
+            out.push_str(&format!(
+                "reasoning: {} prompt(s), {} -> {} chars ({ratio}), hesitations {} -> {}\n",
+                rd.prompts, rd.base_reasoning_chars, rd.cand_reasoning_chars, rd.base_hesitations, rd.cand_hesitations
+            ));
         }
         for n in &self.notes {
             out.push_str(&format!("note: {n}\n"));
@@ -539,5 +600,21 @@ mod tests {
         let c = compare(&record(vec![ids(3, "x")]), &record(vec![ids(3, "y")])).unwrap();
         let (r, d) = (&c.results[0], c.results[0].divergence.as_ref().unwrap());
         assert_eq!((r.evidence.as_str(), d.index, d.cand.as_deref()), ("token_ids+text", 1, Some("y")));
+    }
+
+    #[test]
+    fn compare_tracks_reasoning_length_inflation_and_hesitation_markers() {
+        let base_r = "Step one computes 14:05 to 17:50 which is 3 hours and 45 minutes.";
+        let cand_r = "Step one computes 14:05 to 17:50. Wait, let me recheck. But actually 14 to 17 is 3 hours. \
+                      Wait, alternatively check minutes: 50 minus 5 is 45. Hmm, however let me recheck again.";
+        let base = record(vec![partial("reason", None, None, (base_r, "3h45m"), None)]);
+        let cand = record(vec![partial("reason", None, None, (cand_r, "3h45m"), None)]);
+        let c = compare(&base, &cand).unwrap();
+        let rd = c.reasoning_drift.as_ref().expect("reasoning drift populated");
+        assert_eq!(rd.prompts, 1);
+        assert!(rd.length_ratio.unwrap() > 2.0, "{rd:?}");
+        assert!(rd.cand_hesitations >= 5 && rd.base_hesitations == 0, "{rd:?}");
+        assert!(c.notes.iter().any(|n| n.contains("2606.00206")), "{:?}", c.notes);
+        assert!(c.terminal().contains("reasoning: 1 prompt(s)"), "{}", c.terminal());
     }
 }
