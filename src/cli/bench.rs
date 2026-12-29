@@ -117,8 +117,12 @@ pub(crate) struct BenchCmdArgs {
     /// pass "legacy" or "" for the legacy single-length cold prefill cell).
     #[arg(long, value_name = "DEPTHS")]
     pub(super) prefill_ramp: Option<String>,
+    /// Concurrency levels for `floor-deep@c*` (comma-separated, e.g. `1,8` or `1,16`), measuring realistic concurrent
+    /// agent decode at depth by reusing the prefill ramp's cached prefix.
+    #[arg(long, value_name = "LEVELS")]
+    pub(super) floor_deep_concurrency: Option<String>,
     /// Target relative standard error (e.g. `0.005` for 0.5%) for adaptive early stopping on `floor@c*`, `sampled@c*`,
-    /// `floor-deep@c1`, `floor-long@c*`, and multi-round `ceiling@c*` cells: stops once clean samples meet `RSE <= FRAC`.
+    /// `floor-deep@c*`, `floor-long@c*`, and multi-round `ceiling@c*` cells: stops once clean samples meet `RSE <= FRAC`.
     #[arg(long, value_name = "FRAC")]
     pub(super) target_rse: Option<f64>,
     /// Warm ceiling prompts with a shared 75 % code prefix + distinct 25 % per-stream tails (~4× faster warm-up on
@@ -158,6 +162,7 @@ pub(crate) struct BenchArgs {
     pub(super) dram_bw_gbs: Option<f64>,
     pub(super) active_bytes_gb: Option<f64>,
     pub(super) prefill_ramp: Option<String>,
+    pub(super) floor_deep_concurrency: Option<String>,
     pub(super) target_rse: Option<f64>,
     pub(super) ceiling_shared_prefix: bool,
     pub(super) budget: Option<f64>,
@@ -192,6 +197,7 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         dram_bw_gbs,
         active_bytes_gb,
         prefill_ramp,
+        floor_deep_concurrency,
         target_rse,
         ceiling_shared_prefix,
         budget,
@@ -222,6 +228,10 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     let ramp_override = prefill_ramp
         .as_deref()
         .map(|raw| sonde_llm::bench::parse_prefill_ramp(raw).map_err(sonde_llm::schema::config_err))
+        .transpose()?;
+    let deep_conc_override = floor_deep_concurrency
+        .as_deref()
+        .map(|raw| sonde_llm::bench::parse_concurrency_list(raw).map_err(sonde_llm::schema::config_err))
         .transpose()?;
     let mut loaded_gates: Vec<(PathBuf, GateReport)> =
         gate_report.iter().map(|p| read_gate_report(p).map(|r| (p.clone(), r))).collect::<anyhow::Result<Vec<_>>>()?;
@@ -286,6 +296,9 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     }
     if let Some(rungs) = ramp_override {
         std::sync::Arc::make_mut(&mut ctx.profile).bench.prefill_ramp = Some(rungs);
+    }
+    if let Some(levels) = deep_conc_override {
+        std::sync::Arc::make_mut(&mut ctx.profile).bench.floor_deep_concurrency = levels;
     }
     if ceiling_shared_prefix {
         std::sync::Arc::make_mut(&mut ctx.profile).bench.ceiling_shared_prefix = true;
@@ -498,8 +511,12 @@ pub(crate) struct QualifyArgs {
     /// Override bench.prefill_ramp with explicit token depths (comma-separated, e.g. 32k,64k,128k,256k,500k).
     #[arg(long, value_name = "DEPTHS")]
     pub(super) prefill_ramp: Option<String>,
+    /// Concurrency levels for `floor-deep@c*` (comma-separated, e.g. `1,8` or `1,16`), measuring realistic concurrent
+    /// agent decode at depth by reusing the prefill ramp's cached prefix.
+    #[arg(long, value_name = "LEVELS")]
+    pub(super) floor_deep_concurrency: Option<String>,
     /// Target relative standard error (e.g. `0.005` = 0.5%) for adaptive early stopping on `floor@c*`, `sampled@c*`,
-    /// `floor-deep@c1`, `floor-long@c*`, and multi-round `ceiling@c*` cells: stops once clean samples meet `RSE <= FRAC`.
+    /// `floor-deep@c*`, `floor-long@c*`, and multi-round `ceiling@c*` cells: stops once clean samples meet `RSE <= FRAC`.
     #[arg(long, value_name = "FRAC")]
     pub(super) target_rse: Option<f64>,
     /// Warm ceiling prompts with a shared 75 % code prefix + distinct 25 % per-stream tails (~4× faster warm-up on
@@ -535,7 +552,7 @@ pub(crate) struct QualifyArgs {
     /// `--screen-first`, and `--fail-fast-delta`.
     #[arg(long, value_name = "QUALIFY_JSON")]
     pub(super) baseline: Option<PathBuf>,
-    /// Comma-separated cell IDs to screen: `floor@c*`, `sampled@c*`, `floor-deep@c1`, and/or `prefill@*`
+    /// Comma-separated cell IDs to screen: `floor@c*`, `sampled@c*`, `floor-deep@c*`, and/or `prefill@*`
     /// (default: all `floor@c*` with concurrency > 1, plus the lowest `>= 32k` `prefill@*` rung present in `--baseline`).
     #[arg(long, value_name = "IDS", requires = "screen_first")]
     pub(super) screen_cells: Option<String>,
@@ -594,6 +611,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         dram_bw_gbs,
         active_bytes_gb,
         prefill_ramp,
+        floor_deep_concurrency,
         target_rse,
         ceiling_shared_prefix,
         kl_ref,
@@ -684,6 +702,10 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         .as_deref()
         .map(|raw| sonde_llm::bench::parse_prefill_ramp(raw).map_err(sonde_llm::schema::config_err))
         .transpose()?;
+    let deep_conc_override = floor_deep_concurrency
+        .as_deref()
+        .map(|raw| sonde_llm::bench::parse_concurrency_list(raw).map_err(sonde_llm::schema::config_err))
+        .transpose()?;
     let boot_audit_out = boot_audit_out.or_else(|| boot_log.as_ref().map(|_| base_dir.join("boot-audit.json")));
     let gate_out = gate_out.unwrap_or_else(|| base_dir.join("gate.json"));
     let receipt_out = receipt_out.unwrap_or_else(|| base_dir.join("qualify.json"));
@@ -700,6 +722,9 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     })?;
     if let Some(rungs) = ramp_override {
         profile.bench.prefill_ramp = Some(rungs);
+    }
+    if let Some(levels) = deep_conc_override {
+        profile.bench.floor_deep_concurrency = levels;
     }
     if ceiling_shared_prefix {
         profile.bench.ceiling_shared_prefix = true;

@@ -906,13 +906,23 @@ mod tests {
         deep.thinking_decode_tok_s_p50 = Some(66.1);
         deep.thinking_decode_tok_s_p10 = Some(62.5);
         r.cells.push(sampled1);
+        let mut deep8 = deep.clone();
+        deep8.id = "floor-deep@c8".into();
+        deep8.concurrency = 8;
+        deep8.requests = 16;
+        deep8.decode_tok_s_p50 = Some(42.5);
+        deep8.decode_aggregate_tok_s = Some(336.0);
         r.cells.push(deep);
+        r.cells.push(deep8);
 
         let card = data(&r, b"receipt").unwrap().unwrap();
         assert_eq!(invariants(&card), Vec::<String>::new());
         let md = super::super::markdown::render(&r, &[]);
         assert!(md.contains("1 agent · deep thinking (128K)") && md.contains("68.4 tok/s"), "{md}");
+        assert!(md.contains("8 agents · deep thinking (128K), summed") && md.contains("336.0 tok/s"), "{md}");
+        assert!(md.contains("8 agents · deep thinking (128K), each") && md.contains("42.5 tok/s"), "{md}");
         assert!(md.contains("Floor (deep · 128K) · 1 stream"), "{md}");
+        assert!(md.contains("Floor (deep · 128K) · 8 streams"), "{md}");
         assert!(md.contains("Thinking decode p50 (tok/s)") && md.contains("66.1"), "{md}");
         let html = super::super::qualify_report::render(&super::super::qualify_report::Input {
             receipt: Some(&r),
@@ -920,5 +930,9 @@ mod tests {
             ..Default::default()
         });
         assert!(html.contains("Floor deep (128K)") && html.contains("68.4") && html.contains("Think tok/s"), "{html}");
+        assert!(
+            html.contains("Floor deep c8 (128K)") && html.contains("336") && html.contains("42.5 /stream"),
+            "{html}"
+        );
     }
 }

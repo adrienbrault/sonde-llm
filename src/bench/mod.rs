@@ -221,9 +221,31 @@ fn qualify_plan(ctx: &Ctx, levels: &[u32], mode: Mode) -> usize {
     let mut sampled = cfg.sampled_concurrency.clone();
     sampled.sort_unstable();
     sampled.dedup();
-    let floor_deep = usize::from(mode != Mode::Quick && cfg.floor_deep_tokens > 0);
+    let floor_deep = if mode == Mode::Quick { 0 } else { specbench::deep_levels(cfg).len() };
     let floor_long = usize::from(mode != Mode::Quick);
     levels.len() + sampled.len() + floor_deep + floor_long + ceiling + prefill
+}
+
+/// Parses `--floor-deep-concurrency <LEVELS>` (comma-separated positive integers, e.g. `1,8` or `1,4,8,16`).
+pub fn parse_concurrency_list(raw: &str) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let s = part.trim();
+        if s.is_empty() {
+            continue;
+        }
+        let n: u32 = s.parse().map_err(|_| format!("invalid concurrency level {s:?} (expected positive integer)"))?;
+        if n == 0 {
+            return Err("concurrency level must be >= 1".into());
+        }
+        out.push(n);
+    }
+    if out.is_empty() {
+        return Err("expected at least one concurrency level (e.g. 1,8)".into());
+    }
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
 }
 
 /// Run-wide inputs every cell shares.
@@ -262,7 +284,7 @@ pub fn baseline_metric_map(baseline: &Receipt) -> BTreeMap<String, f64> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScreenTarget {
     Floor(u32),
-    FloorDeep,
+    FloorDeep(u32),
     Sampled(u32),
     Prefill { id: String, target_tokens: u64 },
 }
@@ -271,7 +293,7 @@ impl ScreenTarget {
     pub fn cell_id(&self) -> String {
         match self {
             ScreenTarget::Floor(c) => format!("floor@c{c}"),
-            ScreenTarget::FloorDeep => "floor-deep@c1".into(),
+            ScreenTarget::FloorDeep(c) => format!("floor-deep@c{c}"),
             ScreenTarget::Sampled(c) => format!("sampled@c{c}"),
             ScreenTarget::Prefill { id, .. } => id.clone(),
         }
@@ -391,7 +413,7 @@ pub struct ScreenSession {
     notes: Vec<String>,
     pre_measured: BTreeMap<u32, receipt::Cell>,
     pre_measured_sampled: BTreeMap<u32, receipt::Cell>,
-    pre_measured_deep: Option<receipt::Cell>,
+    pre_measured_deep: BTreeMap<u32, receipt::Cell>,
 }
 
 /// Result of running the `--screen-first` gate before `cliff` and the rest of `bench`.
@@ -407,10 +429,10 @@ pub fn resolve_screen_levels(profile: &TargetProfile, screen_cells: Option<&str>
     for t in targets {
         match t {
             ScreenTarget::Floor(c) => levels.push(c),
-            ScreenTarget::FloorDeep => {
-                return Err(config_err(
-                    "--screen-cells \"floor-deep@c1\" is a deep floor cell; use resolve_screen_targets",
-                ));
+            ScreenTarget::FloorDeep(c) => {
+                return Err(config_err(format!(
+                    "--screen-cells \"floor-deep@c{c}\" is a deep floor cell; use resolve_screen_targets"
+                )));
             }
             ScreenTarget::Sampled(c) => {
                 return Err(config_err(format!(
@@ -499,12 +521,20 @@ pub fn resolve_screen_targets(
         if id.is_empty() {
             continue;
         }
-        if id == "floor-deep@c1" {
-            if profile.bench.floor_deep_tokens == 0 {
-                return Err(config_err("--screen-cells \"floor-deep@c1\" is disabled (bench.floor_deep_tokens = 0)"));
+        if let Some(rest) = id.strip_prefix("floor-deep@c") {
+            let deep_levels = specbench::deep_levels(&profile.bench);
+            if deep_levels.is_empty() {
+                return Err(config_err(format!("--screen-cells {id:?} is disabled (bench.floor_deep_tokens = 0)")));
             }
+            let c = rest.parse::<u32>().ok().filter(|n| deep_levels.contains(n) || levels.contains(n)).ok_or_else(
+                || {
+                    config_err(format!(
+                        "--screen-cells {id:?} is not a configured floor-deep@c* cell in bench.floor_deep_concurrency"
+                    ))
+                },
+            )?;
             if seen.insert(id.to_string()) {
-                selected.push(ScreenTarget::FloorDeep);
+                selected.push(ScreenTarget::FloorDeep(c));
             }
         } else if let Some(rest) = id.strip_prefix("floor@c") {
             let c = rest.parse::<u32>().ok().filter(|n| levels.contains(n)).ok_or_else(|| {
@@ -691,16 +721,24 @@ pub async fn run_screen_first(ctx: &Ctx, opts: &ScreenFirstOptions<'_>) -> anyho
     let planned = opts.targets.len().max(1);
     let mut pre_measured = BTreeMap::new();
     let mut pre_measured_sampled = BTreeMap::new();
-    let mut pre_measured_deep = None;
+    let mut pre_measured_deep = BTreeMap::new();
+    let mut deep_cached: Option<prefill::CachedRampPrefix> = None;
     let mut results = Vec::with_capacity(opts.targets.len());
     let mut abort_reasons = Vec::new();
 
     for (idx, target) in opts.targets.iter().enumerate() {
         let cell = match target {
             ScreenTarget::Floor(c) => specbench::floor_cell(ctx, &plan, *c, opts.target_rse, &mut notes).await,
-            ScreenTarget::FloorDeep => specbench::floor_deep_cell(ctx, &plan, None, opts.target_rse, &mut notes)
-                .await
-                .ok_or_else(|| config_err("floor-deep@c1 was skipped for this profile/window"))?,
+            ScreenTarget::FloorDeep(c) => {
+                let (cell, warmed) =
+                    specbench::floor_deep_cell(ctx, &plan, *c, deep_cached.as_ref(), opts.target_rse, &mut notes)
+                        .await
+                        .ok_or_else(|| config_err(format!("floor-deep@c{c} was skipped for this profile/window")))?;
+                if warmed.is_some() {
+                    deep_cached = warmed;
+                }
+                cell
+            }
             ScreenTarget::Sampled(c) => {
                 specbench::sampled_floor_cell(ctx, &plan, *c, opts.target_rse, &mut notes).await
             }
@@ -722,8 +760,8 @@ pub async fn run_screen_first(ctx: &Ctx, opts: &ScreenFirstOptions<'_>) -> anyho
             ScreenTarget::Floor(c) => {
                 pre_measured.insert(*c, cell);
             }
-            ScreenTarget::FloorDeep => {
-                pre_measured_deep = Some(cell);
+            ScreenTarget::FloorDeep(c) => {
+                pre_measured_deep.insert(*c, cell);
             }
             ScreenTarget::Sampled(c) => {
                 pre_measured_sampled.insert(*c, cell);
@@ -781,43 +819,51 @@ pub async fn run_bench_with_session(
     if opts.mode == Mode::Sweep {
         return sweep::run(ctx, opts).await;
     }
-    let (created_utc, levels, hardware, plan, mut notes, mut pre_measured, mut pre_measured_sampled, pre_measured_deep) =
-        match session {
-            Some(s) => (
-                s.created_utc,
-                s.levels,
-                s.hardware,
-                s.plan,
-                s.notes,
-                s.pre_measured,
-                s.pre_measured_sampled,
-                s.pre_measured_deep,
-            ),
-            None => {
-                let cfg = &ctx.profile.bench;
-                let created_utc = now_utc();
-                let prompts = prompts(ctx)?;
-                let mut levels = cfg.concurrency.clone();
-                levels.sort_unstable();
-                levels.dedup();
-                let top = *levels.last().ok_or_else(|| config_err("bench.concurrency lists no level"))?;
-                let mut notes = Vec::new();
-                let hardware = hardware(ctx, opts.mode, &opts.hardware_notes, &mut notes).await;
-                let seed = nonce();
-                let (tokens_per_word, _) = cliff::tokens_per_word(ctx, &seed).await?;
-                let pressure = if opts.no_telemetry {
-                    notes.push(
-                        "cell pressure: not sampled (--no-telemetry): cells carry no KV-cache peak or preemption count"
-                            .into(),
-                    );
-                    pressure::Watch::off()
-                } else {
-                    pressure::Watch::default()
-                };
-                let plan = Plan { prompts, tokens_per_word, seed, top, pressure };
-                (created_utc, levels, hardware, plan, notes, BTreeMap::new(), BTreeMap::new(), None)
-            }
-        };
+    let (
+        created_utc,
+        levels,
+        hardware,
+        plan,
+        mut notes,
+        mut pre_measured,
+        mut pre_measured_sampled,
+        mut pre_measured_deep,
+    ) = match session {
+        Some(s) => (
+            s.created_utc,
+            s.levels,
+            s.hardware,
+            s.plan,
+            s.notes,
+            s.pre_measured,
+            s.pre_measured_sampled,
+            s.pre_measured_deep,
+        ),
+        None => {
+            let cfg = &ctx.profile.bench;
+            let created_utc = now_utc();
+            let prompts = prompts(ctx)?;
+            let mut levels = cfg.concurrency.clone();
+            levels.sort_unstable();
+            levels.dedup();
+            let top = *levels.last().ok_or_else(|| config_err("bench.concurrency lists no level"))?;
+            let mut notes = Vec::new();
+            let hardware = hardware(ctx, opts.mode, &opts.hardware_notes, &mut notes).await;
+            let seed = nonce();
+            let (tokens_per_word, _) = cliff::tokens_per_word(ctx, &seed).await?;
+            let pressure = if opts.no_telemetry {
+                notes.push(
+                    "cell pressure: not sampled (--no-telemetry): cells carry no KV-cache peak or preemption count"
+                        .into(),
+                );
+                pressure::Watch::off()
+            } else {
+                pressure::Watch::default()
+            };
+            let plan = Plan { prompts, tokens_per_word, seed, top, pressure };
+            (created_utc, levels, hardware, plan, notes, BTreeMap::new(), BTreeMap::new(), BTreeMap::new())
+        }
+    };
     let workload = fingerprint::qualify(ctx, &plan.prompts, &levels);
 
     let base_map = opts.baseline.as_ref().map(baseline_metric_map).unwrap_or_default();
@@ -933,27 +979,40 @@ pub async fn run_bench_with_session(
         prefill::PrefillRun { cells: Vec::new(), cached_prefix: None }
     };
 
-    let floor_deep = if obs.aborted() || opts.mode == Mode::Quick {
-        None
-    } else if let Some(already) = pre_measured_deep {
-        let _ = obs.observe(&already);
-        Some(already)
-    } else {
-        let cell =
-            specbench::floor_deep_cell(ctx, &plan, prefill_out.cached_prefix.as_ref(), opts.target_rse, &mut notes)
-                .await;
-        if let Some(ref c) = cell {
-            let _ = obs.observe(c);
+    let mut floor_deep_cells = Vec::new();
+    let mut deep_cached = prefill_out.cached_prefix;
+    if !obs.aborted() && opts.mode != Mode::Quick {
+        let deep_levels = specbench::deep_levels(&ctx.profile.bench);
+        floor_deep_cells.reserve(deep_levels.len());
+        for c in deep_levels {
+            let cell = if let Some(already) = pre_measured_deep.remove(&c) {
+                Some(already)
+            } else if let Some((cell, warmed)) =
+                specbench::floor_deep_cell(ctx, &plan, c, deep_cached.as_ref(), opts.target_rse, &mut notes).await
+            {
+                if warmed.is_some() {
+                    deep_cached = warmed;
+                }
+                Some(cell)
+            } else {
+                None
+            };
+            if let Some(cell) = cell {
+                let keep_going = obs.observe(&cell);
+                floor_deep_cells.push(cell);
+                if !keep_going {
+                    break;
+                }
+            } else {
+                break;
+            }
         }
-        cell
-    };
+    }
 
     let floor_long = if obs.aborted() || opts.mode == Mode::Quick {
         None
     } else {
-        let cell =
-            specbench::floor_long_cell(ctx, &plan, prefill_out.cached_prefix.as_ref(), opts.target_rse, &mut notes)
-                .await;
+        let cell = specbench::floor_long_cell(ctx, &plan, deep_cached.as_ref(), opts.target_rse, &mut notes).await;
         if let Some(ref c) = cell {
             let _ = obs.observe(c);
         }
@@ -963,9 +1022,7 @@ pub async fn run_bench_with_session(
     // Keep exact presentation order: floor cells by level, sampled floor cells, floor-deep, floor-long, ceiling, prefill.
     let mut cells = floor_cells;
     cells.extend(sampled_cells);
-    if let Some(cell) = floor_deep {
-        cells.push(cell);
-    }
+    cells.extend(floor_deep_cells);
     if let Some(cell) = floor_long {
         cells.push(cell);
     }
@@ -1520,13 +1577,18 @@ mod tests {
         profile.bench.concurrency = vec![1, 4, 8, 16];
         profile.bench.sampled_concurrency = vec![1, 16];
         profile.context_window = Some(524_288);
-        let targets =
-            resolve_screen_targets(&profile, None, Some("floor@c4,floor-deep@c1,prefill@64k,sampled@c16")).unwrap();
+        let targets = resolve_screen_targets(
+            &profile,
+            None,
+            Some("floor@c4,floor-deep@c1,floor-deep@c8,prefill@64k,sampled@c16"),
+        )
+        .unwrap();
         assert_eq!(
             targets,
             vec![
                 ScreenTarget::Floor(4),
-                ScreenTarget::FloorDeep,
+                ScreenTarget::FloorDeep(1),
+                ScreenTarget::FloorDeep(8),
                 ScreenTarget::Prefill { id: "prefill@64k".into(), target_tokens: 65_536 },
                 ScreenTarget::Sampled(16),
             ]

@@ -274,6 +274,17 @@ fn headline(n: &Numbers, r: &Receipt) -> Vec<String> {
         let depth = deep.depth_label().unwrap_or_else(|| "deep".into());
         rows.push([format!("1 agent · deep thinking ({depth}){}", bound(deep.capacity_bound())), tok_s(rate)]);
     }
+    if let Some(deep_many) = sel.floor_deep_widest {
+        let depth = deep_many.depth_label().unwrap_or_else(|| "deep".into());
+        let who = agents(deep_many.concurrency);
+        let b = bound(deep_many.capacity_bound());
+        if let Some(sum) = deep_many.decode_aggregate_tok_s {
+            rows.push([format!("{who} · deep thinking ({depth}), summed{b}"), tok_s(sum)]);
+        }
+        if let Some(each) = deep_many.decode_tok_s_p50 {
+            rows.push([format!("{who} · deep thinking ({depth}), each{b}"), tok_s(each)]);
+        }
+    }
     rows.push(["1 agent · first token".into(), n.one_ttft.clone()]);
     if let Some(rt) = r
         .cells

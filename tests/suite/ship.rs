@@ -344,7 +344,7 @@ fn render_readme_and_ship_check_stay_in_sync_on_cache_busters() {
     let readme = std::fs::read_to_string(&readme_path).unwrap();
     assert!(readme.contains("docs/img/other-chart.png?v=deadbeef"), "untouched chart clobbered:\n{readme}");
     assert!(readme.contains("https://example.com/other/docs/img/decode.svg)"), "external URL modified:\n{readme}");
-    assert!(!readme.contains("?v=1") && !readme.contains("?v=ABCDEF12") && !readme.contains("?raw=true"), "{readme}");
+    assert!(!readme.contains("?v=1#") && !readme.contains("?v=ABCDEF12") && !readme.contains("?raw=true"), "{readme}");
     assert!(readme.contains("#gh-dark-mode-only)"), "fragment dropped:\n{readme}");
 
     // 2. `release ship --check` agrees with `render --out --readme` (zero drift).

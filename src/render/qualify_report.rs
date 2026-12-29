@@ -511,20 +511,30 @@ summary {{ cursor: pointer; color: var(--accent); font-weight: 600; padding: 6px
     // KPI strip
     html.push_str("<section class=\"kpis\">\n");
     if let Some(r) = input.receipt {
-        for (id, label) in [
-            ("floor@c1", "Floor c1"),
-            ("floor-deep@c1", "Floor deep"),
-            ("floor@c4", "Floor c4"),
-            ("floor@c8", "Floor c8"),
-            ("floor@c16", "Floor c16"),
-            ("ceiling@c16", "Ceiling c16"),
-        ] {
-            if let Some(c) = find_cell(Some(r), id) {
-                let base_c = find_cell(input.baseline, id);
+        let widest_deep: Option<(String, String)> = r
+            .cells
+            .iter()
+            .filter(|c| c.kind == CellKind::FloorDeep && c.concurrency > 1)
+            .max_by_key(|c| c.concurrency)
+            .map(|c| (c.id.clone(), format!("Floor deep c{}", c.concurrency)));
+        let mut kpi_slots: Vec<(String, String)> =
+            vec![("floor@c1".into(), "Floor c1".into()), ("floor-deep@c1".into(), "Floor deep".into())];
+        if let Some(slot) = widest_deep {
+            kpi_slots.push(slot);
+        }
+        kpi_slots.extend([
+            ("floor@c4".into(), "Floor c4".into()),
+            ("floor@c8".into(), "Floor c8".into()),
+            ("floor@c16".into(), "Floor c16".into()),
+            ("ceiling@c16".into(), "Ceiling c16".into()),
+        ]);
+        for (id, label) in kpi_slots {
+            if let Some(c) = find_cell(Some(r), &id) {
+                let base_c = find_cell(input.baseline, &id);
                 let title = if c.kind == CellKind::FloorDeep {
-                    c.depth_label().map_or_else(|| label.to_string(), |d| format!("{label} ({d})"))
+                    c.depth_label().map_or_else(|| label.clone(), |d| format!("{label} ({d})"))
                 } else {
-                    label.to_string()
+                    label
                 };
                 let (val_str, sub_str, d) = if c.concurrency <= 1 {
                     let rate = c.decode_tok_s_p50.or(c.decode_aggregate_tok_s);

@@ -275,16 +275,33 @@ pub(crate) fn deep_context(ctx: &Ctx) -> Result<u64, String> {
     Ok(target)
 }
 
-/// Deep-context single-stream thinking floor (`floor-deep@c1`): caches a 128K prefix once (or reuses the prefill
-/// ramp's already-warmed prefix for zero extra prefill cost) and runs distinct long-horizon reasoning prompts at
-/// sampled settings, measuring realistic agent-thinking decode at depth.
+/// Concurrency levels for `floor-deep@c*`: empty when disabled (`floor_deep_tokens == 0`), `[1]` by default
+/// (preserving legacy single-stream receipts), or sorted/deduplicated `bench.floor_deep_concurrency`.
+pub(crate) fn deep_levels(cfg: &crate::schema::BenchConfig) -> Vec<u32> {
+    if cfg.floor_deep_tokens == 0 {
+        return Vec::new();
+    }
+    if cfg.floor_deep_concurrency.is_empty() {
+        return vec![1];
+    }
+    let mut levels: Vec<u32> = cfg.floor_deep_concurrency.iter().copied().filter(|&c| c > 0).collect();
+    levels.sort_unstable();
+    levels.dedup();
+    levels
+}
+
+/// Deep-context thinking floor (`floor-deep@c{c}`): caches a deep prefix once (or reuses the prefill ramp's
+/// already-warmed prefix for zero extra prefill cost) and runs distinct long-horizon reasoning prompts at concurrency
+/// `c`, measuring realistic coding-agent decode at depth. Returns the cell plus any newly warmed prefix so subsequent
+/// `floor-deep@c*` levels reuse it without re-prefilling.
 pub(crate) async fn floor_deep_cell(
     ctx: &Ctx,
     plan: &Plan,
+    c: u32,
     cached_prefix: Option<&super::prefill::CachedRampPrefix>,
     target_rse: Option<f64>,
     notes: &mut Vec<String>,
-) -> Option<Cell> {
+) -> Option<(Cell, Option<super::prefill::CachedRampPrefix>)> {
     let cfg = &ctx.profile.bench;
     if cfg.floor_deep_tokens == 0 {
         return None;
@@ -296,17 +313,23 @@ pub(crate) async fn floor_deep_cell(
             return None;
         }
     };
-    let id = "floor-deep@c1";
+    let id = format!("floor-deep@c{c}");
     let deep_words = cliff::words_for(target, plan.tokens_per_word);
     let reused = cached_prefix.filter(|cp| cp.max_tokens >= target && cp.max_words >= deep_words);
-    let (prefix_seed, warm) = if let Some(cp) = reused {
-        (cp.seed.clone(), None)
+    let (prefix_seed, warm, newly_warmed) = if let Some(cp) = reused {
+        (cp.seed.clone(), None, None)
     } else {
-        let seed = format!("{}-{id}-prefix", plan.seed);
-        // Cold prefill once, outside the timed window, so every timed prompt decodes from the cached 128K prefix.
+        let seed = format!("{}-floor-deep-prefix", plan.seed);
+        // Cold prefill once, outside the timed window, so every timed prompt decodes from the cached deep prefix.
         let warm_prompt = super::prefill::ramp_prompt(deep_words, &seed);
         let warm = ctx.client.chat_opts(warm_prompt, qualify_request(ctx, 1), patient(ctx)).await;
-        (seed, Some(warm))
+        let ok = warm.as_ref().is_ok_and(crate::http::Completion::terminal_ok);
+        let cached = ok.then(|| super::prefill::CachedRampPrefix {
+            seed: seed.clone(),
+            max_tokens: target,
+            max_words: deep_words,
+        });
+        (seed, Some(warm), cached)
     };
     let thinking_owned;
     let deep_prompts: &[BenchPrompt] = if ctx.profile.bench.dataset.is_some() {
@@ -315,17 +338,29 @@ pub(crate) async fn floor_deep_cell(
         thinking_owned = thinking_builtin();
         &thinking_owned
     };
-    let n = cfg.floor_deep_requests.max(1);
+    let slots = c.max(1) as usize;
+    let n = if slots == 1 { cfg.floor_deep_requests.max(1) } else { cfg.floor_deep_requests.max(slots * 2) };
     let jobs: Vec<Value> = stratified(deep_prompts, n)
         .into_iter()
-        .map(|p| super::prefill::ramp_task_prompt(deep_words, &prefix_seed, &p.text))
+        .enumerate()
+        .map(|(i, p)| {
+            // Keep c1 (<=12 prompts) identical to legacy prompts; distinguish wrapped cycles at high concurrency so
+            // simultaneous streams follow distinct reasoning trajectories.
+            if i < deep_prompts.len() {
+                super::prefill::ramp_task_prompt(deep_words, &prefix_seed, &p.text)
+            } else {
+                let cycle = i / deep_prompts.len() + 1;
+                let text = format!("{}\n\nProvide an alternative approach (pass {cycle}).", p.text);
+                super::prefill::ramp_task_prompt(deep_words, &prefix_seed, &text)
+            }
+        })
         .collect();
-    let adaptive = floor_adaptive(target_rse, 1, strata_count(deep_prompts));
+    let adaptive = floor_adaptive(target_rse, slots, strata_count(deep_prompts));
     let watch = plan.pressure.start(ctx, notes).await;
-    let run = runner::closed_loop_with_extra(ctx, 1, jobs, cfg.floor_max_tokens, None, None, adaptive).await;
-    let pressure = watch.stop(ctx, id, notes).await;
-    note_adaptive_stop(id, &run, notes);
-    let mut cell = Cell { pressure, ..runner::finish(id, CellKind::FloorDeep, 1, &run, notes) };
+    let run = runner::closed_loop_with_extra(ctx, slots, jobs, cfg.floor_max_tokens, None, None, adaptive).await;
+    let pressure = watch.stop(ctx, &id, notes).await;
+    note_adaptive_stop(&id, &run, notes);
+    let mut cell = Cell { pressure, ..runner::finish(&id, CellKind::FloorDeep, c.max(1), &run, notes) };
     cell.target_tokens = Some(target);
     let cached: Vec<f64> = run
         .done
@@ -335,11 +370,11 @@ pub(crate) async fn floor_deep_cell(
         .map(|ct| ct as f64)
         .collect();
     cell.cached_tokens_p50 = median(&cached);
-    runner::note_cache_misses(id, "deep request(s)", &run.done, notes);
+    runner::note_cache_misses(&id, "deep request(s)", &run.done, notes);
     if let Some(warm) = warm {
         runner::count_warmup(&mut cell, warm, notes);
     }
-    Some(cell)
+    Some((cell, newly_warmed))
 }
 
 /// The floor-long stream's prompt tokens at top level `c`, or why the cell is skipped.

@@ -485,13 +485,17 @@ async fn record_auth(State(st): State<Arc<St>>, req: axum::extract::Request, nex
     resp
 }
 
-fn tok(word: &str, salt: u64) -> u64 {
+fn fnv64(text: &str, salt: u64) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ salt;
-    for b in word.bytes() {
-        h ^= b as u64;
+    for b in text.bytes() {
+        h ^= u64::from(b);
         h = h.wrapping_mul(0x100_0000_01b3);
     }
-    100 + h % 30_000 + salt
+    h
+}
+
+fn tok(word: &str, salt: u64) -> u64 {
+    100 + fnv64(word, salt) % 30_000 + salt
 }
 
 fn tokens(text: &str, salt: u64) -> Vec<u64> {
@@ -903,10 +907,10 @@ async fn tokenize(State(st): State<Arc<St>>, axum::Json(req): axum::Json<Value>)
     axum::Json(json!({"count": ids.len(), "max_model_len": st.mode.max_model_len, "tokens": ids})).into_response()
 }
 
-/// The chained hash of every whole 16-token block. A `cache_salt` seeds the chain, so a salted request shares no block
-/// with any other salt (vLLM's per-request cache isolation).
+/// The chained hash of every whole 16-token block. A `cache_salt` seeds the chain with a full 64-bit hash so
+/// distinct salts never collide on a 30k-bucket vocabulary modulo (vLLM's per-request cache isolation).
 fn block_hashes(ids: &[u64], salt: Option<&str>) -> Vec<u64> {
-    let mut h: u64 = 1469598103934665603 ^ salt.map_or(0, |s| tok(s, 3));
+    let mut h: u64 = 1469598103934665603 ^ salt.map_or(0, |s| fnv64(s, 3));
     let mut out = Vec::new();
     for block in ids.chunks(16) {
         for x in block {
@@ -1213,7 +1217,7 @@ async fn serve(st: Arc<St>, mut req: Value, chat: bool) -> Response {
     }
     if let Some(load) = mode.load.as_ref().filter(|l| chat && !l.short_sights.is_empty()) {
         let mut sights = st.sights.lock().unwrap();
-        let seen = sights.entry(tok(&req["messages"].to_string(), 0)).or_insert(0);
+        let seen = sights.entry(fnv64(&req["messages"].to_string(), 0)).or_insert(0);
         *seen += 1;
         if load.short_sights.contains(seen) {
             cached = cached.saturating_sub(160);

@@ -78,8 +78,9 @@ pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Worklo
             "max_tokens": cfg.floor_max_tokens, "prefix_tokens": cfg.floor_prefix_tokens,
         }),
     );
-    let deep = specbench::deep_context(ctx).ok().map(|tokens| {
-        if cfg.dataset.is_some() {
+    let deep_levels = specbench::deep_levels(cfg);
+    let deep = (!deep_levels.is_empty()).then(|| specbench::deep_context(ctx).ok()).flatten().map(|tokens| {
+        let mut obj = if cfg.dataset.is_some() {
             // Uses the top-level `prompts` component already recorded above.
             json!({
                 "context_tokens": tokens,
@@ -96,7 +97,13 @@ pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Worklo
                 "prompt_set": specbench::THINKING_PROMPT_SET_ID,
                 "prompts_sha256": specbench::consumed_sha256(&thinking),
             })
+        };
+        if deep_levels != [1]
+            && let Some(m) = obj.as_object_mut()
+        {
+            m.insert("concurrency".into(), json!(deep_levels));
         }
+        obj
     });
     c.insert("floor_deep".into(), deep.unwrap_or(Value::Null));
     let long = specbench::long_context(ctx, top).ok().map(|tokens| {
@@ -302,5 +309,25 @@ mod tests {
         let common = p0.bytes().zip(p1.bytes()).take_while(|(x, y)| x == y).count();
         assert!(common * 100 / p0.len().max(1) >= 65, "shared prefix too short: {common}/{}", p0.len());
         assert_ne!(p0, p1, "per-stream tails must remain distinct");
+    }
+
+    #[test]
+    fn floor_deep_concurrency_preserves_default_hash_and_distinguishes_multistream() {
+        let base = json!({"model": "m", "bench": {"request": {"ignore_eos": true}}});
+        let a = workload(base.clone());
+        assert_eq!(a.get("floor_deep.concurrency"), None);
+
+        // Explicit [1] matches default [1] bit-for-bit.
+        let mut c1 = base.clone();
+        c1["bench"]["floor_deep_concurrency"] = json!([1]);
+        assert_eq!(workload(c1).sha256, a.sha256);
+
+        // Multi-stream [1, 8] records floor_deep.concurrency and produces a distinct fingerprint.
+        let mut multi = base;
+        multi["bench"]["floor_deep_concurrency"] = json!([1, 8]);
+        let b = workload(multi);
+        assert_ne!(a.sha256, b.sha256);
+        assert_eq!(a.differences(&b), ["floor_deep.concurrency"]);
+        assert_eq!(b.get("floor_deep.concurrency"), Some(&json!([1, 8])));
     }
 }

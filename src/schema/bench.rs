@@ -15,11 +15,15 @@ pub struct BenchConfig {
     pub floor_max_tokens: u64,
     /// Fresh (uncached) prefix tokens on every floor request.
     pub floor_prefix_tokens: u64,
-    /// Cached deep-context tokens for `floor-deep@c1` (default 131,072 = 128K, capped inside the served window;
-    /// `0` disables `floor-deep@c1`).
+    /// Cached deep-context tokens for `floor-deep@c*` (default 131,072 = 128K, capped inside the served window;
+    /// `0` disables `floor-deep@c*`).
     pub floor_deep_tokens: u64,
-    /// Requests of the `floor-deep@c1` cell (default 8).
+    /// Requests of `floor-deep@c1` (default 8); multi-stream `floor-deep@c{n}` runs at least `max(this, 2 * n)`.
     pub floor_deep_requests: usize,
+    /// Concurrency levels for `floor-deep@c*` (empty defaults to `[1]`; e.g. `[1, 8]` or `[1, 16]` measures
+    /// realistic concurrent agent decode at depth by reusing the prefill ramp's cached prefix).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floor_deep_concurrency: Vec<u32>,
     /// Prompt categories kept for floor cells (`None`: defaults to `["writing", "reasoning"]` when present in the
     /// dataset, avoiding high-acceptance code/extraction skew; `Some([])`: keep every category in the dataset).
     pub floor_categories: Option<Vec<String>>,
@@ -607,6 +611,7 @@ impl Default for BenchConfig {
             floor_prefix_tokens: 2048,
             floor_deep_tokens: 131_072,
             floor_deep_requests: 8,
+            floor_deep_concurrency: Vec::new(),
             floor_categories: None,
             code_ctx_tokens: 65536,
             code_gen_tokens: 8192,

@@ -1037,3 +1037,73 @@ async fn bench_floor_target_rse_and_ceiling_shared_prefix_lazy_warmup() {
     assert!(common * 100 / p0.len().max(1) >= 65, "ceiling prompts should share >=65% prefix: {common}/{}", p0.len());
     assert_ne!(p0, p1, "ceiling prompts must keep distinct per-stream tails");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_multistream_floor_deep_reuses_ramp_prefix_and_renders_headlines() {
+    let server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 20,
+        token_delay_ms: 4,
+        ..Default::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut prof = healthy_profile();
+    prof["telemetry"] = json!({"nvidia_smi": false, "host_memory": false});
+    prof["bench"] = json!({
+        "dataset": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bench/prompts.jsonl"),
+        "floor_requests_c1": 2,
+        "floor_requests": 4,
+        "floor_max_tokens": 16,
+        "floor_prefix_tokens": 100,
+        "floor_deep_tokens": 4000,
+        "floor_deep_requests": 2,
+        "code_ctx_tokens": 800,
+        "code_gen_tokens": 16,
+        "ceiling_rounds": 1,
+        "prefill_ramp": [4096, 8192],
+        "prefill_decode_tokens": 4,
+        "long_ctx_tokens": 4000,
+        "concurrency": [1, 2],
+        "request": {"ignore_eos": true}
+    });
+    let prof_path = dir.path().join("profile.json");
+    std::fs::write(&prof_path, prof.to_string()).unwrap();
+    let out = dir.path().join("receipt.json");
+
+    let res = run_cli(&[
+        "bench",
+        "--mode",
+        "qualify",
+        "--base-url",
+        &server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--no-telemetry",
+        "--floor-deep-concurrency",
+        "1,2",
+        "--out",
+        out.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(res.code, 0, "multistream floor-deep bench failed:\n{}", res.out);
+
+    let receipt: Receipt = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let d1 = receipt.cell("floor-deep@c1").expect("floor-deep@c1");
+    let d2 = receipt.cell("floor-deep@c2").expect("floor-deep@c2");
+    assert_eq!((d1.errors, d2.errors), (0, 0), "notes={:?}", receipt.notes);
+    assert_eq!((d1.concurrency, d2.concurrency), (1, 2));
+    assert!(d1.cached_tokens_p50.unwrap_or(0.0) >= 3500.0, "d1 cached={:?}", d1.cached_tokens_p50);
+    assert!(d2.cached_tokens_p50.unwrap_or(0.0) >= 3500.0, "d2 cached={:?}", d2.cached_tokens_p50);
+    assert!(d2.decode_aggregate_tok_s.is_some(), "floor-deep@c2 must report decode_aggregate_tok_s: {d2:?}");
+    assert_eq!(
+        receipt.workload.as_ref().and_then(|w| w.get("floor_deep.concurrency")),
+        Some(&json!([1, 2])),
+        "workload must record floor_deep.concurrency"
+    );
+    assert!(
+        !receipt.notes.iter().any(|n| n.starts_with("floor-deep@") && n.contains("prefix cache did not serve")),
+        "floor-deep@c1 and @c2 should both reuse the ramp prefix cleanly: {:?}",
+        receipt.notes
+    );
+}

@@ -171,6 +171,8 @@ pub struct Headline {
 pub(crate) struct Selection<'a> {
     pub floor_one: Option<&'a Cell>,
     pub floor_deep: Option<&'a Cell>,
+    /// Widest multi-stream deep floor cell (`floor-deep@c{n}`, `n > 1`), when measured.
+    pub floor_deep_widest: Option<&'a Cell>,
     pub ceiling_one: Option<&'a Cell>,
     /// The floor cell with the most streams.
     pub floor_widest: Option<&'a Cell>,
@@ -188,6 +190,11 @@ impl<'a> Selection<'a> {
         Selection {
             floor_one: cells.iter().copied().find(|c| is_canonical_floor(c) && c.concurrency == 1),
             floor_deep: one(CellKind::FloorDeep),
+            floor_deep_widest: cells
+                .iter()
+                .copied()
+                .filter(|c| c.kind == CellKind::FloorDeep && c.concurrency > 1)
+                .max_by_key(|c| c.concurrency),
             ceiling_one: one(CellKind::Ceiling),
             floor_widest: cells.iter().copied().filter(is_canonical_floor).max_by_key(|c| c.concurrency),
             ceiling_widest_aggregate: cells
