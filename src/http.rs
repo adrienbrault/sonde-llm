@@ -661,7 +661,15 @@ impl Client {
         headers: &[(&'static str, &str)],
     ) -> ApiResult<reqwest::Response> {
         let wait = self.idle(idle)?;
-        let mut builder = self.request(reqwest::Method::POST, &self.url(path, root)).json(body);
+        let url = self.url(path, root);
+        // Never allow a relative route path (e.g. `@evil.com` or `//evil.com`) to escape the listener's own origin.
+        if !path.starts_with('/')
+            || path.starts_with("//")
+            || origin(&url).is_none_or(|o| Some(o) != origin(&self.base))
+        {
+            return Err(ApiError::Transport(format!("{path}: refused non-relative or cross-origin path")));
+        }
+        let mut builder = self.request(reqwest::Method::POST, &url).json(body);
         for (k, v) in headers {
             builder = builder.header(*k, *v);
         }

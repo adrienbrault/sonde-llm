@@ -143,9 +143,9 @@ pub fn g_study(matrix: &[Vec<f64>]) -> Option<GStudy> {
     Some(GStudy {
         arms: m,
         items: n,
-        var_arm: round6(var_arm),
-        var_item: round6(var_item),
-        var_residual: round6(var_residual),
+        var_arm,
+        var_item,
+        var_residual,
         arm_share_pct: share(var_arm),
         item_share_pct: share(var_item),
         residual_share_pct: share(var_residual),
@@ -207,6 +207,9 @@ pub struct SelectionResult {
     /// Pearson correlation between arm means on the selected subset and arm means on the full item set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arm_mean_corr: Option<f64>,
+    /// Advisory warning when few arms (`m < 5`) make greedy in-sample reliability estimates prone to overfitting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_sample_warning: Option<String>,
     /// Selected item indices in greedy selection order.
     pub selected_indices: Vec<usize>,
     /// Signal-to-noise score for every item `0..n`.
@@ -267,8 +270,12 @@ pub fn select_items(
         let sxy: f64 = x.iter().zip(&y).map(|(xi, yi)| xi * yi).sum();
         let beta = if syy > 0.0 { sxy / syy } else { 0.0 };
         let rss: f64 = x.iter().zip(&y).map(|(xi, yi)| (xi - beta * yi).powi(2)).sum();
-        let res_sd = (rss / (m - 1) as f64).sqrt();
-        let snr = if res_sd > 1e-12 {
+        // OLS with intercept + slope has m - 2 residual degrees of freedom; at m == 2 every line fits with rss == 0,
+        // so fall back to ranking directly by signal loading `beta` rather than magnifying noise by 1e6.
+        let res_sd = if m > 2 { (rss / (m - 2) as f64).sqrt() } else { 0.0 };
+        let snr = if m <= 2 {
+            beta
+        } else if res_sd > 1e-12 {
             beta / res_sd
         } else if beta > 0.0 {
             1e6 * beta
@@ -353,12 +360,20 @@ pub fn select_items(
         })
         .collect();
 
+    let in_sample_warning = (m < 5).then(|| {
+        format!(
+            "selected G and arm-mean correlation are evaluated in-sample on {m} arms; greedy selection with <5 arms \
+             can overfit noise — verify ranking on a held-out arm"
+        )
+    });
+
     Some(SelectionResult {
         random_g_at_k: round3(g_at_n(&full, target_k)),
         random_phi_at_k: round3(phi_at_n(&full, target_k)),
         full,
         selected,
         arm_mean_corr,
+        in_sample_warning,
         selected_indices: chosen,
         item_scores,
     })
@@ -443,5 +458,28 @@ mod tests {
         let sel = select_items(&matrix, 4, Some(&cats), true).unwrap();
         let chosen_cats: BTreeSet<&str> = sel.selected_indices.iter().map(|&i| cats[i]).collect();
         assert_eq!(chosen_cats.len(), 4, "stratified k=4 must cover all 4 categories: {chosen_cats:?}");
+    }
+
+    #[test]
+    fn sub_micro_kl_variances_are_preserved_and_small_arm_guards_work() {
+        // High-fidelity quants (~0.001 nats KL) have var_arm ~ 1e-7, which round6 used to truncate to 0.0!
+        let true_arm = [0.0005, 0.0010, 0.0015, 0.0020, 0.0025];
+        let matrix: Vec<Vec<f64>> = true_arm
+            .iter()
+            .enumerate()
+            .map(|(a, &sig)| (0..6).map(|i| sig + 0.0002 * i as f64 + (((a + i) % 2) as f64 - 0.5) * 2e-5).collect())
+            .collect();
+        let sel = select_items(&matrix, 3, None, false).unwrap();
+        assert!(sel.full.var_arm > 0.0 && sel.full.var_arm < 1e-5, "{:?}", sel.full);
+        assert!(sel.random_g_at_k > 0.90, "sub-1e-6 var_arm must not collapse random_g_at_k: {sel:?}");
+        assert!(sel.in_sample_warning.is_none(), "5 arms should not emit small-arm warning");
+
+        // At m == 2 arms, OLS has 0 residual df: SNR must equal beta (not 1e6 * beta) and warning must be present.
+        let two_arm = vec![vec![0.001, 0.002, 0.003], vec![0.002, 0.004, 0.006]];
+        let sel2 = select_items(&two_arm, 2, None, false).unwrap();
+        assert!(sel2.in_sample_warning.is_some());
+        for s in &sel2.item_scores {
+            assert!(s.snr.abs() < 10.0, "m=2 SNR must not degenerate to 1e6 * beta: {s:?}");
+        }
     }
 }

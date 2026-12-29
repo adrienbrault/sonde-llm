@@ -69,6 +69,8 @@ pub struct SelectReport {
     pub random_phi_at_k: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arm_mean_corr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_sample_warning: Option<String>,
     pub selected_ids: Vec<String>,
     pub arms: Vec<ArmComparison>,
     pub items: Vec<SelectedItemInfo>,
@@ -255,6 +257,7 @@ pub fn select_from_records(
         random_g_at_k: sel.random_g_at_k,
         random_phi_at_k: sel.random_phi_at_k,
         arm_mean_corr: sel.arm_mean_corr,
+        in_sample_warning: sel.in_sample_warning,
         selected_ids,
         arms,
         items,
@@ -300,6 +303,9 @@ impl SelectReport {
         );
         if let Some(r) = self.arm_mean_corr {
             let _ = writeln!(out, "- **Arm-mean correlation (selected vs full):** r = {r:.3}");
+        }
+        if let Some(ref w) = self.in_sample_warning {
+            let _ = writeln!(out, "- **Note:** {w}");
         }
         let _ = writeln!(out, "\n| Arm | Full mean KL | Selected mean KL |");
         let _ = writeln!(out, "|---|---:|---:|");

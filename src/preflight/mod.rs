@@ -93,6 +93,13 @@ pub fn served_flags(
         let inputs = launcher_inputs(profile)?;
         launcher::analyze(&text, &inputs).map_err(|e| format!("launcher {name}:{}: {}", e.line, e.message))?
     };
+    if !a.unserved.is_empty() {
+        let branches: Vec<String> = a.unserved.iter().map(|(line, why)| format!("line {line}: {why}")).collect();
+        return Err(format!(
+            "launcher {name} has unserved branch(es) ({}); pin the branch in profile.env before building a manifest",
+            branches.join("; ")
+        ));
+    }
     let [cfg] = a.configs.as_slice() else {
         return Err(format!(
             "launcher {name} can start {} configurations with this profile; a manifest names one",
@@ -823,5 +830,21 @@ impl Branch<'_> {
             "Pass --reasoning-format (e.g. deepseek or auto) for models with reasoning separation.",
         );
         self.day0_llama_cpp(f, profile);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn served_flags_refuses_launcher_with_unserved_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("serve.sh");
+        // Undecided branch: one arm serves vllm, the other arm exits 0 without starting any server.
+        std::fs::write(&script, "if [ -f /etc/unknown ]; then\n  vllm serve /m --port 8000\nelse\n  echo noop\nfi\n")
+            .unwrap();
+        let err = served_flags(&script, &TargetProfile::default()).unwrap_err();
+        assert!(err.contains("unserved branch"), "{err}");
     }
 }

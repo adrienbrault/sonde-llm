@@ -360,3 +360,20 @@ fn script_result_round_trips_and_validates() {
     nan_res.metrics[0].value = f64::NAN;
     assert!(nan_res.validate().unwrap_err().contains("finite"));
 }
+
+#[test]
+fn anthropic_path_rejects_authority_or_scheme_injection() {
+    for bad in ["@evil.example/v1/messages", "//evil.example/v1/messages", "http://evil.example/m", "/v1/m\nx"] {
+        let p = TargetProfile {
+            anthropic: Some(AnthropicConfig { path: bad.into(), ..Default::default() }),
+            ..Default::default()
+        };
+        let err = p.validate().unwrap_err().to_string();
+        assert!(err.contains("anthropic.path"), "{bad:?}: {err}");
+    }
+    let ok = TargetProfile {
+        anthropic: Some(AnthropicConfig { path: "/v1/messages".into(), ..Default::default() }),
+        ..Default::default()
+    };
+    assert!(ok.validate().is_ok());
+}

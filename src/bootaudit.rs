@@ -176,20 +176,31 @@ struct PyDictItem {
 }
 
 #[derive(Debug)]
+struct PyCallArg {
+    stars: &'static str,
+    keyword: Option<String>,
+    value: PyExpr,
+}
+
+#[derive(Debug)]
 enum PyExpr {
     Str(String, std::ops::Range<usize>),
     Dict(Vec<PyDictItem>, std::ops::Range<usize>),
     List(Vec<PyExpr>, std::ops::Range<usize>),
     Tuple(Vec<PyExpr>, std::ops::Range<usize>),
+    Call { callee: std::ops::Range<usize>, args: Vec<PyCallArg>, span: std::ops::Range<usize> },
     Other(std::ops::Range<usize>),
 }
 
 impl PyExpr {
     fn span(&self) -> std::ops::Range<usize> {
         match self {
-            PyExpr::Str(_, r) | PyExpr::Dict(_, r) | PyExpr::List(_, r) | PyExpr::Tuple(_, r) | PyExpr::Other(r) => {
-                r.clone()
-            }
+            PyExpr::Str(_, r)
+            | PyExpr::Dict(_, r)
+            | PyExpr::List(_, r)
+            | PyExpr::Tuple(_, r)
+            | PyExpr::Call { span: r, .. }
+            | PyExpr::Other(r) => r.clone(),
         }
     }
 }
@@ -251,8 +262,9 @@ impl<'a> PyParser<'a> {
                     expr = PyExpr::Other(start..self.pos);
                 }
                 Some(b'(') => {
-                    self.parse_call_args(depth + 1)?;
-                    expr = PyExpr::Other(start..self.pos);
+                    let callee = expr.span();
+                    let args = self.parse_call_args(depth + 1)?;
+                    expr = PyExpr::Call { callee, args, span: start..self.pos };
                 }
                 Some(b'[') => {
                     self.pos += 1;
@@ -281,39 +293,53 @@ impl<'a> PyParser<'a> {
         Some(expr)
     }
 
-    fn parse_call_args(&mut self, depth: usize) -> Option<()> {
+    fn parse_call_args(&mut self, depth: usize) -> Option<Vec<PyCallArg>> {
         if self.peek() != Some(b'(') || depth > Self::MAX_DEPTH {
             return None;
         }
         self.pos += 1;
+        let mut args = Vec::new();
         loop {
             self.skip_ws();
             if self.peek() == Some(b')') {
                 self.pos += 1;
-                return Some(());
+                return Some(args);
             }
             // Optional `*` or `**` unpacking.
-            while self.peek() == Some(b'*') {
+            let mut star_count = 0usize;
+            while self.peek() == Some(b'*') && star_count < 2 {
                 self.pos += 1;
+                star_count += 1;
             }
+            let stars = match star_count {
+                0 => "",
+                1 => "*",
+                _ => "**",
+            };
             self.skip_ws();
             // Optional keyword argument `name=expr`.
             let save = self.pos;
-            if self.eat_ident().is_some() {
+            let mut keyword = None;
+            if star_count == 0
+                && let Some(id) = self.eat_ident()
+            {
+                let kw = id.to_string();
                 self.skip_ws();
                 if self.peek() == Some(b'=') && self.b.get(self.pos + 1) != Some(&b'=') {
                     self.pos += 1;
+                    keyword = Some(kw);
                 } else {
                     self.pos = save;
                 }
             }
-            self.parse_expr(depth + 1)?;
+            let value = self.parse_expr(depth + 1)?;
+            args.push(PyCallArg { stars, keyword, value });
             self.skip_ws();
             match self.peek() {
                 Some(b',') => self.pos += 1,
                 Some(b')') => {
                     self.pos += 1;
-                    return Some(());
+                    return Some(args);
                 }
                 _ => return None,
             }
@@ -586,33 +612,33 @@ impl<'a> PyParser<'a> {
                     out.push(ch);
                     continue;
                 }
-                let esc = self.b[self.pos];
-                self.pos += 1;
-                match esc {
-                    b'\\' => out.push('\\'),
-                    b'\'' => out.push('\''),
-                    b'"' => out.push('"'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
-                    b'a' => out.push('\x07'),
-                    b'b' => out.push('\x08'),
-                    b'f' => out.push('\x0c'),
-                    b'v' => out.push('\x0b'),
-                    b'\n' => {}
-                    b'x' => {
+                let ch = self.src[self.pos..].chars().next()?;
+                self.pos += ch.len_utf8();
+                match ch {
+                    '\\' => out.push('\\'),
+                    '\'' => out.push('\''),
+                    '"' => out.push('"'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'a' => out.push('\x07'),
+                    'b' => out.push('\x08'),
+                    'f' => out.push('\x0c'),
+                    'v' => out.push('\x0b'),
+                    '\n' => {}
+                    'x' => {
                         let hex = self.src.get(self.pos..self.pos + 2)?;
                         let v = u32::from_str_radix(hex, 16).ok()?;
                         self.pos += 2;
                         out.push(char::from_u32(v)?);
                     }
-                    b'u' => {
+                    'u' => {
                         let hex = self.src.get(self.pos..self.pos + 4)?;
                         let v = u32::from_str_radix(hex, 16).ok()?;
                         self.pos += 4;
                         out.push(char::from_u32(v)?);
                     }
-                    b'U' => {
+                    'U' => {
                         let hex = self.src.get(self.pos..self.pos + 8)?;
                         let v = u32::from_str_radix(hex, 16).ok()?;
                         self.pos += 8;
@@ -620,7 +646,7 @@ impl<'a> PyParser<'a> {
                     }
                     other => {
                         out.push('\\');
-                        out.push(other as char);
+                        out.push(other);
                     }
                 }
             } else {
@@ -758,6 +784,40 @@ fn redact_expr(src: &str, expr: &PyExpr, prefix: &str, withheld: &mut Vec<String
             if withheld.len() > before {
                 let inner = if parts.len() == 1 { format!("{},", parts[0]) } else { parts.join(", ") };
                 Some(format!("({inner})"))
+            } else {
+                Some(src.get(span.clone())?.to_string())
+            }
+        }
+        PyExpr::Call { callee, args, span } => {
+            let mut has_cred = false;
+            let mut parts = Vec::with_capacity(args.len());
+            for arg in args {
+                if let Some(kw) = &arg.keyword {
+                    let full = format!("{prefix}.{kw}");
+                    if is_credential(kw) {
+                        withheld.push(full);
+                        has_cred = true;
+                        parts.push(format!("{kw}='<withheld>'"));
+                        continue;
+                    }
+                    let before = withheld.len();
+                    let v_redacted = redact_expr(src, &arg.value, &full, withheld)?;
+                    if withheld.len() > before {
+                        has_cred = true;
+                    }
+                    parts.push(format!("{kw}={v_redacted}"));
+                } else {
+                    let before = withheld.len();
+                    let v_redacted = redact_expr(src, &arg.value, prefix, withheld)?;
+                    if withheld.len() > before {
+                        has_cred = true;
+                    }
+                    parts.push(format!("{}{v_redacted}", arg.stars));
+                }
+            }
+            if has_cred {
+                let callee_raw = src.get(callee.clone())?;
+                Some(format!("{callee_raw}({})", parts.join(", ")))
             } else {
                 Some(src.get(span.clone())?.to_string())
             }
@@ -1700,6 +1760,21 @@ mod tests {
         assert!(!nested.args["kv_transfer_config"].contains("t1"), "{:?}", nested.args);
         assert!(nested.args["kv_transfer_config"].contains("Nixl"), "{:?}", nested.args);
         assert_eq!(nested.withheld, ["kv_transfer_config.api_key", "kv_transfer_config.nested.token"]);
+        // Constructor call expressions redact credential kwargs and nested dicts; non-ASCII escapes never panic.
+        let call_and_utf8 = engine_args(
+            "{'kv_transfer_config': KVTransferConfig(kv_connector='LMCache', api_key='topsekrit', \
+             extra={'auth_token': 'tok9'}), 'note': 'caf\\é'}",
+        )
+        .unwrap();
+        assert!(!call_and_utf8.args["kv_transfer_config"].contains("topsekrit"), "{:?}", call_and_utf8.args);
+        assert!(!call_and_utf8.args["kv_transfer_config"].contains("tok9"), "{:?}", call_and_utf8.args);
+        assert!(
+            call_and_utf8.args["kv_transfer_config"].contains("kv_connector='LMCache'"),
+            "{:?}",
+            call_and_utf8.args
+        );
+        assert_eq!(call_and_utf8.args["note"], "caf\\é");
+        assert_eq!(call_and_utf8.withheld, ["kv_transfer_config.api_key", "kv_transfer_config.extra.auth_token"]);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "sonde-llm"
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 rust-version = "1.98"
 description = "Capability checks, performance-cliff gates, reproducible benchmarks, recipe rendering and zero-drift Docker releases for OpenAI-compatible LLM servers"

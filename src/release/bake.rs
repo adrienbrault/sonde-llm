@@ -45,6 +45,12 @@ fn inside(dest: &Path) -> bool {
 }
 
 pub async fn bake(docker: &Docker<'_>, o: &BakeOptions) -> anyhow::Result<BakeRecord> {
+    if docker.ssh_host.is_some() {
+        bail!(
+            "release bake cannot use --ssh-host because the build context and Dockerfile are local; \
+             use --docker-host ssh://<host> or --docker-context instead (or run bake on the remote host)"
+        );
+    }
     let dockerfile = o.dockerfile.clone().unwrap_or_else(|| o.context.join("Dockerfile"));
     let dockerfile_sha256 = sha256_file(&dockerfile)?;
     let canon_ctx =
@@ -170,6 +176,18 @@ mod tests {
             ..Default::default()
         };
         assert!(bake(&docker, &o).await.is_err());
+        assert!(fake.calls().is_empty(), "nothing built");
+    }
+
+    #[tokio::test]
+    async fn bake_refuses_ssh_host() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Dockerfile"), "FROM scratch\n").unwrap();
+        let fake = Fake::default();
+        let docker = Docker { runner: &fake, target: vec![], ssh_host: Some("builder".into()) };
+        let o = BakeOptions { context: dir.path().into(), tag: "example/recipe:dev".into(), ..Default::default() };
+        let err = bake(&docker, &o).await.unwrap_err().to_string();
+        assert!(err.contains("--ssh-host") && err.contains("--docker-host"), "{err}");
         assert!(fake.calls().is_empty(), "nothing built");
     }
 }

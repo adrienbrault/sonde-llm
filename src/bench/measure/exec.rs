@@ -461,7 +461,7 @@ pub(super) async fn measure_warm_append_contention(
         let first_w0 = rep_windows[0].0;
         let mut pass_ttfts = Vec::with_capacity(rep_windows.len());
         let mut pass_paces = Vec::with_capacity(rep_windows.len());
-        let mut pass_steps = 0u64;
+        let pass_steps: u64 = bg_done.iter().map(|d| d.step_times.len() as u64).sum();
         for &(w0, w1, ttft) in &rep_windows {
             pass_ttfts.push(ttft);
             all_ttfts.push(ttft);
@@ -487,7 +487,6 @@ pub(super) async fn measure_warm_append_contention(
                 {
                     stream_ratios.push(mx / b);
                 }
-                pass_steps += d.step_times.len() as u64;
             }
             if let Some(mp) = median(&stream_paces) {
                 pass_paces.push(mp);
@@ -554,8 +553,21 @@ pub(super) async fn measure_warm_append_contention(
     let max_kl = all_kls.iter().copied().reduce(f64::max).map(round6);
     let mean_kl = mean(&all_kls).map(round6);
     let kl_checked = all_kls.len();
-    let kl_ok = max_kl.is_none_or(|k| k <= max_kl_limit);
-    if !kl_ok {
+    let kl_expected = !contention_tops.is_empty();
+    let kl_ok = if kl_checked == 0 {
+        if kl_expected {
+            m.void = Some("kl_unverified (idle reference returned no comparable logprobs)".into());
+            notes
+                .push(format!("{}: warm-append first-token KL unverified (no comparable logprobs returned)", shape.id));
+            false
+        } else {
+            notes.push(format!("{}: warm-append first-token KL skipped (server returned no logprobs)", shape.id));
+            true
+        }
+    } else {
+        max_kl.is_some_and(|k| k <= max_kl_limit)
+    };
+    if !kl_ok && kl_checked > 0 {
         let mk = max_kl.unwrap_or(0.0);
         m.void = Some(format!("kl_breach (max KL {mk:.4} nats > {max_kl_limit:.4} nats across {kl_checked} reps)"));
         notes.push(format!(
@@ -666,10 +678,14 @@ pub(super) async fn timed_attempt(
                 }
                 record.stats = Some(stats);
                 passes.push(record);
+                // Adaptive pass stopping is only valid when every pass shares the exact same prompts (Identical/Kernel);
+                // under ChangeClass::Numerics each pass uses a distinct prompt set hashed into `prompts_sha256`, and
+                // we require >= 3 clean passes so n=2 noise cannot prematurely freeze a block.
                 if let Some(t_rse) = opts.target_rse
+                    && opts.class != ChangeClass::Numerics
                     && p + 1 < shape.passes
                     && clean_step_ms.len() == p + 1
-                    && let Some(got) = crate::stats::rse_met(&clean_step_ms, t_rse, 2)
+                    && let Some(got) = crate::stats::rse_met(&clean_step_ms, t_rse, 3)
                 {
                     notes.push(format!(
                         "{}: adaptive stop after {}/{} passes (step_ms RSE {:.2}% <= {:.2}%)",

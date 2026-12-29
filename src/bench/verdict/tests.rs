@@ -1915,3 +1915,37 @@ fn auto_step_falls_back_on_flagged_frames_engine_step_refuses_multishape_and_mar
     assert_eq!(v.outcome, Outcome::Void, "{}", terminal(&v));
     assert!(v.reasons.iter().any(|r| r.contains("base A/A")), "{:?}", v.reasons);
 }
+
+#[test]
+fn auto_step_enforces_shape_acceptance_margin_and_stalls_use_observed_clocks() {
+    let cfg = VerdictConfig::default();
+    // 2 % tokens-per-step drop is past the 1 % shape margin (though inside 4 % GUARD_MARGIN):
+    // under auto_step (NOT explicit --metric step-ms), class identical must still refuse PASS!
+    let mut mild_drop = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+    stamp_step_telemetry(&mut mild_drop);
+    scale_candidate(&mut mild_drop, "decode@c1", Some(0.98), None);
+    let v = run(&mild_drop).unwrap();
+    assert_eq!(v.outcome, Outcome::Fail, "{}", terminal(&v));
+    assert!(v.reasons.iter().any(|r| r.contains("tokens per step")), "{:?}", v.reasons);
+
+    // At c=16 on a batched engine (observed clocks=1), 21 excess stalls on candidate vs 0 on base must trip
+    // the stall blocker instead of being hidden by dividing by c=16.
+    let mut high_c = arms(&cfg, &steps(3, 1.0), &steps(3, 1.0));
+    for i in &mut high_c {
+        i.block.shapes[1].shape.concurrency = 16;
+        for p in &mut i.block.shapes[1].passes {
+            if let Some(s) = p.stats.as_mut() {
+                s.clocks = 1;
+            }
+        }
+    }
+    for k in 0..3 {
+        let b = by_name(&mut high_c, &format!("candidate-{k}.json"));
+        summary_mut(b, "decode@c4").stalls = 7;
+        b.shapes[1].passes[0].stats.as_mut().unwrap().stalls = 7;
+    }
+    let stall_v = run(&high_c).unwrap();
+    assert_eq!(stall_v.shapes[1].max_clocks, 1);
+    assert_eq!(stall_v.outcome, Outcome::Fail, "{}", terminal(&stall_v));
+    assert!(stall_v.reasons.iter().any(|r| r.contains("stalled 21 times")), "{:?}", stall_v.reasons);
+}

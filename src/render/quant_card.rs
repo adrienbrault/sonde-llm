@@ -955,22 +955,12 @@ pub fn render_readme(card_data: &ResolvedQuantCard, asset_prefix: &str, has_cate
     }
     out.push('\n');
 
-    // Managed charts & tables block.
+    // Managed charts & tables block (includes Credits when declared on the spec).
     out.push_str(BLOCK_START);
     out.push('\n');
     out.push_str(&render_tables(card_data, asset_prefix, has_categories));
     out.push_str(BLOCK_END);
     out.push('\n');
-
-    // Credits section (when declared on the spec).
-    if !card_data.credits.is_empty() {
-        out.push_str("## Credits\n\n");
-        for c in &card_data.credits {
-            out.push_str(&c.markdown_line());
-            out.push('\n');
-        }
-        out.push('\n');
-    }
 
     out
 }
@@ -1411,7 +1401,8 @@ mod tests {
         });
         let resolved = resolve_spec(&spec, Path::new("")).unwrap();
         let md = render_readme(&resolved, "", true);
-        assert!(md.contains("## Credits") && md.contains("[@quant-author](https://example.invalid/quant)"), "{md}");
+        assert_eq!(md.matches("## Credits").count(), 1, "Credits section must appear exactly once: {md}");
+        assert!(md.contains("[@quant-author](https://example.invalid/quant)"), "{md}");
         let p = pareto_svg(&resolved);
         assert!(p.contains("credits: @quant-author (importance-weighted hessian calibration)"), "{p}");
     }

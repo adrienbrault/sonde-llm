@@ -604,6 +604,7 @@ pub async fn score_early_stop(
     cfg: EarlyStopConfig,
 ) -> Result<Result<EarlyStopOutcome, String>, ApiError> {
     use crate::stats::eprocess::BettingEProcess;
+    use sha2::Digest as _;
 
     if let Err(e) = thresholds.validate() {
         return Ok(Err(e));
@@ -622,18 +623,52 @@ pub async fn score_early_stop(
     };
     let total_ref_positions: usize =
         reference.items.iter().flat_map(|it| &it.positions).filter(|p| !p.top.is_empty()).count();
+    let avg_pos =
+        if total_items > 0 && total_ref_positions > 0 { total_ref_positions as f64 / total_items as f64 } else { 1.0 };
+    let max_weight = reference
+        .items
+        .iter()
+        .map(|it| it.positions.iter().filter(|p| !p.top.is_empty()).count() as f64 / avg_pos)
+        .fold(1.0_f64, f64::max);
 
-    let mut kl_ep = thresholds.max_kl.and_then(|m| BettingEProcess::upper_kl(m, cfg.alpha, cfg.min_items));
-    let mut t1_ep = thresholds.min_top1.and_then(|m| BettingEProcess::lower_rate(m, cfg.alpha, cfg.min_items));
+    // Split alpha across active e-processes (Bonferroni union bound) so simultaneous max-kl + min-top1
+    // testing still controls overall anytime false-alarm probability <= cfg.alpha.
+    let active_eps = usize::from(thresholds.max_kl.is_some()) + usize::from(thresholds.min_top1.is_some());
+    let ep_alpha = if active_eps >= 2 { cfg.alpha / 2.0 } else { cfg.alpha };
+
+    let mut kl_ep = thresholds
+        .max_kl
+        .and_then(|m| BettingEProcess::upper_kl(m, ep_alpha, cfg.min_items))
+        .map(|ep| ep.with_population_size(total_items));
+    let mut t1_ep = thresholds
+        .min_top1
+        .and_then(|m| BettingEProcess::lower_rate(m, ep_alpha, cfg.min_items))
+        .map(|ep| ep.with_population_size(total_items));
+
+    // Deterministic seeded Fisher-Yates shuffle over corpus indices so heterogeneous domains and long-context
+    // items are interleaved for the without-replacement e-process; original order is restored before Record output.
+    let mut order: Vec<usize> = (0..total_items).collect();
+    if total_items > 1 {
+        let digest = sha2::Sha256::digest(reference.corpus_sha256.as_bytes());
+        let mut state = u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8]));
+        for i in (1..order.len()).rev() {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            let j = ((z ^ (z >> 31)) as usize) % (i + 1);
+            order.swap(i, j);
+        }
+    }
 
     let mut kl_sum_total = 0.0_f64;
     let mut top1_misses_total = 0usize;
-    let mut scored_items: Vec<Item> = Vec::with_capacity(total_items);
+    let mut scored_pairs: Vec<(usize, Item)> = Vec::with_capacity(total_items);
     let mut stop_reason: Option<String> = None;
     let mut chosen_method = PROMPT_LOGPROBS.to_string();
 
     let preset_list = preset_items(preset);
-    for idx in 0..total_items {
+    for (step, &idx) in order.iter().enumerate() {
         let cand_item = match corpus {
             Some(c) => match score_sampled_item(ctx, &c.items[idx], k).await? {
                 Ok(it) => it,
@@ -641,7 +676,7 @@ pub async fn score_early_stop(
             },
             None => {
                 let (id, cat, text) = preset_list[idx];
-                if idx == 0 {
+                if step == 0 {
                     let mut methods = vec![PROMPT_LOGPROBS, ECHO];
                     if reference.method == ECHO {
                         methods = vec![ECHO, PROMPT_LOGPROBS];
@@ -713,23 +748,22 @@ pub async fn score_early_stop(
                 top1_misses_total += item_t1_miss;
                 let item_mean_kl = item_kl_sum / item_scored as f64;
                 let item_top1 = 1.0 - item_t1_miss as f64 / item_scored as f64;
-                let e_kl = kl_ep.as_mut().map(|ep| ep.observe(item_mean_kl));
-                let e_t1 = t1_ep.as_mut().map(|ep| ep.observe(item_top1));
+                let item_weight = item_scored as f64 / avg_pos;
+                let e_kl = kl_ep.as_mut().map(|ep| ep.observe_weighted(item_mean_kl, item_weight, max_weight));
+                let e_t1 = t1_ep.as_mut().map(|ep| ep.observe_weighted(item_top1, item_weight, max_weight));
                 let e_tag = match (e_kl, e_t1) {
                     (Some(a), Some(b)) => format!("  e_kl={a:.1}  e_top1={b:.1}"),
                     (Some(a), None) => format!("  e_kl={a:.1}"),
                     (None, Some(b)) => format!("  e_top1={b:.1}"),
                     (None, None) => String::new(),
                 };
+                let done = step + 1;
                 eprintln!(
-                    "[kl {}/{}] {}  mean_kl={item_mean_kl:.4}  top1={:.1}%{e_tag}",
-                    idx + 1,
-                    total_items,
+                    "[kl {done}/{total_items}] {}  mean_kl={item_mean_kl:.4}  top1={:.1}%{e_tag}",
                     cand_item.id,
                     item_top1 * 100.0
                 );
 
-                let done = idx + 1;
                 if done < total_items {
                     if let Some(max_kl) = thresholds.max_kl
                         && total_ref_positions > 0
@@ -777,15 +811,17 @@ pub async fn score_early_stop(
             }
         }
 
-        scored_items.push(cand_item);
+        scored_pairs.push((idx, cand_item));
         if stop_reason.is_some() {
             break;
         }
     }
 
+    scored_pairs.sort_by_key(|(idx, _)| *idx);
+    let scored_items: Vec<Item> = scored_pairs.into_iter().map(|(_, it)| it).collect();
     let items_scored = scored_items.len();
     let stopped_early = stop_reason.is_some();
-    let record = Record {
+    let mut record = Record {
         schema: SCHEMA.into(),
         tool: ToolInfo::default(),
         created_utc: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
@@ -809,6 +845,10 @@ pub async fn score_early_stop(
         Ok(c) => c,
         Err(e) => return Ok(Err(e)),
     };
+    if stopped_early {
+        // Mark truncated records distinctly so a partial record can never masquerade as full-corpus coverage.
+        record.corpus_sha256 = format!("partial:{items_scored}/{total_items}:{}", reference.corpus_sha256);
+    }
     if let Some(ref why) = stop_reason {
         comparison.status = Status::Fail;
         comparison.notes.push(why.clone());

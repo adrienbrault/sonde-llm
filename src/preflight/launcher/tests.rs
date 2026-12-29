@@ -430,6 +430,8 @@ fn container_mounts_and_environment() {
         "--mount",
         "type=bind,source=/src,target=/dst,readonly",
         "--mount",
+        "type=bind,source=/notarget",
+        "--mount",
         "type=tmpfs,target=/tmp",
         "-e",
         "A=1",

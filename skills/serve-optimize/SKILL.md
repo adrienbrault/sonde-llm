@@ -83,10 +83,15 @@ Bucket step time into:
 
 Never tune kernels or tile shapes inside a slow, noisy end-to-end speculative serving loop.
 
-1. **Isolate the target op or subsystem:** build a 5–15 second standalone microbenchmark (exact served shapes, CUDA events / `triton.testing.do_bench`, `<0.3%` noise) with a hard exactness/tolerance check (`EXACT=PASS`, `MEDIAN_US=<float>`).
-2. **Dirty-GPU & real-skew check for multi-stream / collective kernels:** before promoting any cross-stream overlap, barrier, or collective kernel from an idle microbench, re-test it under competing sibling-stream SM load and real captured per-rank / per-expert skew distributions (not uniform synthetic tensors on an idle GPU).
-3. **Run a keep/restore loop:** edit → verify exactness → measure → keep if faster, auto-restore on discard or crash, and log 1 compact JSONL line per trial (never commit dead experiments or multi-MB raw dumps to the repo).
-4. **Only advance winners** whose projected end-to-end exposed step gain (`profile what-if`) clears `≥2–3%` (or fixes a concrete cliff/capacity bottleneck).
+1. **CPU-only pre-GPU gate (run before booking a GPU):** clear every applicable CPU check on the real patched code (test the real functions, not toy simulators) until all pass:
+   - **Python patches:** run `py_compile`, static AST checks for CUDA-graph host syncs (`.item()`/`.cpu()`/`.tolist()`/`.synchronize()`), pooled-stream or default-GPU-0 leaks (`device.index or 0`), and `mkstemp` mode clobbers; run unit/property tests against adversarial inputs (mixed-sign/tie/all-`-inf` BF16 tensors, malformed env strings, concurrency hangs with a hard timeout) with line coverage confirming newly added branches execute (`≥85%` on changed lines).
+   - **Native C++ extensions:** compile with `-Wall -Wextra -Werror -fsanitize=address,undefined` (and `-fsanitize=thread` for concurrent queues/caches) and run CPU tests to catch OOB accesses, UB shifts, and lost-wakeup/eviction races.
+   - **CUDA kernels:** compile offline on CPU (`nvcc -arch=sm_<XX> -cubin -Xptxas=-v` and `cuobjdump --dump-resource-usage`) and confirm zero register spills (`lmem == 0`, `STACK == 0`), barrier count within budget, and exact SM occupancy including architecture-reserved SMEM per CTA and carveout rounding.
+   - **Artifact & symbol parity:** confirm patched files match the live built/loaded source paths and expected exported symbols (`nm -D`) rather than dead copies.
+2. **Isolate the target op or subsystem:** build a 5–15 second standalone microbenchmark (exact served shapes, CUDA events / `triton.testing.do_bench`, `<0.3%` noise) with a hard exactness/tolerance check (`EXACT=PASS`, `MEDIAN_US=<float>`).
+3. **Dirty-GPU & real-skew check for multi-stream / collective kernels:** before promoting any cross-stream overlap, barrier, or collective kernel from an idle microbench, re-test it under competing sibling-stream SM load and real captured per-rank / per-expert skew distributions (not uniform synthetic tensors on an idle GPU).
+4. **Run a keep/restore loop:** edit → verify exactness → measure → keep if faster, auto-restore on discard or crash, and log 1 compact JSONL line per trial (never commit dead experiments or multi-MB raw dumps to the repo).
+5. **Only advance winners** whose projected end-to-end exposed step gain (`profile what-if`) clears `≥2–3%` (or fixes a concrete cliff/capacity bottleneck).
 
 ## 5. Guarded serving confirmation and release
 

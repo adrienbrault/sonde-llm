@@ -1,0 +1,100 @@
+# Changelog
+
+All notable changes to `sonde-llm` are documented in this file.
+Each release section is extracted automatically by `.github/workflows/release.yml` when publishing a `v*` tag.
+
+## [v0.1.9]
+
+### Fixed
+- **Autoregressive `numerics` math:** Preserves candidate-only top-k probability mass on the `(ref_top + tail)` simplex in `position_kl`, and right-censors non-forking streams at `max_tokens` in `median_fork` so 15/16 exact streams + 1 early fork no longer fail as `SHIFT`.
+- **Paired `verdict` guards:** Keeps `auto_step` (automatic `telemetry.step_ms`) distinct from explicit `--metric step-ms` so `class identical` acceptance regressions past the shape margin and unsettled acceptance checks still block `PASS`; passes observed pass `clocks` instead of raw `concurrency` to `count_excess` so batched high-concurrency stalls (`c16+`) are not masked.
+- **Benchmark `measure` accuracy:** Stops overcounting background decode steps across warm-append reps, voids `kl_ok` when contention logprobs are unverified (`kl_checked == 0`), disables `--target-rse` under `class numerics`, and raises adaptive `--target-rse` minimum samples from 2 to 3.
+- **Anytime-valid `kl score --early-stop`:** Applies a deterministic corpus-seeded Fisher-Yates shuffle with centered Hájek token weights and finite-population without-replacement boundary updates (`BettingEProcess::with_population_size` + `observe_weighted`), splits `alpha / 2` across simultaneous `--max-kl` and `--min-top1` thresholds, and prefixes truncated record hashes with `partial:<scored>/<total>:`.
+- **G-theory & `compare`:** Removes `1e-6` rounding on ANOVA variance components so sub-`1e-6` KL variances no longer truncate to `0.0`, fixes OLS residual degrees of freedom (`m - 2`, falling back to `snr = beta` at `m == 2`), adds a `<5` arm in-sample overfitting warning, restricts `compare` G-theory reliability to `decode.*` rows, and pins a verified SHA-384 SRI hash (`crossorigin="anonymous"`) on the ECharts CDN script.
+- **Security & parsers:** Refuses non-relative or cross-origin `anthropic.path` values in `TargetProfile::validate` and `Client::open_with`; refuses `telemetry.metrics_url` in implicitly auto-discovered `./sonde-llm.yaml` profiles; fixes a UTF-8 char-boundary panic on `\<non-ASCII>` escapes in `boot-audit` and structurally redacts credentials inside Python constructor call arguments; refuses `preflight::served_flags` when a launcher has unserved branches; requires non-empty `target` on Docker `--mount type=bind`.
+- **CLI, profiler & cards:** Rejects `release bake --ssh-host` with guidance to use `--docker-host ssh://<host>` or `--docker-context`; guards non-finite timeouts and passes `--inputs=<val>` in `pyjudge` so negative inputs are not parsed as flags; rebases epoch-microsecond timestamps in `profile reduce` before interval math; removes a duplicate `## Credits` block in `quant-card` READMEs.
+
+### Changed
+- **Release notes & skills:** Adds `CHANGELOG.md` and wires `.github/workflows/release.yml` to publish each tag's changelog section automatically; updates all 5 skill playbooks (`serve-optimize`, `serve-qualify`, `quant-card`, `serve-verify`, `serve-release`) with `v0.1.8`–`v0.1.9` flags and a CPU-only pre-GPU gate before kernel/patch GPU runs.
+
+**Full Changelog**: https://github.com/adrienbrault/sonde-llm/compare/v0.1.8...v0.1.9
+
+## [v0.1.8]
+
+Includes all changes since `v0.1.6` (including `v0.1.7`).
+
+### Added
+- **Multi-stream `floor-deep@c*` (`--floor-deep-concurrency` / `bench.floor_deep_concurrency`):** Measures concurrent decode at depth (e.g. `1,8` or `1,16`) by reusing the prefill ramp's cached prefix with zero extra cold prefill. Preserves the default single-stream `[1]` workload hash bit-for-bit, and wires `floor-deep@c*` into `--screen-first --screen-cells`, Markdown headline tables, `compare`, and `report.html` KPIs.
+- **Adaptive `--target-rse` on floor & sampled cells:** Stops dispatching redundant requests on `floor@c*`, `sampled@c*`, `floor-deep@c*`, and `floor-long@c*` once clean requests meet `RSE <= target` (with category coverage, slot saturation, and zero-error guards).
+- **Lazy & shared-prefix ceiling warm-up:** Warms prompt 0 before `ceiling@c1` and prompts `1..max` only before `ceiling@c{max}` so `--fail-fast-delta` aborts skip unused warm-up. Adds opt-in `--ceiling-shared-prefix` (`bench.ceiling_shared_prefix`) using a 75% shared code prefix + 25% distinct per-stream tails (~4x faster `ceiling@c{max}` warm-up while keeping full KV depth).
+
+### Fixed
+- **Release CI:** Builds `aarch64-apple-darwin` and `x86_64-apple-darwin` in parallel on `macos-15-intel` runners to prevent `macos-15` arm64 runner timeouts.
+- **Test stability:** Replaces 30k-bucket mock `cache_salt` modulo hashing with 64-bit FNV-1a (eliminating ~14% birthday collisions in `check_live`), anchors the `?v=1#` cache-buster assertion in `ship` tests, and raises mock prefill delay in fused `qualify --kl-ref` tests.
+
+**Full Changelog**: https://github.com/adrienbrault/sonde-llm/compare/v0.1.6...v0.1.8
+
+## [v0.1.6]
+
+### Added
+- **Concurrent KL sampling & scoring:** Adds `--concurrency` to `kl sample` (default `4` on short/suite corpora, auto-`1` on `>=16K` depths, preserving item order and `corpus_sha256`) and `kl record` / `kl score`.
+- **Adaptive noise-driven pass stopping (`--target-rse <FRAC>`):** Wired into `bench`, `qualify`, and `measure` to stop redundant passes once clean passes reach `RSE <= target` while keeping full pass counts on high-variance cells.
+- **Fused single-boot `qualify --kl-ref`:** Runs `kl score --early-stop` immediately after `--screen-first`, writes `kl.json`, attaches KL summary fields into `qualify.json`, and aborts before long benchmark phases if KL thresholds fail (`--kl-corpus`, `--kl-max-kl`, `--kl-min-top1`).
+- **`numerics --early-stop`:** Batch-by-batch priming and autoregressive decoding with deterministic and severe-shift early abort.
+
+### Changed
+- **Faster builds & local QC:** Switches release profile to thin LTO with `codegen-units = 4` and runs `scripts/qc.sh` hygiene on the debug binary.
+
+**Full Changelog**: https://github.com/adrienbrault/sonde-llm/compare/v0.1.5...v0.1.6
+
+## [v0.1.5]
+
+Includes all changes since `v0.1.2` (including `v0.1.3` and `v0.1.4`).
+
+### Added
+- **Generalizability Theory (`kl select`, `kl table`, `compare`):** Two-way crossed random-effects ANOVA (`var_arm`, `var_item`, `var_residual`, relative $G$, absolute $\Phi$, D-study $n(G \ge 0.90)$) and greedy signal-informed item selection with SHA-verified `SampledCorpus` pruning.
+- **Anytime-valid KL early stopping (`kl score --early-stop [--early-stop-alpha]`):** Empirical-Bernstein betting e-process combined with deterministic cumulative fail-fast bounds so failing candidates abort early while passing candidates still score the full corpus.
+- **KL & reasoning diagnostics:** Default 14-item chat-templated `sampled/v2` suite (`--dump-prompts`, `--no-thinking`/`--thinking`), upgraded non-self-referential `extended` default corpus, `pos 1..5` startup buckets (isolating missing-BOS regressions), hesitation-marker KL drift (`HesitationStats`), CoT length/hesitation inflation (`ReasoningDrift`), and ragged mixed-length/mixed-entropy distractors in `N23` `greedy-repeat`.
+- **Kineto multi-stream simulator (`profile what-if`):** Separates exposed critical-path kernel time from overlapped multi-stream execution, tracks explicit `cudaEventRecord` → `cudaStreamWaitEvent` causal edges, detects cross-stream launch-queue / SM starvation, models `--scale`/`--delta` perturbations, and emits ranked Amdahl optimization targets (`--targets-out`).
+- **Qualify ergonomics:** Live `%` deltas against `--baseline`, `--fail-fast-delta <PCT>` early abort (exit 3), default `>=32k` prefill rung in `--screen-first`, `--continue-on-gate-fail`, per-phase timing breakdown (`phase_timings_s`), and parallel independent live probes.
+- **Static preflight & cards:** Adds SGLang and `llama-server` (`llama.cpp`) launcher analysis alongside vLLM and TabbyAPI; adds a provenance disclosure strip on recipe PNG cards (sampling regime, depth, speculative tok/step, reasoning, vision, KL) and cache-buster query hashes on shipped SVGs.
+
+### Fixed & Changed
+- **Binary size (−47%):** Drops `charming` and `ruff_python_*` in favor of pure-Rust parsers and ECharts JSON builders, subsets embedded `DejaVuSans`, and shrinks release binaries from ~30 MB to ~16 MB.
+- **`profile`:** Rebases Unix-epoch microsecond timestamps to `0` before sweep-line arithmetic (preventing sub-0.25 µs float ULP loss) and scales `--steps` by trace count for multi-rank traces.
+- **Sandbox & process isolation:** Adds `ResourceLimits::max_memory` (64 MiB) and Unix `RLIMIT_DATA` / Linux `RLIMIT_AS` (512 MiB) plus tiered thread stacks in `pyjudge`; drains `release ship --card-cmd` stderr concurrently in a dedicated Unix process group.
+- **Parsers & KL:** Returns `Option<f64>` from `kl_divergence` (counting non-finite positions as uncovered rather than `0.0`); unifies Markdown code-fence parsers behind one CommonMark `FenceState`; keeps `stop_token_ids` and `max_tokens` out of credential redaction.
+- **Release CI:** Runs macOS builds on `macos-15-intel` with host-arch-aware verification to avoid arm64 runner queue timeouts.
+
+**Full Changelog**: https://github.com/adrienbrault/sonde-llm/compare/v0.1.2...v0.1.5
+
+## [v0.1.2]
+
+Includes all changes since `v0.1.0` (including `v0.1.1`).
+
+### Added
+- **`check` (`N12` `sampling-sanity`):** Verifies greedy (`temperature=0`) repeatability, non-degenerate diversity at `temperature=1.0, top_p=0.95`, and `seed=42` behavior.
+- **`numerics`:** Splits `pos 0` (prefill logit parity) from `pos 1..N` (decode rollout) in terminal and JSON output; adds `--reset-prefix-cache` (`POST /reset_prefix_cache` before priming).
+- **`profile reduce` / `profile diff`:** Adds interval-union GPU wall span, active time, GPU utilization %, idle gaps (ms and ms/step), DtoH memcpy sync counts, multi-rank skew, stdin (`-`) and directory inputs, and `--out` / `--markdown` aliases.
+- **`release promote --no-rollback`:** Restores image and manifest pins byte-for-byte on failure without restarting the serving unit (`rolled-back-no-restart`).
+- **`bench diff`:** Surfaces a banner when compared receipts used different sampling regimes.
+
+### Fixed & Hardened
+- **Security:** Refuses `telemetry.command_prefix` in implicitly auto-discovered `./sonde-llm.yaml` profiles unless `--profile` is passed explicitly; skips `--card-cmd` execution under `release ship --check`; redacts nested credential keys in `boot-audit` dicts; adds `sanitize_json_value` on staged `publish.json`; widens `hygiene` secret matching.
+- **Benchmarking & stats:** Fixes warm-append contention pre-caching its own timed suffixes; fixes `auto_step` frame-flag fallback and rejects multi-shape `--metric engine-step-ms`; fixes `verdict` Markdown table column count and `run` honoring `correctness_failed`; calibrates `Rule::inboot` alpha-look tables; preserves `0.0` KL/agreement values in `compare`; aligns `scripts/kl_score.py` rescaling with Rust `kl_divergence`.
+- **Publishing & rendering:** Ships waived receipts cleanly; fixes `reasoning` prefix-append check; improves `quant-card` label clearance; hardens Markdown escaping.
+- **CI & builds:** Shards CI tests across 6 parallel jobs with `mold` and build caching, enables `TCP_NODELAY` on mock SSE listeners, and gates `release.yml` to `v*` tags.
+
+**Full Changelog**: https://github.com/adrienbrault/sonde-llm/compare/v0.1.0...v0.1.2
+
+## [v0.1.0]
+
+Initial public release of `sonde-llm`: a static Rust verification, fidelity, paired A/B benchmarking, and zero-drift release CLI for OpenAI-compatible `/v1` LLM servers.
+
+### Highlights
+- **Zero-config `/v1` verification (`check`, `cliff`, `gate`):** Contract probes mapped to `N01`–`N24` (`NEEDS.md`) covering vision, multi-turn prefix caching, tool calling (including literal `</think>` / `<tool_call>` delimiters), reasoning round-tripping, speculative stop sequences, `/v1/messages` compatibility, and concurrent prefill/decode contention.
+- **Benchmarking & visual reports (`bench`, `qualify`, `compare`, `render`, `quant-card`):** Quick and full qualification sweeps with dark/light SVG and 1600×900 PNG cards (`resvg`), interactive dark-mode ECharts HTML comparison reports, DRAM roofline ratios, attribution credits (`recipe credit` / `--credit`), and Hugging Face quant model cards.
+- **Logit & autoregressive fidelity (`kl`, `identity`, `numerics`):** Teacher-forced top-k forward KL, high-confidence flip rates (`p >= 0.90`), greedy token-by-token divergence, and multi-stream autoregressive decode-path KL.
+- **Paired A/B statistics & lab orchestration (`measure`, `verdict`, `score`, `plan`, `experiment`, `session`, `replay`):** Group-sequential paired-t testing on log speed ratios, in-boot prefix reuse and arm toggling, static Bash AST launcher analysis (`preflight`), hardware telemetry (NVIDIA, ROCm, Apple Silicon), `boot-audit` (vLLM, TabbyAPI, oMLX), and digest-pinned Docker releases (`release bake`/`promote`/`publish`/`ship`).
+
+**Full Changelog**: https://github.com/adrienbrault/sonde-llm/commits/v0.1.0

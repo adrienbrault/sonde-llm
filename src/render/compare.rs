@@ -19,6 +19,7 @@ pub const SCHEMA: &str = "sonde-llm/compare/v1";
 const COLOURS: [&str; 8] = ["#3d9bff", "#ff7a2f", "#00c79a", "#c792ea", "#ffd166", "#ff6b8a", "#7ee0ff", "#e6edf3"];
 const FONTS: &str = "system-ui, -apple-system, 'Segoe UI', 'DejaVu Sans', sans-serif";
 const ECHARTS_CDN: &str = "https://cdn.jsdelivr.net/npm/echarts@5.5.1/dist/echarts.min.js";
+const ECHARTS_SRI: &str = "sha384-Mx5lkUEQPM1pOJCwFtUICyX45KNojXbkWdYhkKUKsbv391mavbfoAmONbzkgYPzR";
 
 /// One arm of a comparison: its qualify or receipt file, plus KL and external-eval numbers when supplied.
 #[derive(Debug, Clone)]
@@ -490,7 +491,9 @@ pub fn build(input: &Input) -> Result<Report, String> {
     })
 }
 
-/// Two-way crossed G-theory reliability over shared positive log-throughput (`tok/s`) cells across all arms.
+/// Two-way crossed G-theory reliability over shared positive log decode-throughput (`decode.*` `tok/s`) cells across
+/// all arms. Prefill and mixed workload rows are excluded because compute-bound prefill vs bandwidth-bound decode
+/// hardware trade-offs are real regime differences rather than additive measurement error.
 fn compare_reliability(arms: &[String], rows: &[Row]) -> Option<crate::stats::gtheory::GStudy> {
     if arms.len() < 2 {
         return None;
@@ -498,7 +501,8 @@ fn compare_reliability(arms: &[String], rows: &[Row]) -> Option<crate::stats::gt
     let usable: Vec<&Row> = rows
         .iter()
         .filter(|r| {
-            r.unit == "tok/s"
+            r.id.starts_with("decode.")
+                && r.unit == "tok/s"
                 && r.cells.len() == arms.len()
                 && r.cells.iter().all(|c| c.value.is_some_and(|v| v.is_finite() && v > 0.0))
         })
@@ -1277,7 +1281,9 @@ fn page(
     if !charts.is_empty() {
         out.push_str("<script src=\"");
         out.push_str(ECHARTS_CDN);
-        out.push_str("\"></script>\n<script>\n");
+        out.push_str("\" integrity=\"");
+        out.push_str(ECHARTS_SRI);
+        out.push_str("\" crossorigin=\"anonymous\"></script>\n<script>\n");
         out.push_str(
             "(function () {\n\
              if (typeof echarts === \"undefined\") {\n\
@@ -1896,5 +1902,26 @@ mod tests {
         assert!(rel.g_relative > 0.90, "{rel:?}");
         assert!(r.markdown.contains("Reliability (G-theory across 3 arms"), "{}", r.markdown);
         assert!(r.to_json()["reliability"]["g_relative"].as_f64().unwrap() > 0.90);
+        // ECharts script tag carries verified SRI hash and crossorigin="anonymous".
+        assert!(r.html.contains(ECHARTS_SRI) && r.html.contains("crossorigin=\"anonymous\""), "missing SRI on ECharts");
+
+        // Opposite prefill trade-offs must not contaminate decode-cell G-theory reliability.
+        let mut trade_a = arm("base", 100.0);
+        let mut trade_b = arm("fast-decode-slow-prefill", 100.0);
+        for c in &mut trade_b.receipt.cells {
+            if let Some(v) = c.decode_aggregate_tok_s.as_mut() {
+                *v *= 1.5;
+            }
+            if let Some(v) = c.prefill_tok_s.as_mut() {
+                *v *= 0.3;
+            }
+        }
+        trade_a.receipt.cells.iter_mut().for_each(|c| {
+            if let Some(v) = c.prefill_tok_s.as_mut() {
+                *v *= 1.0;
+            }
+        });
+        let r_trade = build(&Input { title: None, arms: vec![trade_a, trade_b] }).unwrap();
+        assert!(r_trade.reliability.as_ref().unwrap().g_relative > 0.99, "{:?}", r_trade.reliability);
     }
 }

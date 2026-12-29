@@ -51,16 +51,21 @@ fn driver(source: &str, name: &str) -> String {
     )
 }
 
+fn safe_timeout_s(timeout_s: f64) -> f64 {
+    if timeout_s.is_finite() { timeout_s.clamp(0.1, 5.0) } else { 5.0 }
+}
+
 /// Run `name(x)` for each input inside Monty, in this process. Err(category) when the source does not
 /// compile, the definition raises, or a limit is hit.
 pub fn judge_in_process(source: &str, name: &str, inputs: &[i64], timeout_s: f64) -> Result<Vec<Outcome>, String> {
     if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.is_empty() {
         return Err("invalid function name".into());
     }
+    let timeout_s = safe_timeout_s(timeout_s);
     let code = driver(source, name);
     let limits = ResourceLimits {
-        max_feed_duration: Some(Duration::from_secs_f64(timeout_s.clamp(0.1, 5.0))),
-        max_turn_duration: Some(Duration::from_secs_f64(timeout_s.clamp(0.1, 5.0))),
+        max_feed_duration: Some(Duration::from_secs_f64(timeout_s)),
+        max_turn_duration: Some(Duration::from_secs_f64(timeout_s)),
         max_memory: Some(64 << 20),
         max_recursion_depth: 200,
         ..ResourceLimits::default()
@@ -171,15 +176,14 @@ pub async fn judge(
             .await
             .unwrap_or_else(|_| Err("interpreter task failed".into()));
     };
+    let timeout_s = safe_timeout_s(timeout_s);
     let inputs_arg = inputs.iter().map(i64::to_string).collect::<Vec<_>>().join(",");
     let mut child = match tokio::process::Command::new(exe)
         .arg(WORKER_COMMAND)
         .arg("--function")
         .arg(name)
-        .arg("--inputs")
-        .arg(&inputs_arg)
-        .arg("--timeout-s")
-        .arg(timeout_s.to_string())
+        .arg(format!("--inputs={inputs_arg}"))
+        .arg(format!("--timeout-s={timeout_s}"))
         .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -190,7 +194,7 @@ pub async fn judge(
         Ok(c) => c,
         Err(e) => return Err(format!("could not run the worker ({})", e.kind())),
     };
-    let wall = Duration::from_secs_f64(timeout_s.clamp(0.1, 5.0) + 5.0);
+    let wall = Duration::from_secs_f64(timeout_s + 5.0);
     let run = async {
         if let Some(mut stdin) = child.stdin.take() {
             let _ = stdin.write_all(source.as_bytes()).await;
@@ -278,5 +282,12 @@ mod tests {
         let (src, ended) = function_source(PROMPT, "    return n\n\nprint(1)\n");
         assert!(ended);
         assert!(!src.contains("print"));
+    }
+
+    #[test]
+    fn non_finite_timeout_and_negative_inputs_do_not_panic() {
+        let (src, _) = function_source("def double(n):\n", "    return n * 2\n");
+        assert_eq!(judge_in_process(&src, "double", &[-3, -1, 0, 4], f64::NAN), Ok(ints(&[-6, -2, 0, 8])));
+        assert_eq!(judge_in_process(&src, "double", &[-2], f64::INFINITY), Ok(ints(&[-4])));
     }
 }

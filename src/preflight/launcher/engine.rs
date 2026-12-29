@@ -121,15 +121,18 @@ pub(super) fn bind_mounts(docker: &[(String, usize)]) -> Vec<(String, String, us
     let volumes = docker_values(docker, "--volume", Some("-v")).into_iter().filter_map(|(w, l)| {
         let spec = option_value(w, "--volume", Some("-v"));
         let mut parts = spec.splitn(3, ':');
-        Some((parts.next()?.to_string(), parts.next()?.to_string(), *l))
+        let src = parts.next().filter(|s| !s.is_empty())?;
+        let dst = parts.next().filter(|s| !s.is_empty())?;
+        Some((src.to_string(), dst.to_string(), *l))
     });
     let mounts = docker_values(docker, "--mount", None).into_iter().filter_map(|(w, l)| {
         let spec = option_value(w, "--mount", None);
         let field = |keys: &[&str]| {
             spec.split(',').find_map(|kv| keys.iter().find_map(|k| kv.strip_prefix(k)?.strip_prefix('=')))
         };
-        let source = field(&["source", "src"]).filter(|_| spec.split(',').any(|kv| kv == "type=bind"))?;
-        let target = field(&["target", "destination", "dst"]).unwrap_or_default();
+        let source =
+            field(&["source", "src"]).filter(|s| !s.is_empty() && spec.split(',').any(|kv| kv == "type=bind"))?;
+        let target = field(&["target", "destination", "dst"]).filter(|t| !t.is_empty())?;
         Some((source.to_string(), target.to_string(), *l))
     });
     volumes.chain(mounts).collect()

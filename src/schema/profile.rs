@@ -766,6 +766,12 @@ impl TargetProfile {
         if self.server_host.as_deref().is_some_and(|h| !bare(h)) {
             return bad("server_host must be a bare host name or address: no scheme, port, path or credentials");
         }
+        if let Some(a) = &self.anthropic {
+            let p = a.path.as_str();
+            if !p.starts_with('/') || p.starts_with("//") || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return bad("anthropic.path must be a relative path starting with '/' (not '//')");
+            }
+        }
         if self.vision == Some(false) && self.text_only_reason.as_deref().is_none_or(|s| s.trim().is_empty()) {
             return bad("vision:false requires text_only_reason (intentional text-only recipe)");
         }

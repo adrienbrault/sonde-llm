@@ -370,6 +370,10 @@ pub struct ShapeVerdict {
     pub decode_rate: Option<LookRecord>,
     /// Stall gaps summed over the paired blocks.
     pub stalls: ByArm<u64>,
+    /// Maximum observed independent step clocks across the shape's measured passes (1 for batched engines, up to
+    /// `concurrency` for unbatched/independent-clock streams): dispersion bound for `count_excess` on stalls.
+    #[serde(skip)]
+    pub(super) max_clocks: u32,
     /// ln(decode time / its stall-free time) over the paired blocks: what the stalls cost.
     pub stall_cost: ByArm<f64>,
     /// Pairs dropped for this shape because a cell is void: the block indices per arm, omitted when none. Looks,

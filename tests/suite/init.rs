@@ -340,4 +340,17 @@ fn profile_only_writes_annotated_yaml_and_auto_discovers_with_no_profile_escape(
     // Passing --profile explicitly opts in cleanly.
     let r = run_in(untrusted.path(), None, &["preflight", "--profile", "sonde-llm.yaml"]);
     assert_eq!(r.code, 0, "{r}");
+
+    // Auto-discovered ./sonde-llm.yaml must also refuse telemetry.metrics_url (SSRF protection).
+    let untrusted_url = tempfile::tempdir().unwrap();
+    std::fs::write(
+        untrusted_url.path().join("sonde-llm.yaml"),
+        "model: m\ntelemetry:\n  metrics_url: \"http://169.254.169.254/latest/meta-data/\"\n",
+    )
+    .unwrap();
+    let r = run_in(untrusted_url.path(), None, &["preflight"]);
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("metrics_url is refused in auto-discovered profiles"), "{r}");
+    let r = run_in(untrusted_url.path(), None, &["preflight", "--profile", "sonde-llm.yaml"]);
+    assert_eq!(r.code, 0, "{r}");
 }

@@ -374,13 +374,12 @@ pub(crate) enum Command {
         #[arg(long, alias = "markdown")]
         markdown_out: Option<PathBuf>,
     },
-    /// Compare two or more qualify receipts in one self-contained dark-mode HTML report.
+    /// Compare two or more qualify receipts in a dark-mode HTML report, Markdown table, JSON, or PNG card.
     ///
     /// The first `--arm` is the baseline. Each arm is `LABEL=PATH` to a qualify or receipt JSON file. `--kl
     /// LABEL=PATH` and `--eval LABEL=PATH` attach a KL report and an external benchmark file for that arm. The HTML
-    /// embeds its CSS and SVG (decode throughput by concurrency, the prefill ramp, and a Pareto of decode speed
-    /// against mean KL or the primary eval score) and a table of absolute values and percent deltas versus the
-    /// baseline. The same inputs always produce the same files.
+    /// embeds its CSS and full comparison table, and loads ECharts from CDN (with SRI verification and an offline
+    /// fallback) for interactive decode, prefill, and Pareto charts. The same inputs always produce the same files.
     #[cfg(feature = "render")]
     #[command(display_order = 4)]
     Compare {
@@ -393,7 +392,7 @@ pub(crate) enum Command {
         /// External eval JSON for an arm (`LABEL=PATH`): `{"metrics": {"name": 0.85}}` or a flat numeric object.
         #[arg(long, value_name = "LABEL=EVAL_JSON", value_parser = pair)]
         eval: Vec<(String, String)>,
-        /// Write the self-contained HTML report here.
+        /// Write the dark-mode HTML report here (interactive ECharts via CDN with offline fallback table).
         #[arg(long)]
         html: Option<PathBuf>,
         /// Also (or instead) write a shareable 1600×900 dark-mode PNG comparison card here (`--card` is the same flag).
@@ -713,10 +712,16 @@ pub(super) fn load_profile(args: &ProfileArgs, model: Option<&str>) -> anyhow::R
     }
     if let Some(p) = &p {
         p.validate()?;
-        // Never execute arbitrary commands declared in an implicitly auto-discovered CWD profile.
+        // Never execute arbitrary commands or probe arbitrary URLs declared in an implicitly auto-discovered CWD profile.
         if cwd_auto && !p.telemetry.command_prefix.is_empty() {
             return Err(sonde_llm::schema::config_err(format!(
                 "{}: telemetry.command_prefix is refused in auto-discovered profiles; pass --profile {} explicitly",
+                p.source, p.source
+            )));
+        }
+        if cwd_auto && p.telemetry.metrics_url.is_some() {
+            return Err(sonde_llm::schema::config_err(format!(
+                "{}: telemetry.metrics_url is refused in auto-discovered profiles; pass --profile {} explicitly",
                 p.source, p.source
             )));
         }

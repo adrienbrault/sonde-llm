@@ -40,6 +40,7 @@ pub struct BettingEProcess {
     tau: f64,
     alpha: f64,
     min_samples: usize,
+    population: Option<usize>,
     log_e: f64,
     n: usize,
     sum_y: f64,
@@ -69,11 +70,19 @@ impl BettingEProcess {
             tau,
             alpha,
             min_samples: min_samples.max(1),
+            population: None,
             log_e: 0.0,
             n: 0,
             sum_y: 0.0,
             sum_sq_diff_tau: 0.0,
         })
+    }
+
+    /// Enable finite-population without-replacement (WoR) boundary updates for a corpus of `n` items sampled in
+    /// random order (Waudby-Smith & Ramdas 2024, §5).
+    pub fn with_population_size(mut self, n: usize) -> Self {
+        self.population = (n > 0).then_some(n);
+        self
     }
 
     /// Convenience constructor for `Direction::Upper` (e.g. per-item KL against `max_kl`), using a conservative
@@ -98,12 +107,54 @@ impl BettingEProcess {
             return self.e_value();
         }
         let y = (x / self.scale).clamp(0.0, 1.0);
+        self.observe_unit(y)
+    }
+
+    /// Incorporate the next weighted observation `x` with item weight `weight` ($L_i / \bar{L}$) and corpus maximum
+    /// weight `max_weight` ($\max_j L_j / \bar{L} \ge 1$). Maps to the centered Hájek variable
+    /// $Y_i = \tau + (w_i / w_{\max})(\text{clip}(x_i / S) - \tau) \in [0, 1]$, whose population mean satisfies
+    /// $\bar{Y} \le \tau$ (for `Upper`) or $\bar{Y} \ge \tau$ (for `Lower`) iff the exact token-weighted corpus mean
+    /// satisfies $H_0$, with zero spurious variance from unequal item lengths on the boundary null.
+    pub fn observe_weighted(&mut self, x: f64, weight: f64, max_weight: f64) -> f64 {
+        if !(x.is_finite() && weight.is_finite() && max_weight.is_finite() && weight >= 0.0 && max_weight > 0.0) {
+            return self.e_value();
+        }
+        let y_raw = (x / self.scale).clamp(0.0, 1.0);
+        let w_ratio = (weight / max_weight).clamp(0.0, 1.0);
+        let y = (self.tau + w_ratio * (y_raw - self.tau)).clamp(0.0, 1.0);
+        self.observe_unit(y)
+    }
+
+    fn current_tau(&self) -> f64 {
+        match self.population {
+            Some(pop) if self.n < pop => {
+                let rem = (pop - self.n) as f64;
+                (pop as f64 * self.tau - self.sum_y) / rem
+            }
+            _ => self.tau,
+        }
+    }
+
+    fn observe_unit(&mut self, y: f64) -> f64 {
+        let tau_t = self.current_tau();
+        let impossible = match self.dir {
+            Direction::Upper => tau_t < -1e-12,
+            Direction::Lower => tau_t > 1.0 + 1e-12,
+        };
+        if impossible {
+            self.log_e = 700.0;
+            self.n += 1;
+            self.sum_y += y;
+            let d = y - self.tau;
+            self.sum_sq_diff_tau += d * d;
+            return self.e_value();
+        }
 
         // Predictable Kelly / empirical-Bernstein bet computed strictly from past observations 0..self.n.
-        let lam = self.predictable_lambda();
+        let lam = self.predictable_lambda(tau_t);
         let diff = match self.dir {
-            Direction::Upper => y - self.tau,
-            Direction::Lower => self.tau - y,
+            Direction::Upper => y - tau_t,
+            Direction::Lower => tau_t - y,
         };
         let factor = (1.0 + lam * diff).max(1e-12);
         self.log_e += factor.ln();
@@ -116,8 +167,8 @@ impl BettingEProcess {
         self.e_value()
     }
 
-    fn predictable_lambda(&self) -> f64 {
-        if self.n == 0 {
+    fn predictable_lambda(&self, tau_t: f64) -> f64 {
+        if self.n == 0 || !(tau_t > 0.0 && tau_t < 1.0) {
             return 0.0;
         }
         // Prior-regularized predictable mean and second moment around `tau`.
@@ -127,12 +178,12 @@ impl BettingEProcess {
         let v_hat = (prior_var + self.sum_sq_diff_tau) / (nf + 1.0);
         match self.dir {
             Direction::Upper => {
-                let raw = (mu_hat - self.tau) / v_hat;
-                raw.clamp(0.0, MAX_BET_FRACTION / self.tau)
+                let raw = (mu_hat - tau_t) / v_hat;
+                raw.clamp(0.0, MAX_BET_FRACTION / tau_t)
             }
             Direction::Lower => {
-                let raw = (self.tau - mu_hat) / v_hat;
-                raw.clamp(0.0, MAX_BET_FRACTION / (1.0 - self.tau))
+                let raw = (tau_t - mu_hat) / v_hat;
+                raw.clamp(0.0, MAX_BET_FRACTION / (1.0 - tau_t))
             }
         }
     }
@@ -260,5 +311,40 @@ mod tests {
         }
         let step_t1 = stop_t1.expect("clearly broken top-1 should trigger early stop");
         assert!(step_t1 <= 6, "expected top-1 early stop within 6 items, stopped at {step_t1}");
+    }
+
+    #[test]
+    fn weighted_wor_eprocess_controls_type1_on_heterogeneous_unequal_length_corpus() {
+        // 14 short noisy items (200 tokens, KL=0.095) + 2 long clean items (2800 tokens, KL=0.0275):
+        // total tokens = 8400, avg_len = 525, exact token-weighted mean KL = (14*200*0.095 + 2*2800*0.0275) / 8400 = 0.05 = max_kl!
+        let mut items: Vec<(f64, f64)> = vec![(0.095, 200.0); 14];
+        items.extend(vec![(0.0275, 2800.0); 2]);
+        let n = items.len();
+        let avg_len = items.iter().map(|(_, l)| *l).sum::<f64>() / n as f64;
+        let max_w = items.iter().map(|(_, l)| *l / avg_len).fold(1.0_f64, f64::max);
+        let alpha = 0.05;
+        let max_kl = 0.05;
+        let trials = 5_000;
+        let mut rng = Rng(0x50de_e003);
+        let mut false_alarms = 0usize;
+
+        for _ in 0..trials {
+            let mut order: Vec<usize> = (0..n).collect();
+            for i in (1..n).rev() {
+                let j = (rng.next_u64() as usize) % (i + 1);
+                order.swap(i, j);
+            }
+            let mut ep = BettingEProcess::upper_kl(max_kl, alpha, 3).unwrap().with_population_size(n);
+            for &idx in &order {
+                let (kl, len) = items[idx];
+                ep.observe_weighted(kl, len / avg_len, max_w);
+                if ep.rejected() {
+                    false_alarms += 1;
+                    break;
+                }
+            }
+        }
+        let fp_rate = false_alarms as f64 / trials as f64;
+        assert!(fp_rate <= alpha + 0.01, "weighted WoR false-alarm rate {fp_rate:.4} exceeded alpha={alpha}");
     }
 }

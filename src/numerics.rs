@@ -295,7 +295,9 @@ pub fn cache_salt(seed: &str, depth_tokens: usize, slot: usize) -> String {
 
 /// Forward KL(P_ref || P_cand) in nats over `ref_top` plus one bucket for the remaining probability mass.
 ///
-/// A reference token missing from `cand_top` receives `max(min(q_kth, q_rest / (|missing| + 1)), 1e-12)`.
+/// Both sides are normalized onto the same `(ref_top + tail)` simplex: a reference token missing from `cand_top`
+/// receives `max(min(q_kth, q_rest / (|missing| + 1)), 1e-12)`, and `cand`'s tail bucket gets `1 - sum(q over ref_top)`
+/// (preserving mass placed on `cand`-only top-k tokens so the partition sums to 1).
 pub fn position_kl(ref_top: &[TopEntry], cand_top: &[TopEntry]) -> f64 {
     if ref_top.is_empty() || cand_top.is_empty() {
         return 0.0;
@@ -313,9 +315,10 @@ pub fn position_kl(ref_top: &[TopEntry], cand_top: &[TopEntry]) -> f64 {
         p.push((tok, prob));
         p_sum += prob;
     }
+    let p_scale = if p_sum > 1.0 { 1.0 / p_sum } else { 1.0 };
 
     let mut q: HashMap<&Token, f64> = HashMap::with_capacity(cand_top.len());
-    let mut q_sum = 0.0;
+    let mut q_raw_sum = 0.0;
     let mut q_kth = f64::INFINITY;
     for TopEntry(tok, lp) in cand_top {
         if !lp.is_finite() || *lp > 1e-6 {
@@ -326,37 +329,39 @@ pub fn position_kl(ref_top: &[TopEntry], cand_top: &[TopEntry]) -> f64 {
             continue;
         }
         q.insert(tok, prob);
-        q_sum += prob;
+        q_raw_sum += prob;
         if prob < q_kth {
             q_kth = prob;
         }
     }
-    if !q_kth.is_finite() {
+    let q_scale = if q_raw_sum > 1.0 { 1.0 / q_raw_sum } else { 1.0 };
+    if q_kth.is_finite() {
+        q_kth *= q_scale;
+    } else {
         q_kth = 1e-12;
     }
 
-    let q_rest = (1.0 - q_sum).max(0.0);
+    let q_rest = (1.0 - (q_raw_sum * q_scale).min(1.0)).max(0.0);
     let missing_count = p.iter().filter(|(tok, _)| !q.contains_key(tok)).count();
     let share = q_rest / (missing_count as f64 + 1.0);
     let missing_prob = q_kth.min(share).max(1e-12);
 
     let mut kl = 0.0;
-    let mut missing_mass = 0.0;
-    for (tok, pt) in &p {
+    let mut covered = 0.0;
+    for (tok, pt_raw) in &p {
+        let pt = pt_raw * p_scale;
         let qt = match q.get(tok) {
-            Some(&v) => v.max(1e-12),
-            None => {
-                missing_mass += missing_prob;
-                missing_prob
-            }
+            Some(&v) => (v * q_scale).max(1e-12),
+            None => missing_prob,
         };
-        if *pt > 0.0 {
+        covered += qt;
+        if pt > 0.0 {
             kl += pt * (pt / qt).ln();
         }
     }
 
-    let p_rest = (1.0 - p_sum).max(0.0);
-    let q_left = (q_rest - missing_mass).max(1e-12);
+    let p_rest = (1.0 - p_sum * p_scale).max(0.0);
+    let q_left = (1.0 - covered).max(1e-12);
     if p_rest > 1e-9 {
         kl += p_rest * (p_rest / q_left).ln();
     }
@@ -480,10 +485,12 @@ pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<Pair
     let top1_pct = top1 * 100.0;
     let mean_abs_dlogprob = crate::stats::mean(&dlps);
     let identical_streams = forks.iter().filter(|f| f.is_none()).count();
-    let forked_vals: Vec<f64> = forks.iter().filter_map(|f| f.map(|v| v as f64)).collect();
-    let median_fork = crate::stats::median(&forked_vals);
     let fallback_len = ref_rec.max_tokens.max(1) as f64;
-    let effective_fork = median_fork.unwrap_or(fallback_len);
+    // Right-censor non-forking streams at `max_tokens` so 15/16 identical streams + 1 early fork does not collapse
+    // `effective_fork` to that single outlier's fork index.
+    let censored_forks: Vec<f64> = forks.iter().map(|f| f.map_or(fallback_len, |v| v as f64)).collect();
+    let median_fork = (identical_streams < forks.len()).then(|| crate::stats::median(&censored_forks)).flatten();
+    let effective_fork = crate::stats::median(&censored_forks).unwrap_or(fallback_len);
 
     Ok(PairComparison {
         r#ref: ref_rec.label.clone(),
@@ -1169,10 +1176,32 @@ mod tests {
         let r = mk_top(&[(1, (0.6_f64).ln()), (2, (0.3_f64).ln())]);
         let c = mk_top(&[(1, (0.5_f64).ln()), (3, (0.4_f64).ln())]);
         // p_rest = 0.1, q_rest = 0.1, missing = [2] (len 1), share = 0.1 / 2 = 0.05, q_kth = 0.4 -> qq[2] = 0.05
-        // q_left = 0.1 - 0.05 = 0.05
-        let expected = 0.6 * (0.6 / 0.5_f64).ln() + 0.3 * (0.3 / 0.05_f64).ln() + 0.1 * (0.1 / 0.05_f64).ln();
+        // covered = 0.5 + 0.05 = 0.55 -> q_left = 1.0 - 0.55 = 0.45 (preserves Q-only token 3's 0.40 + 0.05 tail).
+        let expected = 0.6 * (0.6 / 0.5_f64).ln() + 0.3 * (0.3 / 0.05_f64).ln() + 0.1 * (0.1 / 0.45_f64).ln();
         let got = position_kl(&r, &c);
         assert!((got - expected).abs() < 1e-12, "got {got}, expected {expected}");
+    }
+
+    #[test]
+    fn right_censored_median_fork_does_not_penalize_near_identical_candidate() {
+        let top_same = mk_top(&[(1, (0.95_f64).ln()), (2, (0.05_f64).ln())]);
+        let top_flip = mk_top(&[(2, (0.55_f64).ln()), (1, (0.45_f64).ln())]);
+        let mk_s = |i: usize, fork_at: Option<usize>| {
+            let mut ids = vec![Token::Id(1); 128];
+            let mut top = vec![top_same.clone(); 128];
+            if let Some(pos) = fork_at {
+                ids[pos] = Token::Id(2);
+                top[pos] = top_flip.clone();
+            }
+            StreamRecord { i, prompt_tokens: 1000, cached: Some(1000), ids, top }
+        };
+        let ref_rec = mk_record("R", (0..16).map(|i| mk_s(i, None)).collect(), 128);
+        // 15/16 identical streams, only stream 0 forks early at pos 5: right-censored median is 128, not 5.
+        let cand_rec = mk_record("C", (0..16).map(|i| mk_s(i, (i == 0).then_some(5))).collect(), 128);
+        let cmp = compare(&ref_rec, &cand_rec).unwrap();
+        assert_eq!(cmp.identical_streams, 15);
+        assert_eq!(cmp.effective_fork, 128.0);
+        assert_eq!(cmp.median_fork, Some(128.0));
     }
 
     #[test]

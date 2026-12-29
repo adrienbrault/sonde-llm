@@ -606,7 +606,7 @@ pub fn reduce_files(
         let mut trace_steps: u64 = 0;
         let mut trace_us: f64 = 0.0;
         let mut trace_dtoh_syncs: u64 = 0;
-        let mut intervals: Vec<(f64, f64)> = Vec::new();
+        let mut raw_intervals: Vec<(f64, f64)> = Vec::new();
         for ev in events {
             if is_step_marker(ev) {
                 detected_steps += 1;
@@ -622,7 +622,7 @@ pub fn reduce_files(
             let dur_us = ev.get("dur").and_then(Value::as_f64).unwrap_or(0.0);
             trace_us += dur_us;
             if let Some(ts) = ev.get("ts").and_then(Value::as_f64).filter(|t| t.is_finite()) {
-                intervals.push((ts, ts + dur_us));
+                raw_intervals.push((ts, dur_us.max(0.0)));
             }
             if is_dtoh_memcpy(ev, name) {
                 trace_dtoh_syncs += 1;
@@ -634,6 +634,20 @@ pub fn reduce_files(
             e.0 += 1;
             e.1 += dur_us;
         }
+        // Rebase trace timestamps to minimum `ts` before adding `dur_us` so sub-0.25 µs kernels on epoch-microsecond
+        // (~1.7e15) clocks do not lose precision to f64 ULP rounding.
+        let mut intervals: Vec<(f64, f64)> =
+            if let Some(min_ts) = raw_intervals.iter().map(|(ts, _)| *ts).reduce(f64::min) {
+                raw_intervals
+                    .into_iter()
+                    .map(|(ts, dur)| {
+                        let s = ts - min_ts;
+                        (s, s + dur)
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let timeline = timeline_stats(&mut intervals);
         if let Some((w, a, g)) = timeline {
             any_timeline = true;
@@ -1414,5 +1428,28 @@ mod tests {
         let md = report.markdown();
         assert!(md.contains("GPU timeline: wall 7.000 ms, active 5.000 ms (71.4% util), idle gap 2.000 ms"), "{md}");
         assert!(md.contains("DtoH syncs: 1 (0.500 ms)"), "{md}");
+    }
+
+    #[test]
+    fn gpu_timeline_rebases_epoch_microsecond_timestamps_for_sub_quarter_us_kernels() {
+        let dir = tempfile::tempdir().unwrap();
+        let epoch_us = 1_770_000_000_000_000.0_f64;
+        // 1000 non-overlapping 0.1 us kernels separated by 1.0 us; without rebasing, epoch_us + 0.1 == epoch_us!
+        let mut events =
+            vec![json!({"name": "ProfilerStep#1", "cat": "user_annotation", "ph": "X", "ts": epoch_us, "dur": 1000.0})];
+        for i in 0..1000 {
+            events.push(json!({
+                "name": "tiny_elemwise_kernel",
+                "cat": "kernel",
+                "ph": "X",
+                "ts": epoch_us + i as f64,
+                "dur": 0.1
+            }));
+        }
+        let path = dir.path().join("epoch.json");
+        std::fs::write(&path, serde_json::to_vec(&json!({"traceEvents": events})).unwrap()).unwrap();
+        let report = reduce_files(&[path], &preset_rules("moe-sm120").unwrap(), None).unwrap();
+        let active = report.active_gpu_ms.expect("active gpu ms");
+        assert!((active - 0.1).abs() < 0.005, "expected ~0.100 ms active time after rebasing, got {active}");
     }
 }

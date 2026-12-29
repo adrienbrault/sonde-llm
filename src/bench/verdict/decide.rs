@@ -221,9 +221,19 @@ pub(super) fn shape_verdict(
     } else {
         None
     };
+    let c = measured(a.base[0], id).shape.concurrency;
+    let max_clocks = pb
+        .iter()
+        .chain(pc.iter())
+        .flat_map(|b| {
+            b.shape(id).into_iter().flat_map(|m| m.passes.iter().filter_map(|p| p.stats.as_ref().map(|s| s.clocks)))
+        })
+        .max()
+        .unwrap_or(1)
+        .clamp(1, c);
     Ok(ShapeVerdict {
         id: id.into(),
-        concurrency: measured(a.base[0], id).shape.concurrency,
+        concurrency: c,
         statistic,
         statistic_reason,
         switched,
@@ -244,6 +254,7 @@ pub(super) fn shape_verdict(
         acceptance: reads_step.then(|| same.look(&tps).map(LookRecord::from)).flatten(),
         decode_rate,
         stalls: ByArm { base: stalls(pb), candidate: stalls(pc) },
+        max_clocks,
         stall_cost: ByArm { base: stall_cost(pb, id), candidate: stall_cost(pc, id) },
         void: void_blocks(a, id),
         flags: fl,
@@ -338,8 +349,8 @@ pub(super) fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms, shadows: &[
         v.shapes.iter().filter(|s| matches!(decision(s), None | Some(Decision::Undecided))).collect();
     // Class identical decides on step time, so tokens per step must show no loss before a PASS: more pairs can settle
     // an undecided look. The guard asks only for no credible loss, and explicit `--metric step-ms` / `engine-step-ms`
-    // decides directly on step time without speculative acceptance variance stalling on MORE.
-    let step_override = v.metric.is_some_and(MetricOverride::is_step_time);
+    // (NOT automatic `auto_step`) decides directly on step time without speculative acceptance variance stalling on MORE.
+    let explicit_step_override = !v.auto_step && v.metric.is_some_and(MetricOverride::is_step_time);
     let unsettled: Vec<&ShapeVerdict> = v
         .shapes
         .iter()
@@ -347,7 +358,7 @@ pub(super) fn decide(v: &mut Verdict, cfg: &VerdictConfig, a: &Arms, shadows: &[
             matches!(decision(s), Some(Decision::Flat | Decision::Gain))
                 && v.class == ChangeClass::Identical
                 && !cfg.guard
-                && !step_override
+                && !explicit_step_override
                 && s.acceptance.is_none_or(|l| l.decision == Decision::Undecided)
         })
         .collect();
@@ -532,12 +543,12 @@ pub(super) fn pass_blockers(
     auto_step: bool,
 ) -> Vec<String> {
     let mut out = Vec::new();
-    let c = s.concurrency;
-    // One engine stall is one stall per step clock, and streams on separate clocks have one each: at most c.
-    if count_excess(s.stalls.candidate as f64, s.stalls.base as f64, f64::from(c)) {
+    let clocks = s.max_clocks.max(1);
+    // One engine stall is one stall per step clock (1 for batched engines, up to concurrency for separate clocks).
+    if count_excess(s.stalls.candidate as f64, s.stalls.base as f64, f64::from(clocks)) {
         out.push(format!(
             "{}: the candidate stalled {} times against the base's {} over {pairs} pairs, beyond chance (one engine \
-             stall counts once per step clock, at most {c} times)",
+             stall counts once per step clock, at most {clocks} times)",
             s.id, s.stalls.candidate, s.stalls.base
         ));
     }
@@ -585,9 +596,10 @@ pub(super) fn pass_blockers(
     if !guard {
         out.extend(candidate_only_flags(s));
     }
-    // Under class kernel or explicit `--metric step-ms` / `engine-step-ms`, tokens per step is reported and never
-    // blocks a step-time decision.
-    if class != ChangeClass::Kernel && !metric.is_some_and(MetricOverride::is_step_time) {
+    // Under class kernel or explicit `--metric step-ms` / `engine-step-ms` (NOT automatic `auto_step`), tokens per
+    // step is reported and never blocks a step-time decision.
+    let explicit_step_override = !auto_step && metric.is_some_and(MetricOverride::is_step_time);
+    if class != ChangeClass::Kernel && !explicit_step_override {
         match s.acceptance.filter(|l| l.decision == Decision::Regression) {
             Some(acc) if guard => out.push(format!(
                 "{}: tokens per step fell {} ±{:.2} %, past the {:.2} % margin: step time, which decides, cannot see \
