@@ -13,18 +13,41 @@ use tokio_util::sync::CancellationToken;
 use crate::check::{Ctx, row};
 use crate::schema::{Findings, Status};
 
-const PREEMPTIONS: &[&str] = &["vllm:num_preemptions_total", "vllm:num_preemptions"];
-const PREFIX_HITS: &[&str] = &["vllm:prefix_cache_hits_total", "vllm:gpu_prefix_cache_hits_total"];
-const PREFIX_QUERIES: &[&str] = &["vllm:prefix_cache_queries_total", "vllm:gpu_prefix_cache_queries_total"];
-const KV_USAGE: &[&str] = &["vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc"];
+const PREEMPTIONS: &[&str] = &["vllm:num_preemptions_total", "vllm:num_preemptions", "sglang:num_retracted_reqs"];
+const PREFIX_HITS: &[&str] = &[
+    "vllm:prefix_cache_hits_total",
+    "vllm:gpu_prefix_cache_hits_total",
+    "sglang:cached_tokens_total",
+    "llamacpp:prompt_tokens_cached_total",
+];
+const PREFIX_QUERIES: &[&str] = &[
+    "vllm:prefix_cache_queries_total",
+    "vllm:gpu_prefix_cache_queries_total",
+    "sglang:prompt_tokens_total",
+    "llamacpp:prompt_tokens_total",
+];
+const KV_USAGE: &[&str] =
+    &["vllm:kv_cache_usage_perc", "vllm:gpu_cache_usage_perc", "sglang:token_usage", "llamacpp:kv_cache_usage_ratio"];
 /// Requests the server finished: their growth proves the exposition belongs to the server the probes loaded.
-const REQUESTS: &[&str] = &["vllm:request_success_total", "vllm:prompt_tokens_total"];
+const REQUESTS: &[&str] = &[
+    "vllm:request_success_total",
+    "vllm:prompt_tokens_total",
+    "sglang:num_requests_total",
+    "sglang:prompt_tokens_total",
+    "llamacpp:prompt_tokens_total",
+    "llamacpp:tokens_predicted_total",
+];
 
 /// Tokens the engine generated, to reconcile with the summed usage of a measured pass.
-const GENERATED: &[&str] = &["vllm:generation_tokens_total"];
+const GENERATED: &[&str] =
+    &["vllm:generation_tokens_total", "sglang:generation_tokens_total", "llamacpp:tokens_predicted_total"];
 /// Per-request engine outputs after each request's first (one inter-token latency observation each): with nothing
 /// merged on the way, one per client frame gap.
-const OUTPUTS: &[&str] = &["vllm:inter_token_latency_seconds_count", "vllm:time_per_output_token_seconds_count"];
+const OUTPUTS: &[&str] = &[
+    "vllm:inter_token_latency_seconds_count",
+    "vllm:time_per_output_token_seconds_count",
+    "sglang:time_per_output_token_seconds_count",
+];
 /// When the serving process started (prometheus_client's process collector): one value per boot.
 const PROCESS_START: &[&str] = &["process_start_time_seconds"];
 /// Duration histogram `(sum, count)` pairs for engine step / inter-token time, in preference order.
@@ -35,6 +58,7 @@ const STEP_DURATION_PAIRS: &[(&str, &str)] = &[
     ("engine_step_duration_seconds_sum", "engine_step_duration_seconds_count"),
     ("vllm:inter_token_latency_seconds_sum", "vllm:inter_token_latency_seconds_count"),
     ("vllm:time_per_output_token_seconds_sum", "vllm:time_per_output_token_seconds_count"),
+    ("sglang:time_per_output_token_seconds_sum", "sglang:time_per_output_token_seconds_count"),
 ];
 /// Speculative decoding `(accepted_tokens, draft_steps)` counter pairs, in preference order.
 const SPEC_ACCEPTED_PAIRS: &[(&str, &str)] = &[
@@ -1067,6 +1091,27 @@ mod tests {
         let s = parse_metrics(text, "m").unwrap();
         assert_eq!(first_of(&s, PREEMPTIONS), Some(5.0));
         assert_eq!(first_of(&s, KV_USAGE), Some(0.5));
+    }
+
+    #[test]
+    fn prometheus_supports_sglang_and_llamacpp_aliases() {
+        let sg = "sglang:num_retracted_reqs 4\nsglang:token_usage 0.62\nsglang:generation_tokens_total 1200\n\
+                  sglang:cached_tokens_total 800\nsglang:prompt_tokens_total 1000\n\
+                  sglang:time_per_output_token_seconds_sum 12.0\nsglang:time_per_output_token_seconds_count 600\n";
+        let s = parse_metrics(sg, "m").unwrap();
+        assert_eq!(
+            (preemption_count(&s), kv_usage(&s), first_of(&s, GENERATED)),
+            (Some(4.0), Some(0.62), Some(1200.0))
+        );
+        assert_eq!((first_of(&s, PREFIX_HITS), first_of(&s, PREFIX_QUERIES)), (Some(800.0), Some(1000.0)));
+
+        let lc = "llamacpp:kv_cache_usage_ratio 0.45\nllamacpp:prompt_tokens_total 500\n\
+                  llamacpp:tokens_predicted_total 250\n";
+        let l = parse_metrics(lc, "m").unwrap();
+        assert_eq!(
+            (kv_usage(&l), first_of(&l, REQUESTS), first_of(&l, GENERATED)),
+            (Some(0.45), Some(500.0), Some(250.0))
+        );
     }
 
     #[test]

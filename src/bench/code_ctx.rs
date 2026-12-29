@@ -210,7 +210,7 @@ where
                     if let Some(t_rse) = target_rse
                         && round + 1 < cfg.ceiling_rounds
                         && round_rates.len() == round + 1
-                        && let Some(got) = crate::stats::rse_met(&round_rates, t_rse, 2)
+                        && let Some(got) = crate::stats::rse_met(&round_rates, t_rse, 3)
                     {
                         run.planned = (round + 1) * need;
                         notes.push(format!(

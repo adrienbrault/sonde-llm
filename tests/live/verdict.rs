@@ -9,7 +9,7 @@
 //! "equal" to the base would be called a gain at the rule's α level, so the flat cases run one 1 % slower against a 5 %
 //! margin.
 
-mod common;
+use super::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

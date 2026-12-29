@@ -353,4 +353,21 @@ fn profile_only_writes_annotated_yaml_and_auto_discovers_with_no_profile_escape(
     assert!(r.err.contains("metrics_url is refused in auto-discovered profiles"), "{r}");
     let r = run_in(untrusted_url.path(), None, &["preflight", "--profile", "sonde-llm.yaml"]);
     assert_eq!(r.code, 0, "{r}");
+
+    // Auto-discovered ./sonde-llm.yaml must also refuse local paths escaping the working directory.
+    let untrusted_path = tempfile::tempdir().unwrap();
+    std::fs::write(
+        untrusted_path.path().join("sonde-llm.yaml"),
+        "model: m\nfixtures:\n  - path: /etc/hosts\n    sha256: \"0000000000000000000000000000000000000000000000000000000000000000\"\n",
+    )
+    .unwrap();
+    let r = run_in(untrusted_path.path(), None, &["preflight"]);
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("escapes the working directory in an auto-discovered profile"), "{r}");
+    let untrusted_rel = tempfile::tempdir().unwrap();
+    std::fs::write(untrusted_rel.path().join("sonde-llm.yaml"), "model: m\ntokenizer: ../secret/tokenizer.json\n")
+        .unwrap();
+    let r = run_in(untrusted_rel.path(), None, &["preflight"]);
+    assert_eq!(r.code, 2, "{r}");
+    assert!(r.err.contains("escapes the working directory in an auto-discovered profile"), "{r}");
 }

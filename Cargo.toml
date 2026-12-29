@@ -96,6 +96,15 @@ libc = "0.2.191"
 [dev-dependencies]
 axum = "0.8.9"
 
+[profile.dev]
+# Line tables keep exact file:line backtraces while shrinking debug binaries ~3-4x and cutting link I/O.
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+# Optimize dependencies in dev/test builds so resvg, monty, sha2, ring, statrs, and axum run at native speed.
+opt-level = 2
+debug = 0
+
 [profile.release]
 opt-level = "z"
 lto = "thin"

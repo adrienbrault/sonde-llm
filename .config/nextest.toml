@@ -1,0 +1,35 @@
+[test-groups]
+# Timing-sensitive loopback mock-server & subprocess suites (prefix-cache TTFT ratios, step pacing, lease timers)
+# cap concurrency so heavy parallel suites never starve mock timers on laptops or 4-core CI runners.
+timing-sensitive = { max-threads = 12 }
+timing-sensitive-ci = { max-threads = 3 }
+
+[profile.default]
+fail-fast = false
+slow-timeout = { period = "45s", terminate-after = 4 }
+status-level = "pass"
+final-status-level = "slow"
+
+[[profile.default.overrides]]
+filter = 'binary(experiment_runner) | binary(live)'
+test-group = 'timing-sensitive'
+
+[[profile.default.overrides]]
+# Reserve extra scheduler slots for CPU-bound Monte Carlo calibration tests so they do not starve mock timers.
+filter = 'binary(sonde-llm) & test(/^stats::rule::tests::/)'
+threads-required = 4
+
+[profile.ci]
+fail-fast = false
+retries = 1
+slow-timeout = { period = "60s", terminate-after = 3 }
+status-level = "fail"
+final-status-level = "flaky"
+
+[[profile.ci.overrides]]
+filter = 'binary(experiment_runner) | binary(live)'
+test-group = 'timing-sensitive-ci'
+
+[[profile.ci.overrides]]
+filter = 'binary(sonde-llm) & test(/^stats::rule::tests::/)'
+threads-required = 2

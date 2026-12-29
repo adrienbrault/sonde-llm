@@ -2,7 +2,7 @@
 //! its rates measure, and that its receipt validates and is never publishable. Windows are scaled down so a whole
 //! sweep takes seconds.
 
-mod common;
+use super::common;
 
 use std::time::{Duration, Instant};
 
@@ -118,7 +118,20 @@ async fn decode_rates_match_the_mock_pace_with_several_tokens_per_frame() {
     // timer tick, up to 20 % slower), and a request's first frame ends its prefill, so it is not decode (six frames
     // over five gaps would read 20 % fast).
     let load = Load { token_ms: 10.0, slowdown: 0.0, tokens_per_frame: 3, ..Default::default() };
-    let (r, s) = sweep(load, json!({"levels": [1, 2], "max_tokens": 18}), 120.0).await;
+    // Realistic prefill latency (200 us/tok on a 50-tok prefix ≈ 10 ms) so each request's first step genuinely
+    // pays prefill overhead even when the mock and HTTP client are optimized, rather than joining the shared
+    // 10 ms step clock mid-tick in <10 ms.
+    let server = start(Mock { load: Some(load), prefill_us_per_token: 200, ..Default::default() }).await;
+    let ctx = Ctx::new(
+        common::client(&server, 120.0),
+        profile(sweep_profile(json!({"levels": [1, 2], "max_tokens": 18}))),
+        false,
+        None,
+    );
+    let run = run_bench(&ctx, &BenchOptions { mode: Mode::Sweep, ..Default::default() }).await.unwrap();
+    let r = run.receipt;
+    let s = r.sweep.clone().expect("a sweep section");
+    r.validate().unwrap();
     let table = terminal(&s);
     assert_eq!(s.stop_reason, StopReason::LevelsExhausted, "{table}");
     for c in [1u32, 2] {

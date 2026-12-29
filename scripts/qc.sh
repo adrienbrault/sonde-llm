@@ -12,20 +12,27 @@ cd "$(dirname "$0")/.."
 
 step() { printf '\n== %s\n' "$*"; }
 
+target_dir="${CARGO_TARGET_DIR:-target}"
+
 step fmt
 cargo fmt --check
 step clippy
 cargo clippy --all-targets --all-features -- -D warnings
 step "lean build (no default features)"
-cargo check --all-targets --no-default-features
-step "full build (all features)"
-cargo check --all-features
+# Isolate the lean check's target dir so feature-set changes never churn target/debug fingerprints.
+CARGO_TARGET_DIR="${target_dir}/lean" cargo check --all-targets --no-default-features
 step test
-cargo test --all-features
+if command -v cargo-nextest >/dev/null 2>&1; then
+  cargo nextest run --all-features
+else
+  cargo test --all-features
+fi
 step hygiene
 history=()
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 && history=(--git-history)
-cargo run --quiet -- hygiene . ${QC_DENY_FILE:+--deny-file "$QC_DENY_FILE"} "${history[@]}"
+# Reuse the --all-features binary already compiled above rather than triggering a default-feature rebuild.
+cargo build --quiet --all-features --bin sonde-llm
+"${target_dir}/debug/sonde-llm" hygiene . ${QC_DENY_FILE:+--deny-file "$QC_DENY_FILE"} "${history[@]}"
 if [[ "${QC_DOCKER:-0}" == 1 ]]; then
   step docker
   docker build -t sonde-llm:qc .

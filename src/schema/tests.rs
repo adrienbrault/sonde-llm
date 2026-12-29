@@ -363,7 +363,13 @@ fn script_result_round_trips_and_validates() {
 
 #[test]
 fn anthropic_path_rejects_authority_or_scheme_injection() {
-    for bad in ["@evil.example/v1/messages", "//evil.example/v1/messages", "http://evil.example/m", "/v1/m\nx"] {
+    for bad in [
+        "@evil.example/v1/messages",
+        "//evil.example/v1/messages",
+        "http://evil.example/m",
+        "/v1/../../internal",
+        "/v1/m\nx",
+    ] {
         let p = TargetProfile {
             anthropic: Some(AnthropicConfig { path: bad.into(), ..Default::default() }),
             ..Default::default()

@@ -768,8 +768,12 @@ impl TargetProfile {
         }
         if let Some(a) = &self.anthropic {
             let p = a.path.as_str();
-            if !p.starts_with('/') || p.starts_with("//") || p.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return bad("anthropic.path must be a relative path starting with '/' (not '//')");
+            if !p.starts_with('/')
+                || p.starts_with("//")
+                || p.split('/').any(|seg| seg == "..")
+                || p.chars().any(|c| c.is_whitespace() || c.is_control())
+            {
+                return bad("anthropic.path must be a relative path starting with '/' (no '//' or '..')");
             }
         }
         if self.vision == Some(false) && self.text_only_reason.as_deref().is_none_or(|s| s.trim().is_empty()) {

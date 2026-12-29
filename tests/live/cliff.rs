@@ -1,6 +1,6 @@
 //! Cliff layer against the mock: a healthy server passes N14–N16, and each injected cliff fails its own check.
 
-mod common;
+use super::common;
 
 use std::path::Path;
 
@@ -60,7 +60,7 @@ async fn cliff_on(
 
 /// Every row names registered needs, and each need lists the row's check for its layer.
 fn assert_registered(fs: &[Finding]) {
-    let r: serde_json::Value = serde_json::from_str(include_str!("../needs.json")).unwrap();
+    let r: serde_json::Value = serde_json::from_str(include_str!("../../needs.json")).unwrap();
     for f in fs {
         for need in f.need.split(',') {
             let entry = r["needs"].as_array().unwrap().iter().find(|n| n["id"] == need).unwrap();

@@ -1,7 +1,7 @@
 //! Live/replay layer against the mock server: a healthy server passes, every injected fault is caught by the
 //! check that owns it, and no N13 false-PASS path of the Python r2 review survives.
 
-mod common;
+use super::common;
 
 use common::{Mode, healthy_profile, profile, start, status_of};
 use serde_json::json;
@@ -326,7 +326,7 @@ async fn auto_mode_replay_carries_screenshots_once_vision_is_observed() {
 
 /// Every emitted row names registered needs, and each need lists the row's check for its layer.
 fn assert_registered(fs: &[sonde_llm::schema::Finding]) {
-    let r: serde_json::Value = serde_json::from_str(include_str!("../needs.json")).unwrap();
+    let r: serde_json::Value = serde_json::from_str(include_str!("../../needs.json")).unwrap();
     for f in fs {
         for need in f.need.split(',') {
             let entry = r["needs"].as_array().unwrap().iter().find(|n| n["id"] == need);

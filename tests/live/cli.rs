@@ -1,6 +1,6 @@
 //! The binary end to end: each command's exit code and artefacts, against the mock where it needs a server.
 
-mod common;
+use super::common;
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

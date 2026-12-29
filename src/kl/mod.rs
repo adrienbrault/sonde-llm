@@ -645,12 +645,19 @@ pub async fn score_early_stop(
         .and_then(|m| BettingEProcess::lower_rate(m, ep_alpha, cfg.min_items))
         .map(|ep| ep.with_population_size(total_items));
 
-    // Deterministic seeded Fisher-Yates shuffle over corpus indices so heterogeneous domains and long-context
-    // items are interleaved for the without-replacement e-process; original order is restored before Record output.
+    // Fresh per-run random Fisher-Yates shuffle over corpus indices so the without-replacement e-process's
+    // Ville Type-I guarantee holds across runs (never frozen to one fixed permutation for a built-in corpus);
+    // the chosen seed is logged for reproducibility and original order is restored before Record output.
     let mut order: Vec<usize> = (0..total_items).collect();
-    if total_items > 1 {
+    let mut seed_bytes = [0u8; 8];
+    let shuffle_seed = if getrandom::fill(&mut seed_bytes).is_ok() {
+        u64::from_le_bytes(seed_bytes)
+    } else {
         let digest = sha2::Sha256::digest(reference.corpus_sha256.as_bytes());
-        let mut state = u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8]));
+        u64::from_le_bytes(digest[..8].try_into().unwrap_or([0; 8]))
+    };
+    if total_items > 1 {
+        let mut state = shuffle_seed;
         for i in (1..order.len()).rev() {
             state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
             let mut z = state;
@@ -659,6 +666,7 @@ pub async fn score_early_stop(
             let j = ((z ^ (z >> 31)) as usize) % (i + 1);
             order.swap(i, j);
         }
+        eprintln!("[kl early-stop] permutation seed=0x{shuffle_seed:016x} ({total_items} items)");
     }
 
     let mut kl_sum_total = 0.0_f64;
@@ -848,6 +856,7 @@ pub async fn score_early_stop(
     if stopped_early {
         // Mark truncated records distinctly so a partial record can never masquerade as full-corpus coverage.
         record.corpus_sha256 = format!("partial:{items_scored}/{total_items}:{}", reference.corpus_sha256);
+        comparison.notes.push(format!("early-stop permutation seed=0x{shuffle_seed:016x}"));
     }
     if let Some(ref why) = stop_reason {
         comparison.status = Status::Fail;

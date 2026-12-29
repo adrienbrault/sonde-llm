@@ -5,7 +5,7 @@
 //! steps. The estimator's precision on exact frame times is `pass`'s unit tests' job; here real timers on a possibly
 //! busy host carry it end to end.
 
-mod common;
+use super::common;
 
 use std::path::Path;
 use std::process::Command;

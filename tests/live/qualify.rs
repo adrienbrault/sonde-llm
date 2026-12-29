@@ -8,7 +8,7 @@
 //!   receipts and catching VRAM dips during `bench`'s deep prefill.
 //! - Two-command CLI flow `gate --defer-deep-prefill` + `bench --mode qualify --sample-vram --gate-report`.
 
-mod common;
+use super::common;
 
 use std::path::Path;
 use std::process::Command;

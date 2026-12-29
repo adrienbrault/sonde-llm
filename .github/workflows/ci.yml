@@ -25,71 +25,45 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-check-v1
+          shared-key: ci-check-v2
           cache-on-failure: true
       - name: Format check
         run: cargo fmt --check
       - name: Clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
       - name: Lean build (no default features)
-        run: cargo check --no-default-features --locked
+        run: CARGO_TARGET_DIR=target/lean cargo check --no-default-features --locked
       - name: Library unit tests
-        run: cargo test --lib --all-features --locked
+        run: cargo nextest run --profile ci --lib --all-features --locked
       - name: Hygiene scan
-        run: cargo run --all-features --locked --bin sonde-llm -- hygiene .
+        run: |
+          cargo build --quiet --all-features --locked --bin sonde-llm
+          target/debug/sonde-llm hygiene .
 
   integration:
-    name: Integration Tests (${{ matrix.shard }})
+    name: Integration Tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-24.04
     env:
       RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     strategy:
       fail-fast: false
       matrix:
-        shard: [runner, verdict, measure, live, cli, other]
+        shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
       - name: Install mold linker
         run: sudo apt-get update -qq && sudo apt-get install -y -qq mold
       - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@nextest
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: ci-it-v1
+          shared-key: ci-it-v2
           cache-on-failure: true
       - name: Run integration test shard
-        shell: bash
-        run: |
-          set -euo pipefail
-          case "${{ matrix.shard }}" in
-            runner)
-              tests=(--test experiment_runner)
-              ;;
-            verdict)
-              tests=(--test verdict)
-              ;;
-            measure)
-              tests=(--test measure --test cliff --test sweep --test replay_cohort)
-              ;;
-            live)
-              tests=(--test check_live --test replay --test replay_pair)
-              ;;
-            cli)
-              tests=(--test cli --test qualify)
-              ;;
-            other)
-              tests=()
-              for f in tests/*.rs; do
-                t=$(basename "$f" .rs)
-                case "$t" in
-                  experiment_runner|verdict|measure|cliff|sweep|replay_cohort|check_live|replay|replay_pair|cli|qualify) ;;
-                  *) tests+=(--test "$t") ;;
-                esac
-              done
-              ;;
-          esac
-          cargo test "${tests[@]}" --all-features --locked --no-fail-fast -- --test-threads=3
+        run: cargo nextest run --profile ci --all-features --locked --tests --partition count:${{ matrix.shard }}/4
 
   docker:
     name: Distroless Docker Image
@@ -104,10 +78,11 @@ jobs:
           load: true
           tags: sonde-llm:ci
           build-args: |
+            CARGO_PROFILE_RELEASE_OPT_LEVEL=0
             CARGO_PROFILE_RELEASE_LTO=off
             CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-          cache-from: type=gha,scope=docker-ci-v1
-          cache-to: type=gha,mode=max,scope=docker-ci-v1
+          cache-from: type=gha,scope=docker-ci-v2
+          cache-to: type=gha,mode=max,scope=docker-ci-v2
       - name: Smoke-test image
         run: |
           docker run --rm sonde-llm:ci --version | tee /dev/stderr | grep -q '^sonde-llm '

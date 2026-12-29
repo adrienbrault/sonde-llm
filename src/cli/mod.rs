@@ -725,6 +725,35 @@ pub(super) fn load_profile(args: &ProfileArgs, model: Option<&str>) -> anyhow::R
                 p.source, p.source
             )));
         }
+        if cwd_auto {
+            let escapes = |path: &std::path::Path| {
+                path.is_absolute() || path.components().any(|c| matches!(c, std::path::Component::ParentDir))
+            };
+            let check_path = |field: &str, path: &std::path::Path| -> anyhow::Result<()> {
+                if escapes(path) {
+                    return Err(sonde_llm::schema::config_err(format!(
+                        "{}: {field} path {} escapes the working directory in an auto-discovered profile; pass \
+                         --profile {} explicitly",
+                        p.source,
+                        path.display(),
+                        p.source
+                    )));
+                }
+                Ok(())
+            };
+            for f in &p.fixtures {
+                check_path("fixtures", &f.path)?;
+            }
+            if let Some(tok) = &p.tokenizer {
+                check_path("tokenizer", tok)?;
+            }
+            if let Some(tpl) = &p.chat_template {
+                check_path("chat_template", tpl)?;
+            }
+            for src in p.sourced_files.values() {
+                check_path("sourced_files", src)?;
+            }
+        }
     }
     Ok(p)
 }

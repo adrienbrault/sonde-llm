@@ -256,6 +256,17 @@ Run `sonde-llm <command> --help` for full options.
   - `preflight` parses shell scripts statically without executing them.
   - Model-generated code checks run inside a sandboxed Python subprocess (`monty`).
 
+## Engine support matrix
+
+| Engine | Live `check` / `bench` / `compare` | Teacher-forced `kl` | Static `preflight` | `boot-audit` | Prometheus `/metrics` |
+|---|---|---|---|---|---|
+| **vLLM** | Full (incl. `N19`–`N24` via `return_token_ids` + `cache_salt`) | Yes (`prompt_logprobs`) | Yes | Yes | Full (`vllm:*`) |
+| **SGLang** | Full (auto-degrades optional extensions) | Yes (`echo` / `logprobs`) | Yes | Basic | Core (`sglang:*`: KV, retractions, tokens, TPOT) |
+| **llama.cpp (`llama-server`)** | Full (auto-degrades optional extensions) | Yes (`prompt_logprobs` / `echo`) | Yes | Basic | Core (`llamacpp:*`: KV ratio, prompt/gen tokens) |
+| **TabbyAPI** | Full | Yes (`echo` / `logprobs`) | Yes | Yes | — |
+| **oMLX / MLX** | Full (Apple Silicon unified memory auto-detect) | Where `/v1/completions` exposes prompt logprobs | — | Yes (incl. `MTP[...]`) | — |
+| **Any OpenAI `/v1` server** | Full (`SKIP`/`WARN` in auto mode for absent extensions) | Requires `/v1/completions` prompt logprobs (refuses cleanly if absent) | — | — | — |
+
 ## Documentation
 
 - [Needs registry](NEEDS.md) — every check (`N01–N24`), motivating incident, and probe

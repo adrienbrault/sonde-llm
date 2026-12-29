@@ -302,7 +302,8 @@ pub fn position_kl(ref_top: &[TopEntry], cand_top: &[TopEntry]) -> f64 {
     if ref_top.is_empty() || cand_top.is_empty() {
         return 0.0;
     }
-    let mut p: Vec<(&Token, f64)> = Vec::with_capacity(ref_top.len());
+    // Merge duplicate keys (e.g. distinct BPE IDs decoding to identical text) before normalizing, matching kl::distribution.
+    let mut p_map: HashMap<&Token, f64> = HashMap::with_capacity(ref_top.len());
     let mut p_sum = 0.0;
     for TopEntry(tok, lp) in ref_top {
         if !lp.is_finite() || *lp > 1e-6 {
@@ -312,14 +313,16 @@ pub fn position_kl(ref_top: &[TopEntry], cand_top: &[TopEntry]) -> f64 {
         if !prob.is_finite() {
             continue;
         }
-        p.push((tok, prob));
+        *p_map.entry(tok).or_insert(0.0) += prob;
         p_sum += prob;
+    }
+    if p_map.is_empty() {
+        return 0.0;
     }
     let p_scale = if p_sum > 1.0 { 1.0 / p_sum } else { 1.0 };
 
     let mut q: HashMap<&Token, f64> = HashMap::with_capacity(cand_top.len());
     let mut q_raw_sum = 0.0;
-    let mut q_kth = f64::INFINITY;
     for TopEntry(tok, lp) in cand_top {
         if !lp.is_finite() || *lp > 1e-6 {
             continue;
@@ -328,27 +331,21 @@ pub fn position_kl(ref_top: &[TopEntry], cand_top: &[TopEntry]) -> f64 {
         if !prob.is_finite() {
             continue;
         }
-        q.insert(tok, prob);
+        *q.entry(tok).or_insert(0.0) += prob;
         q_raw_sum += prob;
-        if prob < q_kth {
-            q_kth = prob;
-        }
     }
     let q_scale = if q_raw_sum > 1.0 { 1.0 / q_raw_sum } else { 1.0 };
-    if q_kth.is_finite() {
-        q_kth *= q_scale;
-    } else {
-        q_kth = 1e-12;
-    }
+    let q_kth = q.values().copied().fold(f64::INFINITY, f64::min);
+    let q_kth = if q_kth.is_finite() { q_kth * q_scale } else { 1e-12 };
 
     let q_rest = (1.0 - (q_raw_sum * q_scale).min(1.0)).max(0.0);
-    let missing_count = p.iter().filter(|(tok, _)| !q.contains_key(tok)).count();
+    let missing_count = p_map.keys().filter(|tok| !q.contains_key(*tok)).count();
     let share = q_rest / (missing_count as f64 + 1.0);
     let missing_prob = q_kth.min(share).max(1e-12);
 
     let mut kl = 0.0;
     let mut covered = 0.0;
-    for (tok, pt_raw) in &p {
+    for (tok, pt_raw) in &p_map {
         let pt = pt_raw * p_scale;
         let qt = match q.get(tok) {
             Some(&v) => (v * q_scale).max(1e-12),
@@ -1302,5 +1299,20 @@ mod tests {
         let v_ident = evaluate(&[a1, a2], &cand, &BoundsOverride::default()).unwrap();
         assert_eq!(v_ident.verdict, Verdict::WithinFloor);
         assert_eq!(v_ident.bounds.source, "default_floor_identical_refs");
+    }
+
+    #[test]
+    fn position_kl_merges_duplicate_text_tokens_without_double_counting() {
+        // Two distinct BPE tokens decoding to the same string ("\u{FFFD}") must sum their probability mass rather
+        // than overwriting the first entry while double-counting q_raw_sum.
+        let merged =
+            vec![TopEntry(Token::Text("x".into()), 0.6_f64.ln()), TopEntry(Token::Text("y".into()), 0.3_f64.ln())];
+        let split = vec![
+            TopEntry(Token::Text("x".into()), 0.35_f64.ln()),
+            TopEntry(Token::Text("x".into()), 0.25_f64.ln()),
+            TopEntry(Token::Text("y".into()), 0.3_f64.ln()),
+        ];
+        assert!(position_kl(&merged, &split) < 1e-12, "merged vs split: {}", position_kl(&merged, &split));
+        assert!(position_kl(&split, &merged) < 1e-12, "split vs merged: {}", position_kl(&split, &merged));
     }
 }

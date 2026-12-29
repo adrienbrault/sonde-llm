@@ -1,7 +1,7 @@
 //! `replay run --cache warm` (a steady cohort) against the loopback mock, and `replay pair` over its block records:
 //! the review's table of faults, one mock knob each, and the c1 record held to its bytes.
 
-mod common;
+use super::common;
 
 use std::path::Path;
 

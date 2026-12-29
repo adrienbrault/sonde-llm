@@ -1,7 +1,7 @@
 //! `replay pair`: two frozen run records joined offline. Records come from `replay run` against the loopback mock, or
 //! are built here with only the fields a pair reads.
 
-mod common;
+use super::common;
 
 use std::path::Path;
 

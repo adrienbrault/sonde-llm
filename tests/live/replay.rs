@@ -1,7 +1,7 @@
 //! `replay run` against the loopback mock, frozen and live: one mock per arm, the run record read back from a marked
 //! private directory, and the bodies the mock received checked field by field.
 
-mod common;
+use super::common;
 
 use std::path::Path;
 
