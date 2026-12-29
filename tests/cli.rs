@@ -1345,9 +1345,19 @@ async fn kl_samples_a_prompt_manifest_and_exports_the_reference() {
             > a["items"][0]["prompt_token_ids"].as_array().unwrap().len()
     );
     let sent = server.state.requests.lock().unwrap().clone();
-    let chat: Vec<&Value> = sent.iter().filter(|r| r.get("messages").is_some() && r.get("seed").is_some()).collect();
-    assert_eq!((chat[0]["max_tokens"].as_u64(), chat[1]["max_tokens"].as_u64()), (Some(8), Some(16)), "{chat:?}");
-    assert_eq!(chat[1]["chat_template_kwargs"]["enable_thinking"], true);
+    // Default concurrent sampling (`--concurrency 4`) may deliver items to the server in any arrival order.
+    let chat_on: Vec<&Value> = sent
+        .iter()
+        .filter(|r| {
+            r.get("messages").is_some()
+                && r["chat_template_kwargs"]["enable_thinking"] == true
+                && r.get("seed").is_some()
+        })
+        .collect();
+    let first = chat_on.iter().find(|r| r["seed"].as_u64() == Some(2000)).expect("seed 2000 request");
+    let second = chat_on.iter().find(|r| r["seed"].as_u64() == Some(2001)).expect("seed 2001 request");
+    assert_eq!((first["max_tokens"].as_u64(), second["max_tokens"].as_u64()), (Some(8), Some(16)), "{chat_on:?}");
+    assert_eq!(second["chat_template_kwargs"]["enable_thinking"], true);
 
     // Record the corpus teacher-forced, then export it with the reference for an outside scorer.
     let rec = path("rec.json");
