@@ -482,6 +482,7 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
         min_overlap_s: opts.min_overlap_s,
         status_file: opts.status_file.clone(),
         status_phase: "screen".into(),
+        target_rse: None,
     };
     let vopts = VerdictOptions {
         base: opts.base_arm.clone(),

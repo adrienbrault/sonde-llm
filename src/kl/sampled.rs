@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use futures_util::stream::{self, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
@@ -940,6 +941,8 @@ pub struct SampleOptions {
     pub prompts: Vec<PromptEntry>,
     /// The manifest's text tier, which the corpus carries.
     pub tier: Option<Tier>,
+    /// Concurrent sampling streams in flight (order and seeds are preserved deterministically; default 4).
+    pub concurrency: usize,
 }
 
 impl Default for SampleOptions {
@@ -953,6 +956,7 @@ impl Default for SampleOptions {
             prose_files: Vec::new(),
             prompts: Vec::new(),
             tier: None,
+            concurrency: 4,
         }
     }
 }
@@ -1215,18 +1219,25 @@ pub async fn sample(ctx: &Ctx, opts: &SampleOptions) -> Result<Result<SampledCor
         return Ok(Err("--max-tokens must be at least 1".into()));
     }
 
-    let mut items = Vec::new();
+    let conc = opts.concurrency.max(1);
+    let mut work: Vec<(Planned, u64)> = Vec::new();
     let mut seed = FIRST_SEED;
-    for e in &opts.prompts {
-        let planned = match plan_entry(ctx, e, opts.max_tokens).await? {
-            Ok(p) => p,
-            Err(reason) => return Ok(Err(reason)),
-        };
-        match sample_one(ctx, planned, seed).await? {
-            Ok(item) => items.push(item),
-            Err(reason) => return Ok(Err(reason)),
+
+    if !opts.prompts.is_empty() {
+        let planned_res: Vec<Result<Result<Planned, String>, ApiError>> = stream::iter(opts.prompts.iter())
+            .map(|e| plan_entry(ctx, e, opts.max_tokens))
+            .buffered(conc)
+            .collect()
+            .await;
+        for res in planned_res {
+            match res? {
+                Ok(p) => {
+                    work.push((p, seed));
+                    seed += 1;
+                }
+                Err(reason) => return Ok(Err(reason)),
+            }
         }
-        seed += 1;
     }
     let depths: &[u64] = if opts.prompts.is_empty() { &opts.depths } else { &[] };
     // The built-in prompts' thinking switch, sent to /tokenize and the chat route alike.
@@ -1280,12 +1291,21 @@ pub async fn sample(ctx: &Ctx, opts: &SampleOptions) -> Result<Result<SampledCor
                     max_tokens: opts.max_tokens,
                     prompt_ids,
                 };
-                match sample_one(ctx, planned, seed).await? {
-                    Ok(item) => items.push(item),
-                    Err(reason) => return Ok(Err(reason)),
-                }
+                work.push((planned, seed));
                 seed += 1;
             }
+        }
+    }
+
+    // Run independent item generations concurrently via `.buffered(conc)` so item ordering and `corpus_sha256` remain
+    // bit-for-bit identical to sequential sampling while saturating server decode slots.
+    let sampled_res: Vec<Result<Result<SampledItem, String>, ApiError>> =
+        stream::iter(work).map(|(p, s)| sample_one(ctx, p, s)).buffered(conc).collect().await;
+    let mut items = Vec::with_capacity(sampled_res.len());
+    for res in sampled_res {
+        match res? {
+            Ok(item) => items.push(item),
+            Err(reason) => return Ok(Err(reason)),
         }
     }
 

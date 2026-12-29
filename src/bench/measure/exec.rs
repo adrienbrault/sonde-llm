@@ -627,6 +627,7 @@ pub(super) async fn timed_attempt(
     // Timed requests the cache served nothing of: with every one of them cold, the server serves no prefix.
     let mut cold = 0;
     let mut unmeasured = None;
+    let mut clean_step_ms: Vec<f64> = Vec::with_capacity(shape.passes);
     for p in 0..shape.passes {
         let set = set_of(p);
         let before = match check {
@@ -650,15 +651,36 @@ pub(super) async fn timed_attempt(
         match pass::analyze(&sent.done, shape.answer_tokens, ctx.profile.bench.skip_steps, shape.concurrency) {
             Ok(stats) => {
                 tally(&mut check, before.zip(after), &sent, &stats, &shape.id, &mut notes);
-                record.stats = Some(stats);
                 let ok: Vec<_> = sent.done.iter().flatten().collect();
                 prompt_tokens.extend(ok.iter().filter_map(|c| c.prompt_tokens()).map(|n| n as f64));
+                let pass_missed = ok.iter().filter(|c| runner::cache_missed_past(c, CACHE_PAGE_TOKENS)).count();
                 prefix.timed += ok.len();
-                prefix.missed += ok.iter().filter(|c| runner::cache_missed_past(c, CACHE_PAGE_TOKENS)).count();
+                prefix.missed += pass_missed;
                 prefix.unreported +=
                     ok.iter().filter(|c| c.cached_tokens().is_none() || c.prompt_tokens().is_none()).count();
                 cold += ok.iter().filter(|c| c.cached_tokens() == Some(0)).count();
+                let pass_clean =
+                    pass_missed == 0 && stats.bunched <= BUNCHED_SHARE && stats.stalls == 0 && stats.step_ms > 0.0;
+                if pass_clean {
+                    clean_step_ms.push(stats.step_ms);
+                }
+                record.stats = Some(stats);
                 passes.push(record);
+                if let Some(t_rse) = opts.target_rse
+                    && p + 1 < shape.passes
+                    && clean_step_ms.len() == p + 1
+                    && let Some(got) = crate::stats::rse_met(&clean_step_ms, t_rse, 2)
+                {
+                    notes.push(format!(
+                        "{}: adaptive stop after {}/{} passes (step_ms RSE {:.2}% <= {:.2}%)",
+                        shape.id,
+                        p + 1,
+                        shape.passes,
+                        got * 100.0,
+                        t_rse * 100.0
+                    ));
+                    break;
+                }
             }
             Err(why) => {
                 record.unmeasured = Some(why.clone());

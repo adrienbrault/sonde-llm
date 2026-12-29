@@ -117,6 +117,10 @@ pub(crate) struct BenchCmdArgs {
     /// pass "legacy" or "" for the legacy single-length cold prefill cell).
     #[arg(long, value_name = "DEPTHS")]
     pub(super) prefill_ramp: Option<String>,
+    /// Target relative standard error (e.g. `0.005` for 0.5%) for adaptive pass stopping on multi-round cells
+    /// (`ceiling@c*`): stops remaining rounds once >=2 clean rounds meet `RSE <= FRAC`.
+    #[arg(long, value_name = "FRAC")]
+    pub(super) target_rse: Option<f64>,
     /// Hard wall-clock seconds; default 2 h for qualify, 15 min for sweep.
     #[arg(long)]
     pub(super) budget: Option<f64>,
@@ -150,6 +154,7 @@ pub(crate) struct BenchArgs {
     pub(super) dram_bw_gbs: Option<f64>,
     pub(super) active_bytes_gb: Option<f64>,
     pub(super) prefill_ramp: Option<String>,
+    pub(super) target_rse: Option<f64>,
     pub(super) budget: Option<f64>,
 }
 
@@ -182,8 +187,12 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         dram_bw_gbs,
         active_bytes_gb,
         prefill_ramp,
+        target_rse,
         budget,
     } = a;
+    if target_rse.is_some_and(|v| !v.is_finite() || v <= 0.0 || v > 0.25) {
+        return Err(sonde_llm::schema::config_err("--target-rse must be in (0, 0.25] (e.g. 0.005 for 0.5%)"));
+    }
     let started = Instant::now();
     if let Some(d) = image_digest.as_deref().filter(|d| !sonde_llm::release::is_digest(d)) {
         return Err(sonde_llm::schema::config_err(format!("--image-digest {d} is not sha256:<64 hex>")));
@@ -301,6 +310,7 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         run_workloads: workloads,
         dram_bandwidth_gbs: dram_bw_gbs,
         active_bytes_gb,
+        target_rse,
         ..Default::default()
     };
     let run = sonde_llm::bench::run_bench(&ctx, &opts).await?;
@@ -479,6 +489,24 @@ pub(crate) struct QualifyArgs {
     /// Override bench.prefill_ramp with explicit token depths (comma-separated, e.g. 32k,64k,128k,256k,500k).
     #[arg(long, value_name = "DEPTHS")]
     pub(super) prefill_ramp: Option<String>,
+    /// Target relative standard error (e.g. `0.005` = 0.5%) for adaptive pass stopping on multi-round cells
+    /// (`ceiling@c*`): stops remaining rounds once >=2 clean rounds meet `RSE <= FRAC`.
+    #[arg(long, value_name = "FRAC")]
+    pub(super) target_rse: Option<f64>,
+    /// Fused single-boot KL check: score the live server against this reference `kl record` (with empirical-Bernstein
+    /// `--early-stop`) right after `--screen-first` and before `cliff`/full `bench`, writing `<out-dir>/kl.json` and
+    /// attaching it automatically to `qualify.json`.
+    #[arg(long, value_name = "REF_RECORD")]
+    pub(super) kl_ref: Option<PathBuf>,
+    /// Optional sampled corpus JSON (plain or gzip) for `--kl-ref` (required when `--kl-ref` scored a sampled corpus).
+    #[arg(long, value_name = "CORPUS", requires = "kl_ref")]
+    pub(super) kl_corpus: Option<PathBuf>,
+    /// Maximum allowed mean KL in nats for `--kl-ref` (default: 0.05 when neither `--kl-max-kl` nor `--kl-min-top1` is set).
+    #[arg(long, value_name = "NATS", requires = "kl_ref")]
+    pub(super) kl_max_kl: Option<f64>,
+    /// Minimum allowed top-1 agreement in `[0, 1]` for `--kl-ref`.
+    #[arg(long, value_name = "FRAC", requires = "kl_ref")]
+    pub(super) kl_min_top1: Option<f64>,
     /// Atomically rewrite this JSON file after each qualify cell.
     #[arg(long, value_name = "PATH")]
     pub(super) status_file: Option<PathBuf>,
@@ -553,6 +581,11 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         dram_bw_gbs,
         active_bytes_gb,
         prefill_ramp,
+        target_rse,
+        kl_ref,
+        kl_corpus,
+        kl_max_kl,
+        kl_min_top1,
         status_file,
         budget,
         screen_first,
@@ -577,6 +610,58 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     if active_bytes_gb.is_some_and(|v| !v.is_finite() || v <= 0.0) {
         return Err(sonde_llm::schema::config_err("--active-bytes-gb must be a positive finite number"));
     }
+    if target_rse.is_some_and(|v| !v.is_finite() || v <= 0.0 || v > 0.25) {
+        return Err(sonde_llm::schema::config_err("--target-rse must be in (0, 0.25] (e.g. 0.005 for 0.5%)"));
+    }
+    let base_dir = out_dir.as_deref().unwrap_or(Path::new("."));
+    let fused_kl = if let Some(ref ref_path) = kl_ref {
+        let r = sonde_llm::kl::io::read_record(ref_path).map_err(sonde_llm::schema::config_err)?;
+        let loaded_c = kl_corpus
+            .as_deref()
+            .map(sonde_llm::kl::sampled::load_corpus)
+            .transpose()
+            .map_err(sonde_llm::schema::config_err)?;
+        let detected_preset = match loaded_c.as_ref() {
+            None => sonde_llm::kl::preset_for_sha256(&r.corpus_sha256),
+            Some(_) => None,
+        };
+        let expected_sha = match loaded_c.as_ref() {
+            Some(c) => c.corpus_sha256.clone(),
+            None => detected_preset.map_or_else(
+                || sonde_llm::kl::preset_sha256(sonde_llm::kl::CorpusPreset::default()),
+                sonde_llm::kl::preset_sha256,
+            ),
+        };
+        let tier = sonde_llm::kl::same_tier(
+            r.text_tier,
+            loaded_c.as_ref().and_then(|c| c.text_tier),
+            "--kl-ref and --kl-corpus",
+        )
+        .map_err(sonde_llm::schema::config_err)?;
+        if r.corpus_sha256 != expected_sha {
+            return Err(sonde_llm::schema::config_err(format!(
+                "{}: corpus {} does not match {}",
+                ref_path.display(),
+                r.corpus_sha256,
+                expected_sha
+            )));
+        }
+        let kl_out_path = base_dir.join("kl.json");
+        if sonde_llm::session::is_raw(tier) && !sonde_llm::hygiene::marked(&kl_out_path) {
+            return Err(sonde_llm::schema::config_err(format!(
+                "--out-dir is outside a directory holding {}: a raw-tier --kl-ref is private",
+                sonde_llm::hygiene::PRIVATE_MARKER
+            )));
+        }
+        let thresholds = sonde_llm::kl::Thresholds {
+            max_kl: if kl_max_kl.is_none() && kl_min_top1.is_none() { Some(0.05) } else { kl_max_kl },
+            min_top1: kl_min_top1,
+        };
+        thresholds.validate().map_err(sonde_llm::schema::config_err)?;
+        Some((r, loaded_c, detected_preset.unwrap_or_default(), thresholds, kl_out_path))
+    } else {
+        None
+    };
     sonde_llm::bench::receipt::check_release_note(release.as_deref(), description.as_deref())
         .map_err(|e| sonde_llm::schema::config_err(format!("--{e}")))?;
     let profile_path = resolve_profile_path(&target.profile).map(|(p, _)| p);
@@ -585,7 +670,6 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         .as_deref()
         .map(|raw| sonde_llm::bench::parse_prefill_ramp(raw).map_err(sonde_llm::schema::config_err))
         .transpose()?;
-    let base_dir = out_dir.as_deref().unwrap_or(Path::new("."));
     let boot_audit_out = boot_audit_out.or_else(|| boot_log.as_ref().map(|_| base_dir.join("boot-audit.json")));
     let gate_out = gate_out.unwrap_or_else(|| base_dir.join("gate.json"));
     let receipt_out = receipt_out.unwrap_or_else(|| base_dir.join("qualify.json"));
@@ -877,6 +961,67 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
             None
         };
 
+    // Optional fused KL check (`--kl-ref`): runs with empirical-Bernstein early stopping right after `--screen-first`
+    // and before `cliff`/full `bench` so broken quant/kernel logits fail in seconds on the same live boot.
+    if let Some((kl_ref_rec, kl_loaded_corpus, kl_preset, kl_thresholds, kl_out_path)) = fused_kl {
+        let t_phase = Instant::now();
+        let outcome = sonde_llm::kl::score_early_stop(
+            &ctx,
+            &kl_ref_rec,
+            kl_loaded_corpus.as_ref(),
+            kl_preset,
+            release.clone(),
+            image_digest.clone(),
+            kl_thresholds,
+            sonde_llm::kl::EarlyStopConfig::default(),
+        )
+        .await?;
+        record_phase(&mut phase_timings_s, "kl", t_phase);
+        match outcome {
+            Ok(o) => {
+                print!("{}", o.comparison.terminal());
+                sonde_llm::kl::io::write(&kl_out_path, &o.comparison)?;
+                println!("kl: {}", kl_out_path.display());
+                let mut summary = sonde_llm::kl::KlSummary::from(&o.comparison);
+                if sonde_llm::session::is_raw(summary.text_tier) {
+                    summary.corpus_sha256 = key_raw_attachment("kl", &kl_out_path, &summary.corpus_sha256)?;
+                }
+                kl_reports.push(sonde_llm::kl::NamedKl { name: "kl".into(), summary });
+                if o.comparison.status == Status::Fail {
+                    if continue_on_gate_fail {
+                        println!(
+                            "warning: continuing past --kl-ref failure (--continue-on-gate-fail); kl.json keeps FAIL"
+                        );
+                    } else {
+                        let mut report = GateReport::new(
+                            "gate",
+                            findings,
+                            started.elapsed().as_secs_f64(),
+                            strict,
+                            Some(served_model),
+                        );
+                        report.phase_timings_s = phase_timings_s;
+                        write_json(&gate_out, &report)?;
+                        println!("qualify stopped at --kl-ref: KL fidelity failed before cliff/bench");
+                        emit_html(None, Some(&report), screen_pass_report.as_ref(), Some("kl"));
+                        return Ok(1);
+                    }
+                }
+            }
+            Err(reason) => {
+                eprintln!("FAIL: qualify --kl-ref: {reason}");
+                if !continue_on_gate_fail {
+                    let mut report =
+                        GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+                    report.phase_timings_s = phase_timings_s;
+                    write_json(&gate_out, &report)?;
+                    emit_html(None, Some(&report), screen_pass_report.as_ref(), Some("kl"));
+                    return Ok(1);
+                }
+            }
+        }
+    }
+
     let t_phase = Instant::now();
     let deferred_before = if defer_deep_prefill {
         let d = sonde_llm::cliff::run_cliff_deferred(&ctx, false, no_telemetry).await;
@@ -932,6 +1077,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         baseline: loaded_baseline.as_ref().map(|(_, b)| b.clone()),
         baseline_path: loaded_baseline.as_ref().map(|(p, _)| p.clone()),
         fail_fast_delta_pct: fail_fast_delta,
+        target_rse,
     };
     let t_bench = Instant::now();
     let run = sonde_llm::bench::run_bench_with_session(&ctx, &bench_opts, screen_session).await?;

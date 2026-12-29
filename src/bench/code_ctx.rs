@@ -68,6 +68,7 @@ pub(crate) async fn ceiling_cells_with<F>(
     ctx: &Ctx,
     plan: &Plan,
     capture_determinism: bool,
+    target_rse: Option<f64>,
     notes: &mut Vec<String>,
     mut on_cell: F,
 ) -> (Vec<Cell>, Option<(Completion, Completion)>, f64)
@@ -151,6 +152,7 @@ where
                     failures: Vec::new(),
                     wall_s: 0.0,
                 };
+                let mut round_rates: Vec<f64> = Vec::with_capacity(cfg.ceiling_rounds);
                 for round in 0..cfg.ceiling_rounds {
                     let mut req = qualify_request(ctx, gen_tokens);
                     if c == 1 && ask_token_ids && round < 2 {
@@ -158,7 +160,36 @@ where
                     }
                     let sent = pass::send(ctx, p[..c as usize].to_vec(), &req, None).await;
                     run.wall_s += sent.ended_unix_s - sent.started_unix_s;
+                    let round_clean = sent.done.len() == c as usize
+                        && sent
+                            .done
+                            .iter()
+                            .all(|r| r.as_ref().is_ok_and(|comp| comp.terminal_ok() && !runner::cache_missed(comp)));
+                    if round_clean {
+                        let streams: Vec<runner::Stream> =
+                            sent.done.iter().filter_map(|r| r.as_ref().ok().and_then(runner::stream)).collect();
+                        if streams.len() == c as usize
+                            && let Some(agg) = runner::decode_aggregate(&streams, c)
+                        {
+                            round_rates.push(agg);
+                        }
+                    }
                     runner::keep(sent.done, &mut run.done, &mut run.failures);
+                    if let Some(t_rse) = target_rse
+                        && round + 1 < cfg.ceiling_rounds
+                        && round_rates.len() == round + 1
+                        && let Some(got) = crate::stats::rse_met(&round_rates, t_rse, 2)
+                    {
+                        run.planned = (round + 1) * c as usize;
+                        notes.push(format!(
+                            "{id}: adaptive stop after {}/{} rounds (RSE {:.2}% <= {:.2}%)",
+                            round + 1,
+                            cfg.ceiling_rounds,
+                            got * 100.0,
+                            t_rse * 100.0
+                        ));
+                        break;
+                    }
                 }
                 pressure = watch.stop(ctx, &id, notes).await;
                 let missed = run.done.iter().filter(|c| runner::cache_missed(c)).count();

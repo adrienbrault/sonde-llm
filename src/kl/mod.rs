@@ -353,6 +353,20 @@ pub async fn record_preset(
     image_digest: Option<String>,
     prefer: Option<&str>,
 ) -> Result<Result<Record, String>, ApiError> {
+    record_preset_concurrent(ctx, preset, k, label, image_digest, prefer, 1).await
+}
+
+/// Like [`record_preset`], scoring items after the first with up to `concurrency` in-flight `/v1/completions`
+/// requests (preserving exact item order). Keep `concurrency = 1` for strictly batch-invariant reference captures.
+pub async fn record_preset_concurrent(
+    ctx: &Ctx,
+    preset: CorpusPreset,
+    k: u32,
+    label: Option<String>,
+    image_digest: Option<String>,
+    prefer: Option<&str>,
+    concurrency: usize,
+) -> Result<Result<Record, String>, ApiError> {
     let corpus = preset_items(preset);
     let mut methods = vec![PROMPT_LOGPROBS, ECHO];
     if let Some(p) = prefer.filter(|p| *p == ECHO) {
@@ -387,10 +401,31 @@ pub async fn record_preset(
         )));
     };
     let mut items = vec![Item { id: first_id.into(), category: first_category.into(), positions: first }];
-    for (id, category, text) in &corpus[1..] {
-        match score(ctx, text, method, k).await? {
-            Ok(positions) => items.push(Item { id: (*id).into(), category: (*category).into(), positions }),
-            Err(reason) => return Ok(Err(format!("{id}: {reason}"))),
+    let conc = concurrency.max(1);
+    if conc == 1 {
+        for (id, category, text) in &corpus[1..] {
+            match score(ctx, text, method, k).await? {
+                Ok(positions) => items.push(Item { id: (*id).into(), category: (*category).into(), positions }),
+                Err(reason) => return Ok(Err(format!("{id}: {reason}"))),
+            }
+        }
+    } else {
+        use futures_util::stream::{self, StreamExt};
+        let rest: Vec<Result<Result<Item, String>, ApiError>> = stream::iter(corpus[1..].iter())
+            .map(|(id, category, text)| async move {
+                match score(ctx, text, method, k).await? {
+                    Ok(positions) => Ok(Ok(Item { id: (*id).into(), category: (*category).into(), positions })),
+                    Err(reason) => Ok(Err(format!("{id}: {reason}"))),
+                }
+            })
+            .buffered(conc)
+            .collect()
+            .await;
+        for res in rest {
+            match res? {
+                Ok(item) => items.push(item),
+                Err(reason) => return Ok(Err(reason)),
+            }
         }
     }
     Ok(Ok(Record {
@@ -476,11 +511,38 @@ pub async fn record_sampled(
     label: Option<String>,
     image_digest: Option<String>,
 ) -> Result<Result<Record, String>, ApiError> {
+    record_sampled_concurrent(ctx, corpus, k, label, image_digest, 1).await
+}
+
+/// Like [`record_sampled`], scoring items with up to `concurrency` in-flight requests (auto-clamped to `1` when any
+/// item has `>= 16_384` total tokens so deep KV prefills never contend). Preserves exact item order.
+pub async fn record_sampled_concurrent(
+    ctx: &Ctx,
+    corpus: &sampled::SampledCorpus,
+    k: u32,
+    label: Option<String>,
+    image_digest: Option<String>,
+    concurrency: usize,
+) -> Result<Result<Record, String>, ApiError> {
+    let has_deep = corpus.items.iter().any(|it| it.prompt_token_ids.len() + it.completion_token_ids.len() >= 16_384);
+    let conc = if has_deep { 1 } else { concurrency.max(1) };
     let mut items = Vec::with_capacity(corpus.items.len());
-    for it in &corpus.items {
-        match score_sampled_item(ctx, it, k).await? {
-            Ok(item) => items.push(item),
-            Err(reason) => return Ok(Err(reason)),
+    if conc == 1 {
+        for it in &corpus.items {
+            match score_sampled_item(ctx, it, k).await? {
+                Ok(item) => items.push(item),
+                Err(reason) => return Ok(Err(reason)),
+            }
+        }
+    } else {
+        use futures_util::stream::{self, StreamExt};
+        let scored: Vec<Result<Result<Item, String>, ApiError>> =
+            stream::iter(corpus.items.iter()).map(|it| score_sampled_item(ctx, it, k)).buffered(conc).collect().await;
+        for res in scored {
+            match res? {
+                Ok(item) => items.push(item),
+                Err(reason) => return Ok(Err(reason)),
+            }
         }
     }
     Ok(Ok(Record {

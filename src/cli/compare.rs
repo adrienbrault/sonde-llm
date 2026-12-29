@@ -136,6 +136,10 @@ pub(crate) struct MeasureCmdArgs {
     /// Also write every timed output frame as JSONL (one line per request).
     #[arg(long)]
     pub(super) raw_out: Option<PathBuf>,
+    /// Target relative standard error (e.g. `0.005` = 0.5%) for adaptive pass stopping: stops remaining redundant
+    /// passes on a clean shape once >=2 passes meet `RSE(step_ms) <= FRAC` (noisy shapes still run all passes).
+    #[arg(long, value_name = "FRAC")]
+    pub(super) target_rse: Option<f64>,
     /// Hard wall-clock seconds; default 15 min.
     #[arg(long)]
     pub(super) budget: Option<f64>,
@@ -654,11 +658,15 @@ pub(crate) struct MeasureArgs {
     pub(super) run: Option<String>,
     pub(super) force: bool,
     pub(super) raw_out: Option<PathBuf>,
+    pub(super) target_rse: Option<f64>,
     pub(super) budget: Option<f64>,
 }
 
 pub(super) async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Result<i32> {
     let started = Instant::now();
+    if a.target_rse.is_some_and(|v| !v.is_finite() || v <= 0.0 || v > 0.25) {
+        return Err(sonde_llm::schema::config_err("--target-rse must be in (0, 0.25] (e.g. 0.005 for 0.5%)"));
+    }
     if let Some(d) = a.image_digest.as_deref().filter(|d| !sonde_llm::release::is_digest(d)) {
         return Err(sonde_llm::schema::config_err(format!("--image-digest {d} is not sha256:<64 hex>")));
     }
@@ -721,6 +729,7 @@ pub(super) async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Resul
             min_overlap_s: a.min_overlap_s,
             status_file: a.status_file.clone(),
             status_phase: "inboot".into(),
+            target_rse: a.target_rse,
         };
         sonde_llm::bench::measure::precheck_inboot(&profile, &pre_opts)?;
         let default_budget = (pairs as f64) * 2.0 * 900.0;
@@ -809,6 +818,7 @@ pub(super) async fn run_measure(target: Target, a: MeasureArgs) -> anyhow::Resul
         prefix_block: None,
         min_overlap_s: a.min_overlap_s,
         status_file: a.status_file,
+        target_rse: a.target_rse,
     };
     let run = sonde_llm::bench::measure::run(&ctx, &opts).await?;
     run.receipt.validate().map_err(|e| anyhow::anyhow!("measure produced an invalid receipt: {e}"))?;

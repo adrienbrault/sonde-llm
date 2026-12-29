@@ -51,6 +51,15 @@ pub fn rse(xs: &[f64]) -> Option<f64> {
     cv(xs).map(|c| c.abs() / (xs.len() as f64).sqrt())
 }
 
+/// Returns `Some(rse)` once `samples.len() >= min_samples.max(2)` and `rse(samples) <= target_rse`.
+pub fn rse_met(samples: &[f64], target_rse: f64, min_samples: usize) -> Option<f64> {
+    if !(target_rse.is_finite() && target_rse > 0.0) || samples.len() < min_samples.max(2) {
+        return None;
+    }
+    let r = rse(samples)?;
+    (r.is_finite() && r <= target_rse).then_some(r)
+}
+
 /// Coefficient of variation (stdev / mean).
 pub fn cv(xs: &[f64]) -> Option<f64> {
     let m = mean(xs)?;
@@ -205,5 +214,13 @@ mod tests {
         assert!(count_excess(20.0, 0.0, 4.0));
         assert!(!count_excess(34.0, 24.0, 1.0) && count_excess(40.0, 24.0, 1.0));
         assert!(!count_excess(0.0, 5.0, 1.0));
+    }
+
+    #[test]
+    fn rse_met_checks_minimum_samples_and_precision_target() {
+        assert_eq!(rse_met(&[100.0], 0.01, 2), None);
+        assert!(rse_met(&[100.0, 100.4], 0.005, 2).is_some());
+        assert_eq!(rse_met(&[100.0, 110.0], 0.005, 2), None);
+        assert_eq!(rse_met(&[100.0, 100.0], 0.0, 2), None);
     }
 }

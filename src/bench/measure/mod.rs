@@ -94,6 +94,9 @@ pub struct MeasureOptions {
     pub min_overlap_s: f64,
     /// Rewrite this JSON file after each shape of a single block.
     pub status_file: Option<PathBuf>,
+    /// Optional target relative standard error (e.g. `0.005` = 0.5%) for adaptive pass stopping: stops remaining
+    /// redundant passes on a clean shape once at least 2 passes meet `RSE(step_ms) <= target_rse`.
+    pub target_rse: Option<f64>,
 }
 
 /// How an interleaved in-boot A/B run flips between the base (OFF) and candidate (ON) arm on one running server.
@@ -141,6 +144,8 @@ pub struct InbootOptions {
     pub status_file: Option<PathBuf>,
     /// `phase` written to [`Self::status_file`] (`inboot` or `screen`).
     pub status_phase: String,
+    /// Optional target relative standard error for adaptive pass stopping on clean shapes.
+    pub target_rse: Option<f64>,
 }
 
 /// Every output frame of one timed request, in seconds from its pass's submission (`--raw-out`, one JSON line each).
@@ -895,6 +900,7 @@ where
                     prefix_block: opts.reuse_prefix.then_some(opts.start_block),
                     min_overlap_s: opts.min_overlap_s,
                     status_file: None,
+                    target_rse: opts.target_rse,
                 };
                 let pre = precheck_kept(&dataset, &ctx.profile, &mopts)?;
                 let run = run_with(ctx, &mopts, &dataset, pre, &sizing, Some(shared_boot.clone()), &quiet).await?;

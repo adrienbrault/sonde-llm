@@ -1060,6 +1060,7 @@ pub(crate) async fn dispatch(command: Command) -> anyhow::Result<i32> {
                 dram_bw_gbs,
                 active_bytes_gb,
                 prefill_ramp,
+                target_rse,
                 budget,
             } = *cmd;
             {
@@ -1091,6 +1092,7 @@ pub(crate) async fn dispatch(command: Command) -> anyhow::Result<i32> {
                     dram_bw_gbs,
                     active_bytes_gb,
                     prefill_ramp,
+                    target_rse,
                     budget,
                 })
                 .await
@@ -1136,6 +1138,7 @@ pub(crate) async fn dispatch(command: Command) -> anyhow::Result<i32> {
                 run,
                 force,
                 raw_out,
+                target_rse,
                 budget,
             } = *cmd;
             {
@@ -1176,6 +1179,7 @@ pub(crate) async fn dispatch(command: Command) -> anyhow::Result<i32> {
                     run,
                     force,
                     raw_out,
+                    target_rse,
                     budget,
                 };
                 run_measure(target, args).await

@@ -877,6 +877,232 @@ pub async fn capture(opts: &CaptureOpts) -> Result<CaptureRecord, String> {
     })
 }
 
+/// Live numerics capture with batch-by-batch priming & decoding and deterministic / severe-shift early stopping
+/// against `refs`: avoids priming and decoding later batches once batch 0 already proves a `SHIFT`.
+/// Returns `(record, early_stop_reason)`. When `early_stop_reason` is `Some`, `record.streams` holds only the
+/// completed prefix batches; pass trimmed refs with explicit bounds from full `refs` to [`evaluate`].
+pub async fn capture_early_stop(
+    opts: &CaptureOpts,
+    refs: &[CaptureRecord],
+    overrides: &BoundsOverride,
+) -> Result<(CaptureRecord, Option<String>, BoundsOverride), String> {
+    if refs.is_empty() {
+        return Err("--early-stop requires at least one --ref".into());
+    }
+    if opts.streams == 0 {
+        return Err("--streams must be >= 1".into());
+    }
+    if opts.gen_tokens == 0 {
+        return Err("--gen-tokens must be >= 1".into());
+    }
+    if opts.top_logprobs == 0 {
+        return Err("--top-logprobs must be >= 1".into());
+    }
+
+    // Resolve full-reference bounds upfront so trimming refs on an early abort preserves exact floor thresholds.
+    let mut floor_pairs = Vec::new();
+    for i in 0..refs.len() {
+        for j in (i + 1)..refs.len() {
+            floor_pairs.push(compare(&refs[i], &refs[j])?);
+        }
+    }
+    let all_floor_identical = !floor_pairs.is_empty() && floor_pairs.iter().all(|p| p.identical_streams == p.streams);
+    let (base_kl, base_top1, base_fork) = if !floor_pairs.is_empty() && !all_floor_identical {
+        let worst_kl = floor_pairs.iter().map(|p| p.mean_kl).fold(0.0_f64, f64::max);
+        let worst_top1 = floor_pairs.iter().map(|p| p.top1).fold(1.0_f64, f64::min);
+        let worst_fork = floor_pairs.iter().map(|p| p.effective_fork).fold(f64::INFINITY, f64::min);
+        (1.5 * worst_kl, (worst_top1 - 0.01).max(0.0) * 100.0, 0.5 * worst_fork)
+    } else {
+        (DEFAULT_MAX_MEAN_KL, DEFAULT_MIN_TOP1_PCT, DEFAULT_MIN_MEDIAN_FORK)
+    };
+    let resolved_bounds = BoundsOverride {
+        max_mean_kl: Some(overrides.max_mean_kl.unwrap_or(base_kl)),
+        min_top1_pct: Some(overrides.min_top1_pct.unwrap_or(base_top1)),
+        min_median_fork: Some(overrides.min_median_fork.unwrap_or(base_fork)),
+    };
+    let max_kl = resolved_bounds.max_mean_kl.unwrap();
+    let min_top1_pct = resolved_bounds.min_top1_pct.unwrap();
+
+    let batch_size = opts.batch_size.max(1).min(opts.streams);
+    let prime_conc = opts.prime_concurrency.max(1).min(batch_size);
+    let deadline = Deadline::after(opts.budget_s);
+
+    let probe_client = Client::new(&opts.base_url, "", opts.api_key_env.as_deref(), 60.0, deadline)
+        .map_err(|e| format!("client init: {e}"))?;
+    let model = match &opts.model {
+        Some(m) if !m.trim().is_empty() => m.clone(),
+        _ => {
+            let models = probe_client.models().await.map_err(|e| format!("discover /models: {e}"))?;
+            models
+                .into_iter()
+                .next()
+                .map(|m| m.id)
+                .ok_or_else(|| "server /models returned an empty list; pass --model".to_string())?
+        }
+    };
+    let read_timeout_s = opts.budget_s.clamp(60.0, 1800.0);
+    let client = Arc::new(
+        Client::new(&opts.base_url, &model, opts.api_key_env.as_deref(), read_timeout_s, deadline)
+            .map_err(|e| format!("client init: {e}"))?,
+    );
+    let prompts = Arc::new(build_prompts(opts.streams, opts.depth_tokens, &opts.seed));
+    let salts: Arc<Vec<String>> =
+        Arc::new((0..opts.streams).map(|i| cache_salt(&opts.seed, opts.depth_tokens, i)).collect());
+
+    if opts.reset_prefix_cache {
+        client
+            .post_root_text("/reset_prefix_cache", &json!({}), &[], Some(std::time::Duration::from_secs(30)))
+            .await
+            .map_err(|e| format!("--reset-prefix-cache POST /reset_prefix_cache failed: {e}"))?;
+        eprintln!("NUMERICS {} reset prefix cache via POST /reset_prefix_cache", opts.label);
+    }
+
+    let total_planned_pos = (opts.streams * opts.gen_tokens) as f64;
+    let mut prime_s_total = 0.0_f64;
+    let mut streams_out = Vec::with_capacity(opts.streams);
+    let mut batches = Vec::new();
+    let mut stop_reason: Option<String> = None;
+
+    for b0 in (0..opts.streams).step_by(batch_size) {
+        let b1 = (b0 + batch_size).min(opts.streams);
+        let idx: Vec<usize> = (b0..b1).collect();
+
+        // Prime only this batch so an early stop skips priming all remaining 128K prefixes.
+        let pt0 = Instant::now();
+        let prime_res: Vec<Result<u64, String>> = stream::iter(idx.iter().copied())
+            .map(|i| {
+                let client = Arc::clone(&client);
+                let prompts = Arc::clone(&prompts);
+                let salts = Arc::clone(&salts);
+                let model = model.clone();
+                let label = opts.label.clone();
+                async move {
+                    let req_id = format!("sonde-numerics-{label}-prime-{i}");
+                    let body = chat_request_body(&model, &prompts[i], &req_id, &salts[i], 1, None);
+                    let resp = client
+                        .post_json("/chat/completions", &body)
+                        .await
+                        .map_err(|e| format!("prime stream {i}: {e}"))?;
+                    resp.pointer("/usage/prompt_tokens")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| format!("prime stream {i}: missing usage.prompt_tokens"))
+                }
+            })
+            .buffer_unordered(prime_conc)
+            .collect()
+            .await;
+        for r in prime_res {
+            let _ = r?;
+        }
+        prime_s_total += pt0.elapsed().as_secs_f64();
+
+        let t1 = Instant::now();
+        let mut futs = Vec::with_capacity(idx.len());
+        for &i in &idx {
+            let client = Arc::clone(&client);
+            let prompts = Arc::clone(&prompts);
+            let salts = Arc::clone(&salts);
+            let model = model.clone();
+            let label = opts.label.clone();
+            let gen_tokens = opts.gen_tokens;
+            let top_k = opts.top_logprobs;
+            futs.push(async move {
+                let req_id = format!("sonde-numerics-{label}-{i}");
+                let body = chat_request_body(&model, &prompts[i], &req_id, &salts[i], gen_tokens, Some(top_k));
+                let resp = client
+                    .post_json("/chat/completions", &body)
+                    .await
+                    .map_err(|e| format!("decode stream {i}: {e}"))?;
+                parse_stream_reply(i, gen_tokens, &resp)
+            });
+        }
+        let batch_res = futures_util::future::try_join_all(futs).await?;
+        let wall = round3(t1.elapsed().as_secs_f64());
+        eprintln!(
+            "NUMERICS {} batch {} streams {}-{} decoded in {:.2} s",
+            opts.label,
+            b0 / batch_size,
+            idx[0],
+            idx[idx.len() - 1],
+            wall
+        );
+        batches.push(BatchMeta { streams: idx, decode_wall_s: wall });
+        streams_out.extend(batch_res);
+
+        // Check early-stop against refs[0] while later batches remain.
+        if b1 < opts.streams && refs[0].streams.len() >= b1 {
+            let mut ref_prefix = refs[0].clone();
+            ref_prefix.streams.truncate(b1);
+            let mut cand_prefix_streams = streams_out.clone();
+            cand_prefix_streams.sort_by_key(|s| s.i);
+            let cand_prefix = CaptureRecord {
+                schema: NUMERICS_SCHEMA.into(),
+                label: opts.label.clone(),
+                base_url: None,
+                model: model.clone(),
+                depth_tokens: opts.depth_tokens,
+                max_tokens: opts.gen_tokens,
+                top: opts.top_logprobs,
+                seed: opts.seed.clone(),
+                prime_s: round3(prime_s_total),
+                batch: batch_size,
+                batches: batches.clone(),
+                at: String::new(),
+                streams: cand_prefix_streams,
+            };
+            if let Ok(pair) = compare(&ref_prefix, &cand_prefix) {
+                let cum_kl = pair.mean_kl * pair.positions as f64;
+                let cum_miss = (1.0 - pair.top1) * pair.positions as f64;
+                if cum_kl > max_kl * total_planned_pos {
+                    stop_reason = Some(format!(
+                        "early-stopped SHIFT after {b1}/{} streams (deterministic): cumulative KL {:.4} already exceeds \
+                         full-run budget {:.4} (mean_kl {:.5} > max {max_kl:.5})",
+                        opts.streams,
+                        cum_kl,
+                        max_kl * total_planned_pos,
+                        pair.mean_kl
+                    ));
+                } else if cum_miss > (1.0 - min_top1_pct / 100.0) * total_planned_pos {
+                    stop_reason = Some(format!(
+                        "early-stopped SHIFT after {b1}/{} streams (deterministic): {:.0} top-1 misses already breach \
+                         min_top1 {:.2}%",
+                        opts.streams, cum_miss, min_top1_pct
+                    ));
+                } else if b1 >= 4 && pair.mean_kl > 2.0 * max_kl && pair.top1_pct < min_top1_pct - 2.0 {
+                    stop_reason = Some(format!(
+                        "early-stopped SHIFT after {b1}/{} streams: mean_kl {:.5} (>2x floor {max_kl:.5}) and top1 \
+                         {:.2}% (< {:.2}%)",
+                        opts.streams, pair.mean_kl, pair.top1_pct, min_top1_pct
+                    ));
+                }
+            }
+            if let Some(ref why) = stop_reason {
+                eprintln!("NUMERICS {} {why}", opts.label);
+                break;
+            }
+        }
+    }
+
+    streams_out.sort_by_key(|s| s.i);
+    let at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let rec = CaptureRecord {
+        schema: NUMERICS_SCHEMA.into(),
+        label: opts.label.clone(),
+        base_url: None,
+        model,
+        depth_tokens: opts.depth_tokens,
+        max_tokens: opts.gen_tokens,
+        top: opts.top_logprobs,
+        seed: opts.seed.clone(),
+        prime_s: round3(prime_s_total),
+        batch: batch_size,
+        batches,
+        at,
+        streams: streams_out,
+    };
+    Ok((rec, stop_reason, resolved_bounds))
+}
+
 /// Read a saved `CaptureRecord` JSON file.
 pub fn read_record(path: &Path) -> Result<CaptureRecord, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;

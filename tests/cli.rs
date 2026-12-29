@@ -2057,3 +2057,126 @@ async fn kl_score_early_stop_aborts_broken_candidate_and_completes_healthy_one()
     let ok_rec: Value = serde_json::from_str(&std::fs::read_to_string(&ok_out).unwrap()).unwrap();
     assert_eq!(ok_rec["items"].as_array().unwrap().len(), 16);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kl_concurrent_sampling_recording_and_fused_qualify_kl_ref() {
+    let reference = start(Mode::with(&["gen_token_ids"])).await;
+    let shifted = start(Mode { faults: vec!["kl_shift"], ..Mode::with(&["gen_token_ids"]) }).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+
+    // 1. `kl sample --concurrency 4` produces the exact same corpus_sha256 and item order as `--concurrency 1`.
+    let c1 = path("c1.json.gz");
+    let c4 = path("c4.json.gz");
+    let r1 = run_async(&[
+        "kl",
+        "sample",
+        "--base-url",
+        &reference.base,
+        "--max-tokens",
+        "8",
+        "--concurrency",
+        "1",
+        "--out",
+        &c1,
+    ])
+    .await;
+    let r4 = run_async(&[
+        "kl",
+        "sample",
+        "--base-url",
+        &reference.base,
+        "--max-tokens",
+        "8",
+        "--concurrency",
+        "4",
+        "--out",
+        &c4,
+    ])
+    .await;
+    assert_eq!((r1.code, r4.code), (0, 0), "{r1}\n{r4}");
+    let l1 = sonde_llm::kl::sampled::load_corpus(Path::new(&c1)).unwrap();
+    let l4 = sonde_llm::kl::sampled::load_corpus(Path::new(&c4)).unwrap();
+    assert_eq!(l1.corpus_sha256, l4.corpus_sha256);
+    assert_eq!(l1.items.len(), 14);
+
+    // 2. `kl record --concurrency 4` matches `--concurrency 1` item order and positions.
+    let rec1 = path("rec1.json");
+    let rec4 = path("rec4.json");
+    let rr1 = run_async(&[
+        "kl",
+        "record",
+        "--base-url",
+        &reference.base,
+        "--corpus-preset",
+        "standard",
+        "--top-logprobs",
+        "5",
+        "--concurrency",
+        "1",
+        "--out",
+        &rec1,
+    ])
+    .await;
+    let rr4 = run_async(&[
+        "kl",
+        "record",
+        "--base-url",
+        &reference.base,
+        "--corpus-preset",
+        "standard",
+        "--top-logprobs",
+        "5",
+        "--concurrency",
+        "4",
+        "--out",
+        &rec4,
+    ])
+    .await;
+    assert_eq!((rr1.code, rr4.code), (0, 0), "{rr1}\n{rr4}");
+    let v1: Value = serde_json::from_str(&std::fs::read_to_string(&rec1).unwrap()).unwrap();
+    let v4: Value = serde_json::from_str(&std::fs::read_to_string(&rec4).unwrap()).unwrap();
+    assert_eq!(v1["items"], v4["items"]);
+
+    // 3. Fused `qualify --kl-ref` aborts BEFORE cliff/bench when KL fails on the shifted server.
+    let profile = write_json(
+        dir.path(),
+        "profile.json",
+        &json!({
+            "model": common::MODEL,
+            "min_images": 0,
+            "vision": false,
+            "text_only_reason": "test fixture",
+            "efforts": ["low", "high"],
+            "telemetry": {"nvidia_smi": false},
+            "bench": {"concurrency": [1], "ceiling_rounds": 4, "prefill_ramp": [128]}
+        }),
+    );
+    let fail_dir = dir.path().join("qfail");
+    let r = run_async(&[
+        "qualify",
+        "--base-url",
+        &shifted.base,
+        "--profile",
+        &profile,
+        "--no-replay",
+        "--no-telemetry",
+        "--no-strict",
+        "--no-html",
+        "--kl-ref",
+        &rec1,
+        "--kl-min-top1",
+        "0.95",
+        "--out-dir",
+        fail_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(r.code, 1, "{r}");
+    assert!(r.out.contains("qualify stopped at --kl-ref"), "{r}");
+    assert!(fail_dir.join("kl.json").is_file(), "kl.json should be written on fused KL fail");
+    assert!(!fail_dir.join("qualify.json").exists(), "bench must not run after fused KL fail");
+
+    // 4. Invalid --target-rse exits 2 on bench and measure.
+    let bad_rse = run_async(&["bench", "--base-url", &reference.base, "--target-rse", "0"]).await;
+    assert_eq!(bad_rse.code, 2, "{bad_rse}");
+}

@@ -135,6 +135,9 @@ pub struct BenchOptions {
     /// When `Some(min_pct)` with `baseline`, abort `bench` immediately after any cell whose primary metric regresses
     /// below `min_pct`% vs `baseline` (or incurs cell errors).
     pub fail_fast_delta_pct: Option<f64>,
+    /// Optional target relative standard error (e.g. `0.005` = 0.5%) for adaptive pass stopping on multi-round cells
+    /// (`ceiling@c*`), stopping once at least 2 clean rounds meet `RSE <= target_rse`.
+    pub target_rse: Option<f64>,
 }
 
 impl Default for BenchOptions {
@@ -153,6 +156,7 @@ impl Default for BenchOptions {
             baseline: None,
             baseline_path: None,
             fail_fast_delta_pct: None,
+            target_rse: None,
         }
     }
 }
@@ -904,7 +908,7 @@ pub async fn run_bench_with_session(
     let reuse_det = opts.reuse_determinism && ceiling_is_greedy && ctx.profile.bench.reference_digest.is_none();
     let (ceiling_cells, det_pair, ceiling_warmup_s) = if !obs.aborted() {
         let (cells, det, warm_s) =
-            code_ctx::ceiling_cells_with(ctx, &plan, reuse_det, &mut notes, |c| obs.observe(c)).await;
+            code_ctx::ceiling_cells_with(ctx, &plan, reuse_det, opts.target_rse, &mut notes, |c| obs.observe(c)).await;
         if warm_s >= 1.0 {
             notes.push(format!("ceiling warmup: {warm_s:.1}s cold prefill for {} prompt(s)", plan.top));
         }

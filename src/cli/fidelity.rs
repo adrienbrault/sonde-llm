@@ -144,6 +144,10 @@ pub(crate) enum KlCmd {
         /// Optional prose source files for long-context depth excerpts (built-in synthetic ops notebook if omitted).
         #[arg(long = "prose")]
         prose_files: Vec<PathBuf>,
+        /// Concurrent sampling streams in flight (default: 4 for short/suite corpora, 1 when any `--depths` >= 16000).
+        /// Order and per-item seeds are always preserved deterministically.
+        #[arg(long)]
+        concurrency: Option<usize>,
         /// Hard wall-clock seconds for the whole command (default: 1800 s).
         #[arg(long)]
         budget: Option<f64>,
@@ -172,6 +176,10 @@ pub(crate) enum KlCmd {
         top_logprobs: u32,
         #[command(flatten)]
         tags: KlTags,
+        /// In-flight `/v1/completions` requests for short/medium items (default: 1 for strict batch-invariant capture;
+        /// auto-clamped to 1 for corpora with >=16K-token items).
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
         /// Hard wall-clock seconds for the whole command.
         #[arg(long)]
         budget: Option<f64>,
@@ -259,6 +267,10 @@ pub(crate) enum KlCmd {
         /// Anytime-valid Type-I error budget alpha in `(0, 0.5]` for `--early-stop` (default: 0.05).
         #[arg(long, default_value_t = sonde_llm::stats::eprocess::DEFAULT_ALPHA)]
         early_stop_alpha: f64,
+        /// In-flight `/v1/completions` requests when scoring without `--early-stop` (default: 1; auto-clamped to 1
+        /// for corpora with >=16K-token items).
+        #[arg(long, default_value_t = 1)]
+        concurrency: usize,
         /// Hard wall-clock seconds for the whole command.
         #[arg(long)]
         budget: Option<f64>,
@@ -427,6 +439,10 @@ pub(crate) struct NumericsArgs {
     /// Override min allowed median first-fork token position.
     #[arg(long)]
     pub(super) min_median_fork: Option<f64>,
+    /// Prime and decode batch-by-batch, aborting early as `SHIFT` if completed batches already breach the reference
+    /// floor (requires `--ref`, live capture only).
+    #[arg(long)]
+    pub(super) early_stop: bool,
     /// Write the structured comparison & verdict report (`sonde-llm/numerics-verdict/v1`) as JSON.
     #[arg(long, value_name = "FILE")]
     pub(super) json_out: Option<PathBuf>,
@@ -441,6 +457,19 @@ pub(super) async fn run_numerics(a: NumericsArgs) -> anyhow::Result<i32> {
     if a.cand.is_some() && a.save_ref.is_some() {
         return Err(sonde_llm::schema::config_err("--cand (offline compare) cannot be combined with --save-ref"));
     }
+    if a.early_stop && (a.refs.is_empty() || a.cand.is_some()) {
+        return Err(sonde_llm::schema::config_err("--early-stop requires live capture with at least one --ref"));
+    }
+    let mut refs = Vec::with_capacity(a.refs.len());
+    for p in &a.refs {
+        refs.push(sonde_llm::numerics::read_record(p).map_err(sonde_llm::schema::config_err)?);
+    }
+    let mut overrides = sonde_llm::numerics::BoundsOverride {
+        max_mean_kl: a.max_mean_kl,
+        min_top1_pct: a.min_top1_pct,
+        min_median_fork: a.min_median_fork,
+    };
+    let mut early_stopped: Option<String> = None;
     let record = if let Some(cand_path) = &a.cand {
         sonde_llm::numerics::read_record(cand_path).map_err(sonde_llm::schema::config_err)?
     } else {
@@ -463,39 +492,52 @@ pub(super) async fn run_numerics(a: NumericsArgs) -> anyhow::Result<i32> {
             budget_s: a.budget,
             reset_prefix_cache: a.reset_prefix_cache,
         };
-        let rec = sonde_llm::numerics::capture(&opts).await.map_err(|e| anyhow::anyhow!("{e}"))?;
-        if let Some(save_path) = &a.save_ref {
-            if let Some(dir) = save_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
+        let rec = if a.early_stop {
+            let (rec, why, resolved) = sonde_llm::numerics::capture_early_stop(&opts, &refs, &overrides)
+                .await
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            if why.is_some() {
+                let kept = rec.streams.len();
+                for r in &mut refs {
+                    r.streams.truncate(kept);
+                }
+                overrides = resolved;
+                early_stopped = why;
             }
-            let compact = serde_json::to_string(&rec)?;
-            std::fs::write(save_path, format!("{compact}\n"))?;
-            println!(
-                "NUMERICS_SAVED {}: {} x {} positions -> {}",
-                rec.label,
-                rec.streams.len(),
-                rec.max_tokens,
-                save_path.display()
-            );
+            rec
+        } else {
+            sonde_llm::numerics::capture(&opts).await.map_err(|e| anyhow::anyhow!("{e}"))?
+        };
+        if let Some(save_path) = &a.save_ref {
+            if early_stopped.is_some() {
+                eprintln!("note: early-stopped after {} streams; omitting partial --save-ref", rec.streams.len());
+            } else {
+                if let Some(dir) = save_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let compact = serde_json::to_string(&rec)?;
+                std::fs::write(save_path, format!("{compact}\n"))?;
+                println!(
+                    "NUMERICS_SAVED {}: {} x {} positions -> {}",
+                    rec.label,
+                    rec.streams.len(),
+                    rec.max_tokens,
+                    save_path.display()
+                );
+            }
         }
         rec
     };
 
-    if a.refs.is_empty() {
+    if refs.is_empty() {
         return Ok(0);
     }
 
-    let mut refs = Vec::with_capacity(a.refs.len());
-    for p in &a.refs {
-        refs.push(sonde_llm::numerics::read_record(p).map_err(sonde_llm::schema::config_err)?);
-    }
-    let overrides = sonde_llm::numerics::BoundsOverride {
-        max_mean_kl: a.max_mean_kl,
-        min_top1_pct: a.min_top1_pct,
-        min_median_fork: a.min_median_fork,
-    };
     let report = sonde_llm::numerics::evaluate(&refs, &record, &overrides).map_err(sonde_llm::schema::config_err)?;
     print!("{}", report.format_summary());
+    if let Some(why) = &early_stopped {
+        println!("note: {why}");
+    }
     if let Some(out) = &a.json_out {
         write_json(out, &report)?;
     }
@@ -587,6 +629,7 @@ pub(super) async fn run_identity(cmd: IdentityCmd) -> anyhow::Result<i32> {
 }
 
 /// Records the frozen corpus (or `sampled` when `--corpus` was given) at `target`; `Err(exit code)` when it could not.
+#[allow(clippy::too_many_arguments)]
 async fn kl_record(
     target: &Target,
     corpus: Option<&sonde_llm::kl::sampled::SampledCorpus>,
@@ -595,11 +638,15 @@ async fn kl_record(
     tags: KlTags,
     budget: Option<f64>,
     prefer: Option<&str>,
+    concurrency: usize,
 ) -> anyhow::Result<Result<sonde_llm::kl::Record, i32>> {
     let KlTags { label, image_digest, checkpoint_id } = tags;
     use sonde_llm::schema::config_err;
     if top_logprobs < sonde_llm::kl::MIN_TOP_LOGPROBS {
         return Err(config_err(format!("--top-logprobs must be at least {}", sonde_llm::kl::MIN_TOP_LOGPROBS)));
+    }
+    if concurrency == 0 {
+        return Err(config_err("--concurrency must be at least 1"));
     }
     if let Some(d) = image_digest.as_deref().filter(|d| !sonde_llm::release::is_digest(d)) {
         return Err(config_err(format!("--image-digest {d} is not sha256:<64 hex>")));
@@ -614,8 +661,21 @@ async fn kl_record(
         return Ok(Err(1));
     };
     let res = match corpus {
-        Some(c) => sonde_llm::kl::record_sampled(&ctx, c, top_logprobs, label, image_digest).await?,
-        None => sonde_llm::kl::record_preset(&ctx, preset, top_logprobs, label, image_digest, prefer).await?,
+        Some(c) => {
+            sonde_llm::kl::record_sampled_concurrent(&ctx, c, top_logprobs, label, image_digest, concurrency).await?
+        }
+        None => {
+            sonde_llm::kl::record_preset_concurrent(
+                &ctx,
+                preset,
+                top_logprobs,
+                label,
+                image_digest,
+                prefer,
+                concurrency,
+            )
+            .await?
+        }
     };
     match res {
         Ok(mut r) => {
@@ -730,6 +790,7 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             no_thinking,
             code_files,
             prose_files,
+            concurrency,
             budget,
         } => {
             let thinking_mode = match (thinking, no_thinking) {
@@ -775,6 +836,11 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                 print!("{}", report.terminal());
                 return Ok(1);
             };
+            let default_conc = if effective_depths.iter().any(|&d| d >= 16_000) { 1 } else { 4 };
+            let eff_conc = concurrency.unwrap_or(default_conc);
+            if eff_conc == 0 {
+                return Err(config_err("--concurrency must be at least 1"));
+            }
             let opts = sampled::SampleOptions {
                 depths: effective_depths,
                 per: effective_per,
@@ -784,6 +850,7 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                 prose_files,
                 prompts,
                 tier,
+                concurrency: eff_conc,
             };
             match sampled::sample(&ctx, &opts).await? {
                 Ok(c) => {
@@ -809,16 +876,19 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                 }
             }
         }
-        KlCmd::Record { target, out, corpus, corpus_preset, top_logprobs, tags, budget } => {
+        KlCmd::Record { target, out, corpus, corpus_preset, top_logprobs, tags, concurrency, budget } => {
             let loaded = corpus.as_deref().map(sampled::load_corpus).transpose().map_err(config_err)?;
             let tier = loaded.as_ref().and_then(|c| c.text_tier);
             kl_private_outputs(tier, &[("--out", Some(&out))])?;
             let profile = load_profile(&target.profile, target.model.as_deref())?;
             kl_raw_endpoint_allowed(tier, profile.as_ref(), &target.base_url)?;
-            let r = match kl_record(&target, loaded.as_ref(), corpus_preset, top_logprobs, tags, budget, None).await? {
-                Ok(r) => r,
-                Err(code) => return Ok(code),
-            };
+            let r =
+                match kl_record(&target, loaded.as_ref(), corpus_preset, top_logprobs, tags, budget, None, concurrency)
+                    .await?
+                {
+                    Ok(r) => r,
+                    Err(code) => return Ok(code),
+                };
             write(&out, &r)?;
             for item in &r.items {
                 println!("{:16} {:10} {:>5} tokens", item.id, item.category, item.positions.len());
@@ -924,6 +994,7 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             strict,
             early_stop,
             early_stop_alpha,
+            concurrency,
             budget,
         } => {
             let profile_path = resolve_profile_path(&target.profile).map(|(p, _)| p);
@@ -1034,8 +1105,17 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
                     strict,
                 );
             }
-            let c = match kl_record(&target, loaded.as_ref(), preset, r.top_logprobs, tags, budget, Some(&r.method))
-                .await?
+            let c = match kl_record(
+                &target,
+                loaded.as_ref(),
+                preset,
+                r.top_logprobs,
+                tags,
+                budget,
+                Some(&r.method),
+                concurrency,
+            )
+            .await?
             {
                 Ok(c) => c,
                 Err(code) => return Ok(code),

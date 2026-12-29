@@ -25,7 +25,7 @@ cargo test --all-features
 step hygiene
 history=()
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 && history=(--git-history)
-cargo run --quiet --release -- hygiene . ${QC_DENY_FILE:+--deny-file "$QC_DENY_FILE"} "${history[@]}"
+cargo run --quiet -- hygiene . ${QC_DENY_FILE:+--deny-file "$QC_DENY_FILE"} "${history[@]}"
 if [[ "${QC_DOCKER:-0}" == 1 ]]; then
   step docker
   docker build -t sonde-llm:qc .
