@@ -17,10 +17,22 @@ use crate::workload::code_text;
 /// Sample size for measuring how many tokens a line of the synthetic code costs.
 const CALIBRATION_LINES: usize = 400;
 
+/// Fraction of `code_ctx_tokens` shared across streams when `bench.ceiling_shared_prefix` is enabled:
+/// prompt 0 warms the full context (shared 75 % base + tail 0), and prompts `1..c` hit the cached base while
+/// cold-prefilling only their distinct 25 % tail.
+const SHARED_PREFIX_NUM: usize = 3;
+const SHARED_PREFIX_DEN: usize = 4;
+
 pub(crate) const TASK: &str = "Continue this file with the next functions in the same style. Reply with code only.";
 
 pub(crate) fn code_prompt(lines: usize, seed: &str) -> Value {
     json!([{"role": "user", "content": format!("```rust\n{}```\n\n{TASK}", code_text(lines, seed))}])
+}
+
+pub(crate) fn code_prompt_shared(shared_lines: usize, shared_seed: &str, tail_lines: usize, tail_seed: &str) -> Value {
+    let mut body = code_text(shared_lines, shared_seed);
+    body.push_str(&code_text(tail_lines, tail_seed));
+    json!([{"role": "user", "content": format!("```rust\n{body}```\n\n{TASK}")}])
 }
 
 /// Tokens per line of synthetic code: the server's /tokenize, else a local tokenizer.json, else one request's
@@ -78,67 +90,86 @@ where
     let cfg = &ctx.profile.bench;
     let gen_tokens = cfg.code_gen_tokens;
     let target = context_tokens(ctx);
-    let warm_t0 = std::time::Instant::now();
+    let shared_prefix = cfg.ceiling_shared_prefix && plan.top > 1;
+    let size_t0 = std::time::Instant::now();
     let prompts: Result<Vec<Value>, ApiError> = tokens_per_line(ctx, &plan.seed).await.map(|per_line| {
         let lines = ((target as f64 / per_line.max(0.1)).floor() as usize).max(1);
-        (0..plan.top).map(|i| code_prompt(lines, &format!("{}-ceiling-{i}", plan.seed))).collect()
-    });
-    let probe_ids = capture_determinism && cfg.ceiling_rounds >= 2;
-    // Cold prefill once, outside every timed pass, so the measured requests decode from their cached prefixes.
-    // When capturing determinism from ceiling@c1, ask for `return_token_ids` on prompt 0's warm-up (falling back on
-    // 400/422) so we know whether the server streams token IDs before the timed cell starts.
-    let (warm_done, ask_token_ids): (Option<Vec<ApiResult<Completion>>>, bool) = match &prompts {
-        Ok(p) if probe_ids && !p.is_empty() => {
-            let base = qualify_request(ctx, 1);
-            let mut with_ids = base.clone();
-            with_ids.insert("return_token_ids".into(), json!(true));
-            let tasks: Vec<_> = p
-                .iter()
-                .enumerate()
-                .map(|(i, prompt)| {
-                    let (ctx, prompt) = (ctx.clone(), prompt.clone());
-                    let extra = if i == 0 { with_ids.clone() } else { base.clone() };
-                    let fallback = base.clone();
-                    tokio::spawn(async move {
-                        let res = ctx.client.chat_opts(prompt.clone(), extra, patient(&ctx)).await;
-                        if i == 0 && matches!(&res, Err(e) if matches!(e.status(), Some(400 | 422))) {
-                            ctx.client.chat_opts(prompt, fallback, patient(&ctx)).await
-                        } else {
-                            res
-                        }
-                    })
+        if shared_prefix && lines >= SHARED_PREFIX_DEN {
+            let shared_lines = (lines * SHARED_PREFIX_NUM) / SHARED_PREFIX_DEN;
+            let tail_lines = lines.saturating_sub(shared_lines).max(1);
+            let shared_seed = format!("{}-ceiling-shared", plan.seed);
+            (0..plan.top)
+                .map(|i| {
+                    code_prompt_shared(
+                        shared_lines,
+                        &shared_seed,
+                        tail_lines,
+                        &format!("{}-ceiling-tail-{i}", plan.seed),
+                    )
                 })
-                .collect();
-            let mut done = Vec::with_capacity(tasks.len());
-            for t in tasks {
-                done.push(t.await.unwrap_or_else(|e| Err(ApiError::Transport(format!("stream task failed ({e})")))));
-            }
-            let has_ids = done[0].as_ref().is_ok_and(|c| c.token_ids.as_deref().is_some_and(|t| !t.is_empty()));
-            (Some(done), has_ids)
+                .collect()
+        } else {
+            (0..plan.top).map(|i| code_prompt(lines, &format!("{}-ceiling-{i}", plan.seed))).collect()
         }
-        Ok(p) => (Some(pass::send(ctx, p.clone(), &qualify_request(ctx, 1), None).await.done), false),
-        Err(_) => (None, false),
-    };
-    let warmup_s = warm_t0.elapsed().as_secs_f64();
-    let warm_failed: Vec<String> = warm_done
-        .map(|done| {
-            done.into_iter()
+    });
+    let mut total_warmup_s = size_t0.elapsed().as_secs_f64();
+    let probe_ids = capture_determinism && cfg.ceiling_rounds >= 2;
+    let mut ask_token_ids = false;
+    let mut warmed = 0usize;
+    let mut levels = vec![1];
+    if plan.top > 1 {
+        levels.push(plan.top);
+    }
+    if shared_prefix {
+        notes.push(
+            "ceiling warmup: shared 75 % code prefix + distinct 25 % per-stream tails (--ceiling-shared-prefix)".into(),
+        );
+    }
+    let mut cells = Vec::new();
+    let mut det_pair: Option<(Completion, Completion)> = None;
+    for c in levels {
+        let need = c as usize;
+        // Lazy per-level warm-up: warm prompt 0 before `ceiling@c1` (so `--fail-fast-delta` aborts without warming
+        // prompts `1..top`, and so `--ceiling-shared-prefix` caches the shared base before `1..top` prefill), then
+        // warm `1..top` immediately before `ceiling@c{top}`.
+        let mut warm_failed: Vec<String> = Vec::new();
+        if let Ok(p) = &prompts
+            && warmed < need
+        {
+            let slice = &p[warmed..need];
+            let wt0 = std::time::Instant::now();
+            let done: Vec<ApiResult<Completion>> = if warmed == 0 && probe_ids && !slice.is_empty() {
+                let base = qualify_request(ctx, 1);
+                let mut with_ids = base.clone();
+                with_ids.insert("return_token_ids".into(), json!(true));
+                let res = ctx.client.chat_opts(slice[0].clone(), with_ids, patient(ctx)).await;
+                let first = if matches!(&res, Err(e) if matches!(e.status(), Some(400 | 422))) {
+                    ctx.client.chat_opts(slice[0].clone(), base, patient(ctx)).await
+                } else {
+                    res
+                };
+                ask_token_ids =
+                    first.as_ref().is_ok_and(|comp| comp.token_ids.as_deref().is_some_and(|t| !t.is_empty()));
+                let mut out = vec![first];
+                if slice.len() > 1 {
+                    out.extend(pass::send(ctx, slice[1..].to_vec(), &qualify_request(ctx, 1), None).await.done);
+                }
+                out
+            } else {
+                pass::send(ctx, slice.to_vec(), &qualify_request(ctx, 1), None).await.done
+            };
+            total_warmup_s += wt0.elapsed().as_secs_f64();
+            warmed = need;
+            warm_failed = done
+                .into_iter()
                 .filter_map(|r| match r {
                     Ok(c) if c.terminal_ok() => None,
                     Ok(c) => Some(format!("ended without a terminal finish ({:?})", c.finish)),
                     Err(e) => Some(e.to_string()),
                 })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut levels = vec![1];
-    if plan.top > 1 {
-        levels.push(plan.top);
-    }
-    let mut cells = Vec::new();
-    let mut det_pair: Option<(Completion, Completion)> = None;
-    for (idx, c) in levels.into_iter().enumerate() {
-        let n = cfg.ceiling_rounds * c as usize;
+                .collect();
+        }
+        let n = cfg.ceiling_rounds * need;
         let id = format!("ceiling@c{c}");
         let mut pressure = None;
         let run = match &prompts {
@@ -151,6 +182,7 @@ where
                     background_from: 0,
                     failures: Vec::new(),
                     wall_s: 0.0,
+                    adaptive_stop: None,
                 };
                 let mut round_rates: Vec<f64> = Vec::with_capacity(cfg.ceiling_rounds);
                 for round in 0..cfg.ceiling_rounds {
@@ -158,9 +190,9 @@ where
                     if c == 1 && ask_token_ids && round < 2 {
                         req.insert("return_token_ids".into(), json!(true));
                     }
-                    let sent = pass::send(ctx, p[..c as usize].to_vec(), &req, None).await;
+                    let sent = pass::send(ctx, p[..need].to_vec(), &req, None).await;
                     run.wall_s += sent.ended_unix_s - sent.started_unix_s;
-                    let round_clean = sent.done.len() == c as usize
+                    let round_clean = sent.done.len() == need
                         && sent
                             .done
                             .iter()
@@ -168,7 +200,7 @@ where
                     if round_clean {
                         let streams: Vec<runner::Stream> =
                             sent.done.iter().filter_map(|r| r.as_ref().ok().and_then(runner::stream)).collect();
-                        if streams.len() == c as usize
+                        if streams.len() == need
                             && let Some(agg) = runner::decode_aggregate(&streams, c)
                         {
                             round_rates.push(agg);
@@ -180,7 +212,7 @@ where
                         && round_rates.len() == round + 1
                         && let Some(got) = crate::stats::rse_met(&round_rates, t_rse, 2)
                     {
-                        run.planned = (round + 1) * c as usize;
+                        run.planned = (round + 1) * need;
                         notes.push(format!(
                             "{id}: adaptive stop after {}/{} rounds (RSE {:.2}% <= {:.2}%)",
                             round + 1,
@@ -206,7 +238,7 @@ where
             Err(e) => runner::Run::unsent(n, gen_tokens, format!("not sent: code prompt sizing failed ({e})")),
         };
         let mut cell = Cell { pressure, ..runner::finish(&id, CellKind::Ceiling, c, &run, notes) };
-        if idx == 0 && !warm_failed.is_empty() {
+        if !warm_failed.is_empty() {
             cell.errors += warm_failed.len() as u32;
             notes.push(format!(
                 "{}: cache warm-up failed for {} prompt(s) ({}); timed requests, if any, started cold",
@@ -222,5 +254,5 @@ where
             break;
         }
     }
-    (cells, det_pair, warmup_s)
+    (cells, det_pair, total_warmup_s)
 }

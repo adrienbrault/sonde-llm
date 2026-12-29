@@ -104,13 +104,15 @@ pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Worklo
     });
     c.insert("floor_long".into(), long.unwrap_or(Value::Null));
     let ceiling: BTreeSet<u32> = [1, top].into();
-    c.insert(
-        "ceiling".into(),
-        json!({
-            "concurrency": ceiling, "context_tokens": code_ctx::context_tokens(ctx),
-            "max_tokens": cfg.code_gen_tokens, "rounds": cfg.ceiling_rounds,
-        }),
-    );
+    let mut ceiling_obj = Map::new();
+    ceiling_obj.insert("concurrency".into(), json!(ceiling));
+    ceiling_obj.insert("context_tokens".into(), json!(code_ctx::context_tokens(ctx)));
+    ceiling_obj.insert("max_tokens".into(), json!(cfg.code_gen_tokens));
+    ceiling_obj.insert("rounds".into(), json!(cfg.ceiling_rounds));
+    if cfg.ceiling_shared_prefix && top > 1 {
+        ceiling_obj.insert("shared_prefix".into(), json!(true));
+    }
+    c.insert("ceiling".into(), Value::Object(ceiling_obj));
     let rungs = prefill::ramp_targets(cliff::window(ctx), cfg.prefill_tokens, cfg.prefill_ramp.as_deref());
     let prefill = if rungs.is_empty() {
         json!({"cold_tokens": prefill::cold_tokens(ctx), "repetitions": PREFILL_REPS, "max_tokens": 1})
@@ -278,5 +280,27 @@ mod tests {
         assert_eq!(m(ChangeClass::Identical).differences(&m(ChangeClass::Numerics)), ["class"]);
         // A kernel block sends identical's prompts but is its own class.
         assert_eq!(m(ChangeClass::Kernel).differences(&m(ChangeClass::Identical)), ["class"]);
+    }
+
+    #[test]
+    fn ceiling_shared_prefix_moves_fingerprint_only_when_enabled_and_shares_base() {
+        let base = json!({"model": "m", "bench": {"request": {"ignore_eos": true}}});
+        let a = workload(base.clone());
+        assert_eq!(a.get("ceiling.shared_prefix"), None);
+
+        let mut shared = base;
+        shared["bench"]["ceiling_shared_prefix"] = json!(true);
+        let b = workload(shared);
+        assert_ne!(a.sha256, b.sha256);
+        assert_eq!(a.differences(&b), ["ceiling.shared_prefix"]);
+        assert_eq!(b.get("ceiling.shared_prefix"), Some(&json!(true)));
+
+        let p0 =
+            code_ctx::code_prompt_shared(300, "s-shared", 100, "s-tail-0")[0]["content"].as_str().unwrap().to_string();
+        let p1 =
+            code_ctx::code_prompt_shared(300, "s-shared", 100, "s-tail-1")[0]["content"].as_str().unwrap().to_string();
+        let common = p0.bytes().zip(p1.bytes()).take_while(|(x, y)| x == y).count();
+        assert!(common * 100 / p0.len().max(1) >= 65, "shared prefix too short: {common}/{}", p0.len());
+        assert_ne!(p0, p1, "per-stream tails must remain distinct");
     }
 }

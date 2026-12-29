@@ -29,6 +29,10 @@ pub struct BenchConfig {
     pub code_gen_tokens: u64,
     /// Ceiling passes per level: ceiling@c1 sends this many requests, ceiling@c{max} this many per slot.
     pub ceiling_rounds: usize,
+    /// Warm ceiling prompts using a shared 75 % code prefix + distinct 25 % per-stream tails so `ceiling@c{max}`
+    /// reuses the prefix cached by `ceiling@c1` (~4× faster warm-up while keeping full KV depth and distinct tails).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ceiling_shared_prefix: bool,
     /// Cold prompt tokens of each prefill repetition (capped by the window); used as the ramp cap when the served
     /// window is unknown, or as the single cold prefill length when `prefill_ramp` is `[]`.
     pub prefill_tokens: u64,
@@ -607,6 +611,7 @@ impl Default for BenchConfig {
             code_ctx_tokens: 65536,
             code_gen_tokens: 8192,
             ceiling_rounds: 2,
+            ceiling_shared_prefix: false,
             prefill_tokens: 65536,
             prefill_ramp: None,
             prefill_decode_tokens: 256,
@@ -629,4 +634,8 @@ impl Default for BenchConfig {
             active_bytes_gb: None,
         }
     }
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }

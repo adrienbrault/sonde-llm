@@ -179,21 +179,62 @@ fn floor_jobs(ctx: &Ctx, plan: &Plan, n: usize, cell: &str) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) async fn floor_cell(ctx: &Ctx, plan: &Plan, c: u32, notes: &mut Vec<String>) -> Cell {
+fn strata_count(prompts: &[BenchPrompt]) -> usize {
+    prompts.iter().map(|p| p.category.as_str()).collect::<std::collections::BTreeSet<_>>().len().max(1)
+}
+
+/// Minimum clean samples before `--target-rse` can stop a closed-loop floor cell: covers every category at least
+/// twice and every concurrent slot at least once, so high-variance (spec-decode) cells naturally run to completion
+/// while low-variance cells finish early without losing coverage.
+fn floor_adaptive(target_rse: Option<f64>, slots: usize, categories: usize) -> Option<runner::AdaptiveStop> {
+    let target_rse = target_rse?;
+    let cat_floor = categories.max(1) * 2;
+    let min_samples = if slots <= 1 { cat_floor.max(4) } else { slots.max(cat_floor).max(8) };
+    Some(runner::AdaptiveStop { target_rse, min_samples })
+}
+
+fn note_adaptive_stop(id: &str, run: &runner::Run, notes: &mut Vec<String>) {
+    if let Some(info) = run.adaptive_stop {
+        notes.push(format!(
+            "{id}: adaptive stop after {}/{} requests (RSE {:.2}% <= {:.2}% at {} completed)",
+            run.background_from,
+            info.configured,
+            info.achieved_rse * 100.0,
+            info.target_rse * 100.0,
+            info.completed_at_stop,
+        ));
+    }
+}
+
+pub(crate) async fn floor_cell(
+    ctx: &Ctx,
+    plan: &Plan,
+    c: u32,
+    target_rse: Option<f64>,
+    notes: &mut Vec<String>,
+) -> Cell {
     let cfg = &ctx.profile.bench;
     let configured = if c == 1 { cfg.floor_requests_c1 } else { cfg.floor_requests };
     let id = format!("floor@c{c}");
     // At least one request per slot, so the cell reaches its level.
     let jobs = floor_jobs(ctx, plan, configured.max(c as usize), &id);
+    let adaptive = floor_adaptive(target_rse, c as usize, strata_count(&plan.prompts));
     let watch = plan.pressure.start(ctx, notes).await;
-    let run = runner::closed_loop(ctx, c as usize, jobs, cfg.floor_max_tokens, None).await;
+    let run = runner::closed_loop_with_extra(ctx, c as usize, jobs, cfg.floor_max_tokens, None, None, adaptive).await;
     let pressure = watch.stop(ctx, &id, notes).await;
+    note_adaptive_stop(&id, &run, notes);
     Cell { pressure, ..runner::finish(&id, CellKind::Floor, c, &run, notes) }
 }
 
 /// Sampled floor cell (`sampled@c{c}`): measures non-greedy decode (default `temperature=1.0, top_p=0.95` unless
 /// `bench.sampled_request` overrides them) so sampled-path sampler optimizations appear in `qualify.json`.
-pub(crate) async fn sampled_floor_cell(ctx: &Ctx, plan: &Plan, c: u32, notes: &mut Vec<String>) -> Cell {
+pub(crate) async fn sampled_floor_cell(
+    ctx: &Ctx,
+    plan: &Plan,
+    c: u32,
+    target_rse: Option<f64>,
+    notes: &mut Vec<String>,
+) -> Cell {
     let cfg = &ctx.profile.bench;
     let configured = if c == 1 { cfg.floor_requests_c1 } else { cfg.floor_requests };
     let id = format!("sampled@c{c}");
@@ -205,9 +246,12 @@ pub(crate) async fn sampled_floor_cell(ctx: &Ctx, plan: &Plan, c: u32, notes: &m
     } else {
         extra.extend(cfg.sampled_request.clone());
     }
+    let adaptive = floor_adaptive(target_rse, c as usize, strata_count(&plan.prompts));
     let watch = plan.pressure.start(ctx, notes).await;
-    let run = runner::closed_loop_with_extra(ctx, c as usize, jobs, cfg.floor_max_tokens, Some(&extra), None).await;
+    let run =
+        runner::closed_loop_with_extra(ctx, c as usize, jobs, cfg.floor_max_tokens, Some(&extra), None, adaptive).await;
     let pressure = watch.stop(ctx, &id, notes).await;
+    note_adaptive_stop(&id, &run, notes);
     Cell { pressure, ..runner::finish(&id, CellKind::Floor, c, &run, notes) }
 }
 
@@ -238,6 +282,7 @@ pub(crate) async fn floor_deep_cell(
     ctx: &Ctx,
     plan: &Plan,
     cached_prefix: Option<&super::prefill::CachedRampPrefix>,
+    target_rse: Option<f64>,
     notes: &mut Vec<String>,
 ) -> Option<Cell> {
     let cfg = &ctx.profile.bench;
@@ -275,9 +320,11 @@ pub(crate) async fn floor_deep_cell(
         .into_iter()
         .map(|p| super::prefill::ramp_task_prompt(deep_words, &prefix_seed, &p.text))
         .collect();
+    let adaptive = floor_adaptive(target_rse, 1, strata_count(deep_prompts));
     let watch = plan.pressure.start(ctx, notes).await;
-    let run = runner::closed_loop(ctx, 1, jobs, cfg.floor_max_tokens, None).await;
+    let run = runner::closed_loop_with_extra(ctx, 1, jobs, cfg.floor_max_tokens, None, None, adaptive).await;
     let pressure = watch.stop(ctx, id, notes).await;
+    note_adaptive_stop(id, &run, notes);
     let mut cell = Cell { pressure, ..runner::finish(id, CellKind::FloorDeep, 1, &run, notes) };
     cell.target_tokens = Some(target);
     let cached: Vec<f64> = run
@@ -324,6 +371,7 @@ pub(crate) async fn floor_long_cell(
     ctx: &Ctx,
     plan: &Plan,
     cached_prefix: Option<&super::prefill::CachedRampPrefix>,
+    target_rse: Option<f64>,
     notes: &mut Vec<String>,
 ) -> Option<Cell> {
     let cfg = &ctx.profile.bench;
@@ -347,9 +395,13 @@ pub(crate) async fn floor_long_cell(
         (prompt, Some(warm))
     };
     let jobs = floor_jobs(ctx, plan, cfg.floor_requests.max(c as usize), &id);
+    let slots = c as usize - 1;
+    let adaptive = floor_adaptive(target_rse, slots, strata_count(&plan.prompts));
     let watch = plan.pressure.start(ctx, notes).await;
-    let run = runner::closed_loop(ctx, c as usize - 1, jobs, cfg.floor_max_tokens, Some(long_prompt)).await;
+    let run =
+        runner::closed_loop_with_extra(ctx, slots, jobs, cfg.floor_max_tokens, None, Some(long_prompt), adaptive).await;
     let pressure = watch.stop(ctx, &id, notes).await;
+    note_adaptive_stop(&id, &run, notes);
     let mut cell = Cell { pressure, ..runner::finish(&id, CellKind::FloorLong, c, &run, notes) };
     // The long stream's own usage and decode rate stay visible apart from the shorter concurrent streams.
     let long_prompts: Vec<f64> = run.done[run.background_from..]

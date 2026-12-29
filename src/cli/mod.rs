@@ -1061,6 +1061,7 @@ pub(crate) async fn dispatch(command: Command) -> anyhow::Result<i32> {
                 active_bytes_gb,
                 prefill_ramp,
                 target_rse,
+                ceiling_shared_prefix,
                 budget,
             } = *cmd;
             {
@@ -1093,6 +1094,7 @@ pub(crate) async fn dispatch(command: Command) -> anyhow::Result<i32> {
                     active_bytes_gb,
                     prefill_ramp,
                     target_rse,
+                    ceiling_shared_prefix,
                     budget,
                 })
                 .await

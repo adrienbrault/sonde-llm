@@ -937,3 +937,103 @@ async fn qualify_screen_first_default_includes_32k_prefill_rung_and_catches_pref
     assert_eq!(screened[1]["passed"], false);
     assert!(screened[1]["prefill_delta_pct"].as_f64().unwrap() < -2.0, "{abort_report}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bench_floor_target_rse_and_ceiling_shared_prefix_lazy_warmup() {
+    let server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 40,
+        token_delay_ms: 5,
+        ..Default::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut prof = healthy_profile();
+    prof["telemetry"] = json!({"nvidia_smi": false, "host_memory": false});
+    prof["bench"] = json!({
+        "dataset": concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/bench/prompts.jsonl"),
+        "floor_requests_c1": 12,
+        "floor_requests": 20,
+        "floor_max_tokens": 16,
+        "floor_prefix_tokens": 100,
+        "floor_deep_tokens": 0,
+        "code_ctx_tokens": 1000,
+        "code_gen_tokens": 24,
+        "ceiling_rounds": 1,
+        "prefill_ramp": [2048],
+        "prefill_decode_tokens": 4,
+        "long_ctx_tokens": 2000,
+        "concurrency": [1, 2],
+        "request": {"ignore_eos": true}
+    });
+    let prof_path = dir.path().join("profile.json");
+    std::fs::write(&prof_path, prof.to_string()).unwrap();
+    let out = dir.path().join("receipt.json");
+
+    let res = run_cli(&[
+        "bench",
+        "--mode",
+        "qualify",
+        "--base-url",
+        &server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--no-telemetry",
+        "--target-rse",
+        "0.15",
+        "--ceiling-shared-prefix",
+        "--out",
+        out.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(res.code, 0, "bench failed:\n{}", res.out);
+
+    let receipt: Receipt = serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+    let fc1 = receipt.cell("floor@c1").expect("floor@c1");
+    let fc2 = receipt.cell("floor@c2").expect("floor@c2");
+    assert_eq!((fc1.errors, fc2.errors), (0, 0), "notes={:?}", receipt.notes);
+    assert!(fc1.requests < 12 && fc1.requests >= 4, "floor@c1 should adaptively stop early: {fc1:?}");
+    assert!(fc2.requests < 20 && fc2.requests >= 8, "floor@c2 should adaptively stop early: {fc2:?}");
+    assert!(receipt.notes.iter().any(|n| n.contains("floor@c1: adaptive stop after")), "{:?}", receipt.notes);
+    assert!(receipt.notes.iter().any(|n| n.contains("floor@c2: adaptive stop after")), "{:?}", receipt.notes);
+    assert!(receipt.notes.iter().any(|n| n.contains("--ceiling-shared-prefix")), "{:?}", receipt.notes);
+
+    let cc1 = receipt.cell("ceiling@c1").expect("ceiling@c1");
+    let cc2 = receipt.cell("ceiling@c2").expect("ceiling@c2");
+    assert_eq!((cc1.errors, cc2.errors), (0, 0), "notes={:?}", receipt.notes);
+    assert_eq!(
+        receipt.workload.as_ref().and_then(|w| w.get("ceiling.shared_prefix")),
+        Some(&json!(true)),
+        "workload fingerprint must record shared_prefix"
+    );
+
+    // Verify lazy per-level warm-up order (ceiling@c1 decode runs BEFORE prompt 1's warm-up) and shared 75 % base.
+    let reqs = server.state.requests.lock().unwrap().clone();
+    let ceiling_reqs: Vec<(u64, String)> = reqs
+        .iter()
+        .filter_map(|r| {
+            let content = r["messages"].as_array()?.first()?["content"].as_str()?;
+            content
+                .contains("Continue this file with the next functions")
+                .then(|| (r["max_tokens"].as_u64().unwrap_or(0), content.to_string()))
+        })
+        .collect();
+    let warmups: Vec<(usize, &str)> = ceiling_reqs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, (mt, txt))| (*mt == 1).then_some((idx, txt.as_str())))
+        .collect();
+    let c1_decode_idx = ceiling_reqs.iter().position(|(mt, _)| *mt == 24).expect("ceiling@c1 decode request");
+    assert_eq!(warmups.len(), 2, "expected 2 ceiling prompt warm-ups (p0 then p1), got {}", warmups.len());
+    assert!(
+        warmups[0].0 < c1_decode_idx && c1_decode_idx < warmups[1].0,
+        "prompt 1 warm-up must run lazily AFTER ceiling@c1 decode: warm0={}, c1_dec={}, warm1={}",
+        warmups[0].0,
+        c1_decode_idx,
+        warmups[1].0
+    );
+    let (p0, p1) = (warmups[0].1, warmups[1].1);
+    let common = p0.bytes().zip(p1.bytes()).take_while(|(x, y)| x == y).count();
+    assert!(common * 100 / p0.len().max(1) >= 65, "ceiling prompts should share >=65% prefix: {common}/{}", p0.len());
+    assert_ne!(p0, p1, "ceiling prompts must keep distinct per-stream tails");
+}

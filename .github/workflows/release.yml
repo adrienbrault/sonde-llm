@@ -29,9 +29,9 @@ jobs:
           # Static musl binaries, built in the same Alpine toolchain as the Docker image, on native runners.
           - { name: x86_64-unknown-linux-musl, os: ubuntu-24.04, kind: musl, targets: x86_64-unknown-linux-musl }
           - { name: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, kind: musl, targets: aarch64-unknown-linux-musl }
-          # Build both macOS architectures on macos-15-intel (universal Xcode SDK cross-compiles arm64 cleanly and
-          # avoids GitHub's congested hosted macOS arm64 runner queue).
-          - { name: apple-darwin, os: macos-15-intel, kind: macos, targets: "aarch64-apple-darwin x86_64-apple-darwin", rust_targets: "aarch64-apple-darwin,x86_64-apple-darwin" }
+          # Build macOS arm64 and x86_64 in parallel on native runners (each compiles one target under thin LTO).
+          - { name: aarch64-apple-darwin, os: macos-15, kind: macos, targets: aarch64-apple-darwin, rust_targets: aarch64-apple-darwin }
+          - { name: x86_64-apple-darwin, os: macos-15-intel, kind: macos, targets: x86_64-apple-darwin, rust_targets: x86_64-apple-darwin }
     steps:
       - uses: actions/checkout@v4
 

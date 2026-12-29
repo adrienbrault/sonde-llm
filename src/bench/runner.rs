@@ -2,6 +2,7 @@
 //! each sending its next request as soon as the previous one ends, so the server sees exactly that concurrency.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Map, Value};
@@ -12,6 +13,24 @@ use super::{EARLY_STOP_FIX, patient, qualify_request};
 use crate::check::Ctx;
 use crate::http::{ApiResult, Completion, SendOpts, now_s, round3};
 use crate::stats::{median, percentile};
+
+/// Adaptive request-level early stop for closed-loop floor cells: once at least `min_samples` clean terminal requests
+/// have finished with zero errors and `RSE(decode_tok_s) <= target_rse`, stop dispatching remaining queued jobs while
+/// letting in-flight requests drain naturally.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AdaptiveStop {
+    pub target_rse: f64,
+    pub min_samples: usize,
+}
+
+/// Summary recorded on [`Run`] when [`AdaptiveStop`] trimmed the remaining queue.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct AdaptiveStopInfo {
+    pub configured: usize,
+    pub completed_at_stop: usize,
+    pub achieved_rse: f64,
+    pub target_rse: f64,
+}
 
 pub(crate) struct Run {
     /// Requests the cell meant to complete, including every background request that was sent.
@@ -24,12 +43,22 @@ pub(crate) struct Run {
     /// Why requests failed, ended early or were never sent.
     pub failures: Vec<String>,
     pub wall_s: f64,
+    /// Populated when adaptive `--target-rse` stopped dispatching remaining jobs early.
+    pub adaptive_stop: Option<AdaptiveStopInfo>,
 }
 
 impl Run {
     /// A cell whose requests could not be sent at all: every one of them is an error.
     pub fn unsent(planned: usize, max_tokens: u64, why: String) -> Run {
-        Run { planned, max_tokens, done: Vec::new(), background_from: 0, failures: vec![why; planned], wall_s: 0.0 }
+        Run {
+            planned,
+            max_tokens,
+            done: Vec::new(),
+            background_from: 0,
+            failures: vec![why; planned],
+            wall_s: 0.0,
+            adaptive_stop: None,
+        }
     }
 }
 
@@ -44,7 +73,15 @@ pub(crate) async fn closed_loop(
     max_tokens: u64,
     background: Option<Value>,
 ) -> Run {
-    closed_loop_with_extra(ctx, slots, jobs, max_tokens, None, background).await
+    closed_loop_with_extra(ctx, slots, jobs, max_tokens, None, background, None).await
+}
+
+struct LoopState {
+    queue: VecDeque<Value>,
+    dispatched: usize,
+    rates: Vec<f64>,
+    had_error: bool,
+    stopped: Option<AdaptiveStopInfo>,
 }
 
 pub(crate) async fn closed_loop_with_extra(
@@ -54,9 +91,16 @@ pub(crate) async fn closed_loop_with_extra(
     max_tokens: u64,
     extra_override: Option<&Map<String, Value>>,
     background: Option<Value>,
+    adaptive: Option<AdaptiveStop>,
 ) -> Run {
-    let mut planned = jobs.len();
-    let queue = Arc::new(Mutex::new(VecDeque::from(jobs)));
+    let configured = jobs.len();
+    let state = Arc::new(Mutex::new(LoopState {
+        queue: VecDeque::from(jobs),
+        dispatched: 0,
+        rates: Vec::new(),
+        had_error: false,
+        stopped: None,
+    }));
     let mut extra = qualify_request(ctx, max_tokens);
     if let Some(ov) = extra_override {
         for (k, v) in ov {
@@ -64,16 +108,60 @@ pub(crate) async fn closed_loop_with_extra(
         }
     }
     let stop = CancellationToken::new();
+    let has_background = background.is_some();
+    let bg_finished_one = Arc::new(AtomicBool::new(false));
     let start = now_s();
-    let bg = background.map(|m| tokio::spawn(resend(ctx.clone(), m, extra.clone(), stop.clone())));
+    let bg =
+        background.map(|m| tokio::spawn(resend(ctx.clone(), m, extra.clone(), stop.clone(), bg_finished_one.clone())));
     let workers: Vec<_> = (0..slots)
         .map(|_| {
-            let (ctx, queue, extra) = (ctx.clone(), queue.clone(), extra.clone());
+            let (ctx, state, extra, bg_finished_one) =
+                (ctx.clone(), state.clone(), extra.clone(), bg_finished_one.clone());
             tokio::spawn(async move {
                 let mut out = Vec::new();
                 while ctx.client.deadline.left().is_ok() {
-                    let Some(m) = queue.lock().ok().and_then(|mut q| q.pop_front()) else { break };
-                    out.push(ctx.client.chat_opts(m, extra.clone(), patient(&ctx)).await);
+                    let next = state.lock().ok().and_then(|mut s| {
+                        if s.stopped.is_some() {
+                            return None;
+                        }
+                        let m = s.queue.pop_front()?;
+                        s.dispatched += 1;
+                        Some(m)
+                    });
+                    let Some(m) = next else { break };
+                    let res = ctx.client.chat_opts(m, extra.clone(), patient(&ctx)).await;
+                    if let Some(cfg) = adaptive
+                        && let Ok(mut s) = state.lock()
+                    {
+                        match &res {
+                            Ok(c) if c.terminal_ok() && unmeasured(c, false).is_none() => {
+                                if let Some(st) = stream(c) {
+                                    s.rates.push(st.rate);
+                                } else {
+                                    s.had_error = true;
+                                }
+                            }
+                            _ => {
+                                s.had_error = true;
+                            }
+                        }
+                        let bg_ready = !has_background || bg_finished_one.load(Ordering::Relaxed);
+                        if !s.had_error
+                            && bg_ready
+                            && s.stopped.is_none()
+                            && !s.queue.is_empty()
+                            && let Some(got) = crate::stats::rse_met(&s.rates, cfg.target_rse, cfg.min_samples)
+                        {
+                            s.stopped = Some(AdaptiveStopInfo {
+                                configured,
+                                completed_at_stop: s.rates.len(),
+                                achieved_rse: got,
+                                target_rse: cfg.target_rse,
+                            });
+                            s.queue.clear();
+                        }
+                    }
+                    out.push(res);
                 }
                 out
             })
@@ -89,6 +177,9 @@ pub(crate) async fn closed_loop_with_extra(
     }
     let wall_s = now_s() - start;
     stop.cancel();
+    let (dispatched, unsent, adaptive_stop) =
+        state.lock().map(|s| (s.dispatched, s.queue.len(), s.stopped)).unwrap_or((configured, 0, None));
+    let mut planned = if adaptive_stop.is_some() { dispatched } else { configured };
     let background_from = done.len();
     if let Some(bg) = bg {
         match bg.await {
@@ -107,11 +198,10 @@ pub(crate) async fn closed_loop_with_extra(
             }
         }
     }
-    let unsent = queue.lock().map(|q| q.len()).unwrap_or(0);
     if unsent > 0 {
         failures.push(format!("{unsent} not sent: time budget exhausted"));
     }
-    Run { planned, max_tokens, done, background_from, failures, wall_s }
+    Run { planned, max_tokens, done, background_from, failures, wall_s, adaptive_stop }
 }
 
 pub(crate) fn keep(rs: Vec<ApiResult<Completion>>, done: &mut Vec<Completion>, failures: &mut Vec<String>) {
@@ -134,6 +224,7 @@ async fn resend(
     messages: Value,
     extra: Map<String, Value>,
     stop: CancellationToken,
+    finished_one: Arc<AtomicBool>,
 ) -> (Vec<ApiResult<Completion>>, bool) {
     let opts = SendOpts { stop: Some(stop.clone()), ..patient(&ctx) };
     let mut out = Vec::new();
@@ -142,6 +233,9 @@ async fn resend(
             Ok(c) if c.cancelled => return (out, true),
             Ok(c) => {
                 let ok = c.terminal_ok();
+                if ok {
+                    finished_one.store(true, Ordering::Relaxed);
+                }
                 out.push(Ok(c));
                 if !ok {
                     break;
@@ -396,7 +490,7 @@ mod tests {
     fn run(max_tokens: u64, done: Vec<Completion>, failures: &[&str], wall_s: f64) -> Run {
         let planned = done.len() + failures.len();
         let failures = failures.iter().map(|f| f.to_string()).collect();
-        Run { planned, max_tokens, done, background_from: 0, failures, wall_s }
+        Run { planned, max_tokens, done, background_from: 0, failures, wall_s, adaptive_stop: None }
     }
 
     #[test]

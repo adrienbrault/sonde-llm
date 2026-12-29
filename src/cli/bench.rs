@@ -117,10 +117,14 @@ pub(crate) struct BenchCmdArgs {
     /// pass "legacy" or "" for the legacy single-length cold prefill cell).
     #[arg(long, value_name = "DEPTHS")]
     pub(super) prefill_ramp: Option<String>,
-    /// Target relative standard error (e.g. `0.005` for 0.5%) for adaptive pass stopping on multi-round cells
-    /// (`ceiling@c*`): stops remaining rounds once >=2 clean rounds meet `RSE <= FRAC`.
+    /// Target relative standard error (e.g. `0.005` for 0.5%) for adaptive early stopping on `floor@c*`, `sampled@c*`,
+    /// `floor-deep@c1`, `floor-long@c*`, and multi-round `ceiling@c*` cells: stops once clean samples meet `RSE <= FRAC`.
     #[arg(long, value_name = "FRAC")]
     pub(super) target_rse: Option<f64>,
+    /// Warm ceiling prompts with a shared 75 % code prefix + distinct 25 % per-stream tails (~4× faster warm-up on
+    /// `ceiling@c{max}` while keeping full KV depth and distinct speculative trajectories).
+    #[arg(long)]
+    pub(super) ceiling_shared_prefix: bool,
     /// Hard wall-clock seconds; default 2 h for qualify, 15 min for sweep.
     #[arg(long)]
     pub(super) budget: Option<f64>,
@@ -155,6 +159,7 @@ pub(crate) struct BenchArgs {
     pub(super) active_bytes_gb: Option<f64>,
     pub(super) prefill_ramp: Option<String>,
     pub(super) target_rse: Option<f64>,
+    pub(super) ceiling_shared_prefix: bool,
     pub(super) budget: Option<f64>,
 }
 
@@ -188,6 +193,7 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         active_bytes_gb,
         prefill_ramp,
         target_rse,
+        ceiling_shared_prefix,
         budget,
     } = a;
     if target_rse.is_some_and(|v| !v.is_finite() || v <= 0.0 || v > 0.25) {
@@ -280,6 +286,9 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     }
     if let Some(rungs) = ramp_override {
         std::sync::Arc::make_mut(&mut ctx.profile).bench.prefill_ramp = Some(rungs);
+    }
+    if ceiling_shared_prefix {
+        std::sync::Arc::make_mut(&mut ctx.profile).bench.ceiling_shared_prefix = true;
     }
     let recipe = Recipe {
         name: recipe_name.unwrap_or_else(|| ctx.client.model.clone()),
@@ -489,10 +498,14 @@ pub(crate) struct QualifyArgs {
     /// Override bench.prefill_ramp with explicit token depths (comma-separated, e.g. 32k,64k,128k,256k,500k).
     #[arg(long, value_name = "DEPTHS")]
     pub(super) prefill_ramp: Option<String>,
-    /// Target relative standard error (e.g. `0.005` = 0.5%) for adaptive pass stopping on multi-round cells
-    /// (`ceiling@c*`): stops remaining rounds once >=2 clean rounds meet `RSE <= FRAC`.
+    /// Target relative standard error (e.g. `0.005` = 0.5%) for adaptive early stopping on `floor@c*`, `sampled@c*`,
+    /// `floor-deep@c1`, `floor-long@c*`, and multi-round `ceiling@c*` cells: stops once clean samples meet `RSE <= FRAC`.
     #[arg(long, value_name = "FRAC")]
     pub(super) target_rse: Option<f64>,
+    /// Warm ceiling prompts with a shared 75 % code prefix + distinct 25 % per-stream tails (~4× faster warm-up on
+    /// `ceiling@c{max}` while keeping full KV depth and distinct speculative trajectories).
+    #[arg(long)]
+    pub(super) ceiling_shared_prefix: bool,
     /// Fused single-boot KL check: score the live server against this reference `kl record` (with empirical-Bernstein
     /// `--early-stop`) right after `--screen-first` and before `cliff`/full `bench`, writing `<out-dir>/kl.json` and
     /// attaching it automatically to `qualify.json`.
@@ -582,6 +595,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         active_bytes_gb,
         prefill_ramp,
         target_rse,
+        ceiling_shared_prefix,
         kl_ref,
         kl_corpus,
         kl_max_kl,
@@ -686,6 +700,9 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     })?;
     if let Some(rungs) = ramp_override {
         profile.bench.prefill_ramp = Some(rungs);
+    }
+    if ceiling_shared_prefix {
+        profile.bench.ceiling_shared_prefix = true;
     }
     if let Some(d) = fail_fast_delta
         && !d.is_finite()
@@ -935,6 +952,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
                 hardware_notes: &hardware_note,
                 no_telemetry,
                 status_file: status_file.clone(),
+                target_rse,
             };
             let outcome = sonde_llm::bench::run_screen_first(&ctx, &screen_opts).await?;
             record_phase(&mut phase_timings_s, "screen_first", t_phase);

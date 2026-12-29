@@ -287,6 +287,7 @@ pub struct ScreenFirstOptions<'a> {
     pub hardware_notes: &'a [String],
     pub no_telemetry: bool,
     pub status_file: Option<std::path::PathBuf>,
+    pub target_rse: Option<f64>,
 }
 
 /// Per-cell comparison against `--baseline` produced by `--screen-first`.
@@ -696,11 +697,13 @@ pub async fn run_screen_first(ctx: &Ctx, opts: &ScreenFirstOptions<'_>) -> anyho
 
     for (idx, target) in opts.targets.iter().enumerate() {
         let cell = match target {
-            ScreenTarget::Floor(c) => specbench::floor_cell(ctx, &plan, *c, &mut notes).await,
-            ScreenTarget::FloorDeep => specbench::floor_deep_cell(ctx, &plan, None, &mut notes)
+            ScreenTarget::Floor(c) => specbench::floor_cell(ctx, &plan, *c, opts.target_rse, &mut notes).await,
+            ScreenTarget::FloorDeep => specbench::floor_deep_cell(ctx, &plan, None, opts.target_rse, &mut notes)
                 .await
                 .ok_or_else(|| config_err("floor-deep@c1 was skipped for this profile/window"))?,
-            ScreenTarget::Sampled(c) => specbench::sampled_floor_cell(ctx, &plan, *c, &mut notes).await,
+            ScreenTarget::Sampled(c) => {
+                specbench::sampled_floor_cell(ctx, &plan, *c, opts.target_rse, &mut notes).await
+            }
             ScreenTarget::Prefill { id, target_tokens } => {
                 prefill::single_cold_rung(ctx, &plan, id, *target_tokens, &mut notes).await
             }
@@ -875,7 +878,7 @@ pub async fn run_bench_with_session(
     for &c in &levels {
         let cell = match pre_measured.remove(&c) {
             Some(already) => already,
-            None => specbench::floor_cell(ctx, &plan, c, &mut notes).await,
+            None => specbench::floor_cell(ctx, &plan, c, opts.target_rse, &mut notes).await,
         };
         let keep_going = obs.observe(&cell);
         floor_cells.push(cell);
@@ -893,7 +896,7 @@ pub async fn run_bench_with_session(
         for &c in &sampled_levels {
             let cell = match pre_measured_sampled.remove(&c) {
                 Some(already) => already,
-                None => specbench::sampled_floor_cell(ctx, &plan, c, &mut notes).await,
+                None => specbench::sampled_floor_cell(ctx, &plan, c, opts.target_rse, &mut notes).await,
             };
             let keep_going = obs.observe(&cell);
             sampled_cells.push(cell);
@@ -936,7 +939,9 @@ pub async fn run_bench_with_session(
         let _ = obs.observe(&already);
         Some(already)
     } else {
-        let cell = specbench::floor_deep_cell(ctx, &plan, prefill_out.cached_prefix.as_ref(), &mut notes).await;
+        let cell =
+            specbench::floor_deep_cell(ctx, &plan, prefill_out.cached_prefix.as_ref(), opts.target_rse, &mut notes)
+                .await;
         if let Some(ref c) = cell {
             let _ = obs.observe(c);
         }
@@ -946,7 +951,9 @@ pub async fn run_bench_with_session(
     let floor_long = if obs.aborted() || opts.mode == Mode::Quick {
         None
     } else {
-        let cell = specbench::floor_long_cell(ctx, &plan, prefill_out.cached_prefix.as_ref(), &mut notes).await;
+        let cell =
+            specbench::floor_long_cell(ctx, &plan, prefill_out.cached_prefix.as_ref(), opts.target_rse, &mut notes)
+                .await;
         if let Some(ref c) = cell {
             let _ = obs.observe(c);
         }

@@ -2061,7 +2061,8 @@ async fn kl_score_early_stop_aborts_broken_candidate_and_completes_healthy_one()
 #[tokio::test(flavor = "multi_thread")]
 async fn kl_concurrent_sampling_recording_and_fused_qualify_kl_ref() {
     let reference = start(Mode::with(&["gen_token_ids"])).await;
-    let shifted = start(Mode { faults: vec!["kl_shift"], ..Mode::with(&["gen_token_ids"]) }).await;
+    let shifted =
+        start(Mode { faults: vec!["kl_shift"], prefill_us_per_token: 40, ..Mode::with(&["gen_token_ids"]) }).await;
     let dir = tempfile::tempdir().unwrap();
     let path = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
 
