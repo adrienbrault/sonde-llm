@@ -3,6 +3,22 @@
 All notable changes to `sonde-llm` are documented in this file.
 Each release section is extracted automatically by `.github/workflows/release.yml` when publishing a `v*` tag.
 
+## [v0.1.11]
+
+### Added
+- **Bounded & tail-aware fidelity metrics in `kl compare` / `kl score` (zero extra GPU work):**
+  - `mean_tv`, `cvar10_tv`, `cvar1_tv` (exact `O(n)` worst 10 % / 1 % tail Total Variation), and `answer_nats` (`mean_item sum_t -ln max(1 - TV_t, 1e-6)`), computed directly from existing `kl record` JSONs alongside KL.
+  - Explicit top-k `mean_retained_mass` and tight truncation bound `mean_tv_tail_bound` (`mean min(p_rest, q_rest)`, guaranteeing `TV_lower <= TV_exact <= TV_lower + tail_bound`), free of KL's `FLOOR = 1e-10` spike.
+  - **Margin-confident flips & preserved continuations:** `margin_conf_positions`, `margin_conf_flips`, and `margin_conf_flip_rate` at `ln(p1 / p2) >= 1.0 nat` (`p1 / p2 >= e`) alongside `p >= 0.90` flips, plus `preserved_items / scored_items` (sequences with zero `>= 1 nat` flips).
+  - **Deterministic item-level bootstrap SE:** 200 SplitMix64 item resamples (`bootstrap_se`) on `mean_kl`, `mean_tv`, `cvar10_tv`, and `cvar1_tv`, shown inline as `±` in `kl` terminal output.
+- **TV/CVaR gates & early stopping:**
+  - `--max-tv` and `--max-cvar1-tv` on `kl compare` / `kl score` (and `--kl-max-tv` / `--kl-max-cvar1-tv` on `qualify --kl-ref`).
+  - `kl score --early-stop` supports anytime-valid `BettingEProcess::upper_rate` on `mean_tv` plus exact deterministic cumulative-TV and worst-`k_full` CVaR 1 % early aborts, with Bonferroni `alpha` splitting across active e-processes.
+  - Enforced in `Receipt::unpublishable_waiving` and `verdict` (`fidelity_blocker`), rejecting missing or out-of-range TV/CVaR values when thresholds are declared.
+- **Diffs, fidelity cards & docs:** `kl diff` reports TV / CVaR 10 % / CVaR 1 % percentage-point deltas and validates TV ranges; 1600×900 dark PNG fidelity cards render `Total Variation (TV)` (`CVaR10` · `CVaR1`), `High-conf flips (≥1 nat)` + `preserved X/Y`, matching `Flips (≥1 nat)` domain rows, and `retained % (tail ≤ %)` in the subtitle; updated `skills/quant-card/SKILL.md` and `skills/serve-verify/SKILL.md`.
+
+**Full Changelog**: https://github.com/adrienbrault/sonde-llm/compare/v0.1.10...v0.1.11
+
 ## [v0.1.10]
 
 ### Added
