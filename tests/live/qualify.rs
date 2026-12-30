@@ -1107,3 +1107,109 @@ async fn bench_multistream_floor_deep_reuses_ramp_prefix_and_renders_headlines()
         receipt.notes
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn qualify_reuses_gate_vision_ingest_and_applies_tier2_knobs() {
+    let server = start(Mock {
+        faults: vec!["gen_token_ids"],
+        prefill_us_per_token: 20,
+        token_delay_ms: 2,
+        ..Default::default()
+    })
+    .await;
+    let dir = tempfile::tempdir().unwrap();
+    let script = write_fake_telemetry(dir.path(), None);
+    let launcher = write_launcher(dir.path());
+    let prof_path = dir.path().join("profile.json");
+    let mut prof = qualify_profile(dir.path(), &script);
+    // Keep min_images small enough for fast test while still exercising vision ingest reuse.
+    prof["min_images"] = json!(4);
+    prof["bench"]["floor_requests_c1"] = json!(6);
+    prof["bench"]["floor_requests"] = json!(12);
+    prof["bench"]["prefill_ramp"] = json!([4096, 8192]);
+    prof["bench"]["prefill_decode_tokens"] = json!(6);
+    std::fs::write(&prof_path, prof.to_string()).unwrap();
+
+    let out_dir = dir.path().join("tier2-out");
+    let digest = format!("sha256:{}", "e".repeat(64));
+    let res = run_cli(&[
+        "qualify",
+        "--base-url",
+        &server.base,
+        "--profile",
+        prof_path.to_str().unwrap(),
+        "--launcher",
+        launcher.to_str().unwrap(),
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--image-digest",
+        &digest,
+        "--no-replay",
+        "--no-html",
+        "--floor-max-tokens",
+        "20",
+        "--floor-deep-max-tokens",
+        "12",
+        "--floor-cycles",
+        "2",
+        "--prefill-decode-min-depth",
+        "8k",
+        "--target-rse",
+        "0.10",
+    ])
+    .await;
+    assert_eq!(res.code, 0, "tier2 qualify failed:\n{}", res.out);
+
+    let receipt: Receipt =
+        serde_json::from_str(&std::fs::read_to_string(out_dir.join("qualify.json")).unwrap()).unwrap();
+    receipt.validate().unwrap();
+    assert!(receipt.unpublishable().is_empty(), "not publishable: {:?}", receipt.unpublishable());
+
+    // T1.1: Vision ingest must be reused from live/image-ingest (2 requests total: 1 cold + 1 warm, never 4).
+    let vis = receipt.vision.as_ref().expect("receipt.vision populated from gate live/image-ingest");
+    assert_eq!(vis.images, 4);
+    let reqs = server.state.requests.lock().unwrap().clone();
+    // `image-history` sends min_images + 1 = 5 images (11 messages), while `measure_ingest` sends 4 images (9 messages).
+    let ingest_reqs = reqs
+        .iter()
+        .filter(|r| {
+            r["messages"]
+                .as_array()
+                .filter(|m| m.len() == 9)
+                .and_then(|m| m.first())
+                .and_then(|m| m["content"].as_array())
+                .and_then(|parts| parts.get(1))
+                .and_then(|p| p["text"].as_str())
+                .is_some_and(|s| s == "Screenshot 1 of the app.")
+        })
+        .count();
+    assert_eq!(ingest_reqs, 2, "bench must reuse gate live/image-ingest instead of sending a second pair");
+
+    // T1.4 + T2.1 + T2.2: Separate floor_max_tokens vs floor_deep_max_tokens, balanced cycles, zero spurious errors.
+    let f1 = receipt.cell("floor@c1").expect("floor@c1");
+    let f2 = receipt.cell("floor@c2").expect("floor@c2");
+    let fd = receipt.cell("floor-deep@c1").expect("floor-deep@c1");
+    assert_eq!(f1.max_tokens, Some(20));
+    assert_eq!(f2.max_tokens, Some(20));
+    assert_eq!(fd.max_tokens, Some(12), "floor-deep@c1 must honor --floor-deep-max-tokens independently");
+    assert_eq!((f1.errors, f2.errors, fd.errors), (0, 0, 0), "notes={:?}", receipt.notes);
+    assert!(
+        !receipt.notes.iter().any(|n| n.contains("time budget exhausted")),
+        "adaptive cycle truncation must not report unsent budget errors: {:?}",
+        receipt.notes
+    );
+    // Fixture dataset has 2 categories (writing + reasoning, 2 prompts each -> cycle_len = 4).
+    assert_eq!(f2.requests % 4, 0, "floor@c2 must stop on a balanced cycle boundary: {}", f2.requests);
+
+    // T2.4: Shallow rung (<8k) runs max_tokens=1 (pure TTFT), deepest rung (>=8k) runs decode-at-depth (6 tokens).
+    let p4 = receipt.cell("prefill@4k").expect("prefill@4k");
+    let p8 = receipt.cell("prefill@8k").expect("prefill@8k");
+    assert_eq!((p4.max_tokens, p4.decode_tok_s_p50), (Some(1), None), "prefill@4k should skip decode: {p4:?}");
+    assert_eq!(p8.max_tokens, Some(6));
+    assert!(p8.decode_tok_s_p50.is_some(), "prefill@8k must still measure decode-at-depth: {p8:?}");
+
+    // Workload fingerprint must record the active Tier 2 overrides.
+    let wl = receipt.workload.as_ref().expect("workload");
+    assert_eq!(wl.get("floor_deep.max_tokens"), Some(&json!(12)));
+    assert_eq!(wl.get("prefill.decode_min_depth"), Some(&json!(8192)));
+}

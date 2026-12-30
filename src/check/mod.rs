@@ -242,11 +242,9 @@ pub async fn run_live(ctx: &Ctx) -> Vec<Finding> {
     cache_usage::run_prefix_cache(&ctx.isolated(), &mut f_prefix_cache).await;
     let mut f_prefix_append = Findings::new("live");
     cache_usage::run_prefix_append(&ctx.isolated(), &mut f_prefix_append).await;
-    let mut f_stream_usage = Findings::new("live");
-    cache_usage::run_stream_usage(&ctx.isolated(), &mut f_stream_usage).await;
 
-    // Wave 3: reasoning & Anthropic Messages probes (run after quality so auto-mode `reasoning_seen` is set).
-    let (f_efforts, f_reasoning_history, f_long_answers, f_messages) = tokio::join!(
+    // Wave 3: reasoning, SSE usage schema, and Anthropic Messages probes (after quality sets auto `reasoning_seen`).
+    let (f_efforts, f_reasoning_history, f_stream_usage, f_long_answers, f_messages) = tokio::join!(
         async {
             let mut f = Findings::new("live");
             reasoning::run_efforts(&ctx.isolated(), &mut f).await;
@@ -255,6 +253,11 @@ pub async fn run_live(ctx: &Ctx) -> Vec<Finding> {
         async {
             let mut f = Findings::new("live");
             reasoning_history::run(&ctx.isolated(), &mut f).await;
+            f.items
+        },
+        async {
+            let mut f = Findings::new("live");
+            cache_usage::run_stream_usage(&ctx.isolated(), &mut f).await;
             f.items
         },
         async {
@@ -281,7 +284,7 @@ pub async fn run_live(ctx: &Ctx) -> Vec<Finding> {
     items.extend(f_efforts);
     items.extend(f_tools);
     items.extend(f_reasoning_history);
-    items.extend(f_stream_usage.items);
+    items.extend(f_stream_usage);
     items.extend(f_long_answers);
     items.extend(f_messages);
     items

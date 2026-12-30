@@ -51,15 +51,22 @@ async fn measure(c: &Ctx) -> Result<Probe, ApiError> {
     // Steady decode first: every stream must be producing tokens before the prefill arrives.
     let stop = CancellationToken::new();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let opts = SendOpts { stop: Some(stop.clone()), first: Some(tx), ..Default::default() };
-    let streams: Vec<_> = (0..n)
-        .map(|i| {
-            let (c, opts) = (c.clone(), opts.clone());
-            let p = prompt(words_for(cfg.short_tokens, tpw), &format!("{seed}-decode-{i}"));
-            tokio::spawn(async move { c.client.chat_opts(p, decode_request(&c, decode_max), opts).await })
-        })
-        .collect();
-    drop(opts);
+    let mut frame_rxs = Vec::with_capacity(n);
+    let mut streams = Vec::with_capacity(n);
+    for i in 0..n {
+        let (frame_tx, frame_rx) = tokio::sync::mpsc::unbounded_channel();
+        frame_rxs.push(frame_rx);
+        let opts = SendOpts {
+            stop: Some(stop.clone()),
+            first: Some(tx.clone()),
+            frames: Some(frame_tx),
+            ..Default::default()
+        };
+        let c = c.clone();
+        let p = prompt(words_for(cfg.short_tokens, tpw), &format!("{seed}-decode-{i}"));
+        streams.push(tokio::spawn(async move { c.client.chat_opts(p, decode_request(&c, decode_max), opts).await }));
+    }
+    drop(tx);
     let started = async {
         for _ in 0..n {
             if rx.recv().await.is_none() {
@@ -79,8 +86,21 @@ async fn measure(c: &Ctx) -> Result<Probe, ApiError> {
     } else {
         None
     };
-    // Give the streams time to show recovery: one still frozen after twice the allowed p99 gap fails on that gap.
-    tokio::time::sleep(Duration::from_secs_f64((2.0 * cfg.itl_p99_max_ms / 1000.0).max(0.5) * scale)).await;
+    // Give active streams up to twice the allowed p99 gap to show recovery, ending early as soon as every decode
+    // stream has either emitted a post-prefill frame (`t >= w1`) or already terminated: once all streams emit past
+    // `w1`, no later frame pair can straddle `[w0, w1]` and frozen streams still wait out the full timeout.
+    if let Some(Ok(ref pre)) = injected {
+        let w1 = pre.t_submit + pre.wall_s;
+        let recovery_s = (2.0 * cfg.itl_p99_max_ms / 1000.0).max(0.5) * scale;
+        let wait_all = futures_util::future::join_all(frame_rxs.into_iter().map(|mut frx| async move {
+            while let Some(t) = frx.recv().await {
+                if t >= w1 {
+                    break;
+                }
+            }
+        }));
+        let _ = tokio::time::timeout(Duration::from_secs_f64(recovery_s), wait_all).await;
+    }
     let closed_at = crate::http::now_s();
     stop.cancel();
     let mut decoded: Vec<Completion> = Vec::new();

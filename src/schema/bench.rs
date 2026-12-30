@@ -13,6 +13,15 @@ pub struct BenchConfig {
     /// Requests of every other floor cell, floor-long included.
     pub floor_requests: usize,
     pub floor_max_tokens: u64,
+    /// Optional separate generation cap for `floor-deep@c*` (falls back to `floor_max_tokens` when omitted). Lets
+    /// short-context `floor@c*` run at 512 tokens while keeping `floor-deep@c*` at 1024+ tokens for long thinking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_deep_max_tokens: Option<u64>,
+    /// Optional balanced full prompt-cycle multiplier for `floor@c*`, `sampled@c*`, and `floor-long@c*` (e.g. `2`
+    /// runs 2 balanced cycles = 32 requests on the 16-prompt built-in set for `c > 1`, and `max(1, k/2)` cycles for
+    /// `c = 1`, eliminating fractional-cycle prompt skew). Overrides `floor_requests` / `floor_requests_c1` when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub floor_cycles: Option<usize>,
     /// Fresh (uncached) prefix tokens on every floor request.
     pub floor_prefix_tokens: u64,
     /// Cached deep-context tokens for `floor-deep@c*` (default 131,072 = 128K, capped inside the served window;
@@ -46,6 +55,10 @@ pub struct BenchConfig {
     /// Tokens decoded at each prefill-ramp rung to measure prose/reasoning decode speed at depth (default 256;
     /// `0` or `1` measures prefill only with `max_tokens = 1`).
     pub prefill_decode_tokens: u64,
+    /// Optional minimum prefill-ramp depth (tokens) that decodes `prefill_decode_tokens`; shorter rungs decode `1`
+    /// token (pure prefill, still chaining KV cache). Clamped to the deepest rung so at least the max depth decodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefill_decode_min_depth: Option<u64>,
     /// The floor-long stream's prompt; default as cliff.long_tokens (past 256K + 4K or cliff.long_fraction of
     /// the window, capped by it).
     pub long_ctx_tokens: Option<u64>,
@@ -200,6 +213,15 @@ pub(super) fn d_passes() -> usize {
 
 impl BenchConfig {
     pub(super) fn validate_shapes(&self) -> Result<(), String> {
+        if self.floor_max_tokens < 2 {
+            return Err("bench.floor_max_tokens must be at least 2".into());
+        }
+        if self.floor_deep_max_tokens.is_some_and(|n| n < 2) {
+            return Err("bench.floor_deep_max_tokens must be at least 2".into());
+        }
+        if self.floor_cycles.is_some_and(|v| v == 0 || v > 10_000) {
+            return Err("bench.floor_cycles must be in 1..=10000".into());
+        }
         if self.skip_steps == 0 {
             return Err("bench.skip_steps must be at least 1".into());
         }
@@ -608,6 +630,8 @@ impl Default for BenchConfig {
             floor_requests_c1: 36,
             floor_requests: 120,
             floor_max_tokens: 1024,
+            floor_deep_max_tokens: None,
+            floor_cycles: None,
             floor_prefix_tokens: 2048,
             floor_deep_tokens: 131_072,
             floor_deep_requests: 8,
@@ -620,6 +644,7 @@ impl Default for BenchConfig {
             prefill_tokens: 65536,
             prefill_ramp: None,
             prefill_decode_tokens: 256,
+            prefill_decode_min_depth: None,
             long_ctx_tokens: None,
             request: Map::new(),
             reference_digest: None,

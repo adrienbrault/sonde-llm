@@ -71,21 +71,40 @@ pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Worklo
         "ramp_task": prefill::ramp_task_prompt(SAMPLE_WORDS, SAMPLE, "task"),
     });
     let mut c = common(ctx, "qualify", qualify_request, generator(samples), kept);
-    c.insert(
-        "floor".into(),
-        json!({
-            "concurrency": levels, "requests_c1": cfg.floor_requests_c1, "requests": cfg.floor_requests,
-            "max_tokens": cfg.floor_max_tokens, "prefix_tokens": cfg.floor_prefix_tokens,
-        }),
-    );
+    let cl = specbench::cycle_len(kept);
+    let mut floor_obj = Map::new();
+    floor_obj.insert("concurrency".into(), json!(levels));
+    if cfg.floor_cycles.is_some() {
+        let req_c1 = specbench::floor_requests_for(cfg, cl, 1);
+        let non_c1: Vec<(u32, usize)> = levels
+            .iter()
+            .copied()
+            .filter(|&lvl| lvl > 1)
+            .map(|lvl| (lvl, specbench::floor_requests_for(cfg, cl, lvl)))
+            .collect();
+        let first_req = non_c1.first().map_or_else(|| specbench::floor_requests_for(cfg, cl, 2), |&(_, n)| n);
+        floor_obj.insert("requests_c1".into(), json!(req_c1));
+        floor_obj.insert("requests".into(), json!(first_req));
+        if non_c1.iter().any(|&(_, n)| n != first_req) {
+            let by_c: Map<String, Value> = non_c1.into_iter().map(|(lvl, n)| (format!("c{lvl}"), json!(n))).collect();
+            floor_obj.insert("requests_by_concurrency".into(), Value::Object(by_c));
+        }
+    } else {
+        floor_obj.insert("requests_c1".into(), json!(cfg.floor_requests_c1));
+        floor_obj.insert("requests".into(), json!(cfg.floor_requests));
+    }
+    floor_obj.insert("max_tokens".into(), json!(cfg.floor_max_tokens));
+    floor_obj.insert("prefix_tokens".into(), json!(cfg.floor_prefix_tokens));
+    c.insert("floor".into(), Value::Object(floor_obj));
     let deep_levels = specbench::deep_levels(cfg);
+    let deep_max = specbench::deep_max_tokens(cfg);
     let deep = (!deep_levels.is_empty()).then(|| specbench::deep_context(ctx).ok()).flatten().map(|tokens| {
         let mut obj = if cfg.dataset.is_some() {
             // Uses the top-level `prompts` component already recorded above.
             json!({
                 "context_tokens": tokens,
                 "requests": cfg.floor_deep_requests.max(1),
-                "max_tokens": cfg.floor_max_tokens,
+                "max_tokens": deep_max,
                 "prompt_set": "dataset",
             })
         } else {
@@ -93,7 +112,7 @@ pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Worklo
             json!({
                 "context_tokens": tokens,
                 "requests": cfg.floor_deep_requests.max(1),
-                "max_tokens": cfg.floor_max_tokens,
+                "max_tokens": deep_max,
                 "prompt_set": specbench::THINKING_PROMPT_SET_ID,
                 "prompts_sha256": specbench::consumed_sha256(&thinking),
             })
@@ -107,7 +126,7 @@ pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Worklo
     });
     c.insert("floor_deep".into(), deep.unwrap_or(Value::Null));
     let long = specbench::long_context(ctx, top).ok().map(|tokens| {
-        json!({"concurrency": top, "context_tokens": tokens, "requests": cfg.floor_requests.max(top as usize)})
+        json!({"concurrency": top, "context_tokens": tokens, "requests": specbench::floor_long_requests_for(cfg, cl, top)})
     });
     c.insert("floor_long".into(), long.unwrap_or(Value::Null));
     let ceiling: BTreeSet<u32> = [1, top].into();
@@ -124,7 +143,16 @@ pub(crate) fn qualify(ctx: &Ctx, kept: &[BenchPrompt], levels: &[u32]) -> Worklo
     let prefill = if rungs.is_empty() {
         json!({"cold_tokens": prefill::cold_tokens(ctx), "repetitions": PREFILL_REPS, "max_tokens": 1})
     } else {
-        json!({"depths": rungs, "max_tokens": cfg.prefill_decode_tokens.max(1)})
+        let mut pf = Map::new();
+        pf.insert("depths".into(), json!(rungs));
+        pf.insert("max_tokens".into(), json!(cfg.prefill_decode_tokens.max(1)));
+        if cfg.prefill_decode_tokens > 1
+            && let Some(eff) = prefill::effective_decode_min_depth(&rungs, cfg.prefill_decode_min_depth)
+            && eff > rungs[0]
+        {
+            pf.insert("decode_min_depth".into(), json!(eff));
+        }
+        Value::Object(pf)
     };
     c.insert("prefill".into(), prefill);
     let vision = ctx.vision_expected().then(|| {
@@ -323,11 +351,53 @@ mod tests {
         assert_eq!(workload(c1).sha256, a.sha256);
 
         // Multi-stream [1, 8] records floor_deep.concurrency and produces a distinct fingerprint.
-        let mut multi = base;
+        let mut multi = base.clone();
         multi["bench"]["floor_deep_concurrency"] = json!([1, 8]);
         let b = workload(multi);
         assert_ne!(a.sha256, b.sha256);
         assert_eq!(a.differences(&b), ["floor_deep.concurrency"]);
         assert_eq!(b.get("floor_deep.concurrency"), Some(&json!([1, 8])));
+    }
+
+    #[test]
+    fn tier2_options_preserve_default_hash_and_record_when_enabled() {
+        let base = json!({"model": "m", "bench": {"request": {"ignore_eos": true}}});
+        let a = workload(base.clone());
+        // Explicit nulls match omitted defaults bit-for-bit (zero baseline invalidation).
+        let mut explicit_null = base.clone();
+        explicit_null["bench"]["floor_deep_max_tokens"] = json!(null);
+        explicit_null["bench"]["floor_cycles"] = json!(null);
+        explicit_null["bench"]["prefill_decode_min_depth"] = json!(null);
+        assert_eq!(a.sha256, workload(explicit_null).sha256);
+
+        // Separate floor_deep_max_tokens moves floor_deep.max_tokens (and on a tight 128K window, frees room
+        // for floor_deep.context_tokens too because deep_context reserves deep_max_tokens).
+        let mut deep_cap = base.clone();
+        deep_cap["bench"]["floor_deep_max_tokens"] = json!(512);
+        assert_eq!(a.differences(&workload(deep_cap.clone())), ["floor_deep.context_tokens", "floor_deep.max_tokens"]);
+        let wide_base = ctx(base.clone(), Some(262_144));
+        let wide_cap = ctx(deep_cap, Some(262_144));
+        assert_eq!(
+            qualify(&wide_base, &kept(&wide_base), &[1, 4]).differences(&qualify(&wide_cap, &kept(&wide_cap), &[1, 4])),
+            ["floor_deep.max_tokens"]
+        );
+
+        // floor_cycles moves effective floor request counts cleanly.
+        let mut cycles = base.clone();
+        cycles["bench"]["floor_cycles"] = json!(2);
+        let diffs = a.differences(&workload(cycles));
+        assert!(diffs.contains(&"floor.requests".to_string()), "{diffs:?}");
+        assert!(diffs.contains(&"floor.requests_c1".to_string()), "{diffs:?}");
+        assert!(diffs.contains(&"floor_long.requests".to_string()), "{diffs:?}");
+
+        // prefill_decode_min_depth below all rungs is a no-op (does not move hash);
+        // above the first rung records prefill.decode_min_depth.
+        let mut noop_depth = base.clone();
+        noop_depth["bench"]["prefill_decode_min_depth"] = json!(1024);
+        assert_eq!(a.sha256, workload(noop_depth).sha256);
+
+        let mut gated_depth = base;
+        gated_depth["bench"]["prefill_decode_min_depth"] = json!(65_536);
+        assert_eq!(a.differences(&workload(gated_depth)), ["prefill.decode_min_depth"]);
     }
 }

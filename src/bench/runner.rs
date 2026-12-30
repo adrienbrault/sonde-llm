@@ -15,12 +15,75 @@ use crate::http::{ApiResult, Completion, SendOpts, now_s, round3};
 use crate::stats::{median, percentile};
 
 /// Adaptive request-level early stop for closed-loop floor cells: once at least `min_samples` clean terminal requests
-/// have finished with zero errors and `RSE(decode_tok_s) <= target_rse`, stop dispatching remaining queued jobs while
-/// letting in-flight requests drain naturally.
+/// have finished with zero errors and the effective relative standard error (`adaptive_rse`) meets `target_rse`, trims
+/// the remaining queue to the next balanced multiple of `cycle_len` so completed requests preserve exact prompt balance.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct AdaptiveStop {
     pub target_rse: f64,
     pub min_samples: usize,
+    /// Full balanced prompt-cycle length (`specbench::cycle_len`).
+    pub cycle_len: usize,
+    /// Number of distinct prompt slots (`Strata::num_prompts`), so `by_slot` never mixes distinct prompts.
+    pub slot_count: usize,
+}
+
+/// Effective RSE of a closed-loop floor cell, removing fixed between-prompt difficulty variance once repeat cycles
+/// provide within-prompt degrees of freedom:
+/// - Single-prompt cells (`slot_count == 1`) or Cycle 1 (`df < min(slot_count, 8)`): raw `RSE(decode_tok_s)`, letting
+///   low-CV dense/greedy models stop after one balanced cycle while preventing high-CV speculative runs from stopping
+///   before observing repeat-prompt acceptance variance.
+/// - Cycle 2+ (`df >= min(slot_count, 8)`): prompt-blocked pooled within-prompt ANOVA RSE on `decode_tok_s`, maxed
+///   with the matched-prompt cycle-mean RSE at every repeat depth `d >= 2` reached by at least `min_df` prompts (so
+///   coherent thermal/KV drift is caught immediately during streaming execution, even mid-cycle, while fixed
+///   between-prompt spread still cancels identically).
+pub(crate) fn adaptive_rse(all_rates: &[f64], by_slot: &[Vec<f64>], min_samples: usize) -> Option<f64> {
+    let n = all_rates.len();
+    if n < min_samples.max(2) {
+        return None;
+    }
+    let mean_all = crate::stats::mean(all_rates)?;
+    if !mean_all.is_finite() || mean_all <= 0.0 {
+        return None;
+    }
+    let num_slots = by_slot.len().max(1);
+    if num_slots == 1 {
+        return crate::stats::rse(all_rates);
+    }
+    let df: usize = by_slot.iter().filter(|v| v.len() >= 2).map(|v| v.len() - 1).sum();
+    let min_df = num_slots.min(8);
+    if df < min_df {
+        return crate::stats::rse(all_rates);
+    }
+    let mut ss_within = 0.0_f64;
+    for slot in by_slot {
+        if slot.len() < 2 {
+            continue;
+        }
+        let m = crate::stats::mean(slot)?;
+        ss_within += slot.iter().map(|&y| (y - m).powi(2)).sum::<f64>();
+    }
+    let sd_within = (ss_within / df as f64).sqrt();
+    let rse_within = (sd_within / (n as f64).sqrt()) / mean_all;
+    if !rse_within.is_finite() {
+        return None;
+    }
+    let mut eff = rse_within;
+    let max_depth = by_slot.iter().map(Vec::len).max().unwrap_or(0);
+    for depth in 2..=max_depth {
+        let shared: Vec<&Vec<f64>> = by_slot.iter().filter(|s| s.len() >= depth).collect();
+        if shared.len() < min_df {
+            break;
+        }
+        let mut cyc_means = Vec::with_capacity(depth);
+        for c in 0..depth {
+            let sum: f64 = shared.iter().map(|slot| slot[c]).sum();
+            cyc_means.push(sum / shared.len() as f64);
+        }
+        if let Some(cyc_rse) = crate::stats::rse(&cyc_means) {
+            eff = eff.max(cyc_rse);
+        }
+    }
+    Some(eff)
 }
 
 /// Summary recorded on [`Run`] when [`AdaptiveStop`] trimmed the remaining queue.
@@ -73,13 +136,15 @@ pub(crate) async fn closed_loop(
     max_tokens: u64,
     background: Option<Value>,
 ) -> Run {
-    closed_loop_with_extra(ctx, slots, jobs, max_tokens, None, background, None).await
+    let tagged = jobs.into_iter().enumerate().collect();
+    closed_loop_with_extra(ctx, slots, tagged, max_tokens, None, background, None).await
 }
 
 struct LoopState {
-    queue: VecDeque<Value>,
+    queue: VecDeque<(usize, Value)>,
     dispatched: usize,
     rates: Vec<f64>,
+    by_slot: Vec<Vec<f64>>,
     had_error: bool,
     stopped: Option<AdaptiveStopInfo>,
 }
@@ -87,17 +152,19 @@ struct LoopState {
 pub(crate) async fn closed_loop_with_extra(
     ctx: &Ctx,
     slots: usize,
-    jobs: Vec<Value>,
+    jobs: Vec<(usize, Value)>,
     max_tokens: u64,
     extra_override: Option<&Map<String, Value>>,
     background: Option<Value>,
     adaptive: Option<AdaptiveStop>,
 ) -> Run {
     let configured = jobs.len();
+    let slot_count = adaptive.map_or(1, |a| a.slot_count.max(1));
     let state = Arc::new(Mutex::new(LoopState {
-        queue: VecDeque::from(jobs),
+        queue: jobs.into(),
         dispatched: 0,
         rates: Vec::new(),
+        by_slot: vec![Vec::new(); slot_count],
         had_error: false,
         stopped: None,
     }));
@@ -120,15 +187,14 @@ pub(crate) async fn closed_loop_with_extra(
             tokio::spawn(async move {
                 let mut out = Vec::new();
                 while ctx.client.deadline.left().is_ok() {
+                    // Drain `s.queue` even after `s.stopped` is set: `s.queue.truncate(keep)` retains only the tail
+                    // jobs needed to complete the current balanced prompt cycle cleanly without leaving unsent jobs.
                     let next = state.lock().ok().and_then(|mut s| {
-                        if s.stopped.is_some() {
-                            return None;
-                        }
-                        let m = s.queue.pop_front()?;
+                        let item = s.queue.pop_front()?;
                         s.dispatched += 1;
-                        Some(m)
+                        Some(item)
                     });
-                    let Some(m) = next else { break };
+                    let Some((slot_id, m)) = next else { break };
                     let res = ctx.client.chat_opts(m, extra.clone(), patient(&ctx)).await;
                     if let Some(cfg) = adaptive
                         && let Ok(mut s) = state.lock()
@@ -137,6 +203,8 @@ pub(crate) async fn closed_loop_with_extra(
                             Ok(c) if c.terminal_ok() && unmeasured(c, false).is_none() => {
                                 if let Some(st) = stream(c) {
                                     s.rates.push(st.rate);
+                                    let slot = slot_id % s.by_slot.len();
+                                    s.by_slot[slot].push(st.rate);
                                 } else {
                                     s.had_error = true;
                                 }
@@ -150,15 +218,22 @@ pub(crate) async fn closed_loop_with_extra(
                             && bg_ready
                             && s.stopped.is_none()
                             && !s.queue.is_empty()
-                            && let Some(got) = crate::stats::rse_met(&s.rates, cfg.target_rse, cfg.min_samples)
+                            && let Some(got) = adaptive_rse(&s.rates, &s.by_slot, cfg.min_samples)
+                            && got <= cfg.target_rse
                         {
-                            s.stopped = Some(AdaptiveStopInfo {
-                                configured,
-                                completed_at_stop: s.rates.len(),
-                                achieved_rse: got,
-                                target_rse: cfg.target_rse,
-                            });
-                            s.queue.clear();
+                            let cl = cfg.cycle_len.max(1);
+                            let target_total =
+                                if cl > 1 && configured >= cl { s.dispatched.div_ceil(cl) * cl } else { s.dispatched };
+                            let keep = target_total.saturating_sub(s.dispatched);
+                            if keep < s.queue.len() {
+                                s.queue.truncate(keep);
+                                s.stopped = Some(AdaptiveStopInfo {
+                                    configured,
+                                    completed_at_stop: s.rates.len(),
+                                    achieved_rse: got,
+                                    target_rse: cfg.target_rse,
+                                });
+                            }
                         }
                     }
                     out.push(res);
@@ -179,7 +254,9 @@ pub(crate) async fn closed_loop_with_extra(
     stop.cancel();
     let (dispatched, unsent, adaptive_stop) =
         state.lock().map(|s| (s.dispatched, s.queue.len(), s.stopped)).unwrap_or((configured, 0, None));
-    let mut planned = if adaptive_stop.is_some() { dispatched } else { configured };
+    // When truncated, `dispatched + unsent == target_total`: if the budget expires before the retained cycle-tail
+    // drains, `unsent > 0` must still be counted as cell errors rather than silently dropped.
+    let mut planned = if adaptive_stop.is_some() { dispatched + unsent } else { configured };
     let background_from = done.len();
     if let Some(bg) = bg {
         match bg.await {
@@ -564,5 +641,57 @@ mod tests {
     fn causes_are_counted_and_capped() {
         let f: Vec<String> = ["a", "b", "a", "c", "d"].iter().map(|s| s.to_string()).collect();
         assert_eq!(causes(&f), "a (x2); b (x1); c (x1); 1 more cause(s)");
+    }
+
+    #[test]
+    fn adaptive_rse_removes_fixed_between_prompt_variance_on_cycle_two_plus() {
+        // 10 distinct prompts whose true speeds span 60..140 tok/s (huge ~25% between-prompt CV),
+        // with tiny ±0.2% replicate noise across cycles.
+        let base = [60.0, 70.0, 80.0, 90.0, 100.0, 105.0, 110.0, 120.0, 130.0, 140.0];
+        let mut by_slot1 = vec![Vec::new(); 10];
+        for (i, &v) in base.iter().enumerate() {
+            by_slot1[i].push(v);
+        }
+        // Cycle 1 alone has no repeated prompts: falls back to raw RSE (~8%), must NOT converge at 0.5%.
+        let rse1 = adaptive_rse(&base, &by_slot1, 4).expect("cycle 1 raw RSE");
+        assert!(rse1 > 0.05, "cycle 1 must not strip between-prompt spread: {rse1}");
+
+        // Cycle 2 repeats the same 10 prompts with tiny ±0.1% noise: within-prompt ANOVA RSE drops below 0.5%.
+        let mut all2 = base.to_vec();
+        let mut by_slot2 = by_slot1.clone();
+        for (i, &v) in base.iter().enumerate() {
+            let jitter = if i % 2 == 0 { 1.001 } else { 0.999 };
+            all2.push(v * jitter);
+            by_slot2[i].push(v * jitter);
+        }
+        let rse2 = adaptive_rse(&all2, &by_slot2, 4).expect("cycle 2 blocked RSE");
+        assert!(rse2 < 0.005, "cycle 2 blocked RSE should converge below 0.5%, got {rse2}");
+
+        // Coherent cycle-to-cycle drift must be caught BOTH after a full cycle AND mid-cycle during streaming
+        // (e.g. 16-prompt cycle where 8 prompts finished Cycle 2 at -3.3% while 8 are still on Cycle 1).
+        let mut all_drift = base.to_vec();
+        let mut by_slot_drift = by_slot1.clone();
+        for (i, &v) in base.iter().enumerate() {
+            all_drift.push(v * 0.96);
+            by_slot_drift[i].push(v * 0.96);
+        }
+        let rse_drift = adaptive_rse(&all_drift, &by_slot_drift, 4).expect("drifted RSE");
+        assert!(rse_drift > 0.015, "coherent cycle drift must block early stop: {rse_drift}");
+
+        let base16: Vec<f64> = (0..16).map(|i| 60.0 + i as f64 * 5.0).collect();
+        let mut all_mid = base16.clone();
+        let mut by_slot_mid: Vec<Vec<f64>> = base16.iter().map(|&v| vec![v]).collect();
+        for i in 0..8 {
+            let v2 = base16[i] * 0.967; // -3.3% thermal throttle on Cycle 2
+            all_mid.push(v2);
+            by_slot_mid[i].push(v2);
+        }
+        let rse_mid = adaptive_rse(&all_mid, &by_slot_mid, 16).expect("mid-cycle drifted RSE");
+        assert!(rse_mid > 0.015, "mid-cycle coherent drift must not slip past cyc_rse: {rse_mid}");
+
+        // Single-prompt cycle (slot_count == 1) falls back cleanly to raw RSE.
+        let single = [100.0, 100.2, 99.8, 100.1];
+        let rse_single = adaptive_rse(&single, &[single.to_vec()], 4).expect("single-prompt RSE");
+        assert!(rse_single < 0.002, "{rse_single}");
     }
 }

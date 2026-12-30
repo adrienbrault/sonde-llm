@@ -62,6 +62,22 @@ impl IngestResult {
     }
 }
 
+/// Extract a validated [`crate::bench::receipt::VisionBench`] from a passing `live/image-ingest` gate finding on the
+/// same boot so `qualify` avoids running the identical multi-screenshot cold+warm ingestion benchmark twice.
+pub fn bench_from_finding(
+    findings: &[crate::schema::Finding],
+    expected_images: u32,
+) -> Option<crate::bench::receipt::VisionBench> {
+    let f = findings.iter().find(|f| f.layer == "live" && f.id == "image-ingest" && f.status == Status::Pass)?;
+    let v: crate::bench::receipt::VisionBench = serde_json::from_value(f.metrics.as_ref()?.clone()).ok()?;
+    let dims_ok = v.images == expected_images && v.width == INGEST_WIDTH && v.height == INGEST_HEIGHT;
+    let nums_ok =
+        [v.cold_ttft_s, v.cold_wall_s, v.warm_ttft_s, v.warm_wall_s, v.cold_ms_per_image, v.warm_ms_per_image]
+            .into_iter()
+            .all(|x| x.is_finite() && x >= 0.0);
+    (dims_ok && nums_ok).then_some(v)
+}
+
 /// A solid-colour PNG as a data URL (generated, never read from disk). When `salt` is `Some(s)`, pixel `(0, 0)` is
 /// perturbed from `s` so each generated image has a distinct byte/pixel hash and defeats encoder/prefix dedup while
 /// remaining visually identical to `rgb`.
@@ -303,5 +319,47 @@ mod tests {
         assert_ne!(salted_png_url(64, 64, [255, 0, 0], Some(1)), salted_png_url(64, 64, [255, 0, 0], Some(2)));
         assert!(is_red(" Red."));
         assert!(!is_red("reddish"));
+    }
+
+    #[test]
+    fn bench_from_finding_validates_status_dims_and_finite_numbers() {
+        let res = IngestResult {
+            images: 16,
+            width: INGEST_WIDTH,
+            height: INGEST_HEIGHT,
+            prompt_tokens: Some(4200),
+            cached_tokens: Some(4100),
+            cold_ttft_s: 3.1234,
+            cold_wall_s: 3.2345,
+            warm_ttft_s: 0.4567,
+            warm_wall_s: 0.5678,
+            cold_ms_per_image: 195.21,
+            warm_ms_per_image: 28.54,
+            ok: true,
+        };
+        let pass = crate::schema::Finding {
+            layer: "live".into(),
+            id: "image-ingest".into(),
+            need: "N02".into(),
+            status: crate::schema::Status::Pass,
+            detail: res.summary(),
+            location: String::new(),
+            fix: String::new(),
+            metrics: Some(res.metrics()),
+        };
+        let reused = bench_from_finding(std::slice::from_ref(&pass), 16).expect("valid PASS finding must reuse");
+        assert_eq!((reused.images, reused.width, reused.height), (16, INGEST_WIDTH, INGEST_HEIGHT));
+        assert_eq!((reused.prompt_tokens, reused.cached_tokens), (Some(4200), Some(4100)));
+        assert_eq!((reused.cold_ttft_s, reused.warm_ttft_s), (3.123, 0.457));
+        assert_eq!((reused.cold_ms_per_image, reused.warm_ms_per_image), (195.2, 28.5));
+
+        // Wrong image count, non-PASS status, or negative metric must refuse reuse.
+        assert!(bench_from_finding(std::slice::from_ref(&pass), 8).is_none());
+        let mut warn = pass.clone();
+        warn.status = crate::schema::Status::Warn;
+        assert!(bench_from_finding(&[warn], 16).is_none());
+        let mut bad_num = pass;
+        bad_num.metrics.as_mut().unwrap()["cold_ttft_s"] = json!(-1.0);
+        assert!(bench_from_finding(&[bad_num], 16).is_none());
     }
 }

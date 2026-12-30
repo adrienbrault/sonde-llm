@@ -494,6 +494,24 @@ pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<Pair
     if ref_rec.streams.is_empty() {
         return Err("records contain zero streams".into());
     }
+    if ref_rec.top == 0 || cand_rec.top == 0 {
+        return Err(format!(
+            "top_logprobs must be >= 1 ({} has top={}, {} has top={})",
+            ref_rec.label, ref_rec.top, cand_rec.label, cand_rec.top
+        ));
+    }
+    if !ref_rec.seed.is_empty() && !cand_rec.seed.is_empty() && ref_rec.seed != cand_rec.seed {
+        return Err(format!(
+            "seed mismatch ({:?} in {} vs {:?} in {})",
+            ref_rec.seed, ref_rec.label, cand_rec.seed, cand_rec.label
+        ));
+    }
+    if ref_rec.depth_tokens > 0 && cand_rec.depth_tokens > 0 && ref_rec.depth_tokens != cand_rec.depth_tokens {
+        return Err(format!(
+            "depth_tokens mismatch ({} in {} vs {} in {})",
+            ref_rec.depth_tokens, ref_rec.label, cand_rec.depth_tokens, cand_rec.label
+        ));
+    }
 
     let mut kls = Vec::new();
     let mut top1_matches = 0usize;
@@ -507,17 +525,57 @@ pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<Pair
     let mut forks = Vec::with_capacity(ref_rec.streams.len());
 
     for (rs, cs) in ref_rec.streams.iter().zip(cand_rec.streams.iter()) {
+        if rs.i != cs.i {
+            return Err(format!("stream index mismatch ({} vs {})", rs.i, cs.i));
+        }
         if rs.prompt_tokens != cs.prompt_tokens {
             return Err(format!(
                 "stream {}: prompt_tokens differ ({} vs {})",
                 rs.i, rs.prompt_tokens, cs.prompt_tokens
             ));
         }
-        let len = rs.ids.len().min(cs.ids.len()).min(rs.top.len()).min(cs.top.len());
+        if rs.ids.is_empty() || rs.ids.len() != rs.top.len() {
+            return Err(format!(
+                "stream {}: reference record is incomplete (ids={}, top={})",
+                rs.i,
+                rs.ids.len(),
+                rs.top.len()
+            ));
+        }
+        if cs.ids.len() != rs.ids.len() || cs.top.len() != rs.ids.len() {
+            return Err(format!(
+                "stream {}: candidate token count ({} ids, {} top) does not match reference ({})",
+                rs.i,
+                cs.ids.len(),
+                cs.top.len(),
+                rs.ids.len()
+            ));
+        }
+        let len = rs.ids.len();
         let mut fork = None;
         for j in 0..len {
             let r_top = &rs.top[j];
             let c_top = &cs.top[j];
+            if r_top.is_empty() || c_top.is_empty() {
+                return Err(format!(
+                    "stream {} pos {j}: empty top_logprobs (ref={}, cand={})",
+                    rs.i,
+                    r_top.len(),
+                    c_top.len()
+                ));
+            }
+            if r_top.iter().any(|e| !e.1.is_finite() || e.1 > 1e-6) {
+                return Err(format!(
+                    "stream {} pos {j}: reference top_logprobs contains non-finite or positive logprob",
+                    rs.i
+                ));
+            }
+            if c_top.iter().any(|e| !e.1.is_finite() || e.1 > 1e-6) {
+                return Err(format!(
+                    "stream {} pos {j}: candidate top_logprobs contains non-finite or positive logprob",
+                    rs.i
+                ));
+            }
             let kl = position_kl(r_top, c_top);
             let matched = argmax_token(r_top) == argmax_token(c_top);
             let chosen = &rs.ids[j];
@@ -785,6 +843,9 @@ fn parse_stream_reply(i: usize, gen_tokens: usize, resp: &Value) -> Result<Strea
                 .get("logprob")
                 .and_then(Value::as_f64)
                 .ok_or_else(|| format!("stream {i} pos {pos}: missing top_logprobs[].logprob"))?;
+            if !lp.is_finite() || lp > 1e-6 {
+                return Err(format!("stream {i} pos {pos}: invalid logprob {lp} (expected finite <= 0)"));
+            }
             entries.push(TopEntry(Token::parse(t_raw), lp));
         }
         if entries.is_empty() {
@@ -1143,31 +1204,30 @@ pub async fn capture_early_stop(
                 at: String::new(),
                 streams: cand_prefix_streams,
             };
-            if let Ok(pair) = compare(&ref_prefix, &cand_prefix) {
-                let cum_kl = pair.mean_kl * pair.positions as f64;
-                let cum_miss = (1.0 - pair.top1) * pair.positions as f64;
-                if cum_kl > max_kl * total_planned_pos {
-                    stop_reason = Some(format!(
-                        "early-stopped SHIFT after {b1}/{} streams (deterministic): cumulative KL {:.4} already exceeds \
-                         full-run budget {:.4} (mean_kl {:.5} > max {max_kl:.5})",
-                        opts.streams,
-                        cum_kl,
-                        max_kl * total_planned_pos,
-                        pair.mean_kl
-                    ));
-                } else if cum_miss > (1.0 - min_top1_pct / 100.0) * total_planned_pos {
-                    stop_reason = Some(format!(
-                        "early-stopped SHIFT after {b1}/{} streams (deterministic): {:.0} top-1 misses already breach \
-                         min_top1 {:.2}%",
-                        opts.streams, cum_miss, min_top1_pct
-                    ));
-                } else if b1 >= 4 && pair.mean_kl > 2.0 * max_kl && pair.top1_pct < min_top1_pct - 2.0 {
-                    stop_reason = Some(format!(
-                        "early-stopped SHIFT after {b1}/{} streams: mean_kl {:.5} (>2x floor {max_kl:.5}) and top1 \
-                         {:.2}% (< {:.2}%)",
-                        opts.streams, pair.mean_kl, pair.top1_pct, min_top1_pct
-                    ));
-                }
+            let pair = compare(&ref_prefix, &cand_prefix)?;
+            let cum_kl = pair.mean_kl * pair.positions as f64;
+            let cum_miss = (1.0 - pair.top1) * pair.positions as f64;
+            if cum_kl > max_kl * total_planned_pos {
+                stop_reason = Some(format!(
+                    "early-stopped SHIFT after {b1}/{} streams (deterministic): cumulative KL {:.4} already exceeds \
+                     full-run budget {:.4} (mean_kl {:.5} > max {max_kl:.5})",
+                    opts.streams,
+                    cum_kl,
+                    max_kl * total_planned_pos,
+                    pair.mean_kl
+                ));
+            } else if cum_miss > (1.0 - min_top1_pct / 100.0) * total_planned_pos {
+                stop_reason = Some(format!(
+                    "early-stopped SHIFT after {b1}/{} streams (deterministic): {:.0} top-1 misses already breach \
+                     min_top1 {:.2}%",
+                    opts.streams, cum_miss, min_top1_pct
+                ));
+            } else if b1 >= 4 && pair.mean_kl > 2.0 * max_kl && pair.top1_pct < min_top1_pct - 2.0 {
+                stop_reason = Some(format!(
+                    "early-stopped SHIFT after {b1}/{} streams: mean_kl {:.5} (>2x floor {max_kl:.5}) and top1 \
+                     {:.2}% (< {:.2}%)",
+                    opts.streams, pair.mean_kl, pair.top1_pct, min_top1_pct
+                ));
             }
             if let Some(ref why) = stop_reason {
                 eprintln!("NUMERICS {} {why}", opts.label);
@@ -1403,5 +1463,69 @@ mod tests {
         ];
         assert!(position_kl(&merged, &split) < 1e-12, "merged vs split: {}", position_kl(&merged, &split));
         assert!(position_kl(&split, &merged) < 1e-12, "split vs merged: {}", position_kl(&split, &merged));
+    }
+
+    #[test]
+    fn compare_rejects_truncated_candidate_empty_logprobs_and_stream_mismatch() {
+        let top_a = mk_top(&[(1, (0.95_f64).ln()), (2, (0.05_f64).ln())]);
+        let full = StreamRecord {
+            i: 0,
+            prompt_tokens: 4096,
+            cached: Some(4096),
+            ids: vec![Token::Id(1); 64],
+            top: vec![top_a.clone(); 64],
+        };
+        let one_tok = StreamRecord {
+            i: 0,
+            prompt_tokens: 4096,
+            cached: Some(4096),
+            ids: vec![Token::Id(1)],
+            top: vec![top_a.clone()],
+        };
+        let a1 = mk_record("A1", vec![full.clone()], 64);
+        let trunc = mk_record("TRUNC", vec![one_tok], 64);
+        // 1-token candidate against 64-token ref must be rejected, never pass as WITHIN_FLOOR.
+        let err = evaluate(std::slice::from_ref(&a1), &trunc, &BoundsOverride::default()).unwrap_err();
+        assert!(err.contains("1 ids") && err.contains("64"), "{err}");
+
+        // Empty top_logprobs at any position must be rejected.
+        let mut no_top = full.clone();
+        no_top.top[0].clear();
+        let bad_top = mk_record("NO_TOP", vec![no_top], 64);
+        let err = evaluate(std::slice::from_ref(&a1), &bad_top, &BoundsOverride::default()).unwrap_err();
+        assert!(err.contains("empty top_logprobs"), "{err}");
+
+        // Truncated top vec shorter than ids must be rejected.
+        let mut short_top = full.clone();
+        short_top.top.truncate(10);
+        let bad_len = mk_record("SHORT_TOP", vec![short_top], 64);
+        let err = evaluate(std::slice::from_ref(&a1), &bad_len, &BoundsOverride::default()).unwrap_err();
+        assert!(err.contains("10 top") && err.contains("64"), "{err}");
+
+        // Mismatched stream index must be rejected.
+        let mut wrong_idx = full.clone();
+        wrong_idx.i = 7;
+        let bad_idx = mk_record("WRONG_IDX", vec![wrong_idx], 64);
+        let err = evaluate(std::slice::from_ref(&a1), &bad_idx, &BoundsOverride::default()).unwrap_err();
+        assert!(err.contains("stream index"), "{err}");
+
+        // Raw positive logits (> 1e-6) must be rejected instead of collapsing to 0.0 KL / WITHIN_FLOOR.
+        let mut raw_logits = full.clone();
+        raw_logits.top[0] = mk_top(&[(1, 14.2), (2, 10.1)]);
+        let bad_lp = mk_record("RAW_LOGITS", vec![raw_logits], 64);
+        let err = evaluate(std::slice::from_ref(&a1), &bad_lp, &BoundsOverride::default()).unwrap_err();
+        assert!(err.contains("positive logprob"), "{err}");
+
+        // top == 0, mismatched seed, or mismatched depth_tokens must be rejected.
+        let mut zero_k = mk_record("ZERO_K", vec![full.clone()], 64);
+        zero_k.top = 0;
+        assert!(
+            evaluate(std::slice::from_ref(&a1), &zero_k, &BoundsOverride::default())
+                .unwrap_err()
+                .contains("top_logprobs")
+        );
+        let mut bad_seed = mk_record("BAD_SEED", vec![full], 64);
+        bad_seed.seed = "different-seed".into();
+        assert!(evaluate(&[a1], &bad_seed, &BoundsOverride::default()).unwrap_err().contains("seed mismatch"));
     }
 }

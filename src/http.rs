@@ -362,6 +362,8 @@ pub struct SendOpts {
     /// Receives the time of every output step ([`Completion::step_times`]) as it arrives, so a caller can measure a
     /// request that is still streaming.
     pub steps: Option<tokio::sync::mpsc::UnboundedSender<f64>>,
+    /// Receives the time of every non-empty content/reasoning/tool frame ([`Completion::frame_times`]) as it arrives.
+    pub frames: Option<tokio::sync::mpsc::UnboundedSender<f64>>,
     /// Sent as this request's own `X-Request-Id`, never as a client default.
     pub request_id: Option<String>,
 }
@@ -857,6 +859,9 @@ impl Client {
                 if let Some(tx) = &opts.steps {
                     let _ = tx.send(end);
                 }
+                if let Some(tx) = &opts.frames {
+                    let _ = tx.send(end);
+                }
             }
         } else {
             let mut calls: BTreeMap<u64, ToolCall> = BTreeMap::new();
@@ -901,12 +906,18 @@ impl Client {
                 }
                 let had_first = first.is_some();
                 let had_steps = out.step_times.len();
+                let had_frames = out.frame_times.len();
                 consume(&ev.data, chat, &mut out, &mut calls, &mut first, &mut answer)?;
                 if !had_first && let (Some(t), Some(tx)) = (first, &opts.first) {
                     let _ = tx.send(t);
                 }
                 if let Some(tx) = &opts.steps {
                     for t in &out.step_times[had_steps..] {
+                        let _ = tx.send(*t);
+                    }
+                }
+                if let Some(tx) = &opts.frames {
+                    for t in &out.frame_times[had_frames..] {
                         let _ = tx.send(*t);
                     }
                 }

@@ -399,3 +399,23 @@ async fn an_alias_reads_the_label_the_profile_names() {
     let fs = cliff(&["foreign_metrics"], p, false).await;
     assert_eq!(status_of(&fs, "telemetry").unwrap().status, Status::Pass, "{}", show(&fs));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mixed_prefill_exits_recovery_promptly_when_streams_resume() {
+    // With itl_p99_max_ms = 20_000 ms and test time_scale = 0.1, recovery_s = 2.0 * 20.0 * 0.1 = 4.0 s.
+    // Event-driven post-prefill recovery must exit as soon as all decode streams emit a post-prefill frame,
+    // without sleeping out the full 4.0 s window.
+    sonde_llm::cliff::set_time_scale_for_tests(0.1);
+    let server = start(Mode { token_delay_ms: 2, prefill_us_per_token: 6, ..Default::default() }).await;
+    let mut p = fast_cliff_profile();
+    p["cliff"]["itl_p99_max_ms"] = json!(20_000.0);
+    p["cliff"]["long_tokens"] = json!(4000);
+    p["cliff"]["prefill_tokens"] = json!(1000);
+    p["cliff"]["contention_prefill_tokens"] = json!(1000);
+    let ctx = Ctx::new(common::client(&server, 300.0), profile(p), false, Some(server.state.mode.max_model_len));
+    let t0 = std::time::Instant::now();
+    let fs = sonde_llm::cliff::run_cliff(&ctx, true).await;
+    let elapsed = t0.elapsed().as_secs_f64();
+    assert_eq!(status_of(&fs, "mixed-prefill").unwrap().status, Status::Pass, "{}", show(&fs));
+    assert!(elapsed < 3.0, "mixed-prefill should not sleep the full 4.0s recovery window: {elapsed:.2}s");
+}

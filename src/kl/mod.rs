@@ -854,8 +854,10 @@ pub async fn score_early_stop(
         Err(e) => return Ok(Err(e)),
     };
     if stopped_early {
-        // Mark truncated records distinctly so a partial record can never masquerade as full-corpus coverage.
-        record.corpus_sha256 = format!("partial:{items_scored}/{total_items}:{}", reference.corpus_sha256);
+        // Mark truncated records and comparisons distinctly so partial runs can never masquerade as full coverage.
+        let partial_sha = format!("partial:{items_scored}/{total_items}:{}", reference.corpus_sha256);
+        record.corpus_sha256 = partial_sha.clone();
+        comparison.corpus_sha256 = partial_sha;
         comparison.notes.push(format!("early-stop permutation seed=0x{shuffle_seed:016x}"));
     }
     if let Some(ref why) = stop_reason {
@@ -1071,6 +1073,9 @@ enum Key {
 
 /// One side's top-k as (key, probability), merged by key (two IDs can decode alike), most likely first.
 fn distribution(alts: &[Alt], k: usize, by_id: bool) -> Option<Vec<(Key, f64)>> {
+    if k == 0 {
+        return None;
+    }
     let mut merged: BTreeMap<Key, f64> = BTreeMap::new();
     for a in alts.iter().take(k) {
         if !a.logprob.is_finite() {
@@ -1082,6 +1087,9 @@ fn distribution(alts: &[Alt], k: usize, by_id: bool) -> Option<Vec<(Key, f64)>> 
         }
         let key = if by_id { Key::Id(a.id?) } else { Key::Text(a.text.clone()?) };
         *merged.entry(key).or_insert(0.0) += p;
+    }
+    if merged.is_empty() {
+        return None;
     }
     let mut v: Vec<(Key, f64)> = merged.into_iter().collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
@@ -1249,6 +1257,12 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
             true => "not comparable: the records scored two corpora".into(),
             false => format!("not comparable: corpus {} vs {}", r.corpus_sha256, c.corpus_sha256),
         });
+    }
+    if r.top_logprobs == 0 || c.top_logprobs == 0 {
+        return Err(format!(
+            "not comparable: top_logprobs must be at least 1 (reference {}, candidate {})",
+            r.top_logprobs, c.top_logprobs
+        ));
     }
     let k = r.top_logprobs.min(c.top_logprobs) as usize;
     let by_id = |x: &Record| x.items.iter().flat_map(|i| &i.positions).flat_map(|p| &p.top).all(|a| a.id.is_some());
@@ -2166,5 +2180,22 @@ mod tests {
         assert!(h.mass_ratio > 3.0, "{h:?}");
         assert!(cmp.notes.iter().any(|n| n.contains("2606.00206")), "{:?}", cmp.notes);
         assert!(cmp.terminal().contains("hesitation: 6 positions"), "{}", cmp.terminal());
+    }
+
+    #[test]
+    fn compare_refuses_zero_top_logprobs_and_empty_distribution() {
+        let mut r = record(0.0);
+        let mut c = record(0.31);
+        r.top_logprobs = 0;
+        let err = compare(&r, &c, Thresholds { max_kl: Some(0.01), min_top1: Some(0.99) }).unwrap_err();
+        assert!(err.contains("top_logprobs must be at least 1"), "{err}");
+
+        r.top_logprobs = 5;
+        c.top_logprobs = 0;
+        let err = compare(&r, &c, Thresholds { max_kl: Some(0.01), min_top1: Some(0.99) }).unwrap_err();
+        assert!(err.contains("top_logprobs must be at least 1"), "{err}");
+
+        assert!(distribution(&[], 0, true).is_none());
+        assert!(distribution(&[Alt { id: Some(1), text: Some("a".into()), logprob: 0.0 }], 0, true).is_none());
     }
 }

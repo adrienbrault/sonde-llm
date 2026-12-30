@@ -2308,4 +2308,100 @@ async fn fused_qualify_numerics_ref_pass_and_shift() {
     .await;
     assert_eq!(off.code, 0, "{off}");
     assert!(off.out.contains("NUMERICS_VERDICT WITHIN_FLOOR"), "{off}");
+
+    // 5. `--continue-on-gate-fail` must NEVER exit 0 or produce a publishable receipt after fused numerics SHIFT.
+    let cont_num = dir.path().join("num-continue");
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let rc_num = run_async(&[
+        "qualify",
+        "--base-url",
+        &shifted.base,
+        "--profile",
+        &profile,
+        "--image-digest",
+        &digest,
+        "--no-replay",
+        "--no-telemetry",
+        "--no-strict",
+        "--no-html",
+        "--continue-on-gate-fail",
+        "--numerics-ref",
+        num_ref.to_str().unwrap(),
+        "--out-dir",
+        cont_num.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(rc_num.code, 1, "qualify --continue-on-gate-fail must exit 1 on numerics SHIFT: {rc_num}");
+    assert!(
+        cont_num.join("qualify.json").is_file(),
+        "bench should still write qualify.json under --continue-on-gate-fail"
+    );
+    let cont_receipt: sonde_llm::bench::receipt::Receipt =
+        serde_json::from_str(&std::fs::read_to_string(cont_num.join("qualify.json")).unwrap()).unwrap();
+    assert!(
+        !cont_receipt.unpublishable().is_empty(),
+        "receipt after numerics SHIFT must not be publishable: {:?}",
+        cont_receipt.unpublishable()
+    );
+    let cont_gate: Value = serde_json::from_str(&std::fs::read_to_string(cont_num.join("gate.json")).unwrap()).unwrap();
+    assert!(
+        cont_gate["findings"].as_array().unwrap().iter().any(|f| f["layer"] == "numerics" && f["status"] == "FAIL"),
+        "gate.json must carry numerics FAIL row: {cont_gate}"
+    );
+
+    // 6. `--continue-on-gate-fail` must NEVER exit 0 or produce a publishable receipt after fused KL FAIL.
+    let kl_ref_srv = start(Mode::with(&["prompt_logprobs"])).await;
+    let kl_shift_srv = start(Mode::with(&["prompt_logprobs", "kl_shift"])).await;
+    let kl_ref_path = dir.path().join("kl-ref.json");
+    let krec = run_async(&[
+        "kl",
+        "record",
+        "--base-url",
+        &kl_ref_srv.base,
+        "--corpus-preset",
+        "standard",
+        "--out",
+        kl_ref_path.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(krec.code, 0, "{krec}");
+    let cont_kl = dir.path().join("kl-continue");
+    let rc_kl = run_async(&[
+        "qualify",
+        "--base-url",
+        &kl_shift_srv.base,
+        "--profile",
+        &profile,
+        "--image-digest",
+        &digest,
+        "--no-replay",
+        "--no-telemetry",
+        "--no-strict",
+        "--no-html",
+        "--continue-on-gate-fail",
+        "--kl-ref",
+        kl_ref_path.to_str().unwrap(),
+        "--kl-min-top1",
+        "0.95",
+        "--out-dir",
+        cont_kl.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(rc_kl.code, 1, "qualify --continue-on-gate-fail must exit 1 on fused KL FAIL: {rc_kl}");
+    assert!(
+        cont_kl.join("qualify.json").is_file(),
+        "bench should still write qualify.json under --continue-on-gate-fail"
+    );
+    let kl_receipt: sonde_llm::bench::receipt::Receipt =
+        serde_json::from_str(&std::fs::read_to_string(cont_kl.join("qualify.json")).unwrap()).unwrap();
+    assert!(
+        kl_receipt.unpublishable().iter().any(|w| w.contains("KL report kl is FAIL")),
+        "receipt after fused KL FAIL must be unpublishable: {:?}",
+        kl_receipt.unpublishable()
+    );
+    let kl_gate: Value = serde_json::from_str(&std::fs::read_to_string(cont_kl.join("gate.json")).unwrap()).unwrap();
+    assert!(
+        kl_gate["findings"].as_array().unwrap().iter().any(|f| f["layer"] == "kl" && f["status"] == "FAIL"),
+        "gate.json must carry kl FAIL row: {kl_gate}"
+    );
 }

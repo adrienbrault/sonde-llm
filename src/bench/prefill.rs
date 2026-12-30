@@ -95,7 +95,6 @@ pub(crate) fn ramp_task_prompt(words: usize, seed: &str, task: &str) -> Value {
 /// Prefix left warm in the server's KV cache by a successful chained prefill ramp, reusable by `floor-long`.
 pub(crate) struct CachedRampPrefix {
     pub seed: String,
-    pub max_tokens: u64,
     pub max_words: usize,
 }
 
@@ -140,13 +139,26 @@ async fn legacy_cold_prefill(ctx: &Ctx, plan: &Plan, notes: &mut Vec<String>) ->
     cell
 }
 
+/// Effective `prefill_decode_min_depth`, clamped to the deepest rung so at least the max depth always decodes
+/// `prefill_decode_tokens` even when `max_model_len` minus safety margin lands slightly below a nominal threshold.
+pub(crate) fn effective_decode_min_depth(rungs: &[u64], configured: Option<u64>) -> Option<u64> {
+    let min_depth = configured.filter(|&d| d > 0)?;
+    rungs.last().map(|&last| min_depth.min(last))
+}
+
+/// Generation cap for one prefill rung: `1` below `eff_min_depth` (pure prefill while still chaining KV cache), else
+/// `decode_tokens.max(1)`.
+pub(crate) fn rung_max_tokens(target: u64, decode_tokens: u64, eff_min_depth: Option<u64>) -> u64 {
+    if eff_min_depth.is_some_and(|d| target < d) { 1 } else { decode_tokens.max(1) }
+}
+
 async fn run_ramp<F>(ctx: &Ctx, plan: &Plan, rungs: &[u64], notes: &mut Vec<String>, mut on_cell: F) -> PrefillRun
 where
     F: FnMut(&Cell) -> bool,
 {
     let ramp_seed = format!("{}-prefill-ramp", plan.seed);
-    let max_tokens = ctx.profile.bench.prefill_decode_tokens.max(1);
-    let extra = qualify_request(ctx, max_tokens);
+    let decode_tokens = ctx.profile.bench.prefill_decode_tokens;
+    let eff_min_depth = effective_decode_min_depth(rungs, ctx.profile.bench.prefill_decode_min_depth);
     let opts = patient(ctx);
     let mut cells = Vec::with_capacity(rungs.len());
     let mut seen_ids = BTreeSet::new();
@@ -158,6 +170,8 @@ where
 
     for (idx, &target) in rungs.iter().enumerate() {
         let id = rung_id(target, &mut seen_ids);
+        let max_tokens = rung_max_tokens(target, decode_tokens, eff_min_depth);
+        let extra = qualify_request(ctx, max_tokens);
         if ctx.client.deadline.left().is_err() {
             notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: time budget exhausted (x1)"));
             let cell = failed_cell(&id, target, max_tokens, 0.0);
@@ -230,11 +244,9 @@ where
         }
     }
     let cached_prefix = if !cold_fallback && cache_healthy && saw_cache_hit {
-        prev_prompt.filter(|&p| p > 0 && prev_words > 0).map(|max_tokens| CachedRampPrefix {
-            seed: ramp_seed,
-            max_tokens,
-            max_words: prev_words,
-        })
+        prev_prompt
+            .filter(|&p| p > 0 && prev_words > 0)
+            .map(|_| CachedRampPrefix { seed: ramp_seed, max_words: prev_words })
     } else {
         None
     };
@@ -244,7 +256,10 @@ where
 /// Measures a single cold prefill rung for `--screen-first` (`--screen-cells prefill@64k,...`), using a fresh nonce
 /// so it never collides with the full chained prefill ramp later in the same boot.
 pub(crate) async fn single_cold_rung(ctx: &Ctx, plan: &Plan, id: &str, target: u64, notes: &mut Vec<String>) -> Cell {
-    let max_tokens = ctx.profile.bench.prefill_decode_tokens.max(1);
+    let cfg = &ctx.profile.bench;
+    let rungs = ramp_targets(cliff::window(ctx), cfg.prefill_tokens, cfg.prefill_ramp.as_deref());
+    let eff_min_depth = effective_decode_min_depth(&rungs, cfg.prefill_decode_min_depth);
+    let max_tokens = rung_max_tokens(target, cfg.prefill_decode_tokens, eff_min_depth);
     if ctx.client.deadline.left().is_err() {
         notes.push(format!("{id}: 1 of 1 request(s) failed or could not be measured: time budget exhausted (x1)"));
         return failed_cell(id, target, max_tokens, 0.0);
@@ -518,5 +533,28 @@ mod tests {
         assert_eq!(cd.step_ms_p50, Some(10.0));
         assert_eq!(cd.tokens_per_step, Some(1.0));
         assert!(notes2.is_empty());
+    }
+
+    #[test]
+    fn effective_decode_min_depth_clamps_to_deepest_rung_and_gates_shallow_rungs() {
+        let rungs = [4096, 8192, 32_768, 131_072, 262_144];
+        assert_eq!(effective_decode_min_depth(&rungs, None), None);
+        assert_eq!(effective_decode_min_depth(&rungs, Some(0)), None);
+        assert_eq!(rung_max_tokens(4096, 64, None), 64);
+
+        let eff = effective_decode_min_depth(&rungs, Some(131_072));
+        assert_eq!(eff, Some(131_072));
+        assert_eq!(rung_max_tokens(4096, 64, eff), 1);
+        assert_eq!(rung_max_tokens(32_768, 64, eff), 1);
+        assert_eq!(rung_max_tokens(131_072, 64, eff), 64);
+        assert_eq!(rung_max_tokens(262_144, 64, eff), 64);
+
+        // When max_model_len minus margin lands below the configured threshold (e.g. 64K window -> 63202),
+        // clamp to the deepest rung so at least the max depth still measures decode-at-depth.
+        let tight = [4096, 16_384, 32_768, 63_202];
+        let clamped = effective_decode_min_depth(&tight, Some(65_536));
+        assert_eq!(clamped, Some(63_202));
+        assert_eq!(rung_max_tokens(32_768, 64, clamped), 1);
+        assert_eq!(rung_max_tokens(63_202, 64, clamped), 64);
     }
 }

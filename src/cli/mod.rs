@@ -1096,6 +1096,10 @@ pub(crate) async fn dispatch(command: Command) -> anyhow::Result<i32> {
                 prefill_ramp,
                 floor_deep_concurrency,
                 target_rse,
+                floor_max_tokens,
+                floor_deep_max_tokens,
+                floor_cycles,
+                prefill_decode_min_depth,
                 ceiling_shared_prefix,
                 budget,
             } = *cmd;
@@ -1130,6 +1134,10 @@ pub(crate) async fn dispatch(command: Command) -> anyhow::Result<i32> {
                     prefill_ramp,
                     floor_deep_concurrency,
                     target_rse,
+                    floor_max_tokens,
+                    floor_deep_max_tokens,
+                    floor_cycles,
+                    prefill_decode_min_depth,
                     ceiling_shared_prefix,
                     budget,
                 })

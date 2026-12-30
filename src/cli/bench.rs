@@ -125,8 +125,26 @@ pub(crate) struct BenchCmdArgs {
     /// `floor-deep@c*`, `floor-long@c*`, and multi-round `ceiling@c*` cells: stops once clean samples meet `RSE <= FRAC`.
     #[arg(long, value_name = "FRAC")]
     pub(super) target_rse: Option<f64>,
+    /// Override `bench.floor_max_tokens`: output token budget per request on `floor@c*`, `sampled@c*`, `floor-long@c*`,
+    /// and `floor-deep@c*` unless `--floor-deep-max-tokens` is set (minimum 2).
+    #[arg(long, value_name = "N")]
+    pub(super) floor_max_tokens: Option<u64>,
+    /// Override `bench.floor_deep_max_tokens`: output token budget per request on `floor-deep@c*` (defaults to
+    /// `floor_max_tokens` when omitted; minimum 2).
+    #[arg(long, value_name = "N")]
+    pub(super) floor_deep_max_tokens: Option<u64>,
+    /// Override `bench.floor_cycles`: balanced full cycles of the floor prompt set (`c1` runs `max(1, k/2)` cycles,
+    /// `c > 1` and `floor-long` run at least `k` cycles and `>= 2 * c` requests rounded up to a full cycle; minimum 1).
+    #[arg(long, value_name = "N")]
+    pub(super) floor_cycles: Option<usize>,
+    /// Override `bench.prefill_decode_min_depth`: minimum prefill ramp depth that also runs decode-at-depth (e.g.
+    /// `128k`; shallower rungs send `max_tokens=1` for pure TTFT; deepest rung always decodes; `0` decodes every rung).
+    #[arg(long, value_name = "DEPTH")]
+    pub(super) prefill_decode_min_depth: Option<String>,
     /// Warm ceiling prompts with a shared 75 % code prefix + distinct 25 % per-stream tails (~4× faster warm-up on
-    /// `ceiling@c{max}` while keeping full KV depth and distinct speculative trajectories).
+    /// `ceiling@c{max}` while keeping full KV depth and distinct speculative trajectories; note: shared KV blocks can
+    /// hit GPU L2/SLC across streams, reflecting shared-prefix multi-agent ceiling rather than unshared KV-bandwidth
+    /// ceiling).
     #[arg(long)]
     pub(super) ceiling_shared_prefix: bool,
     /// Hard wall-clock seconds; default 2 h for qualify, 15 min for sweep.
@@ -164,6 +182,10 @@ pub(crate) struct BenchArgs {
     pub(super) prefill_ramp: Option<String>,
     pub(super) floor_deep_concurrency: Option<String>,
     pub(super) target_rse: Option<f64>,
+    pub(super) floor_max_tokens: Option<u64>,
+    pub(super) floor_deep_max_tokens: Option<u64>,
+    pub(super) floor_cycles: Option<usize>,
+    pub(super) prefill_decode_min_depth: Option<String>,
     pub(super) ceiling_shared_prefix: bool,
     pub(super) budget: Option<f64>,
 }
@@ -199,12 +221,33 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
         prefill_ramp,
         floor_deep_concurrency,
         target_rse,
+        floor_max_tokens,
+        floor_deep_max_tokens,
+        floor_cycles,
+        prefill_decode_min_depth,
         ceiling_shared_prefix,
         budget,
     } = a;
     if target_rse.is_some_and(|v| !v.is_finite() || v <= 0.0 || v > 0.25) {
         return Err(sonde_llm::schema::config_err("--target-rse must be in (0, 0.25] (e.g. 0.005 for 0.5%)"));
     }
+    if floor_max_tokens.is_some_and(|v| v < 2) {
+        return Err(sonde_llm::schema::config_err("--floor-max-tokens must be >= 2"));
+    }
+    if floor_deep_max_tokens.is_some_and(|v| v < 2) {
+        return Err(sonde_llm::schema::config_err("--floor-deep-max-tokens must be >= 2"));
+    }
+    if floor_cycles.is_some_and(|v| v == 0 || v > 10_000) {
+        return Err(sonde_llm::schema::config_err("--floor-cycles must be in 1..=10000"));
+    }
+    let decode_min_depth_override = prefill_decode_min_depth
+        .as_deref()
+        .map(|raw| {
+            sonde_llm::bench::parse_token_count(raw)
+                .map(|v| (v > 0).then_some(v))
+                .map_err(|e| sonde_llm::schema::config_err(format!("--prefill-decode-min-depth: {e}")))
+        })
+        .transpose()?;
     let started = Instant::now();
     if let Some(d) = image_digest.as_deref().filter(|d| !sonde_llm::release::is_digest(d)) {
         return Err(sonde_llm::schema::config_err(format!("--image-digest {d} is not sha256:<64 hex>")));
@@ -299,6 +342,18 @@ pub(super) async fn run_bench(a: BenchArgs) -> anyhow::Result<i32> {
     }
     if let Some(levels) = deep_conc_override {
         std::sync::Arc::make_mut(&mut ctx.profile).bench.floor_deep_concurrency = levels;
+    }
+    if let Some(n) = floor_max_tokens {
+        std::sync::Arc::make_mut(&mut ctx.profile).bench.floor_max_tokens = n;
+    }
+    if let Some(n) = floor_deep_max_tokens {
+        std::sync::Arc::make_mut(&mut ctx.profile).bench.floor_deep_max_tokens = Some(n);
+    }
+    if let Some(n) = floor_cycles {
+        std::sync::Arc::make_mut(&mut ctx.profile).bench.floor_cycles = Some(n);
+    }
+    if let Some(d) = decode_min_depth_override {
+        std::sync::Arc::make_mut(&mut ctx.profile).bench.prefill_decode_min_depth = d;
     }
     if ceiling_shared_prefix {
         std::sync::Arc::make_mut(&mut ctx.profile).bench.ceiling_shared_prefix = true;
@@ -519,8 +574,26 @@ pub(crate) struct QualifyArgs {
     /// `floor-deep@c*`, `floor-long@c*`, and multi-round `ceiling@c*` cells: stops once clean samples meet `RSE <= FRAC`.
     #[arg(long, value_name = "FRAC")]
     pub(super) target_rse: Option<f64>,
+    /// Override `bench.floor_max_tokens`: output token budget per request on `floor@c*`, `sampled@c*`, `floor-long@c*`,
+    /// and `floor-deep@c*` unless `--floor-deep-max-tokens` is set (minimum 2).
+    #[arg(long, value_name = "N")]
+    pub(super) floor_max_tokens: Option<u64>,
+    /// Override `bench.floor_deep_max_tokens`: output token budget per request on `floor-deep@c*` (defaults to
+    /// `floor_max_tokens` when omitted; minimum 2).
+    #[arg(long, value_name = "N")]
+    pub(super) floor_deep_max_tokens: Option<u64>,
+    /// Override `bench.floor_cycles`: balanced full cycles of the floor prompt set (`c1` runs `max(1, k/2)` cycles,
+    /// `c > 1` and `floor-long` run at least `k` cycles and `>= 2 * c` requests rounded up to a full cycle; minimum 1).
+    #[arg(long, value_name = "N")]
+    pub(super) floor_cycles: Option<usize>,
+    /// Override `bench.prefill_decode_min_depth`: minimum prefill ramp depth that also runs decode-at-depth (e.g.
+    /// `128k`; shallower rungs send `max_tokens=1` for pure TTFT; deepest rung always decodes; `0` decodes every rung).
+    #[arg(long, value_name = "DEPTH")]
+    pub(super) prefill_decode_min_depth: Option<String>,
     /// Warm ceiling prompts with a shared 75 % code prefix + distinct 25 % per-stream tails (~4× faster warm-up on
-    /// `ceiling@c{max}` while keeping full KV depth and distinct speculative trajectories).
+    /// `ceiling@c{max}` while keeping full KV depth and distinct speculative trajectories; note: shared KV blocks can
+    /// hit GPU L2/SLC across streams, reflecting shared-prefix multi-agent ceiling rather than unshared KV-bandwidth
+    /// ceiling).
     #[arg(long)]
     pub(super) ceiling_shared_prefix: bool,
     /// Fused single-boot KL check: score the live server against this reference `kl record` (with empirical-Bernstein
@@ -649,6 +722,10 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         prefill_ramp,
         floor_deep_concurrency,
         target_rse,
+        floor_max_tokens,
+        floor_deep_max_tokens,
+        floor_cycles,
+        prefill_decode_min_depth,
         ceiling_shared_prefix,
         kl_ref,
         kl_corpus,
@@ -692,6 +769,23 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     if target_rse.is_some_and(|v| !v.is_finite() || v <= 0.0 || v > 0.25) {
         return Err(sonde_llm::schema::config_err("--target-rse must be in (0, 0.25] (e.g. 0.005 for 0.5%)"));
     }
+    if floor_max_tokens.is_some_and(|v| v < 2) {
+        return Err(sonde_llm::schema::config_err("--floor-max-tokens must be >= 2"));
+    }
+    if floor_deep_max_tokens.is_some_and(|v| v < 2) {
+        return Err(sonde_llm::schema::config_err("--floor-deep-max-tokens must be >= 2"));
+    }
+    if floor_cycles.is_some_and(|v| v == 0 || v > 10_000) {
+        return Err(sonde_llm::schema::config_err("--floor-cycles must be in 1..=10000"));
+    }
+    let decode_min_depth_override = prefill_decode_min_depth
+        .as_deref()
+        .map(|raw| {
+            sonde_llm::bench::parse_token_count(raw)
+                .map(|v| (v > 0).then_some(v))
+                .map_err(|e| sonde_llm::schema::config_err(format!("--prefill-decode-min-depth: {e}")))
+        })
+        .transpose()?;
     let base_dir = out_dir.as_deref().unwrap_or(Path::new("."));
     let fused_kl = if let Some(ref ref_path) = kl_ref {
         let r = sonde_llm::kl::io::read_record(ref_path).map_err(sonde_llm::schema::config_err)?;
@@ -806,6 +900,18 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     if let Some(levels) = deep_conc_override {
         profile.bench.floor_deep_concurrency = levels;
     }
+    if let Some(n) = floor_max_tokens {
+        profile.bench.floor_max_tokens = n;
+    }
+    if let Some(n) = floor_deep_max_tokens {
+        profile.bench.floor_deep_max_tokens = Some(n);
+    }
+    if let Some(n) = floor_cycles {
+        profile.bench.floor_cycles = Some(n);
+    }
+    if let Some(d) = decode_min_depth_override {
+        profile.bench.prefill_decode_min_depth = d;
+    }
     if ceiling_shared_prefix {
         profile.bench.ceiling_shared_prefix = true;
     }
@@ -888,6 +994,11 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     };
 
     let named = kl_report.iter().map(|a| kl_report_arg(a)).collect::<anyhow::Result<Vec<_>>>()?;
+    if fused_kl.is_some() && named.iter().any(|(n, _)| n == sonde_llm::kl::DEFAULT_KL_NAME) {
+        return Err(sonde_llm::schema::config_err(
+            "--kl-ref already attaches its report as `kl`: name any extra --kl-report (NAME=PATH)",
+        ));
+    }
     for (i, (name, _)) in named.iter().enumerate() {
         if named[..i].iter().any(|(n, _)| n == name) {
             return Err(sonde_llm::schema::config_err(format!(
@@ -989,6 +1100,12 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     let live_ctx = sonde_llm::check::Ctx { client: ctx.client.scoped(live_deadline), ..ctx.clone() };
     findings.extend(check::run_live(&live_ctx).await);
     record_phase(&mut phase_timings_s, "live", t_phase);
+    let pre_measured_vision = if ctx.vision_expected() {
+        let expected_images = sonde_llm::check::vision::INGEST_IMAGES.min(ctx.profile.min_images.max(1));
+        sonde_llm::check::vision::bench_from_finding(&findings, expected_images)
+    } else {
+        None
+    };
     if replay {
         let t_phase = Instant::now();
         if deadline.left().is_err() {
@@ -1086,6 +1203,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
 
     // Optional fused KL check (`--kl-ref`): runs with empirical-Bernstein early stopping right after `--screen-first`
     // and before `cliff`/full `bench` so broken quant/kernel logits fail in seconds on the same live boot.
+    let mut fused_kl_failed = false;
     if let Some((kl_ref_rec, kl_loaded_corpus, kl_preset, kl_thresholds, kl_out_path)) = fused_kl {
         let t_phase = Instant::now();
         let outcome = sonde_llm::kl::score_early_stop(
@@ -1110,10 +1228,30 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
                     summary.corpus_sha256 = key_raw_attachment("kl", &kl_out_path, &summary.corpus_sha256)?;
                 }
                 kl_reports.push(sonde_llm::kl::NamedKl { name: "kl".into(), summary });
-                if o.comparison.status == Status::Fail {
+                if o.comparison.status != Status::Pass {
+                    findings.push(check::row(
+                        "kl",
+                        "kl",
+                        "N12",
+                        o.comparison.status,
+                        format!(
+                            "fused --kl-ref {}: mean KL {:.4} nats, top-1 {:.2}%, {} positions ({} uncovered)",
+                            o.comparison.status,
+                            o.comparison.mean_kl,
+                            o.comparison.top1_agreement * 100.0,
+                            o.comparison.positions,
+                            o.comparison.uncovered
+                        ),
+                        "Inspect kl.json and fix the logit divergence or uncovered positions before promoting.",
+                    ));
+                }
+                let kl_failed = o.comparison.status == Status::Fail || (strict && o.comparison.status == Status::Warn);
+                if kl_failed {
+                    fused_kl_failed = true;
                     if continue_on_gate_fail {
                         println!(
-                            "warning: continuing past --kl-ref failure (--continue-on-gate-fail); kl.json keeps FAIL"
+                            "warning: continuing past --kl-ref {} (--continue-on-gate-fail); kl.json and gate.json keep {}",
+                            o.comparison.status, o.comparison.status
                         );
                     } else {
                         let mut report = GateReport::new(
@@ -1132,8 +1270,19 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
                 }
             }
             Err(reason) => {
+                fused_kl_failed = true;
                 eprintln!("FAIL: qualify --kl-ref: {reason}");
-                if !continue_on_gate_fail {
+                findings.push(check::row(
+                    "kl",
+                    "kl",
+                    "N12",
+                    Status::Fail,
+                    format!("fused --kl-ref failed: {reason}"),
+                    "Ensure the server exposes prompt_logprobs or echo logprobs matching --kl-ref.",
+                ));
+                if continue_on_gate_fail {
+                    println!("warning: continuing past --kl-ref error (--continue-on-gate-fail); gate.json keeps FAIL");
+                } else {
                     let mut report =
                         GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
                     report.phase_timings_s = phase_timings_s;
@@ -1147,6 +1296,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
 
     // Optional fused decode-path numerics check (`--numerics-ref`): runs right after `--kl-ref` and before
     // `cliff`/full `bench` on the same live boot, auto-saving `numerics-capture.json` for zero-boot offline reuse.
+    let mut fused_numerics_failed = false;
     let mut fused_numerics_note: Option<String> = None;
     let mut fused_numerics_paths: Option<(PathBuf, Option<PathBuf>)> = None;
     if let Some((mut num_refs, mut num_overrides, num_shape, num_reset, num_early, num_out, cap_out)) = fused_numerics {
@@ -1220,9 +1370,18 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         ));
         fused_numerics_paths = Some((num_out, saved_cap));
         if num_report.verdict == sonde_llm::numerics::Verdict::Shift {
+            fused_numerics_failed = true;
+            findings.push(check::row(
+                "numerics",
+                "numerics",
+                "N12",
+                Status::Fail,
+                format!("fused --numerics-ref SHIFT: {}", pairs_brief.join("; ")),
+                "Inspect numerics.json and fix the decode-path divergence before promoting.",
+            ));
             if continue_on_gate_fail {
                 println!(
-                    "warning: continuing past --numerics-ref SHIFT (--continue-on-gate-fail); numerics.json keeps SHIFT"
+                    "warning: continuing past --numerics-ref SHIFT (--continue-on-gate-fail); numerics.json and gate.json keep FAIL"
                 );
             } else {
                 let mut report =
@@ -1292,6 +1451,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         baseline_path: loaded_baseline.as_ref().map(|(p, _)| p.clone()),
         fail_fast_delta_pct: fail_fast_delta,
         target_rse,
+        pre_measured_vision,
     };
     let t_bench = Instant::now();
     let run = sonde_llm::bench::run_bench_with_session(&ctx, &bench_opts, screen_session).await?;
@@ -1385,7 +1545,18 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     }
     emit_html(Some(&receipt), Some(&gate_report), screen_pass_report.as_ref(), None);
     let cell_errors = receipt.cells.iter().any(|c| c.errors > 0);
-    Ok(if gate_report.exit_code() != 0 || bench_report.exit_code() != 0 || cell_errors { 1 } else { 0 })
+    Ok(
+        if gate_report.exit_code() != 0
+            || bench_report.exit_code() != 0
+            || cell_errors
+            || fused_kl_failed
+            || fused_numerics_failed
+        {
+            1
+        } else {
+            0
+        },
+    )
 }
 
 pub(super) fn run_diff(

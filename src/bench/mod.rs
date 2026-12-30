@@ -89,6 +89,8 @@ pub fn apply_quick_defaults(profile: &mut TargetProfile, keep_ramp: bool) {
     b.floor_requests_c1 = 4;
     b.floor_requests = 8;
     b.floor_max_tokens = 256;
+    b.floor_deep_max_tokens = None;
+    b.floor_cycles = None;
     b.floor_prefix_tokens = 512;
     b.floor_deep_tokens = 0;
     b.code_ctx_tokens = 4096;
@@ -96,6 +98,7 @@ pub fn apply_quick_defaults(profile: &mut TargetProfile, keep_ramp: bool) {
     b.ceiling_rounds = 1;
     b.prefill_tokens = 16_384;
     b.prefill_decode_tokens = 128;
+    b.prefill_decode_min_depth = None;
     if !keep_ramp {
         b.prefill_ramp = Some(vec![4096, 8192, 16_384, 32_768]);
     }
@@ -136,8 +139,11 @@ pub struct BenchOptions {
     /// below `min_pct`% vs `baseline` (or incurs cell errors).
     pub fail_fast_delta_pct: Option<f64>,
     /// Optional target relative standard error (e.g. `0.005` = 0.5%) for adaptive pass stopping on multi-round cells
-    /// (`ceiling@c*`), stopping once at least 2 clean rounds meet `RSE <= target_rse`.
+    /// (`ceiling@c*`) and cycle-aligned within-prompt adaptive stopping on floor cells.
     pub target_rse: Option<f64>,
+    /// Optional validated vision ingestion result already measured on the same live boot by `gate` (`live/image-ingest`),
+    /// avoiding a redundant cold+warm multi-screenshot ingestion run at the end of `bench`.
+    pub pre_measured_vision: Option<receipt::VisionBench>,
 }
 
 impl Default for BenchOptions {
@@ -157,8 +163,24 @@ impl Default for BenchOptions {
             baseline_path: None,
             fail_fast_delta_pct: None,
             target_rse: None,
+            pre_measured_vision: None,
         }
     }
+}
+
+/// Parses a single token count with optional `k`/`K` (1024) or `m`/`M` (1048576) suffix.
+pub fn parse_token_count(raw: &str) -> Result<u64, String> {
+    let s = raw.trim();
+    let (num_str, mult) = if let Some(n) = s.strip_suffix(['k', 'K']) {
+        (n, 1024u64)
+    } else if let Some(n) = s.strip_suffix(['m', 'M']) {
+        (n, 1024u64 * 1024)
+    } else {
+        (s, 1u64)
+    };
+    let n: u64 =
+        num_str.trim().parse().map_err(|_| format!("invalid token count {s:?}: expected integer or <N>k / <N>m"))?;
+    n.checked_mul(mult).ok_or_else(|| format!("token count {s:?} overflows u64"))
 }
 
 /// Parses a CLI `--prefill-ramp` specification (`"32k,64k,128k,256k,500k"` or `"32768,65536"`, or `""` / `"legacy"`
@@ -174,21 +196,10 @@ pub fn parse_prefill_ramp(raw: &str) -> Result<Vec<u64>, String> {
         if s.is_empty() {
             continue;
         }
-        let (num_str, mult) = if let Some(n) = s.strip_suffix(['k', 'K']) {
-            (n, 1024u64)
-        } else if let Some(n) = s.strip_suffix(['m', 'M']) {
-            (n, 1024u64 * 1024)
-        } else {
-            (s, 1u64)
-        };
-        let n: u64 = num_str
-            .trim()
-            .parse()
-            .map_err(|_| format!("invalid --prefill-ramp depth {s:?}: expected integer or <N>k / <N>m"))?;
-        if n == 0 {
+        let tokens = parse_token_count(s).map_err(|e| format!("invalid --prefill-ramp depth {s:?}: {e}"))?;
+        if tokens == 0 {
             return Err("invalid --prefill-ramp depth 0: depths must be positive".into());
         }
-        let tokens = n.checked_mul(mult).ok_or_else(|| format!("--prefill-ramp depth {s:?} overflows u64"))?;
         out.push(tokens);
     }
     if out.is_empty() {
@@ -1062,36 +1073,42 @@ pub async fn run_bench_with_session(
         Vec::new()
     };
 
-    let vision = if ctx.vision_expected() && ctx.client.deadline.left().is_ok() {
-        let images = crate::check::vision::INGEST_IMAGES.min(ctx.profile.min_images.max(1));
-        let salt_base =
-            2000 + (plan.seed.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b))) & 0xfff);
-        match crate::check::vision::measure_ingest(
-            ctx,
-            images,
-            crate::check::vision::INGEST_WIDTH,
-            crate::check::vision::INGEST_HEIGHT,
-            salt_base,
-        )
-        .await
-        {
-            Ok(res) => Some(receipt::VisionBench {
-                images: res.images,
-                width: res.width,
-                height: res.height,
-                prompt_tokens: res.prompt_tokens,
-                cached_tokens: res.cached_tokens,
-                cold_ttft_s: (res.cold_ttft_s * 1000.0).round() / 1000.0,
-                cold_wall_s: (res.cold_wall_s * 1000.0).round() / 1000.0,
-                warm_ttft_s: (res.warm_ttft_s * 1000.0).round() / 1000.0,
-                warm_wall_s: (res.warm_wall_s * 1000.0).round() / 1000.0,
-                cold_ms_per_image: (res.cold_ms_per_image * 10.0).round() / 10.0,
-                warm_ms_per_image: (res.warm_ms_per_image * 10.0).round() / 10.0,
-            }),
-            Err(e) => {
-                notes.push(format!("vision ingestion bench failed ({images} x 1280x800): {e}"));
-                None
+    let vision = if ctx.vision_expected() {
+        if let Some(pre) = opts.pre_measured_vision.clone() {
+            Some(pre)
+        } else if ctx.client.deadline.left().is_ok() {
+            let images = crate::check::vision::INGEST_IMAGES.min(ctx.profile.min_images.max(1));
+            let salt_base =
+                2000 + (plan.seed.bytes().fold(0u32, |a, b| a.wrapping_mul(31).wrapping_add(u32::from(b))) & 0xfff);
+            match crate::check::vision::measure_ingest(
+                ctx,
+                images,
+                crate::check::vision::INGEST_WIDTH,
+                crate::check::vision::INGEST_HEIGHT,
+                salt_base,
+            )
+            .await
+            {
+                Ok(res) => Some(receipt::VisionBench {
+                    images: res.images,
+                    width: res.width,
+                    height: res.height,
+                    prompt_tokens: res.prompt_tokens,
+                    cached_tokens: res.cached_tokens,
+                    cold_ttft_s: (res.cold_ttft_s * 1000.0).round() / 1000.0,
+                    cold_wall_s: (res.cold_wall_s * 1000.0).round() / 1000.0,
+                    warm_ttft_s: (res.warm_ttft_s * 1000.0).round() / 1000.0,
+                    warm_wall_s: (res.warm_wall_s * 1000.0).round() / 1000.0,
+                    cold_ms_per_image: (res.cold_ms_per_image * 10.0).round() / 10.0,
+                    warm_ms_per_image: (res.warm_ms_per_image * 10.0).round() / 10.0,
+                }),
+                Err(e) => {
+                    notes.push(format!("vision ingestion bench failed ({images} x 1280x800): {e}"));
+                    None
+                }
             }
+        } else {
+            None
         }
     } else {
         None

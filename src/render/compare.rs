@@ -53,8 +53,18 @@ impl KlMetrics {
     }
 
     fn from_summary(s: &crate::kl::KlSummary) -> Self {
+        let exact_vocab = s.exact_vocab == Some(true);
+        let external_has_positions = exact_vocab && s.high_conf_positions.is_some_and(|n| n > 0);
+        if s.uncovered > 0
+            || (!exact_vocab && s.top_logprobs == 0)
+            || (s.positions == 0 && !external_has_positions)
+            || !s.mean_kl.is_finite()
+            || s.mean_kl < 0.0
+        {
+            return KlMetrics::default();
+        }
         KlMetrics {
-            mean_kl: s.mean_kl.is_finite().then_some(s.mean_kl),
+            mean_kl: Some(s.mean_kl),
             p95_kl: (s.p95_kl.is_finite() && (s.p95_kl > 0.0 || s.positions > 0 || s.mean_kl == 0.0))
                 .then_some(s.p95_kl),
             top1_agreement: (s.top1_agreement.is_finite() && (s.top1_agreement > 0.0 || s.positions > 0))
@@ -559,7 +569,72 @@ fn attach_kl(arms: &mut [Arm], files: &[(String, std::path::PathBuf)]) -> Result
         if arm.kl.is_some() {
             return Err(format!("--kl {label} given twice"));
         }
-        let metrics = extract_kl(&read_value(path)?);
+        let value = read_value(path)?;
+        let is_native_schema = value
+            .get("schema")
+            .and_then(Value::as_str)
+            .is_some_and(|s| s.starts_with("sonde-llm/") || s.starts_with("serve-kit/"));
+        if is_native_schema {
+            let cmp = crate::kl::io::read_comparison(path)?;
+            if cmp.top_logprobs == 0 || cmp.positions == 0 || cmp.uncovered > 0 {
+                return Err(format!(
+                    "{}: KL report has incomplete coverage (top_logprobs {}, {} positions, {} uncovered)",
+                    path.display(),
+                    cmp.top_logprobs,
+                    cmp.positions,
+                    cmp.uncovered
+                ));
+            }
+            if let (Some(scored), Some(served)) =
+                (cmp.candidate_image_digest.as_deref(), arm.receipt.recipe.image_digest.as_deref())
+                && scored != served
+            {
+                return Err(format!(
+                    "{}: KL report scored image {scored}, contradicting arm {:?} receipt image {served}",
+                    path.display(),
+                    arm.label
+                ));
+            }
+            let summary = crate::kl::KlSummary::from(&cmp);
+            let metrics = KlMetrics::from_summary(&summary);
+            if metrics.is_empty() {
+                return Err(format!("{}: no valid KL metrics", path.display()));
+            }
+            arm.kl = Some(metrics);
+            continue;
+        }
+        let kl_digest = value
+            .get("candidate_image_digest")
+            .or_else(|| value.get("image_digest"))
+            .or_else(|| value.get("summary").and_then(|s| s.get("candidate_image_digest")))
+            .or_else(|| value.get("summary").and_then(|s| s.get("image_digest")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(scored), Some(served)) = (kl_digest, arm.receipt.recipe.image_digest.as_deref())
+            && scored != served
+        {
+            return Err(format!(
+                "{}: KL report scored image {scored}, contradicting arm {:?} receipt image {served}",
+                path.display(),
+                arm.label
+            ));
+        }
+        let explicit_uncovered = value.get("uncovered").and_then(Value::as_u64).unwrap_or(0);
+        if explicit_uncovered > 0 {
+            return Err(format!("{}: KL report has {explicit_uncovered} uncovered position(s)", path.display()));
+        }
+        let exact_vocab = value.get("exact_vocab").and_then(Value::as_bool);
+        let has_hiconf_total = value
+            .get("hiconf_total")
+            .or_else(|| value.get("high_conf_positions"))
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n > 0);
+        if value.get("positions").and_then(Value::as_u64) == Some(0) && !(exact_vocab == Some(true) && has_hiconf_total)
+        {
+            return Err(format!("{}: KL report has zero scored positions", path.display()));
+        }
+        let metrics = extract_kl(&value);
         if metrics.is_empty() {
             return Err(format!("{}: no mean KL, top-1 agreement or decode agreement", path.display()));
         }
@@ -591,7 +666,7 @@ fn read_receipt(path: &Path) -> Result<Receipt, String> {
 }
 
 fn read_value(path: &Path) -> Result<Value, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let bytes = crate::kl::io::read_bytes(path)?;
     serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))
 }
 
@@ -1923,5 +1998,38 @@ mod tests {
         });
         let r_trade = build(&Input { title: None, arms: vec![trade_a, trade_b] }).unwrap();
         assert!(r_trade.reliability.as_ref().unwrap().g_relative > 0.99, "{:?}", r_trade.reliability);
+    }
+
+    #[test]
+    fn attach_kl_rejects_contradicting_candidate_image_digest() {
+        let dir = tempfile::tempdir().unwrap();
+        let kl_path = dir.path().join("kl.json");
+        std::fs::write(
+            &kl_path,
+            serde_json::to_vec(&json!({
+                "candidate_image_digest": format!("sha256:{}", "b".repeat(64)),
+                "mean_kl": 0.004,
+                "top1_agreement": 0.99
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut a = arm("cand", 120.0);
+        a.receipt.recipe.image_digest = Some(format!("sha256:{}", "a".repeat(64)));
+        let err = attach_kl(std::slice::from_mut(&mut a), &[("cand".into(), kl_path.clone())]).unwrap_err();
+        assert!(err.contains("contradicting arm"), "{err}");
+
+        // Matching digest succeeds.
+        a.receipt.recipe.image_digest = Some(format!("sha256:{}", "b".repeat(64)));
+        attach_kl(std::slice::from_mut(&mut a), &[("cand".into(), kl_path)]).unwrap();
+        assert_eq!(a.kl.as_ref().unwrap().mean_kl, Some(0.004));
+
+        // 0-position or uncovered KL report must be rejected instead of rendering as lossless KL 0.0000.
+        let empty_kl = dir.path().join("empty.json");
+        std::fs::write(&empty_kl, serde_json::to_vec(&json!({"mean_kl": 0.0, "positions": 0})).unwrap()).unwrap();
+        let mut b = arm("cand", 120.0);
+        let err = attach_kl(std::slice::from_mut(&mut b), &[("cand".into(), empty_kl)]).unwrap_err();
+        assert!(err.contains("zero scored positions"), "{err}");
     }
 }

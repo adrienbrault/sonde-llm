@@ -116,8 +116,53 @@ pub fn diff_reports(base: &Comparison, cand: &Comparison, noise_nats: f64) -> Re
             false => format!("not comparable: corpus {} vs {}", base.corpus_sha256, cand.corpus_sha256),
         });
     }
+    if base.top_logprobs == 0 || cand.top_logprobs == 0 {
+        return Err(format!(
+            "not comparable: top_logprobs must be >= 1 (base {}, candidate {})",
+            base.top_logprobs, cand.top_logprobs
+        ));
+    }
     if base.top_logprobs != cand.top_logprobs {
         return Err(format!("not comparable: top_logprobs {} vs {}", base.top_logprobs, cand.top_logprobs));
+    }
+    if base.positions == 0 || cand.positions == 0 {
+        return Err(format!(
+            "not comparable: report has zero scored positions (base {}, candidate {})",
+            base.positions, cand.positions
+        ));
+    }
+    if base.uncovered > 0 || cand.uncovered > 0 {
+        return Err(format!(
+            "not comparable: incomplete coverage (uncovered positions: base {}, candidate {})",
+            base.uncovered, cand.uncovered
+        ));
+    }
+    if base.positions != cand.positions {
+        return Err(format!(
+            "not comparable: scored positions differ (base {} vs candidate {})",
+            base.positions, cand.positions
+        ));
+    }
+    if !base.mean_kl.is_finite()
+        || base.mean_kl < 0.0
+        || !cand.mean_kl.is_finite()
+        || cand.mean_kl < 0.0
+        || !base.top1_agreement.is_finite()
+        || !(0.0..=1.0).contains(&base.top1_agreement)
+        || !cand.top1_agreement.is_finite()
+        || !(0.0..=1.0).contains(&cand.top1_agreement)
+    {
+        return Err(format!(
+            "not comparable: invalid KL or top-1 metrics (base kl={} top1={}, candidate kl={} top1={})",
+            base.mean_kl, base.top1_agreement, cand.mean_kl, cand.top1_agreement
+        ));
+    }
+    if !base.categories.is_empty() || !cand.categories.is_empty() {
+        let b_map: BTreeMap<&str, usize> = base.categories.iter().map(|c| (c.category.as_str(), c.positions)).collect();
+        let c_map: BTreeMap<&str, usize> = cand.categories.iter().map(|c| (c.category.as_str(), c.positions)).collect();
+        if b_map != c_map {
+            return Err("not comparable: per-category scored position counts differ between reports".into());
+        }
     }
     let mut notes = Vec::new();
     if base.reference_model != cand.reference_model || base.reference_label != cand.reference_label {
@@ -128,9 +173,6 @@ pub fn diff_reports(base: &Comparison, cand: &Comparison, noise_nats: f64) -> Re
             cand.reference_model,
             cand.reference_label.as_deref().unwrap_or("-")
         ));
-    }
-    if base.positions != cand.positions {
-        notes.push(format!("scored positions differ: base {} vs candidate {}", base.positions, cand.positions));
     }
 
     let delta_mean_kl = cand.mean_kl - base.mean_kl;
@@ -476,5 +518,39 @@ mod tests {
         let mut other_corpus = noise_cand.clone();
         other_corpus.corpus_sha256 = "sha256:different".into();
         assert!(diff_reports(&base, &other_corpus, 0.002).is_err());
+
+        // Candidate omitting hard positions (fewer positions or uncovered > 0) must be refused, never "improved".
+        let mut omitted = sample_cmp("omitted", 0.0, 0.0, 0.0);
+        omitted.positions = base.positions - 1;
+        omitted.uncovered = 1;
+        omitted.status = Status::Warn;
+        let err = diff_reports(&base, &omitted, 0.002).unwrap_err();
+        assert!(err.contains("uncovered"), "{err}");
+
+        let mut fewer_pos = sample_cmp("fewer", 0.0, 0.0, 0.0);
+        fewer_pos.positions = base.positions - 1;
+        let err = diff_reports(&base, &fewer_pos, 0.002).unwrap_err();
+        assert!(err.contains("scored positions differ"), "{err}");
+
+        let mut zero_k = sample_cmp("zero-k", 0.0, 0.0, 0.0);
+        zero_k.top_logprobs = 0;
+        let err = diff_reports(&base, &zero_k, 0.002).unwrap_err();
+        assert!(err.contains("top_logprobs must be >= 1"), "{err}");
+
+        let mut zero_pos = sample_cmp("zero-pos", 0.0, 0.0, 0.0);
+        zero_pos.positions = 0;
+        let err = diff_reports(&base, &zero_pos, 0.002).unwrap_err();
+        assert!(err.contains("zero scored positions"), "{err}");
+
+        // Equal total positions but different per-category position counts (e.g. different partial subsets) must fail.
+        let mut skewed_cats = sample_cmp("skewed", 0.02, 0.01, 0.02);
+        skewed_cats.categories[0].positions -= 10;
+        let err = diff_reports(&base, &skewed_cats, 0.002).unwrap_err();
+        assert!(err.contains("per-category scored position counts differ"), "{err}");
+
+        // Negative mean_kl must fail.
+        let neg = sample_cmp("neg", -0.01, 0.01, 0.02);
+        let err = diff_reports(&base, &neg, 0.002).unwrap_err();
+        assert!(err.contains("invalid KL"), "{err}");
     }
 }

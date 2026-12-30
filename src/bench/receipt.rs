@@ -1420,8 +1420,41 @@ impl Receipt {
         for c in self.cells.iter().filter(|c| c.errors > 0) {
             why.push(format!("cell {} has {} failed request(s)", c.id, c.errors));
         }
-        for (name, _) in self.named_kl().into_iter().filter(|(_, k)| crate::session::is_raw(k.text_tier)) {
-            why.push(format!("KL report {name} is raw tier (lab-only)"));
+        for (name, k) in self.named_kl() {
+            if crate::session::is_raw(k.text_tier) {
+                why.push(format!("KL report {name} is raw tier (lab-only)"));
+            }
+            let exact_vocab = k.exact_vocab == Some(true);
+            let external_has_positions = exact_vocab && k.high_conf_positions.is_some_and(|n| n > 0);
+            if k.status != Status::Pass {
+                why.push(format!("KL report {name} is {}", k.status));
+            } else if (!exact_vocab && k.top_logprobs == 0)
+                || (k.positions == 0 && !external_has_positions)
+                || k.uncovered > 0
+            {
+                why.push(format!(
+                    "KL report {name} has incomplete coverage (top_logprobs {}, {} positions, {} uncovered)",
+                    k.top_logprobs, k.positions, k.uncovered
+                ));
+            } else if !k.mean_kl.is_finite()
+                || k.mean_kl < 0.0
+                || !k.top1_agreement.is_finite()
+                || !(0.0..=1.0).contains(&k.top1_agreement)
+                || k.thresholds.validate().is_err()
+            {
+                why.push(format!(
+                    "KL report {name} carries invalid metrics or thresholds (mean_kl {}, top1 {})",
+                    k.mean_kl, k.top1_agreement
+                ));
+            } else if k.thresholds.max_kl.is_some_and(|m| k.mean_kl > m)
+                || k.thresholds.min_top1.is_some_and(|m| k.top1_agreement < m)
+            {
+                why.push(format!(
+                    "KL report {name} breaches its thresholds (mean_kl {:.4}, top1 {:.2}%)",
+                    k.mean_kl,
+                    k.top1_agreement * 100.0
+                ));
+            }
         }
         if self.gates.is_empty() {
             why.push("no gate report attached".into());
@@ -2028,5 +2061,62 @@ mod tests {
         assert!(Credit::parse_cli("missing colon").is_err());
         assert!(Credit::parse_cli(": empty author").is_err());
         assert!(Credit::parse_cli("author:   ").is_err());
+    }
+
+    #[test]
+    fn unpublishable_rejects_failed_or_incomplete_kl_reports() {
+        let mut r = sample();
+        assert!(r.unpublishable().is_empty(), "{:?}", r.unpublishable());
+        let mk_kl = |status: Status, top_k: u32, pos: usize, uncov: usize| crate::kl::NamedKl {
+            name: "bf16".into(),
+            summary: crate::kl::KlSummary {
+                status,
+                reference_model: "ref".into(),
+                reference_label: None,
+                candidate_model: "cand".into(),
+                candidate_label: None,
+                candidate_image_digest: r.recipe.image_digest.clone(),
+                corpus_sha256: "sha256:00".into(),
+                top_logprobs: top_k,
+                thresholds: crate::kl::Thresholds::default(),
+                positions: pos,
+                uncovered: uncov,
+                mean_kl: 0.01,
+                p95_kl: 0.02,
+                top1_agreement: 0.99,
+                top5_agreement: 0.99,
+                mean_abs_delta_logprob: None,
+                high_conf_positions: None,
+                high_conf_flips: None,
+                delta_nll: None,
+                exact_vocab: None,
+                text_tier: None,
+            },
+        };
+        r.kl_reports = vec![mk_kl(Status::Pass, 20, 100, 0)];
+        assert!(r.unpublishable().is_empty(), "{:?}", r.unpublishable());
+
+        r.kl_reports = vec![mk_kl(Status::Fail, 20, 100, 0)];
+        assert!(r.unpublishable().iter().any(|w| w.contains("KL report bf16 is FAIL")), "{:?}", r.unpublishable());
+
+        r.kl_reports = vec![mk_kl(Status::Warn, 20, 100, 1)];
+        assert!(r.unpublishable().iter().any(|w| w.contains("KL report bf16 is WARN")), "{:?}", r.unpublishable());
+
+        r.kl_reports = vec![mk_kl(Status::Pass, 0, 100, 0)];
+        assert!(r.unpublishable().iter().any(|w| w.contains("incomplete coverage")), "{:?}", r.unpublishable());
+
+        // External exact-KL report (exact_vocab = true, top_logprobs = 0, high_conf_positions > 0) stays publishable.
+        let mut ext = mk_kl(Status::Pass, 0, 0, 0);
+        ext.summary.exact_vocab = Some(true);
+        ext.summary.high_conf_positions = Some(400);
+        r.kl_reports = vec![ext];
+        assert!(r.unpublishable().is_empty(), "{:?}", r.unpublishable());
+
+        // Hand-edited PASS label on a KL report that breaches its own thresholds must still be unpublishable.
+        let mut breached = mk_kl(Status::Pass, 20, 100, 0);
+        breached.summary.mean_kl = 0.25;
+        breached.summary.thresholds.max_kl = Some(0.05);
+        r.kl_reports = vec![breached];
+        assert!(r.unpublishable().iter().any(|w| w.contains("breaches its thresholds")), "{:?}", r.unpublishable());
     }
 }

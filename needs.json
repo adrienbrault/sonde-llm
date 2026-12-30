@@ -178,14 +178,15 @@
       "category": "correctness",
       "requirement": "Fast decode still produces correct, nonrepetitive answers.",
       "motivating_incident": "A kernel defect produced garbage while speed probes scored fast.",
-      "layers": ["live", "replay", "cliff", "bench", "identity", "kl"],
+      "layers": ["live", "replay", "cliff", "bench", "identity", "kl", "numerics"],
       "checks": {
         "live": ["raw-paris", "raw-apollo", "raw-fib", "chat-mult", "chat-canberra", "chat-reverse", "stop-sequence", "sampling-sanity"],
         "replay": ["deep-context", "agent*.turn*"],
         "cliff": ["deep-needle"],
         "bench": ["determinism"],
         "identity": ["identity"],
-        "kl": ["kl"]
+        "kl": ["kl"],
+        "numerics": ["numerics"]
       },
       "profile_fields": ["bench.reference_digest", "bench.determinism_advisory"]
     },
