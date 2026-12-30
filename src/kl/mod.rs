@@ -1805,8 +1805,8 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
     let cvar10_tv_opt = cvar(&tvs, 0.10);
     let cvar1_tv_opt = cvar(&tvs, 0.01);
     let answer_nats_opt = (!item_overlap_nats.is_empty()).then(|| mean(&item_overlap_nats));
-    let mean_retained_mass_opt = (!tvs.is_empty()).then(|| retained_mass_sum / tvs.len() as f64);
-    let mean_tv_tail_bound_opt = (!tvs.is_empty()).then(|| tail_bound_sum / tvs.len() as f64);
+    let mean_retained_mass_opt = (!tvs.is_empty()).then_some(retained_mass_sum / tvs.len() as f64);
+    let mean_tv_tail_bound_opt = (!tvs.is_empty()).then_some(tail_bound_sum / tvs.len() as f64);
     let bootstrap_se = item_bootstrap_se(&item_pairs, BOOTSTRAP_RESAMPLES);
     let mut breaches = Vec::new();
     if kls.is_empty() {
