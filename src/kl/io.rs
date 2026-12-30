@@ -253,6 +253,12 @@ pub fn summary_from_external(value: &serde_json::Value) -> Result<KlSummary, Str
     let candidate_label = pick_str(value, &["candidatelabel", "label"]);
     let candidate_image_digest = pick_str(value, &["candidateimagedigest", "imagedigest"]);
     let corpus_sha256 = pick_str(value, &["corpussha256", "corpus"]).unwrap_or_else(|| "external".into());
+    let mean_tv = pick_f64(value, &[("meantv", 0, true), ("tvmean", 1, true), ("tv", 2, true)])
+        .filter(|v| (0.0..=1.0).contains(v));
+    let cvar10_tv =
+        pick_f64(value, &[("cvar10tv", 0, true), ("tvcvar10", 1, true)]).filter(|v| (0.0..=1.0).contains(v));
+    let cvar1_tv = pick_f64(value, &[("cvar1tv", 0, true), ("tvcvar1", 1, true)]).filter(|v| (0.0..=1.0).contains(v));
+    let answer_nats = pick_f64(value, &[("answernats", 0, false)]).filter(|v| *v >= 0.0);
     Ok(KlSummary {
         status,
         reference_model,
@@ -267,11 +273,21 @@ pub fn summary_from_external(value: &serde_json::Value) -> Result<KlSummary, Str
         uncovered: 0,
         mean_kl,
         p95_kl,
+        mean_tv,
+        cvar10_tv,
+        cvar1_tv,
+        answer_nats,
+        mean_retained_mass: None,
+        mean_tv_tail_bound: None,
         top1_agreement,
         top5_agreement,
         mean_abs_delta_logprob,
         high_conf_positions,
         high_conf_flips,
+        margin_conf_positions: None,
+        margin_conf_flips: None,
+        scored_items: None,
+        preserved_items: None,
         delta_nll,
         exact_vocab,
         text_tier,

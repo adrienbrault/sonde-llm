@@ -409,7 +409,7 @@ pub async fn run(ctx: &Ctx, opts: &ScreenOptions) -> anyhow::Result<ScreenReport
             InbootToggle::None => ("", ""),
         };
         measure::apply_inboot_toggle(&opts.toggle, &opts.candidate_arm, on, 0).await?;
-        let thresholds = Thresholds { max_kl: Some(opts.max_kl), min_top1: None };
+        let thresholds = Thresholds { max_kl: Some(opts.max_kl), ..Default::default() };
         let canary_res = kl::canary(&filtered_ctx, ref_rec, max_pos, thresholds).await;
         let comp = match canary_res {
             Ok(Ok(c)) => c,

@@ -1448,9 +1448,19 @@ impl Receipt {
                 ));
             } else if k.thresholds.max_kl.is_some_and(|m| k.mean_kl > m)
                 || k.thresholds.min_top1.is_some_and(|m| k.top1_agreement < m)
+                || k.thresholds.max_tv.is_some_and(|m| k.mean_tv.is_none_or(|tv| !tv.is_finite() || tv < 0.0 || tv > m))
+                || k.thresholds
+                    .max_cvar1_tv
+                    .is_some_and(|m| k.cvar1_tv.is_none_or(|c1| !c1.is_finite() || c1 < 0.0 || c1 > m))
             {
+                let tv_note = match (k.mean_tv, k.cvar1_tv) {
+                    (Some(tv), Some(c1)) => format!(", mean_tv {:.2}%, cvar1_tv {:.2}%", tv * 100.0, c1 * 100.0),
+                    (Some(tv), None) => format!(", mean_tv {:.2}%", tv * 100.0),
+                    (None, Some(c1)) => format!(", cvar1_tv {:.2}%", c1 * 100.0),
+                    (None, None) => String::new(),
+                };
                 why.push(format!(
-                    "KL report {name} breaches its thresholds (mean_kl {:.4}, top1 {:.2}%)",
+                    "KL report {name} breaches its thresholds (mean_kl {:.4}, top1 {:.2}%{tv_note})",
                     k.mean_kl,
                     k.top1_agreement * 100.0
                 ));
@@ -2083,11 +2093,21 @@ mod tests {
                 uncovered: uncov,
                 mean_kl: 0.01,
                 p95_kl: 0.02,
+                mean_tv: Some(0.02),
+                cvar10_tv: Some(0.08),
+                cvar1_tv: Some(0.18),
+                answer_nats: Some(0.4),
+                mean_retained_mass: Some(0.99),
+                mean_tv_tail_bound: Some(0.005),
                 top1_agreement: 0.99,
                 top5_agreement: 0.99,
                 mean_abs_delta_logprob: None,
                 high_conf_positions: None,
                 high_conf_flips: None,
+                margin_conf_positions: None,
+                margin_conf_flips: None,
+                scored_items: None,
+                preserved_items: None,
                 delta_nll: None,
                 exact_vocab: None,
                 text_tier: None,
@@ -2117,6 +2137,25 @@ mod tests {
         breached.summary.mean_kl = 0.25;
         breached.summary.thresholds.max_kl = Some(0.05);
         r.kl_reports = vec![breached];
+        assert!(r.unpublishable().iter().any(|w| w.contains("breaches its thresholds")), "{:?}", r.unpublishable());
+
+        // Same for --max-tv, --max-cvar1-tv, and missing TV when --max-tv is declared.
+        let mut breached_tv = mk_kl(Status::Pass, 20, 100, 0);
+        breached_tv.summary.mean_tv = Some(0.12);
+        breached_tv.summary.thresholds.max_tv = Some(0.05);
+        r.kl_reports = vec![breached_tv];
+        assert!(r.unpublishable().iter().any(|w| w.contains("breaches its thresholds")), "{:?}", r.unpublishable());
+
+        let mut breached_c1 = mk_kl(Status::Pass, 20, 100, 0);
+        breached_c1.summary.cvar1_tv = Some(0.40);
+        breached_c1.summary.thresholds.max_cvar1_tv = Some(0.25);
+        r.kl_reports = vec![breached_c1];
+        assert!(r.unpublishable().iter().any(|w| w.contains("breaches its thresholds")), "{:?}", r.unpublishable());
+
+        let mut missing_tv = mk_kl(Status::Pass, 20, 100, 0);
+        missing_tv.summary.mean_tv = None;
+        missing_tv.summary.thresholds.max_tv = Some(0.05);
+        r.kl_reports = vec![missing_tv];
         assert!(r.unpublishable().iter().any(|w| w.contains("breaches its thresholds")), "{:?}", r.unpublishable());
     }
 }

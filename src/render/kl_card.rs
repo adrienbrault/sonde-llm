@@ -63,7 +63,7 @@ pub fn svg_with_credits(cmp: &Comparison, credits: &[Credit]) -> String {
                 .set("stroke-width", 2),
         );
 
-    let judged = cmp.thresholds.max_kl.is_some() || cmp.thresholds.min_top1.is_some();
+    let judged = cmp.thresholds.is_judged();
     let (badge_status, badge_label) = if !cmp.breaches.is_empty() {
         (Status::Fail, "KL FAIL".to_string())
     } else if cmp.status == Status::Warn {
@@ -95,8 +95,12 @@ pub fn svg_with_credits(cmp: &Comparison, credits: &[Credit]) -> String {
         let short = cmp.corpus_sha256.strip_prefix("sha256:").unwrap_or(&cmp.corpus_sha256);
         format!("corpus {}", &short[..short.len().min(8)])
     };
+    let tail_info = match (cmp.mean_retained_mass, cmp.mean_tv_tail_bound) {
+        (Some(rm), Some(tb)) => format!(" · retained {:.1}% (tail ≤{:.2}%)", rm * 100.0, tb * 100.0),
+        _ => String::new(),
+    };
     let subtitle = format!(
-        "{} positions · top-{} ({}) · {corpus_tag}",
+        "{} positions · top-{} ({}) · {corpus_tag}{tail_info}",
         fmt_num(cmp.positions as f64, 0),
         cmp.top_logprobs,
         cmp.matched_by
@@ -105,22 +109,53 @@ pub fn svg_with_credits(cmp: &Comparison, credits: &[Credit]) -> String {
         .add(text(LEFT, 166.0, 22.0, t.ink2, ellipsize(&subtitle, 22.0, RIGHT - LEFT)))
         .add(rule(LEFT, 194.0, RIGHT, 194.0, t.grid));
 
-    // Four headline KPI tiles.
-    let flips_tile = match (cmp.high_conf_positions, cmp.high_conf_flips) {
-        (Some(p), Some(f)) if p > 0 => {
-            let rate = cmp.high_conf_flip_rate.unwrap_or(f as f64 / p as f64) * 100.0;
-            (
-                format!("High-conf flips (p ≥ {:.2})", HIGH_CONF_THRESHOLD),
-                format!("{rate:.3}%"),
-                format!("{f} / {} positions", fmt_num(p as f64, 0)),
-            )
+    // Four headline KPI tiles: Forward KL, TV (mean + CVaR 10%/1%), High-conf & Margin flips, Perplexity (ΔPPL).
+    let tv_tile = match cmp.mean_tv {
+        Some(tv) => {
+            let cvar_sub = match (cmp.cvar10_tv, cmp.cvar1_tv) {
+                (Some(c10), Some(c1)) => format!("CVaR10 {:.1}% · CVaR1 {:.1}%", c10 * 100.0, c1 * 100.0),
+                _ => format!("top-1 {:.2}% · top-5 {:.2}%", cmp.top1_agreement * 100.0, cmp.top5_agreement * 100.0),
+            };
+            ("Total Variation (TV)".into(), format!("{:.2}%", tv * 100.0), cvar_sub)
         }
-        _ => ("High-conf flips".into(), "—".into(), "no positions at p ≥ 0.90".into()),
+        None => (
+            "Top-1 / Top-5 match".into(),
+            format!("{:.2}%", cmp.top1_agreement * 100.0),
+            format!("top-5 {:.2}%", cmp.top5_agreement * 100.0),
+        ),
+    };
+    let flips_tile = match (cmp.margin_conf_positions, cmp.margin_conf_flips) {
+        (Some(mp), Some(mf)) if mp > 0 => {
+            let rate = cmp.margin_conf_flip_rate.unwrap_or(mf as f64 / mp as f64) * 100.0;
+            let sub = match (cmp.preserved_items, cmp.scored_items) {
+                (Some(pres), Some(tot)) if tot > 0 => format!("{mf}/{mp} · preserved {pres}/{tot}"),
+                _ => format!(
+                    "{mf} / {} (p≥{:.2}: {})",
+                    fmt_num(mp as f64, 0),
+                    HIGH_CONF_THRESHOLD,
+                    cmp.high_conf_flips.unwrap_or(0)
+                ),
+            };
+            ("High-conf flips (≥1 nat)".into(), format!("{rate:.3}%"), sub)
+        }
+        _ => match (cmp.high_conf_positions, cmp.high_conf_flips) {
+            (Some(p), Some(f)) if p > 0 => {
+                let rate = cmp.high_conf_flip_rate.unwrap_or(f as f64 / p as f64) * 100.0;
+                (
+                    format!("High-conf flips (p ≥ {:.2})", HIGH_CONF_THRESHOLD),
+                    format!("{rate:.3}%"),
+                    format!("{f} / {} positions", fmt_num(p as f64, 0)),
+                )
+            }
+            _ => ("High-conf flips".into(), "—".into(), "no confident positions".into()),
+        },
     };
     let ppl_tile = match (cmp.candidate_ppl, cmp.reference_ppl, cmp.delta_ppl_pct) {
-        (Some(cp), Some(rp), Some(dp)) => {
-            ("Perplexity (ΔPPL)".into(), format!("{dp:+.2}%"), format!("{cp:.3} vs {rp:.3} ref"))
-        }
+        (Some(cp), Some(rp), Some(dp)) => (
+            "Perplexity (ΔPPL)".into(),
+            format!("{dp:+.2}%"),
+            format!("{cp:.3} vs {rp:.3} · top-1 {:.2}%", cmp.top1_agreement * 100.0),
+        ),
         _ => match cmp.mean_abs_delta_logprob {
             Some(d) => ("Mean |Δ logprob|".into(), format!("{d:.4}"), format!("{} corpus tokens", cmp.delta_positions)),
             None => ("Perplexity".into(), "—".into(), "no token logprobs".into()),
@@ -132,11 +167,7 @@ pub fn svg_with_credits(cmp: &Comparison, credits: &[Credit]) -> String {
             format!("{:.5}", cmp.mean_kl),
             format!("nats · p95 {:.4} · max {:.3}", cmp.p95_kl, cmp.max_kl),
         ),
-        (
-            "Top-1 / Top-5 match".into(),
-            format!("{:.2}%", cmp.top1_agreement * 100.0),
-            format!("top-5 {:.2}%", cmp.top5_agreement * 100.0),
-        ),
+        tv_tile,
         flips_tile,
         ppl_tile,
     ];
@@ -165,13 +196,15 @@ pub fn svg_with_credits(cmp: &Comparison, credits: &[Credit]) -> String {
     let col_kl = LEFT + 940.0;
     let col_top1 = LEFT + 1140.0;
     let col_flips = RIGHT;
+    let use_margin_col = cmp.margin_conf_positions.is_some();
+    let flips_header = if use_margin_col { "Flips (≥1 nat)" } else { "Flips (p≥0.9)" };
     doc = doc
         .add(text(col_dom, y_head, 19.0, t.ink2, "Domain"))
         .add(text(col_pos, y_head, 19.0, t.ink2, "Tokens").set("text-anchor", "end"))
         .add(text(col_bar, y_head, 19.0, t.ink2, "Forward KL (nats)"))
         .add(text(col_kl, y_head, 19.0, t.ink2, "Mean KL"))
         .add(text(col_top1, y_head, 19.0, t.ink2, "Top-1"))
-        .add(text(col_flips, y_head, 19.0, t.ink2, "Flips (p≥0.9)").set("text-anchor", "end"));
+        .add(text(col_flips, y_head, 19.0, t.ink2, flips_header).set("text-anchor", "end"));
 
     let mut cats = cmp.categories.clone();
     cats.sort_by(|a, b| a.mean_kl.total_cmp(&b.mean_kl).then_with(|| a.category.cmp(&b.category)));
@@ -188,7 +221,12 @@ pub fn svg_with_credits(cmp: &Comparison, credits: &[Credit]) -> String {
         } else {
             ACCENT
         };
-        let flips_str = match (c.high_conf_positions, c.high_conf_flips) {
+        let flips_pair = if use_margin_col {
+            (c.margin_conf_positions, c.margin_conf_flips)
+        } else {
+            (c.high_conf_positions, c.high_conf_flips)
+        };
+        let flips_str = match flips_pair {
             (Some(p), Some(f)) if p > 0 => format!("{f} / {p}"),
             _ => "—".into(),
         };
@@ -342,7 +380,11 @@ mod tests {
         let cmp = compare(&r, &c, Thresholds::default()).unwrap();
         let src = svg(&cmp);
         assert!(src.contains("FITQ2-3.25bpw") && src.contains("BF16"), "{src}");
-        assert!(src.contains("High-conf flips") && src.contains("Perplexity"), "{src}");
+        assert!(src.contains("Total Variation (TV)") && src.contains("CVaR10") && src.contains("CVaR1"), "{src}");
+        assert!(
+            src.contains("High-conf flips") && src.contains("preserved 1/2") && src.contains("Perplexity"),
+            "{src}"
+        );
         assert!(src.contains("agentic") && src.contains("code"), "{src}");
         let bytes1 = png(&cmp).unwrap();
         let bytes2 = png(&cmp).unwrap();

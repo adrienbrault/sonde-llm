@@ -91,6 +91,24 @@ pub struct KlDiff {
     pub candidate_top5: f64,
     pub delta_top5_pp: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_mean_tv: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_mean_tv: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_tv_pp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cvar10_tv: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_cvar10_tv: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_cvar10_tv_pp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_cvar1_tv: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub candidate_cvar1_tv: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta_cvar1_tv_pp: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_abs_logprob: Option<f64>,
     pub categories: Vec<CategoryDiff>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -156,6 +174,16 @@ pub fn diff_reports(base: &Comparison, cand: &Comparison, noise_nats: f64) -> Re
             "not comparable: invalid KL or top-1 metrics (base kl={} top1={}, candidate kl={} top1={})",
             base.mean_kl, base.top1_agreement, cand.mean_kl, cand.top1_agreement
         ));
+    }
+    let bad_rate = |v: Option<f64>| v.is_some_and(|x| !x.is_finite() || !(0.0..=1.0).contains(&x));
+    if bad_rate(base.mean_tv)
+        || bad_rate(cand.mean_tv)
+        || bad_rate(base.cvar10_tv)
+        || bad_rate(cand.cvar10_tv)
+        || bad_rate(base.cvar1_tv)
+        || bad_rate(cand.cvar1_tv)
+    {
+        return Err("not comparable: TV/CVaR metrics must be finite and within [0, 1]".into());
     }
     if !base.categories.is_empty() || !cand.categories.is_empty() {
         let b_map: BTreeMap<&str, usize> = base.categories.iter().map(|c| (c.category.as_str(), c.positions)).collect();
@@ -310,6 +338,15 @@ pub fn diff_reports(base: &Comparison, cand: &Comparison, noise_nats: f64) -> Re
         base_top5: base.top5_agreement,
         candidate_top5: cand.top5_agreement,
         delta_top5_pp,
+        base_mean_tv: base.mean_tv,
+        candidate_mean_tv: cand.mean_tv,
+        delta_tv_pp: base.mean_tv.zip(cand.mean_tv).map(|(b, c)| (c - b) * 100.0),
+        base_cvar10_tv: base.cvar10_tv,
+        candidate_cvar10_tv: cand.cvar10_tv,
+        delta_cvar10_tv_pp: base.cvar10_tv.zip(cand.cvar10_tv).map(|(b, c)| (c - b) * 100.0),
+        base_cvar1_tv: base.cvar1_tv,
+        candidate_cvar1_tv: cand.cvar1_tv,
+        delta_cvar1_tv_pp: base.cvar1_tv.zip(cand.cvar1_tv).map(|(b, c)| (c - b) * 100.0),
         delta_abs_logprob,
         categories,
         length_buckets,
@@ -358,6 +395,20 @@ impl KlDiff {
             self.delta_top5_pp,
             self.delta_abs_logprob.map_or(String::new(), |d| format!("  Δ|logprob|: {d:+.4}"))
         );
+        if let (Some(bt), Some(ct), Some(dt)) = (self.base_mean_tv, self.candidate_mean_tv, self.delta_tv_pp) {
+            let mut tv_line = format!("TV: {:.2}% -> {:.2}% ({dt:+.2} pp)", bt * 100.0, ct * 100.0);
+            if let (Some(b10), Some(c10), Some(d10)) =
+                (self.base_cvar10_tv, self.candidate_cvar10_tv, self.delta_cvar10_tv_pp)
+            {
+                let _ = write!(tv_line, "  CVaR10: {:.2}% -> {:.2}% ({d10:+.2} pp)", b10 * 100.0, c10 * 100.0);
+            }
+            if let (Some(b1), Some(c1), Some(d1)) =
+                (self.base_cvar1_tv, self.candidate_cvar1_tv, self.delta_cvar1_tv_pp)
+            {
+                let _ = write!(tv_line, "  CVaR1: {:.2}% -> {:.2}% ({d1:+.2} pp)", b1 * 100.0, c1 * 100.0);
+            }
+            let _ = writeln!(s, "{tv_line}");
+        }
         if !self.categories.is_empty() {
             let _ = writeln!(s, "categories:");
             for c in &self.categories {
@@ -447,11 +498,23 @@ mod tests {
             mean_kl,
             p95_kl: mean_kl * 3.5,
             max_kl: 1.5,
+            mean_tv: None,
+            cvar10_tv: None,
+            cvar1_tv: None,
+            answer_nats: None,
+            mean_retained_mass: None,
+            mean_tv_tail_bound: None,
             top1_agreement: 0.955,
             top5_agreement: 0.90,
             high_conf_positions: None,
             high_conf_flips: None,
             high_conf_flip_rate: None,
+            margin_conf_positions: None,
+            margin_conf_flips: None,
+            margin_conf_flip_rate: None,
+            scored_items: None,
+            preserved_items: None,
+            bootstrap_se: None,
             reference_ppl: None,
             candidate_ppl: None,
             delta_ppl_pct: None,
@@ -462,8 +525,13 @@ mod tests {
                 positions: 551,
                 mean_kl: code_kl,
                 top1_agreement: 0.98,
+                mean_tv: None,
+                cvar10_tv: None,
+                cvar1_tv: None,
                 high_conf_positions: None,
                 high_conf_flips: None,
+                margin_conf_positions: None,
+                margin_conf_flips: None,
             }],
             length_buckets: vec![
                 LengthBucketStats { bucket: "<128 tok".into(), positions: 400, mean_kl: 0.020, top1_agreement: 0.96 },
@@ -552,5 +620,22 @@ mod tests {
         let neg = sample_cmp("neg", -0.01, 0.01, 0.02);
         let err = diff_reports(&base, &neg, 0.002).unwrap_err();
         assert!(err.contains("invalid KL"), "{err}");
+
+        // TV/CVaR deltas propagate and format when present on both reports, and invalid TV is rejected.
+        let mut tv_base = base.clone();
+        tv_base.mean_tv = Some(0.03);
+        tv_base.cvar10_tv = Some(0.12);
+        tv_base.cvar1_tv = Some(0.28);
+        let mut tv_cand = noise_cand.clone();
+        tv_cand.mean_tv = Some(0.04);
+        tv_cand.cvar10_tv = Some(0.15);
+        tv_cand.cvar1_tv = Some(0.35);
+        let d_tv = diff_reports(&tv_base, &tv_cand, 0.002).unwrap();
+        assert!((d_tv.delta_tv_pp.unwrap() - 1.0).abs() < 1e-9);
+        assert!((d_tv.delta_cvar1_tv_pp.unwrap() - 7.0).abs() < 1e-9);
+        assert!(d_tv.terminal().contains("TV: 3.00% -> 4.00% (+1.00 pp)"), "{}", d_tv.terminal());
+
+        tv_cand.mean_tv = Some(1.5);
+        assert!(diff_reports(&tv_base, &tv_cand, 0.002).unwrap_err().contains("TV/CVaR"));
     }
 }

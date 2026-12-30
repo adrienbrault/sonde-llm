@@ -638,7 +638,7 @@ fn kl_table(kls: &[(&str, &crate::kl::KlSummary)]) -> Vec<String> {
             out.push(table_row(&[md(name), reference, "—".into(), "—".into(), RAW_KL.into()]));
             continue;
         }
-        let judged = k.thresholds.max_kl.is_some() || k.thresholds.min_top1.is_some();
+        let judged = k.thresholds.is_judged();
         let status = match (judged, k.status) {
             (true, s) => s.to_string(),
             (false, Status::Pass) => "measured, not judged".into(),
@@ -670,10 +670,19 @@ fn kl(k: &crate::kl::KlSummary) -> String {
             side(&k.reference_model, &k.reference_label)
         );
     }
+    let tv_part = match (k.mean_tv, k.cvar10_tv, k.cvar1_tv) {
+        (Some(tv), Some(c10), Some(c1)) => {
+            format!(", mean TV {:.2} % (CVaR 10% {:.2} %, CVaR 1% {:.2} %)", tv * 100.0, c10 * 100.0, c1 * 100.0)
+        }
+        (Some(tv), _, _) => format!(", mean TV {:.2} %", tv * 100.0),
+        _ => String::new(),
+    };
     let delta = k.mean_abs_delta_logprob.map_or_else(String::new, |d| format!(", mean |Δ logprob| {d:.4}"));
     let limits: Vec<String> = [
         k.thresholds.max_kl.map(|m| format!("mean KL at most {m}")),
         k.thresholds.min_top1.map(|m| format!("top-1 agreement at least {:.2} %", m * 100.0)),
+        k.thresholds.max_tv.map(|m| format!("mean TV at most {:.2} %", m * 100.0)),
+        k.thresholds.max_cvar1_tv.map(|m| format!("CVaR 1 % TV at most {:.2} %", m * 100.0)),
     ]
     .into_iter()
     .flatten()
@@ -687,7 +696,7 @@ fn kl(k: &crate::kl::KlSummary) -> String {
         if k.uncovered > 0 { format!(" ({} more without logprobs on a side)", k.uncovered) } else { String::new() };
     format!(
         "Teacher-forced on {} corpus positions{gaps} against {}: mean KL {:.4} nats (p95 {:.4}), top-1 agreement \
-         {:.2} %, top-5 {:.2} %{delta}; {judged}. Measured on {}, corpus {}.",
+         {:.2} %, top-5 {:.2} %{tv_part}{delta}; {judged}. Measured on {}, corpus {}.",
         k.positions,
         side(&k.reference_model, &k.reference_label),
         k.mean_kl,
@@ -739,16 +748,26 @@ mod tests {
             candidate_image_digest: None,
             corpus_sha256: "sha256:ab".into(),
             top_logprobs: 20,
-            thresholds: crate::kl::Thresholds { max_kl: Some(0.05), min_top1: None },
+            thresholds: crate::kl::Thresholds { max_kl: Some(0.05), ..Default::default() },
             positions: 1800,
             uncovered: 0,
             mean_kl: 0.0123,
             p95_kl: 0.05,
+            mean_tv: None,
+            cvar10_tv: None,
+            cvar1_tv: None,
+            answer_nats: None,
+            mean_retained_mass: None,
+            mean_tv_tail_bound: None,
             top1_agreement: 0.971,
             top5_agreement: 0.93,
             mean_abs_delta_logprob: Some(0.04),
             high_conf_positions: None,
             high_conf_flips: None,
+            margin_conf_positions: None,
+            margin_conf_flips: None,
+            scored_items: None,
+            preserved_items: None,
             delta_nll: None,
             exact_vocab: None,
             text_tier: None,

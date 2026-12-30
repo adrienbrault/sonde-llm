@@ -82,7 +82,7 @@ sonde-llm kl score \
   --card-out cand-kl.png
 ```
 
-Report **Mean KL (nats)**, **Top-1 / Top-5**, **High-conf flips (`p ≥ 0.90`)**, **ΔPPL (%)**, **hesitation drift**, and the worst domain. For lossless kernel changes, also run `sonde-llm identity record` on both builds and `sonde-llm identity compare base-id.json cand-id.json` (which also reports CoT reasoning-length / hesitation drift).
+Report **Mean KL (nats)**, **Mean TV / CVaR 10% / CVaR 1% TV (%)** (with item-level bootstrap `±` SE and top-k tail bound), **Confident flips (`margin ≥ 1 nat`, plus Preserved Continuations)**, **Top-1 / Top-5**, **ΔPPL (%)**, **hesitation drift**, and the worst domain. Gate with `--max-kl`, `--max-tv`, `--max-cvar1-tv`, or `--min-top1`. For lossless kernel changes, also run `sonde-llm identity record` on both builds and `sonde-llm identity compare base-id.json cand-id.json` (which also reports CoT reasoning-length / hesitation drift).
 
 Done when `cand-kl.json` and `cand-kl.png` are saved (or `kl score` reports clearly that the engine lacks prompt logprobs).
 

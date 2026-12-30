@@ -2404,4 +2404,39 @@ async fn fused_qualify_numerics_ref_pass_and_shift() {
         kl_gate["findings"].as_array().unwrap().iter().any(|f| f["layer"] == "kl" && f["status"] == "FAIL"),
         "gate.json must carry kl FAIL row: {kl_gate}"
     );
+
+    // 7. `kl score --early-stop --max-tv` and `--max-cvar1-tv` fail fast on shifted server and emit TV/CVaR metrics.
+    let tv_out = dir.path().join("kl-tv.json");
+    let r_tv = run_async(&[
+        "kl",
+        "score",
+        "--ref",
+        kl_ref_path.to_str().unwrap(),
+        "--base-url",
+        &kl_shift_srv.base,
+        "--early-stop",
+        "--max-tv",
+        "0.05",
+        "--max-cvar1-tv",
+        "0.10",
+        "--json-out",
+        tv_out.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(r_tv.code, 1, "shifted server must fail --max-tv / --max-cvar1-tv: {r_tv}");
+    assert!(
+        r_tv.out.contains("TV: mean")
+            && r_tv.out.contains("CVaR 10%")
+            && r_tv.out.contains("CVaR 1%")
+            && r_tv.out.contains("answer nats")
+            && r_tv.out.contains("retained")
+            && r_tv.out.contains("tail <="),
+        "{r_tv}"
+    );
+    assert!(r_tv.out.contains("early-stopped FAIL"), "{r_tv}");
+    let tv_json: Value = serde_json::from_str(&std::fs::read_to_string(&tv_out).unwrap()).unwrap();
+    assert!(tv_json["mean_tv"].as_f64().unwrap() > 0.05, "{tv_json}");
+    assert!(tv_json["cvar1_tv"].as_f64().unwrap() >= tv_json["cvar10_tv"].as_f64().unwrap(), "{tv_json}");
+    assert!(tv_json["mean_retained_mass"].is_number() && tv_json["mean_tv_tail_bound"].is_number(), "{tv_json}");
+    assert!(tv_json["scored_items"].as_u64().unwrap() >= 1 && tv_json["preserved_items"].is_number(), "{tv_json}");
 }

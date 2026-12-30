@@ -9,13 +9,19 @@ pub(super) fn thresholds_label(t: &crate::kl::Thresholds) -> String {
     if let Some(m) = t.min_top1 {
         parts.push(format!("top-1 >= {:.2} %", m * 100.0));
     }
+    if let Some(m) = t.max_tv {
+        parts.push(format!("mean TV <= {:.2} %", m * 100.0));
+    }
+    if let Some(m) = t.max_cvar1_tv {
+        parts.push(format!("CVaR 1 % TV <= {:.2} %", m * 100.0));
+    }
     parts.join(", ")
 }
 
 /// The fidelity line beside the outcome: judged or not, the metrics and the report's candidate image, and lab-only
 /// when the report is raw tier.
 pub(super) fn fidelity_line(f: &Fidelity) -> String {
-    let judged = if f.thresholds.max_kl.is_none() && f.thresholds.min_top1.is_none() {
+    let judged = if !f.thresholds.is_judged() {
         "measured, not judged".to_string()
     } else {
         format!("thresholds {}", thresholds_label(&f.thresholds))
@@ -40,11 +46,11 @@ pub(super) fn fidelity_blocker(ev: Option<&FidelityEvidence>, paired_candidate: 
         );
     };
     let c = &ev.comparison;
-    let judged = c.thresholds.max_kl.is_some() || c.thresholds.min_top1.is_some();
+    let judged = c.thresholds.is_judged();
     if !judged {
         return Some(format!(
-            "the KL report {} was measured without thresholds: judge it (kl compare --max-kl / --min-top1) before a \
-             kernel PASS",
+            "the KL report {} was measured without thresholds: judge it (kl compare --max-kl / --min-top1 / --max-tv / \
+             --max-cvar1-tv) before a kernel PASS",
             ev.path
         ));
     }
@@ -84,6 +90,26 @@ pub(super) fn fidelity_blocker(ev: Option<&FidelityEvidence>, paired_candidate: 
     }
     if let Some(m) = c.thresholds.min_top1.filter(|m| c.top1_agreement < *m) {
         breach(format!("top-1 agreement {:.2} % below --min-top1 {m}", c.top1_agreement * 100.0));
+    }
+    if let Some(m) = c.thresholds.max_tv {
+        match c.mean_tv {
+            Some(tv) if tv.is_finite() && (0.0..=1.0).contains(&tv) && tv <= m => {}
+            Some(tv) if !tv.is_finite() || !(0.0..=1.0).contains(&tv) => {
+                breach(format!("mean TV {tv} outside [0, 1] for --max-tv {:.2} %", m * 100.0))
+            }
+            Some(tv) => breach(format!("mean TV {:.2} % above --max-tv {:.2} %", tv * 100.0, m * 100.0)),
+            None => breach(format!("mean TV missing for --max-tv {:.2} %", m * 100.0)),
+        }
+    }
+    if let Some(m) = c.thresholds.max_cvar1_tv {
+        match c.cvar1_tv {
+            Some(c1) if c1.is_finite() && (0.0..=1.0).contains(&c1) && c1 <= m => {}
+            Some(c1) if !c1.is_finite() || !(0.0..=1.0).contains(&c1) => {
+                breach(format!("CVaR 1 % TV {c1} outside [0, 1] for --max-cvar1-tv {:.2} %", m * 100.0))
+            }
+            Some(c1) => breach(format!("CVaR 1 % TV {:.2} % above --max-cvar1-tv {:.2} %", c1 * 100.0, m * 100.0)),
+            None => breach(format!("CVaR 1 % TV missing for --max-cvar1-tv {:.2} %", m * 100.0)),
+        }
     }
     if c.status != Status::Pass || !breaches.is_empty() {
         let detail = if breaches.is_empty() { String::new() } else { format!(" ({})", breaches.join("; ")) };

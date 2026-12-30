@@ -604,12 +604,18 @@ pub(crate) struct QualifyArgs {
     /// Optional sampled corpus JSON (plain or gzip) for `--kl-ref` (required when `--kl-ref` scored a sampled corpus).
     #[arg(long, value_name = "CORPUS", requires = "kl_ref")]
     pub(super) kl_corpus: Option<PathBuf>,
-    /// Maximum allowed mean KL in nats for `--kl-ref` (default: 0.05 when neither `--kl-max-kl` nor `--kl-min-top1` is set).
+    /// Maximum allowed mean KL in nats for `--kl-ref` (default: 0.05 when no `--kl-max-*` / `--kl-min-top1` limit is set).
     #[arg(long, value_name = "NATS", requires = "kl_ref")]
     pub(super) kl_max_kl: Option<f64>,
     /// Minimum allowed top-1 agreement in `[0, 1]` for `--kl-ref`.
     #[arg(long, value_name = "FRAC", requires = "kl_ref")]
     pub(super) kl_min_top1: Option<f64>,
+    /// Maximum allowed mean Total Variation distance in `[0, 1]` for `--kl-ref` (e.g. `0.05` for 5 %).
+    #[arg(long, value_name = "FRAC", requires = "kl_ref")]
+    pub(super) kl_max_tv: Option<f64>,
+    /// Maximum allowed CVaR 1 % Total Variation distance in `[0, 1]` for `--kl-ref` (e.g. `0.40` for 40 %).
+    #[arg(long, value_name = "FRAC", requires = "kl_ref")]
+    pub(super) kl_max_cvar1_tv: Option<f64>,
     /// Fused single-boot multi-stream decode-path KL numerics gate (repeatable: `--numerics-ref A1.json --numerics-ref A2.json`).
     /// Runs right after `--kl-ref` and before `cliff`/full `bench` (matching the first ref's stream count, batch size,
     /// depth, generation length, top-k, and seed unless overridden), writes `<out-dir>/numerics.json` and
@@ -731,6 +737,8 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         kl_corpus,
         kl_max_kl,
         kl_min_top1,
+        kl_max_tv,
+        kl_max_cvar1_tv,
         numerics_ref,
         numerics_streams,
         numerics_batch_size,
@@ -826,9 +834,13 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
                 sonde_llm::hygiene::PRIVATE_MARKER
             )));
         }
+        let any_kl_limit =
+            kl_max_kl.is_some() || kl_min_top1.is_some() || kl_max_tv.is_some() || kl_max_cvar1_tv.is_some();
         let thresholds = sonde_llm::kl::Thresholds {
-            max_kl: if kl_max_kl.is_none() && kl_min_top1.is_none() { Some(0.05) } else { kl_max_kl },
+            max_kl: if !any_kl_limit { Some(0.05) } else { kl_max_kl },
             min_top1: kl_min_top1,
+            max_tv: kl_max_tv,
+            max_cvar1_tv: kl_max_cvar1_tv,
         };
         thresholds.validate().map_err(sonde_llm::schema::config_err)?;
         Some((r, loaded_c, detected_preset.unwrap_or_default(), thresholds, kl_out_path))

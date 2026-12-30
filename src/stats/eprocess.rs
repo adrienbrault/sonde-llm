@@ -100,6 +100,11 @@ impl BettingEProcess {
         Self::new(Direction::Lower, min_rate, 1.0, alpha, min_samples)
     }
 
+    /// Convenience constructor for `Direction::Upper` on bounded rates in `[0, 1]` (e.g. per-item TV against `max_tv`).
+    pub fn upper_rate(max_rate: f64, alpha: f64, min_samples: usize) -> Option<Self> {
+        Self::new(Direction::Upper, max_rate, 1.0, alpha, min_samples)
+    }
+
     /// Incorporate the next observation `x`, returning the updated e-value $E_t$.
     /// Non-finite inputs are ignored without changing wealth.
     pub fn observe(&mut self, x: f64) -> f64 {

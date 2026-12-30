@@ -372,11 +372,22 @@ pub(crate) struct KlLimits {
     /// The lowest accepted top-1 agreement, a fraction (0.95 for 95 %).
     #[arg(long)]
     pub(super) min_top1: Option<f64>,
+    /// The highest accepted mean Total Variation distance, a fraction in [0, 1] (0.05 for 5 %).
+    #[arg(long)]
+    pub(super) max_tv: Option<f64>,
+    /// The highest accepted CVaR 1 % Total Variation distance, a fraction in [0, 1] (0.40 for 40 %).
+    #[arg(long)]
+    pub(super) max_cvar1_tv: Option<f64>,
 }
 
 impl From<KlLimits> for sonde_llm::kl::Thresholds {
     fn from(l: KlLimits) -> Self {
-        sonde_llm::kl::Thresholds { max_kl: l.max_kl, min_top1: l.min_top1 }
+        sonde_llm::kl::Thresholds {
+            max_kl: l.max_kl,
+            min_top1: l.min_top1,
+            max_tv: l.max_tv,
+            max_cvar1_tv: l.max_cvar1_tv,
+        }
     }
 }
 
@@ -1053,8 +1064,8 @@ pub(super) async fn run_kl(cmd: KlCmd) -> anyhow::Result<i32> {
             t.validate().map_err(config_err)?;
             let preset = detected_preset.unwrap_or_default();
             if early_stop {
-                if t.max_kl.is_none() && t.min_top1.is_none() {
-                    return Err(config_err("--early-stop requires --max-kl or --min-top1"));
+                if !t.is_judged() {
+                    return Err(config_err("--early-stop requires --max-kl, --min-top1, --max-tv, or --max-cvar1-tv"));
                 }
                 if !(early_stop_alpha.is_finite() && early_stop_alpha > 0.0 && early_stop_alpha <= 0.5) {
                     return Err(config_err(format!("--early-stop-alpha must be in (0, 0.5], got {early_stop_alpha}")));

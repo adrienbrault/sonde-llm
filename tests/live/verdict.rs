@@ -1079,7 +1079,7 @@ async fn verdict_reads_a_kl_report_and_binds_a_kernel_pass_to_it() {
     assert!(r.out.contains("class kernel needs a judged KL report"), "{r}");
     assert!(r.out.contains("speed: PASS"), "{r}");
     // A judged report of the candidate's image: PASS, speed apart, the report's image and thresholds in JSON.
-    let thresholds = sonde_llm::kl::Thresholds { max_kl: Some(0.05), min_top1: Some(0.90) };
+    let thresholds = sonde_llm::kl::Thresholds { max_kl: Some(0.05), min_top1: Some(0.90), ..Default::default() };
     let report = sonde_llm::kl::compare(&kl_record(None), &kl_record(Some("sha256:b")), thresholds).unwrap();
     assert_eq!(report.status, sonde_llm::schema::Status::Pass);
     let kl = dir.path().join("kl.json");

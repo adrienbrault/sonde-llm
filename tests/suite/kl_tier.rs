@@ -86,7 +86,7 @@ fn a_public_corpus_serializes_as_before() {
     for k in ["created_utc", "bundle_sha256", "tool"] {
         bundle.as_object_mut().unwrap().remove(k);
     }
-    let cmp = compare(&r, &cand, Thresholds { max_kl: Some(1.0), min_top1: None }).unwrap();
+    let cmp = compare(&r, &cand, Thresholds { max_kl: Some(1.0), ..Default::default() }).unwrap();
     let got = [
         ("corpus_sha256", c.corpus_sha256.clone()),
         ("corpus", sha(pretty(&c).as_bytes())),
@@ -101,9 +101,9 @@ fn a_public_corpus_serializes_as_before() {
         ("corpus", "13983618318445b6196dd7fc429a79a4af5246216e3f598f396a02abc157daeb"),
         ("record", "57c539e08ca51b97051eac23eed9118c98450166af9b8fa085ea6c50ad9937e8"),
         ("bundle", "122bec9416b62ede514048f4b77492d697b263bc5a1ed47d3df3eec37cf5c39a"),
-        ("comparison", "aac7e579c542ae13b843e841ad51b2910d69febefd2a4878c1723ee920ee4fe0"),
-        ("terminal", "f1329af0a5129150d5eb5f7633c58bce72adf143a5fc9d7249cee018bc0caf09"),
-        ("summary", "93a636a4486c0a5caf46fc4c8353ce459dc1ab0778561cac630217491a3e8f15"),
+        ("comparison", "d0f873abc0a687ea35e82adc1a08ee0b2a8171c41bcf1640258330649c16e4f5"),
+        ("terminal", "55db2f63904b75bec181d8aeef2f7525c1df692e013a69547d251de2c3ea1ade"),
+        ("summary", "7609de6618f3e75689fbad3fcdcc7113f3e88b4e89a28a7b2f35db54b7fa3a79"),
     ];
     for ((name, got), (_, want)) in got.iter().zip(pinned) {
         assert_eq!(got, want, "{name}");
@@ -374,7 +374,7 @@ async fn a_raw_tier_kl_report_stays_off_public_renders() {
     (cand.model, cand.image_digest) =
         (common::MODEL.into(), receipt["recipe"]["image_digest"].as_str().map(Into::into));
     (receipt["recipe"]["model"], r.image_digest) = (json!(common::MODEL), Some(format!("sha256:{}", "cd".repeat(32))));
-    let cmp = compare(&r, &cand, Thresholds { max_kl: Some(1.0), min_top1: None }).unwrap();
+    let cmp = compare(&r, &cand, Thresholds { max_kl: Some(1.0), ..Default::default() }).unwrap();
     let (mean, top1) = (format!("{:.4}", cmp.mean_kl), format!("{:.2} %", cmp.top1_agreement * 100.0));
     io::write(&private.join("kl.json"), &cmp).unwrap();
     let mut k = serde_json::to_value(KlSummary::from(&cmp)).unwrap();
