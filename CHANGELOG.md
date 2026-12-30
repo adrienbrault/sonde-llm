@@ -3,6 +3,18 @@
 All notable changes to `sonde-llm` are documented in this file.
 Each release section is extracted automatically by `.github/workflows/release.yml` when publishing a `v*` tag.
 
+## [v0.1.12]
+
+### Fixed
+- **Mathematically sound top-k Total Variation bounds (`[tv_lower, tv_upper]`):** Replaces the `v0.1.11` union-support TV formula (which could overestimate TV when top-k membership turned over) with exact tight `[tv_lower, tv_upper]` bounds over `S = P_k ∩ Q_k`, `A = P_k \ Q_k`, and `B = Q_k \ P_k` using `k`-th-probability tail caps (`O_max = O_S + min(p_rest + min(C_A, q_rest), q_rest + min(C_B, p_rest))`, `tv_upper = 1 - O_S`). Exposes `mean_tv_upper`, `cvar10_tv_upper`, and `cvar1_tv_upper` alongside `mean_tv`, `cvar10_tv`, `cvar1_tv`, and interval width `mean_tv_tail_bound = mean_tv_upper - mean_tv`, verified by randomized full-vocabulary property tests across `k ∈ {5, 10, 20, 50, 100, 200}`.
+- **Uncertainty-aware `--max-tv` / `--max-cvar1-tv` gating:** `kl compare` / `kl score` now distinguish certified `PASS` (`upper <= limit`), proven `FAIL` (`lower > limit`, also the sole condition for `--early-stop`), and inconclusive `WARN` (`lower <= limit < upper`, blocking `--strict`, `Receipt::unpublishable_waiving`, and `verdict` `class kernel` `PASS`). Terminal output, Markdown tables, and dark PNG fidelity cards display the `[lower..upper]` interval whenever truncation uncertainty is >= 0.05 pp.
+- **Reference identity pinning in `kl diff`:** Persists a canonical `reference_record_sha256` fingerprint of the reference distributions (`Record::distributions_sha256`) on every `Comparison`, and hard-refuses `kl diff` when `reference_record_sha256`, `reference_model`, or `reference_image_digest` differ between reports.
+- **KL logprob validation:** Rejects non-finite, materially positive (`> 1e-4`), or super-unit (`sum > 1.02`) logprobs in `kl compare` and `distribution()` instead of normalizing corrupt records.
+- **Preserved-continuation semantics:** Splits `preserved_items` into `greedy_preserved_items` (zero top-1 flips across `scored_items`) and `confidence_preserved_items` / `confidence_assessed_items` (only items with at least one `>= 1 nat` margin-confident position; items with zero eligible positions report as unassessed rather than preserved).
+- **Clippy & README quickstart:** Fixes Rust 1.101 `clippy::unnecessary_lazy_evaluations` in `src/kl/mod.rs` and updates the `README.md` 60-second quickstart so `base.json` / `cand.json` are created before `sonde-llm compare`.
+
+**Full Changelog**: https://github.com/adrienbrault/sonde-llm/compare/v0.1.11...v0.1.12
+
 ## [v0.1.11]
 
 ### Added
