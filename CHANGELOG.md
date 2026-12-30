@@ -3,6 +3,35 @@
 All notable changes to `sonde-llm` are documented in this file.
 Each release section is extracted automatically by `.github/workflows/release.yml` when publishing a `v*` tag.
 
+## [v0.1.10]
+
+### Added
+- **Fused single-boot `qualify --numerics-ref`:** Runs multi-stream decode-path KL checks right after `--kl-ref` and before `cliff`/full `bench`, automatically matching the first reference's stream count, batch size, depth, generation length, top-k, and seed unless overridden (`--numerics-streams`, `--numerics-batch-size`, `--numerics-depth-tokens`, `--numerics-gen-tokens`, `--numerics-seed`, `--numerics-reset-prefix-cache`, `--numerics-max-kl`, `--numerics-min-top1-pct`, `--numerics-min-median-fork`, `--numerics-no-early-stop`), saving `numerics.json` and `numerics-capture.json` for zero-boot offline `--cand` re-comparisons, and aborting early on `SHIFT`.
+- **Opt-in `qualify` / `bench` compactness knobs (zero `workload.sha256` change when omitted):**
+  - `--floor-max-tokens <N>` and independent `--floor-deep-max-tokens <N>` (`bench.floor_deep_max_tokens`), with `deep_context` reserving `floor_deep_max_tokens` and `floor-deep`/`floor-long` prefix reuse keyed on `CachedRampPrefix::max_words`.
+  - `--floor-cycles <N>` (`bench.floor_cycles`, `1..=10000`) for balanced full prompt-set cycles on `floor@c*`, `sampled@c*`, and `floor-long@c*`.
+  - `--prefill-decode-min-depth <DEPTH>` (`bench.prefill_decode_min_depth`, clamped to the deepest rung so max depth always decodes; `0` decodes every rung) to run shallow prefill rungs with `max_tokens=1` for pure TTFT.
+- **Output flag aliases & engine telemetry parity:** Accepts `--json-out` / `--out` consistently across `measure`, `bench`, `qualify`, and `numerics`; adds `sglang:*` and `llamacpp:*` Prometheus metric aliases plus an engine capability matrix in `README.md`.
+
+### Changed
+- **Faster `qualify` with zero baseline break (Tier 1):**
+  - Reuses `gate`'s validated `PASS` `live/image-ingest` result in `bench` for `receipt.vision` instead of sending a second cold+warm screenshot pair.
+  - Switches `cliff/mixed-prefill` post-prefill recovery to event-driven frame notifications (`SendOpts::frames`), exiting as soon as all decode streams emit a post-prefill frame while frozen streams still wait out the full timeout.
+  - Runs `live/stream-usage` concurrently inside Wave 3's `tokio::join!` while preserving canonical row order.
+  - Reworks floor `--target-rse` to use exact per-prompt slot tracking (`Strata::nth_with_slot`), prompt-blocked within-prompt ANOVA RSE on Cycle 2+ maxed with matched-prompt cycle-mean RSE across every depth `2..=max_depth` (catching mid-cycle coherent drift), and cycle-aligned queue truncation on `K * lcm(L_c)` boundaries.
+- **Faster dev & CI loops:** Tunes `[profile.dev]`, wires `cargo-nextest` in `scripts/qc.sh` and CI, consolidates live integration binaries into `tests/live.rs`, adds `justfile` workflows, and adds BuildKit cache mounts to `Dockerfile`.
+
+### Fixed
+- **Evidence integrity (5 false-positive loopholes closed):**
+  - **`numerics`:** Rejects mismatched stream lengths (`ids`/`top`), stream index mismatches, empty `top_logprobs`, non-finite or positive (`> 1e-6`) raw logits, `top == 0`, mismatched `seed`/`depth_tokens`, merges duplicate colliding `Token::Text` entries without double-counting, and propagates batch-0 errors in `capture_early_stop`; fixes 0-fork short-generation false `SHIFT`.
+  - **`kl diff` & `kl score --early-stop`:** Rejects `top_logprobs == 0`, `positions == 0`, `uncovered > 0`, mismatched total or per-category `positions`, and out-of-range metrics; draws a fresh per-run permutation seed via `getrandom` and stamps `partial:...` on early-stopped `comparison.corpus_sha256`.
+  - **`kl compare`:** Rejects `top_logprobs == 0` and returns `None` from `distribution` on `k == 0` or empty distributions.
+  - **`qualify --continue-on-gate-fail` & `Receipt::unpublishable_waiving`:** Never exits `0` or yields a publishable receipt after fused `--kl-ref` or `--numerics-ref` failures; records `kl/kl` and `numerics/numerics` (`N12`) rows in `gate.json`; rejects `--kl-ref` + bare `--kl-report` name collisions upfront; preserves valid external exact-KL (`exact_vocab: true`) reports while recomputing KL bounds and thresholds rather than trusting a `"PASS"` label.
+  - **`compare --kl`:** Supports `.json.gz`, validates native `sonde-llm/*` reports via `read_comparison`, rejects contradicting `candidate_image_digest` / `image_digest`, and refuses 0-position or uncovered reports instead of rendering lossless `KL 0.0000`.
+- **Security & adaptive floors:** Rejects `..` path segments in `anthropic.path`, contains auto-discovered CWD profile paths within `base_dir`, and raises `ceiling@c*` `--target-rse` minimum rounds from 2 to 3.
+
+**Full Changelog**: https://github.com/adrienbrault/sonde-llm/compare/v0.1.9...v0.1.10
+
 ## [v0.1.9]
 
 ### Fixed
