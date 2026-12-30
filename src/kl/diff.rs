@@ -193,14 +193,43 @@ pub fn diff_reports(base: &Comparison, cand: &Comparison, noise_nats: f64) -> Re
         }
     }
     let mut notes = Vec::new();
-    if base.reference_model != cand.reference_model || base.reference_label != cand.reference_label {
+    if let (Some(br), Some(cr)) = (&base.reference_record_sha256, &cand.reference_record_sha256)
+        && br != cr
+    {
+        return Err(format!("not comparable: reference distributions differ ({br} vs {cr})"));
+    }
+    if base.reference_model != cand.reference_model {
+        return Err(format!(
+            "not comparable: reference models differ ({} vs {})",
+            base.reference_model, cand.reference_model
+        ));
+    }
+    match (&base.reference_image_digest, &cand.reference_image_digest) {
+        (Some(bd), Some(cd)) if bd != cd => {
+            return Err(format!("not comparable: reference image digests differ ({bd} vs {cd})"));
+        }
+        (Some(_), None) | (None, Some(_))
+            if base.reference_record_sha256.is_none() || cand.reference_record_sha256.is_none() =>
+        {
+            return Err(
+                "not comparable: only one report names a reference image digest and no reference_record_sha256 binds them"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+    if base.reference_label != cand.reference_label {
         notes.push(format!(
-            "reference differs: {} ({}) vs {} ({})",
-            base.reference_model,
+            "reference label differs: {} vs {}",
             base.reference_label.as_deref().unwrap_or("-"),
-            cand.reference_model,
             cand.reference_label.as_deref().unwrap_or("-")
         ));
+    }
+    if base.reference_record_sha256.is_none() || cand.reference_record_sha256.is_none() {
+        notes.push(
+            "reference_record_sha256 absent on at least one legacy report; reference distributions not hash-verified"
+                .into(),
+        );
     }
 
     let delta_mean_kl = cand.mean_kl - base.mean_kl;
@@ -486,6 +515,7 @@ mod tests {
             candidate_model: "cand-model".into(),
             candidate_label: Some(label.into()),
             reference_image_digest: None,
+            reference_record_sha256: Some("sha256:ref-dist-1".into()),
             candidate_image_digest: None,
             reference_producer: None,
             candidate_producer: None,
@@ -499,8 +529,11 @@ mod tests {
             p95_kl: mean_kl * 3.5,
             max_kl: 1.5,
             mean_tv: None,
+            mean_tv_upper: None,
             cvar10_tv: None,
+            cvar10_tv_upper: None,
             cvar1_tv: None,
+            cvar1_tv_upper: None,
             answer_nats: None,
             mean_retained_mass: None,
             mean_tv_tail_bound: None,
@@ -513,7 +546,9 @@ mod tests {
             margin_conf_flips: None,
             margin_conf_flip_rate: None,
             scored_items: None,
-            preserved_items: None,
+            greedy_preserved_items: None,
+            confidence_assessed_items: None,
+            confidence_preserved_items: None,
             bootstrap_se: None,
             reference_ppl: None,
             candidate_ppl: None,
@@ -637,5 +672,20 @@ mod tests {
 
         tv_cand.mean_tv = Some(1.5);
         assert!(diff_reports(&tv_base, &tv_cand, 0.002).unwrap_err().contains("TV/CVaR"));
+
+        // Different reference distributions, reference model, or reference image digest must all be refused.
+        let mut diff_ref_dist = noise_cand.clone();
+        diff_ref_dist.reference_record_sha256 = Some("sha256:ref-dist-2".into());
+        assert!(diff_reports(&base, &diff_ref_dist, 0.002).unwrap_err().contains("reference distributions differ"));
+
+        let mut diff_ref_model = noise_cand.clone();
+        diff_ref_model.reference_model = "other-ref".into();
+        assert!(diff_reports(&base, &diff_ref_model, 0.002).unwrap_err().contains("reference models differ"));
+
+        let mut ref_img_a = base.clone();
+        ref_img_a.reference_image_digest = Some("sha256:rev1".into());
+        let mut ref_img_b = noise_cand.clone();
+        ref_img_b.reference_image_digest = Some("sha256:rev2".into());
+        assert!(diff_reports(&ref_img_a, &ref_img_b, 0.002).unwrap_err().contains("reference image digests differ"));
     }
 }

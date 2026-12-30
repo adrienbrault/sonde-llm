@@ -93,21 +93,44 @@ pub(super) fn fidelity_blocker(ev: Option<&FidelityEvidence>, paired_candidate: 
     }
     if let Some(m) = c.thresholds.max_tv {
         match c.mean_tv {
-            Some(tv) if tv.is_finite() && (0.0..=1.0).contains(&tv) && tv <= m => {}
             Some(tv) if !tv.is_finite() || !(0.0..=1.0).contains(&tv) => {
                 breach(format!("mean TV {tv} outside [0, 1] for --max-tv {:.2} %", m * 100.0))
             }
-            Some(tv) => breach(format!("mean TV {:.2} % above --max-tv {:.2} %", tv * 100.0, m * 100.0)),
+            Some(tv) if tv > m => {
+                breach(format!("mean TV lower bound {:.2} % above --max-tv {:.2} %", tv * 100.0, m * 100.0))
+            }
+            Some(tv) => {
+                let upper = c.mean_tv_upper.or_else(|| c.mean_tv_tail_bound.map(|tb| tv + tb));
+                match upper {
+                    Some(u) if u.is_finite() && u <= m => {}
+                    Some(u) => breach(format!(
+                        "mean TV upper bound {:.2} % above --max-tv {:.2} % (inconclusive top-k truncation)",
+                        u * 100.0,
+                        m * 100.0
+                    )),
+                    None => breach(format!("mean TV upper bound missing for --max-tv {:.2} %", m * 100.0)),
+                }
+            }
             None => breach(format!("mean TV missing for --max-tv {:.2} %", m * 100.0)),
         }
     }
     if let Some(m) = c.thresholds.max_cvar1_tv {
         match c.cvar1_tv {
-            Some(c1) if c1.is_finite() && (0.0..=1.0).contains(&c1) && c1 <= m => {}
             Some(c1) if !c1.is_finite() || !(0.0..=1.0).contains(&c1) => {
                 breach(format!("CVaR 1 % TV {c1} outside [0, 1] for --max-cvar1-tv {:.2} %", m * 100.0))
             }
-            Some(c1) => breach(format!("CVaR 1 % TV {:.2} % above --max-cvar1-tv {:.2} %", c1 * 100.0, m * 100.0)),
+            Some(c1) if c1 > m => {
+                breach(format!("CVaR 1 % TV lower bound {:.2} % above --max-cvar1-tv {:.2} %", c1 * 100.0, m * 100.0))
+            }
+            Some(_) => match c.cvar1_tv_upper {
+                Some(u) if u.is_finite() && u <= m => {}
+                Some(u) => breach(format!(
+                    "CVaR 1 % TV upper bound {:.2} % above --max-cvar1-tv {:.2} % (inconclusive top-k truncation)",
+                    u * 100.0,
+                    m * 100.0
+                )),
+                None => breach(format!("CVaR 1 % TV upper bound missing for --max-cvar1-tv {:.2} %", m * 100.0)),
+            },
             None => breach(format!("CVaR 1 % TV missing for --max-cvar1-tv {:.2} %", m * 100.0)),
         }
     }

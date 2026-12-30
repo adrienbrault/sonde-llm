@@ -21,6 +21,7 @@ use std::collections::{BTreeMap, HashMap};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::check::Ctx;
 use crate::http::ApiError;
@@ -55,6 +56,10 @@ const OVERLAP_FLOOR: f64 = 1e-6;
 /// Number of deterministic item-level bootstrap resamples for `BootstrapSe`.
 const BOOTSTRAP_RESAMPLES: usize = 200;
 const BOOTSTRAP_SEED: u64 = 0x504E_4445_424F_4F54;
+/// Upper tolerance on a valid log-probability (allows tiny BF16/FP32 rounding above `ln(1) = 0`, rejects raw logits).
+const MAX_LOGPROB: f64 = 1e-4;
+/// Upper tolerance on the sum of `exp(logprob)` across a position's top-k before rejecting invalid probability mass.
+const MAX_PROB_SUM: f64 = 1.02;
 
 /// One candidate next token.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -185,6 +190,20 @@ pub struct Record {
     /// were not read instead of dropping them unseen.
     #[serde(skip)]
     pub unknown_fields: Vec<String>,
+}
+
+impl Record {
+    /// Deterministic SHA-256 fingerprint of this record's scored distributions (`corpus_sha256`, `top_logprobs`, and
+    /// all item positions/logprobs), independent of timestamps, labels, and host metadata. Used by `kl diff` to
+    /// guarantee two candidate comparisons were measured against the exact same reference distributions.
+    pub fn distributions_sha256(&self) -> String {
+        let payload = json!({
+            "corpus_sha256": &self.corpus_sha256,
+            "top_logprobs": self.top_logprobs,
+            "items": &self.items,
+        });
+        format!("sha256:{}", hex::encode(Sha256::digest(sampled::canonical_json(&payload))))
+    }
 }
 
 /// What sonde knows of the producer of a record it scores: the execution path, and the engine as the server names
@@ -760,11 +779,11 @@ pub async fn score_early_stop(
                 else {
                     continue;
                 };
-                let (Some(d), Some(tm)) = (kl_divergence(&p, &q), tv_distance(&p, &q)) else { continue };
-                let same1 = p.first().map(|x| &x.0) == q.first().map(|x| &x.0);
+                let (Some(d), Some(tm)) = (kl_divergence(&p.probs, &q.probs), tv_distance(&p, &q)) else { continue };
+                let same1 = p.probs.first().map(|x| &x.0) == q.probs.first().map(|x| &x.0);
                 item_kl_sum += d;
-                item_tv_sum += tm.tv;
-                all_tvs_seen.push(tm.tv);
+                item_tv_sum += tm.tv_lower;
+                all_tvs_seen.push(tm.tv_lower);
                 if !same1 {
                     item_t1_miss += 1;
                 }
@@ -1115,6 +1134,9 @@ pub struct Comparison {
     pub candidate_label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_image_digest: Option<String>,
+    /// Canonical SHA-256 fingerprint of the reference record's scored distributions (`Record::distributions_sha256`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_record_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate_image_digest: Option<String>,
     /// The records' producers as written, unknown keys included.
@@ -1135,24 +1157,33 @@ pub struct Comparison {
     pub mean_kl: f64,
     pub p95_kl: f64,
     pub max_kl: f64,
-    /// Mean Total Variation distance `0.5 * sum |p - q|` in `[0, 1]` (exact lower bound on full-vocab TV; true
-    /// full-vocab TV is at most `mean_tv + mean_tv_tail_bound`).
+    /// Guaranteed lower bound on mean full-vocabulary Total Variation distance in `[0, 1]`
+    /// (`mean_tv <= TV_exact <= mean_tv_upper`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_tv: Option<f64>,
-    /// CVaR 10 % of Total Variation distance (mean TV on the worst 10 % of scored positions, in `[0, 1]`).
+    /// Guaranteed upper bound on mean full-vocabulary Total Variation distance in `[0, 1]`
+    /// (`1 - mean_i sum_{k in P_k ∩ Q_k} min(p_k, q_k)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_tv_upper: Option<f64>,
+    /// Guaranteed lower bound on CVaR 10 % of Total Variation distance (`[0, 1]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cvar10_tv: Option<f64>,
-    /// CVaR 1 % of Total Variation distance (mean TV on the worst 1 % of scored positions, in `[0, 1]`).
+    /// Guaranteed upper bound on CVaR 10 % of Total Variation distance (`[0, 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvar10_tv_upper: Option<f64>,
+    /// Guaranteed lower bound on CVaR 1 % of Total Variation distance (`[0, 1]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cvar1_tv: Option<f64>,
-    /// Mean per-item overlap nats `mean_item sum_t -ln max(1 - TV_t, 1e-6)`: `exp(-answer_nats)` is the geometric-mean
-    /// probability that an optimally coupled candidate stays on the reference's path through a full item.
+    /// Guaranteed upper bound on CVaR 1 % of Total Variation distance (`[0, 1]`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvar1_tv_upper: Option<f64>,
+    /// Mean per-item overlap nats `mean_item sum_t -ln max(1 - TV_lower_t, 1e-6)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_nats: Option<f64>,
     /// Mean probability mass retained inside the reference's top-k logprobs (`[0, 1]`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_retained_mass: Option<f64>,
-    /// Exact upper bound on mean top-k TV truncation error (`mean min(p_rest, q_rest)` in `[0, 1]`):
+    /// Width of the mean top-k TV uncertainty interval (`mean_tv_upper - mean_tv` in `[0, 1]`):
     /// `mean_tv <= mean_tv_exact <= mean_tv + mean_tv_tail_bound`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_tv_tail_bound: Option<f64>,
@@ -1180,9 +1211,15 @@ pub struct Comparison {
     /// Number of items with at least one scored position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scored_items: Option<usize>,
-    /// Number of scored items with zero margin-confident (`>= 1 nat`) flips ("preserved continuations").
+    /// Number of scored items with zero top-1 (greedy) flips across all scored positions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preserved_items: Option<usize>,
+    pub greedy_preserved_items: Option<usize>,
+    /// Number of scored items that contained at least one margin-confident (`>= 1 nat`) position.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_assessed_items: Option<usize>,
+    /// Number of confidence-assessed items with zero margin-confident (`>= 1 nat`) flips.
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "preserved_items")]
+    pub confidence_preserved_items: Option<usize>,
     /// Item-level bootstrap standard errors (`±` SE across 200 deterministic resamples over items).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap_se: Option<BootstrapSe>,
@@ -1223,29 +1260,71 @@ enum Key {
     Text(String),
 }
 
-/// One side's top-k as (key, probability), merged by key (two IDs can decode alike), most likely first.
-fn distribution(alts: &[Alt], k: usize, by_id: bool) -> Option<Vec<(Key, f64)>> {
+/// Validated top-k distribution at one position: `(key, probability)` pairs sorted most-likely first, plus an
+/// optional upper bound on any unseen token's probability (`Some(kth_prob)` only when matching by exact token ID and
+/// all `k` distinct token IDs were present).
+struct ParsedDist {
+    probs: Vec<(Key, f64)>,
+    kth_cap: Option<f64>,
+}
+
+/// Validates a single position's scalar and top-k logprobs, rejecting non-finite, materially positive (`> MAX_LOGPROB`),
+/// or super-unit (`sum > MAX_PROB_SUM`) probability distributions rather than silently normalizing corrupt inputs.
+fn validate_position_logprobs(pos: &Position, k: usize, item_id: &str, pi: usize, side: &str) -> Result<(), String> {
+    if let Some(lp) = pos.logprob
+        && (!lp.is_finite() || lp > MAX_LOGPROB)
+    {
+        return Err(format!("invalid {side} logprob {lp} at {item_id} token {pi} (must be finite and <= 0)"));
+    }
+    let mut sum = 0.0_f64;
+    for a in pos.top.iter().take(k) {
+        if !a.logprob.is_finite() || a.logprob > MAX_LOGPROB {
+            return Err(format!(
+                "invalid {side} top-k logprob {} at {item_id} token {pi} (must be finite and <= 0)",
+                a.logprob
+            ));
+        }
+        let p = a.logprob.exp();
+        if !p.is_finite() {
+            return Err(format!("invalid {side} top-k probability at {item_id} token {pi}"));
+        }
+        sum += p;
+    }
+    if sum > MAX_PROB_SUM {
+        return Err(format!("invalid {side} top-k probability sum {sum:.4} > {MAX_PROB_SUM} at {item_id} token {pi}"));
+    }
+    Ok(())
+}
+
+/// One side's top-k as validated [`ParsedDist`] (merged by key when two IDs decode alike), most likely first.
+/// Rejects non-finite, positive (`> MAX_LOGPROB`), or super-unit (`sum > MAX_PROB_SUM`) distributions.
+fn distribution(alts: &[Alt], k: usize, by_id: bool) -> Option<ParsedDist> {
     if k == 0 {
         return None;
     }
     let mut merged: BTreeMap<Key, f64> = BTreeMap::new();
+    let mut raw_sum = 0.0_f64;
     for a in alts.iter().take(k) {
-        if !a.logprob.is_finite() {
+        if !a.logprob.is_finite() || a.logprob > MAX_LOGPROB {
             return None;
         }
         let p = a.logprob.exp();
         if !p.is_finite() {
             return None;
         }
+        raw_sum += p;
         let key = if by_id { Key::Id(a.id?) } else { Key::Text(a.text.clone()?) };
         *merged.entry(key).or_insert(0.0) += p;
     }
-    if merged.is_empty() {
+    if merged.is_empty() || !raw_sum.is_finite() || raw_sum > MAX_PROB_SUM {
         return None;
     }
     let mut v: Vec<(Key, f64)> = merged.into_iter().collect();
     v.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    Some(v)
+    // Only bound unseen tokens by the k-th probability when we have k distinct token IDs (never on text fallback or
+    // truncated lists, where an unseen token could exceed the smallest returned entry).
+    let kth_cap = if by_id && v.len() == k { v.last().map(|x| x.1) } else { None };
+    Some(ParsedDist { probs: v, kth_cap })
 }
 
 /// Forward KL(P || Q) over P's top-k and one bucket for the rest of each distribution. A P token missing from Q's top-k
@@ -1284,44 +1363,67 @@ fn kl_divergence(p: &[(Key, f64)], q: &[(Key, f64)]) -> Option<f64> {
 
 #[derive(Debug, Clone, Copy)]
 struct TvPosition {
-    tv: f64,
+    tv_lower: f64,
+    tv_upper: f64,
     retained_mass: f64,
-    tail_bound: f64,
 }
 
-/// Bounded Total Variation distance `0.5 * (sum_{k in U} |p_k - q_k| + |p_rest - q_rest|)` over the union of both
-/// top-k supports plus the lumped tail. Always in `[0, 1]`, symmetric, free of `FLOOR` sensitivity, and satisfies
-/// `tv <= TV_exact <= tv + min(p_rest, q_rest)` by the triangle inequality.
-fn tv_distance(p: &[(Key, f64)], q: &[(Key, f64)]) -> Option<TvPosition> {
-    if p.iter().any(|x| !x.1.is_finite() || x.1 < 0.0) || q.iter().any(|x| !x.1.is_finite() || x.1 < 0.0) {
+/// Exact tight lower and upper bounds `[tv_lower, tv_upper]` on full-vocabulary Total Variation distance from two
+/// truncated top-k distributions `(P_k, Q_k)`:
+///
+/// Partition the vocabulary into `S = P_k ∩ Q_k`, `A = P_k \ Q_k`, `B = Q_k \ P_k`, and unseen tail `R`.
+/// - Overlap on `S` is fixed: `O_S = sum_{i in S} min(p_i, q_i)`.
+/// - On `A`, each `q_i <= q_cap` (`q_(k)` when `Q_k` has `k` distinct IDs, else `q_rest`), so `O_A <= min(C_A, q_rest)`
+///   with `C_A = sum_{i in A} min(p_i, q_cap)`; symmetrically `O_B <= min(C_B, p_rest)` with `C_B = sum_{i in B} min(q_i, p_cap)`.
+/// - Maximizing `O_S + O_A + O_B + O_R` subject to `O_R <= min(p_rest - p_B, q_rest - q_A)` yields the exact corner
+///   optimum `O_max = O_S + min(p_rest + min(C_A, q_rest), q_rest + min(C_B, p_rest))`, so `tv_lower = 1 - O_max`.
+/// - Minimizing overlap (disjoint unseen tails) gives `O_min = O_S`, so `tv_upper = 1 - O_S`.
+///
+/// Guaranteed `0 <= tv_lower <= TV_exact <= tv_upper <= 1`, symmetric, exact on full vocab, and never widens as `k`
+/// increases.
+fn tv_distance(p: &ParsedDist, q: &ParsedDist) -> Option<TvPosition> {
+    if p.probs.iter().any(|x| !x.1.is_finite() || x.1 < 0.0) || q.probs.iter().any(|x| !x.1.is_finite() || x.1 < 0.0) {
         return None;
     }
-    let p_sum: f64 = p.iter().map(|x| x.1).sum();
+    let p_sum: f64 = p.probs.iter().map(|x| x.1).sum();
     let p_scale = if p_sum > 1.0 { 1.0 / p_sum } else { 1.0 };
     let retained_mass = (p_sum * p_scale).clamp(0.0, 1.0);
     let p_rest = (1.0 - retained_mass).max(0.0);
 
-    let q_sum: f64 = q.iter().map(|x| x.1).sum();
+    let q_sum: f64 = q.probs.iter().map(|x| x.1).sum();
     let q_scale = if q_sum > 1.0 { 1.0 / q_sum } else { 1.0 };
     let q_retained = (q_sum * q_scale).clamp(0.0, 1.0);
     let q_rest = (1.0 - q_retained).max(0.0);
 
-    let qs: HashMap<&Key, f64> = q.iter().map(|(k, v)| (k, *v * q_scale)).collect();
-    let mut l1 = (p_rest - q_rest).abs();
-    for (k, v) in p {
+    let p_cap = p.kth_cap.map_or(p_rest, |c| (c * p_scale).min(p_rest));
+    let q_cap = q.kth_cap.map_or(q_rest, |c| (c * q_scale).min(q_rest));
+
+    let qs: HashMap<&Key, f64> = q.probs.iter().map(|(k, v)| (k, *v * q_scale)).collect();
+    let ps: HashMap<&Key, f64> = p.probs.iter().map(|(k, v)| (k, *v * p_scale)).collect();
+
+    let mut o_s = 0.0_f64;
+    let mut c_a = 0.0_f64;
+    for (k, v) in &p.probs {
         let pi = *v * p_scale;
-        let qi = qs.get(k).copied().unwrap_or(0.0);
-        l1 += (pi - qi).abs();
-    }
-    let ps: HashMap<&Key, f64> = p.iter().map(|(k, v)| (k, *v * p_scale)).collect();
-    for (k, v) in q {
-        if !ps.contains_key(k) {
-            l1 += *v * q_scale;
+        if let Some(&qi) = qs.get(k) {
+            o_s += pi.min(qi);
+        } else {
+            c_a += pi.min(q_cap);
         }
     }
-    let tv = (0.5 * l1).clamp(0.0, 1.0);
-    let tail_bound = p_rest.min(q_rest).clamp(0.0, 1.0);
-    tv.is_finite().then_some(TvPosition { tv, retained_mass, tail_bound })
+    let mut c_b = 0.0_f64;
+    for (k, v) in &q.probs {
+        if !ps.contains_key(k) {
+            let qi = *v * q_scale;
+            c_b += qi.min(p_cap);
+        }
+    }
+    let extra_overlap = (p_rest + c_a.min(q_rest)).min(q_rest + c_b.min(p_rest));
+    let o_max = (o_s + extra_overlap).clamp(0.0, 1.0);
+    let o_min = o_s.clamp(0.0, 1.0);
+    let tv_lower = (1.0 - o_max).clamp(0.0, 1.0);
+    let tv_upper = (1.0 - o_min).clamp(tv_lower, 1.0);
+    (tv_lower.is_finite() && tv_upper.is_finite()).then_some(TvPosition { tv_lower, tv_upper, retained_mass })
 }
 
 /// Conditional Value-at-Risk: exact mean of the largest `ceil(alpha * n).clamp(1, n)` values in `O(n)` time.
@@ -1409,15 +1511,20 @@ fn item_bootstrap_se(item_pairs: &[Vec<(f64, f64)>], resamples: usize) -> Option
     })
 }
 
-/// Bounded Total Variation distance in `[0, 1]` for a single position's top-k logprobs.
+/// Guaranteed lower bound on full-vocabulary Total Variation distance in `[0, 1]` for one position's top-k logprobs.
 pub fn position_tv(reference: &[Alt], candidate: &[Alt], k: usize) -> Option<f64> {
+    position_tv_bounds(reference, candidate, k).map(|(lo, _)| lo)
+}
+
+/// Guaranteed `[tv_lower, tv_upper]` enclosure on full-vocabulary Total Variation distance in `[0, 1]` for one position.
+pub fn position_tv_bounds(reference: &[Alt], candidate: &[Alt], k: usize) -> Option<(f64, f64)> {
     if reference.is_empty() || candidate.is_empty() || k == 0 {
         return None;
     }
     let use_ids = reference.iter().all(|a| a.id.is_some()) && candidate.iter().all(|a| a.id.is_some());
     let p = distribution(reference, k, use_ids)?;
     let q = distribution(candidate, k, use_ids)?;
-    tv_distance(&p, &q).map(|t| t.tv)
+    tv_distance(&p, &q).map(|t| (t.tv_lower, t.tv_upper))
 }
 
 /// `<engine> <version> via <execution>` of a record, for the provenance note.
@@ -1460,7 +1567,7 @@ pub fn position_kl(reference: &[Alt], candidate: &[Alt], k: usize) -> Option<f64
     let use_ids = reference.iter().all(|a| a.id.is_some()) && candidate.iter().all(|a| a.id.is_some());
     let p = distribution(reference, k, use_ids)?;
     let q = distribution(candidate, k, use_ids)?;
-    kl_divergence(&p, &q)
+    kl_divergence(&p.probs, &q.probs)
 }
 
 /// Fast KL canary: scores only enough built-in corpus items to cover `max_positions` scored positions against a
@@ -1582,12 +1689,13 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
             ));
         }
     }
-    let (mut kls, mut tvs, mut top1, mut top5, mut deltas) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut retained_mass_sum, mut tail_bound_sum) = (0.0_f64, 0.0_f64);
+    let (mut kls, mut tvs_lower, mut tvs_upper, mut top1, mut top5, mut deltas) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut retained_mass_sum = 0.0_f64;
     let mut item_pairs: Vec<Vec<(f64, f64)>> = Vec::with_capacity(r.items.len());
     let mut item_overlap_nats: Vec<f64> = Vec::with_capacity(r.items.len());
-    let (mut scored_items, mut preserved_items) = (0usize, 0usize);
+    let (mut scored_items, mut greedy_preserved_items, mut confidence_assessed_items, mut confidence_preserved_items) =
+        (0usize, 0usize, 0usize, 0usize);
     let (mut ref_nll_sum, mut cand_nll_sum, mut ppl_positions) = (0.0f64, 0.0f64, 0usize);
     let (mut high_conf_positions, mut high_conf_flips) = (0usize, 0usize);
     let (mut margin_conf_positions, mut margin_conf_flips) = (0usize, 0usize);
@@ -1624,6 +1732,8 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         let mut item_scored = 0usize;
         let mut cur_item_pairs: Vec<(f64, f64)> = Vec::new();
         let mut cur_overlap_nats = 0.0_f64;
+        let mut item_had_top1_flip = false;
+        let mut item_had_margin_pos = false;
         let mut item_had_margin_flip = false;
         for (pi, (a, b)) in ri.positions.iter().zip(&ci.positions).enumerate() {
             match same_token(a, b) {
@@ -1638,12 +1748,14 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
                 None => unverified += 1,
                 Some(true) => {}
             }
+            validate_position_logprobs(a, k, &ri.id, pi, "reference")?;
+            validate_position_logprobs(b, k, &ri.id, pi, "candidate")?;
             if let (Some(x), Some(y)) = (a.logprob, b.logprob)
                 && x.is_finite()
                 && y.is_finite()
             {
                 deltas.push((x - y).abs());
-                if x <= 1e-6 && y <= 1e-6 {
+                if x <= MAX_LOGPROB && y <= MAX_LOGPROB {
                     ref_nll_sum += (-x).max(0.0);
                     cand_nll_sum += (-y).max(0.0);
                     ppl_positions += 1;
@@ -1658,13 +1770,16 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
                 uncovered += 1;
                 continue;
             };
-            let (Some(d), Some(tm)) = (kl_divergence(&p, &q), tv_distance(&p, &q)) else {
+            let (Some(d), Some(tm)) = (kl_divergence(&p.probs, &q.probs), tv_distance(&p, &q)) else {
                 uncovered += 1;
                 continue;
             };
             item_scored += 1;
-            let same1 = p.first().map(|x| &x.0) == q.first().map(|x| &x.0);
-            let high_conf = p.first().is_some_and(|x| x.1 >= HIGH_CONF_THRESHOLD);
+            let same1 = p.probs.first().map(|x| &x.0) == q.probs.first().map(|x| &x.0);
+            if !same1 {
+                item_had_top1_flip = true;
+            }
+            let high_conf = p.probs.first().is_some_and(|x| x.1 >= HIGH_CONF_THRESHOLD);
             let flipped_hc = high_conf && !same1;
             if high_conf {
                 high_conf_positions += 1;
@@ -1674,34 +1789,36 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
             }
             // Margin-confident flip (ln(p1 / p2) >= 1.0 nat, i.e. p1 / p2 >= e): requires k >= 2 so the runner-up is known.
             let margin_conf = k >= 2 && {
-                let p_sum: f64 = p.iter().map(|x| x.1).sum();
+                let p_sum: f64 = p.probs.iter().map(|x| x.1).sum();
                 let p_scale = if p_sum > 1.0 { 1.0 / p_sum } else { 1.0 };
-                let p0 = p.first().map_or(0.0, |x| x.1) * p_scale;
+                let p0 = p.probs.first().map_or(0.0, |x| x.1) * p_scale;
                 let p_rest = (1.0 - tm.retained_mass).max(0.0);
-                let p1 = p.get(1).map_or(p_rest, |x| x.1 * p_scale);
+                let p1 = p.probs.get(1).map_or(p_rest, |x| x.1 * p_scale);
                 p0 > 0.0 && (p1 <= 0.0 || (p0 / p1).ln() >= MARGIN_CONF_NATS)
             };
             let flipped_mc = margin_conf && !same1;
             if margin_conf {
                 margin_conf_positions += 1;
+                item_had_margin_pos = true;
                 if flipped_mc {
                     margin_conf_flips += 1;
                     item_had_margin_flip = true;
                 }
             }
-            let n5 = p.len().min(q.len()).clamp(1, 5);
-            let shared5 = p.iter().take(5).filter(|(key, _)| q.iter().take(5).any(|(o, _)| o == key)).count();
+            let n5 = p.probs.len().min(q.probs.len()).clamp(1, 5);
+            let shared5 =
+                p.probs.iter().take(5).filter(|(key, _)| q.probs.iter().take(5).any(|(o, _)| o == key)).count();
             kls.push(d);
-            tvs.push(tm.tv);
+            tvs_lower.push(tm.tv_lower);
+            tvs_upper.push(tm.tv_upper);
             retained_mass_sum += tm.retained_mass;
-            tail_bound_sum += tm.tail_bound;
-            cur_item_pairs.push((d, tm.tv));
-            cur_overlap_nats += -((1.0 - tm.tv).max(OVERLAP_FLOOR)).ln();
+            cur_item_pairs.push((d, tm.tv_lower));
+            cur_overlap_nats += -((1.0 - tm.tv_lower).max(OVERLAP_FLOOR)).ln();
             top1.push(f64::from(u8::from(same1)));
             top5.push((shared5 as f64 / n5 as f64).min(1.0));
             let e = cats.entry(ri.category.clone()).or_default();
             e.kls.push(d);
-            e.tvs.push(tm.tv);
+            e.tvs.push(tm.tv_lower);
             e.top1.push(f64::from(u8::from(same1)));
             if high_conf {
                 e.hc_pos += 1;
@@ -1749,8 +1866,14 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         }
         if item_scored > 0 {
             scored_items += 1;
-            if k >= 2 && !item_had_margin_flip {
-                preserved_items += 1;
+            if !item_had_top1_flip {
+                greedy_preserved_items += 1;
+            }
+            if k >= 2 && item_had_margin_pos {
+                confidence_assessed_items += 1;
+                if !item_had_margin_flip {
+                    confidence_preserved_items += 1;
+                }
             }
             item_pairs.push(cur_item_pairs);
             item_overlap_nats.push(cur_overlap_nats);
@@ -1801,14 +1924,18 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         .collect();
     let mean = |v: &[f64]| crate::stats::mean(v).unwrap_or(0.0);
     let (mean_kl, top1_agreement) = (mean(&kls), mean(&top1));
-    let mean_tv_opt = (!tvs.is_empty()).then(|| mean(&tvs));
-    let cvar10_tv_opt = cvar(&tvs, 0.10);
-    let cvar1_tv_opt = cvar(&tvs, 0.01);
+    let mean_tv_opt = (!tvs_lower.is_empty()).then(|| mean(&tvs_lower));
+    let mean_tv_upper_opt = (!tvs_upper.is_empty()).then(|| mean(&tvs_upper));
+    let cvar10_tv_opt = cvar(&tvs_lower, 0.10);
+    let cvar10_tv_upper_opt = cvar(&tvs_upper, 0.10);
+    let cvar1_tv_opt = cvar(&tvs_lower, 0.01);
+    let cvar1_tv_upper_opt = cvar(&tvs_upper, 0.01);
     let answer_nats_opt = (!item_overlap_nats.is_empty()).then(|| mean(&item_overlap_nats));
-    let mean_retained_mass_opt = (!tvs.is_empty()).then_some(retained_mass_sum / tvs.len() as f64);
-    let mean_tv_tail_bound_opt = (!tvs.is_empty()).then_some(tail_bound_sum / tvs.len() as f64);
+    let mean_retained_mass_opt = (!tvs_lower.is_empty()).then_some(retained_mass_sum / tvs_lower.len() as f64);
+    let mean_tv_tail_bound_opt = mean_tv_opt.zip(mean_tv_upper_opt).map(|(lo, hi)| (hi - lo).max(0.0));
     let bootstrap_se = item_bootstrap_se(&item_pairs, BOOTSTRAP_RESAMPLES);
     let mut breaches = Vec::new();
+    let mut tv_inconclusive = false;
     if kls.is_empty() {
         notes.push("no position carried logprobs on both sides".into());
     } else {
@@ -1818,15 +1945,37 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         if let Some(m) = t.min_top1.filter(|m| top1_agreement < *m) {
             breaches.push(format!("top-1 agreement {:.2} % below --min-top1 {m}", top1_agreement * 100.0));
         }
-        if let (Some(m), Some(tv)) = (t.max_tv, mean_tv_opt)
-            && tv > m
-        {
-            breaches.push(format!("mean TV {:.2} % above --max-tv {:.2} %", tv * 100.0, m * 100.0));
+        if let (Some(m), Some(lo), Some(hi)) = (t.max_tv, mean_tv_opt, mean_tv_upper_opt) {
+            if lo > m {
+                breaches.push(format!("mean TV lower bound {:.2} % above --max-tv {:.2} %", lo * 100.0, m * 100.0));
+            } else if hi > m {
+                tv_inconclusive = true;
+                notes.push(format!(
+                    "inconclusive --max-tv {:.2} %: exact full-vocab mean TV lies in [{:.2} %, {:.2} %] (increase \
+                     --top-logprobs or score full-vocab logits)",
+                    m * 100.0,
+                    lo * 100.0,
+                    hi * 100.0
+                ));
+            }
         }
-        if let (Some(m), Some(c1)) = (t.max_cvar1_tv, cvar1_tv_opt)
-            && c1 > m
-        {
-            breaches.push(format!("CVaR 1 % TV {:.2} % above --max-cvar1-tv {:.2} %", c1 * 100.0, m * 100.0));
+        if let (Some(m), Some(lo), Some(hi)) = (t.max_cvar1_tv, cvar1_tv_opt, cvar1_tv_upper_opt) {
+            if lo > m {
+                breaches.push(format!(
+                    "CVaR 1 % TV lower bound {:.2} % above --max-cvar1-tv {:.2} %",
+                    lo * 100.0,
+                    m * 100.0
+                ));
+            } else if hi > m {
+                tv_inconclusive = true;
+                notes.push(format!(
+                    "inconclusive --max-cvar1-tv {:.2} %: exact full-vocab CVaR 1 % TV lies in [{:.2} %, {:.2} %] \
+                     (increase --top-logprobs or score full-vocab logits)",
+                    m * 100.0,
+                    lo * 100.0,
+                    hi * 100.0
+                ));
+            }
         }
     }
     if !t.is_judged() {
@@ -1893,7 +2042,7 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
     };
     let status = if !breaches.is_empty() {
         Status::Fail
-    } else if kls.is_empty() || uncovered > 0 {
+    } else if kls.is_empty() || uncovered > 0 || tv_inconclusive {
         Status::Warn
     } else {
         Status::Pass
@@ -1922,7 +2071,9 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         (None, None, None)
     };
     let scored_items_opt = (scored_items > 0).then_some(scored_items);
-    let preserved_items_opt = (scored_items > 0 && k >= 2).then_some(preserved_items);
+    let greedy_preserved_opt = (scored_items > 0).then_some(greedy_preserved_items);
+    let confidence_assessed_opt = (scored_items > 0 && k >= 2).then_some(confidence_assessed_items);
+    let confidence_preserved_opt = (scored_items > 0 && k >= 2).then_some(confidence_preserved_items);
     Ok(Comparison {
         schema: COMPARE_SCHEMA.into(),
         need: NEED.into(),
@@ -1932,6 +2083,7 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         candidate_model: c.model.clone(),
         candidate_label: c.label.clone(),
         reference_image_digest: r.image_digest.clone(),
+        reference_record_sha256: Some(r.distributions_sha256()),
         candidate_image_digest: c.image_digest.clone(),
         reference_producer: r.producer.clone(),
         candidate_producer: c.producer.clone(),
@@ -1945,8 +2097,11 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         p95_kl: crate::stats::percentile(&kls, 0.95).unwrap_or(0.0),
         max_kl: kls.iter().copied().fold(0.0, f64::max),
         mean_tv: mean_tv_opt,
+        mean_tv_upper: mean_tv_upper_opt,
         cvar10_tv: cvar10_tv_opt,
+        cvar10_tv_upper: cvar10_tv_upper_opt,
         cvar1_tv: cvar1_tv_opt,
+        cvar1_tv_upper: cvar1_tv_upper_opt,
         answer_nats: answer_nats_opt,
         mean_retained_mass: mean_retained_mass_opt,
         mean_tv_tail_bound: mean_tv_tail_bound_opt,
@@ -1959,7 +2114,9 @@ pub fn compare(r: &Record, c: &Record, t: Thresholds) -> Result<Comparison, Stri
         margin_conf_flips: mc_flips_opt,
         margin_conf_flip_rate: mc_rate_opt,
         scored_items: scored_items_opt,
-        preserved_items: preserved_items_opt,
+        greedy_preserved_items: greedy_preserved_opt,
+        confidence_assessed_items: confidence_assessed_opt,
+        confidence_preserved_items: confidence_preserved_opt,
         bootstrap_se,
         reference_ppl,
         candidate_ppl,
@@ -2039,16 +2196,22 @@ impl Comparison {
         s += "\n";
         if let Some(tv) = self.mean_tv {
             let se = self.bootstrap_se.as_ref();
-            let fmt_pct = |v: f64, se_v: Option<f64>| match se_v {
-                Some(e) => format!("{:.2} ± {:.2} %", v * 100.0, e * 100.0),
-                None => format!("{:.2} %", v * 100.0),
+            let fmt_interval = |lo: f64, hi: Option<f64>, se_v: Option<f64>| {
+                let core = match hi {
+                    Some(u) if (u - lo) >= 0.0005 => format!("{:.2}..{:.2}", lo * 100.0, u * 100.0),
+                    _ => format!("{:.2}", lo * 100.0),
+                };
+                match se_v {
+                    Some(e) => format!("{core} ± {:.2} %", e * 100.0),
+                    None => format!("{core} %"),
+                }
             };
-            s += &format!("TV: mean {}", fmt_pct(tv, se.map(|b| b.mean_tv)));
+            s += &format!("TV: mean {}", fmt_interval(tv, self.mean_tv_upper, se.map(|b| b.mean_tv)));
             if let Some(c10) = self.cvar10_tv {
-                s += &format!(", CVaR 10% {}", fmt_pct(c10, se.map(|b| b.cvar10_tv)));
+                s += &format!(", CVaR 10% {}", fmt_interval(c10, self.cvar10_tv_upper, se.map(|b| b.cvar10_tv)));
             }
             if let Some(c1) = self.cvar1_tv {
-                s += &format!(", CVaR 1% {}", fmt_pct(c1, se.map(|b| b.cvar1_tv)));
+                s += &format!(", CVaR 1% {}", fmt_interval(c1, self.cvar1_tv_upper, se.map(|b| b.cvar1_tv)));
             }
             if let Some(an) = self.answer_nats {
                 s += &format!("; answer nats {an:.3}");
@@ -2063,12 +2226,29 @@ impl Comparison {
         {
             let rate = self.margin_conf_flip_rate.unwrap_or(mcf as f64 / mcp as f64) * 100.0;
             s += &format!("confident flips (margin >= {:.1} nat): {rate:.4} % ({mcf}/{mcp})", MARGIN_CONF_NATS);
-            if let (Some(pres), Some(tot)) = (self.preserved_items, self.scored_items)
+            if let (Some(pres), Some(assessed)) = (self.confidence_preserved_items, self.confidence_assessed_items)
+                && assessed > 0
+            {
+                let unassessed = self.scored_items.unwrap_or(assessed).saturating_sub(assessed);
+                let extra = if unassessed > 0 { format!(", {unassessed} unassessed") } else { String::new() };
+                s += &format!(
+                    "; confidence-preserved {pres}/{assessed} ({:.1} %{extra})",
+                    pres as f64 * 100.0 / assessed as f64
+                );
+            }
+            if let (Some(gp), Some(tot)) = (self.greedy_preserved_items, self.scored_items)
                 && tot > 0
             {
-                s += &format!("; preserved continuations {pres}/{tot} ({:.1} %)", pres as f64 * 100.0 / tot as f64);
+                s += &format!("; greedy-preserved {gp}/{tot}");
             }
             s += "\n";
+        } else if let (Some(gp), Some(tot)) = (self.greedy_preserved_items, self.scored_items)
+            && tot > 0
+        {
+            s += &format!(
+                "greedy-preserved items: {gp}/{tot} ({:.1} %); confidence-preserved: unassessed (0 eligible)\n",
+                gp as f64 * 100.0 / tot as f64
+            );
         }
         if let (Some(hcp), Some(hcf)) = (self.high_conf_positions, self.high_conf_flips)
             && hcp > 0
@@ -2185,9 +2365,15 @@ pub struct KlSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mean_tv: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_tv_upper: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cvar10_tv: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvar10_tv_upper: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cvar1_tv: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvar1_tv_upper: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer_nats: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2209,7 +2395,11 @@ pub struct KlSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scored_items: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preserved_items: Option<usize>,
+    pub greedy_preserved_items: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_assessed_items: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "preserved_items")]
+    pub confidence_preserved_items: Option<usize>,
     /// Mean candidate-minus-reference negative log-likelihood in nats (`ln(candidate_ppl / reference_ppl)`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delta_nll: Option<f64>,
@@ -2257,8 +2447,11 @@ impl From<&Comparison> for KlSummary {
             mean_kl: c.mean_kl,
             p95_kl: c.p95_kl,
             mean_tv: c.mean_tv,
+            mean_tv_upper: c.mean_tv_upper,
             cvar10_tv: c.cvar10_tv,
+            cvar10_tv_upper: c.cvar10_tv_upper,
             cvar1_tv: c.cvar1_tv,
+            cvar1_tv_upper: c.cvar1_tv_upper,
             answer_nats: c.answer_nats,
             mean_retained_mass: c.mean_retained_mass,
             mean_tv_tail_bound: c.mean_tv_tail_bound,
@@ -2270,7 +2463,9 @@ impl From<&Comparison> for KlSummary {
             margin_conf_positions: c.margin_conf_positions,
             margin_conf_flips: c.margin_conf_flips,
             scored_items: c.scored_items,
-            preserved_items: c.preserved_items,
+            greedy_preserved_items: c.greedy_preserved_items,
+            confidence_assessed_items: c.confidence_assessed_items,
+            confidence_preserved_items: c.confidence_preserved_items,
             delta_nll,
             exact_vocab: None,
             text_tier: c.text_tier,
@@ -2287,7 +2482,7 @@ mod tests {
     }
 
     fn dist(ps: &[(u64, f64)]) -> Vec<(Key, f64)> {
-        distribution(&alts(ps), 20, true).unwrap()
+        distribution(&alts(ps), 20, true).unwrap().probs
     }
 
     #[test]
@@ -2662,29 +2857,33 @@ mod tests {
 
     #[test]
     fn tv_cvar_tail_bound_margin_flips_preserved_and_bootstrap_se() {
-        // 1. Exact TV, symmetry, Pinsker's inequality (TV <= sqrt(KL / 2)), and tight truncation error bound:
-        //    TV_lower <= TV_exact <= TV_lower + min(p_rest, q_rest).
-        let p_full = dist(&[(1, 0.50), (2, 0.30), (3, 0.15), (4, 0.05)]);
-        let q_full = dist(&[(1, 0.35), (2, 0.35), (3, 0.25), (4, 0.05)]);
+        // 1. Exact TV, symmetry, Pinsker's inequality (TV <= sqrt(KL / 2)), and tight truncation enclosure:
+        //    TV_lower <= TV_exact <= TV_upper.
+        let p_full = distribution(&alts(&[(1, 0.50), (2, 0.30), (3, 0.15), (4, 0.05)]), 4, true).unwrap();
+        let q_full = distribution(&alts(&[(1, 0.35), (2, 0.35), (3, 0.25), (4, 0.05)]), 4, true).unwrap();
         let tv_exact = tv_distance(&p_full, &q_full).unwrap();
         let tv_sym = tv_distance(&q_full, &p_full).unwrap();
-        let kl_exact = kl_divergence(&p_full, &q_full).unwrap();
-        assert!((tv_exact.tv - 0.15).abs() < 1e-12, "exact TV={}", tv_exact.tv);
-        assert!((tv_exact.tv - tv_sym.tv).abs() < 1e-12, "TV must be symmetric");
-        assert!(tv_exact.tv <= (kl_exact / 2.0).sqrt() + 1e-12, "Pinsker violated: tv={} kl={kl_exact}", tv_exact.tv);
-        assert!(tv_exact.tail_bound < 1e-12);
-
-        // Truncated to top-2: p_rest = 0.20, q_rest = 0.30 -> tail_bound = min(0.20, 0.30) = 0.20.
-        let p_top2 = dist(&[(1, 0.50), (2, 0.30)]);
-        let q_top2 = dist(&[(1, 0.35), (2, 0.35)]);
-        let tv_trunc = tv_distance(&p_top2, &q_top2).unwrap();
-        assert!((tv_trunc.tail_bound - 0.20).abs() < 1e-12, "{tv_trunc:?}");
+        let kl_exact = kl_divergence(&p_full.probs, &q_full.probs).unwrap();
+        assert!((tv_exact.tv_lower - 0.15).abs() < 1e-12, "exact TV={}", tv_exact.tv_lower);
+        assert!((tv_exact.tv_upper - 0.15).abs() < 1e-12, "exact TV upper={}", tv_exact.tv_upper);
+        assert!((tv_exact.tv_lower - tv_sym.tv_lower).abs() < 1e-12, "TV must be symmetric");
         assert!(
-            tv_trunc.tv <= tv_exact.tv + 1e-12 && tv_exact.tv <= tv_trunc.tv + tv_trunc.tail_bound + 1e-12,
-            "truncation bound failed: lower={} exact={} bound={}",
-            tv_trunc.tv,
-            tv_exact.tv,
-            tv_trunc.tail_bound
+            tv_exact.tv_lower <= (kl_exact / 2.0).sqrt() + 1e-12,
+            "Pinsker violated: tv={} kl={kl_exact}",
+            tv_exact.tv_lower
+        );
+
+        // Truncated to top-2: O_S = 0.35 + 0.30 = 0.65, p_rest = 0.20, q_rest = 0.30 -> [0.15, 0.35].
+        let p_top2 = distribution(&alts(&[(1, 0.50), (2, 0.30)]), 2, true).unwrap();
+        let q_top2 = distribution(&alts(&[(1, 0.35), (2, 0.35)]), 2, true).unwrap();
+        let tv_trunc = tv_distance(&p_top2, &q_top2).unwrap();
+        assert!((tv_trunc.tv_lower - 0.15).abs() < 1e-12 && (tv_trunc.tv_upper - 0.35).abs() < 1e-12, "{tv_trunc:?}");
+        assert!(
+            tv_trunc.tv_lower <= tv_exact.tv_lower + 1e-12 && tv_exact.tv_lower <= tv_trunc.tv_upper + 1e-12,
+            "truncation bound failed: lower={} exact={} upper={}",
+            tv_trunc.tv_lower,
+            tv_exact.tv_lower,
+            tv_trunc.tv_upper
         );
 
         // 2. CVaR exact O(n) selection & monotonicity: cvar1 >= cvar10 >= mean_tv.
@@ -2771,11 +2970,28 @@ mod tests {
         // p >= 0.90 only saw the 2 positions in item 0 (0 flips!), while margin >= 1 nat caught the 0.65 vs 0.15 flip!
         assert_eq!((cmp.high_conf_positions, cmp.high_conf_flips), (Some(2), Some(0)));
         assert_eq!((cmp.margin_conf_positions, cmp.margin_conf_flips), (Some(3), Some(1)));
-        // 1 of 2 items preserved (item 0 had 0 margin>=1 flips; item 1 had 1).
-        assert_eq!((cmp.scored_items, cmp.preserved_items), (Some(2), Some(1)));
+        // 1 of 2 items confidence-preserved and 1 of 2 greedy-preserved (item 0 clean, item 1 flipped).
+        assert_eq!(
+            (
+                cmp.scored_items,
+                cmp.greedy_preserved_items,
+                cmp.confidence_assessed_items,
+                cmp.confidence_preserved_items
+            ),
+            (Some(2), Some(1), Some(2), Some(1))
+        );
         // CVaR monotonicity & answer nats > 0.
-        let (mtv, c10, c1) = (cmp.mean_tv.unwrap(), cmp.cvar10_tv.unwrap(), cmp.cvar1_tv.unwrap());
-        assert!(c1 >= c10 && c10 >= mtv && mtv > 0.0, "mtv={mtv} c10={c10} c1={c1}");
+        let (mtv, mtv_u, c10, c1, c1_u) = (
+            cmp.mean_tv.unwrap(),
+            cmp.mean_tv_upper.unwrap(),
+            cmp.cvar10_tv.unwrap(),
+            cmp.cvar1_tv.unwrap(),
+            cmp.cvar1_tv_upper.unwrap(),
+        );
+        assert!(
+            mtv_u >= mtv && c1_u >= c1 && c1 >= c10 && c10 >= mtv && mtv > 0.0,
+            "mtv={mtv}..{mtv_u} c10={c10} c1={c1}..{c1_u}"
+        );
         assert!(cmp.answer_nats.unwrap() > 0.0);
         // Item-level bootstrap SE is populated and deterministic across calls.
         let se = cmp.bootstrap_se.as_ref().expect("bootstrap_se over 2 items");
@@ -2795,8 +3011,200 @@ mod tests {
         let term = cmp.terminal();
         assert!(term.contains("TV: mean") && term.contains("CVaR 10%") && term.contains("CVaR 1%"), "{term}");
         assert!(
-            term.contains("confident flips (margin >= 1.0 nat)") && term.contains("preserved continuations 1/2"),
+            term.contains("confident flips (margin >= 1.0 nat)")
+                && term.contains("confidence-preserved 1/2")
+                && term.contains("greedy-preserved 1/2"),
             "{term}"
         );
+    }
+
+    #[test]
+    fn tv_bounds_enclose_exact_tv_and_satisfy_all_randomized_invariants() {
+        // 1. Exact 21-token top-20 turnover counterexample: tokens 1..19 = 5%, token 20/21 swap 2.51% <-> 2.49%.
+        // Exact full-vocab TV is 0.02% (0.0002), NOT 2.51%!
+        let mut p20: Vec<Alt> =
+            (1..=19u64).map(|id| Alt { id: Some(id), text: Some(format!("t{id}")), logprob: 0.05f64.ln() }).collect();
+        p20.push(Alt { id: Some(20), text: Some("t20".into()), logprob: 0.0251f64.ln() });
+        let mut q20: Vec<Alt> =
+            (1..=19u64).map(|id| Alt { id: Some(id), text: Some(format!("t{id}")), logprob: 0.05f64.ln() }).collect();
+        q20.push(Alt { id: Some(21), text: Some("t21".into()), logprob: 0.0251f64.ln() });
+        let (lo, hi) = position_tv_bounds(&p20, &q20, 20).unwrap();
+        let exact = 0.0002;
+        assert!((lo - exact).abs() < 1e-12, "lower bound should be exact 0.0002, got {lo}");
+        assert!(lo <= exact + 1e-12 && exact <= hi + 1e-12, "enclosure failed: [{lo}, {hi}] vs {exact}");
+
+        // 2. Identical top-20 holding 90% mass + 10% unseen tail: TV lies in [0%, 10%], so --max-tv 1% MUST WARN.
+        let top20_90: Vec<Alt> =
+            (1..=20u64).map(|id| Alt { id: Some(id), text: Some(format!("t{id}")), logprob: 0.045f64.ln() }).collect();
+        let mk_single = |top: Vec<Alt>| Record {
+            schema: SCHEMA.into(),
+            tool: ToolInfo::default(),
+            created_utc: "2026-12-30T00:00:00Z".into(),
+            model: "m".into(),
+            label: None,
+            image_digest: None,
+            method: PROMPT_LOGPROBS.into(),
+            corpus_sha256: "sha256:tail-warn".into(),
+            top_logprobs: 20,
+            items: vec![Item {
+                id: "tail".into(),
+                category: "prose".into(),
+                positions: vec![
+                    Position { id: Some(0), ..Default::default() },
+                    Position { id: Some(1), text: Some("t1".into()), logprob: Some(0.045f64.ln()), top },
+                ],
+            }],
+            producer: None,
+            text_tier: None,
+            unknown_fields: Vec::new(),
+        };
+        let r_tail = mk_single(top20_90.clone());
+        let c_tail = mk_single(top20_90);
+        let warn_cmp = compare(&r_tail, &c_tail, Thresholds { max_tv: Some(0.01), ..Default::default() }).unwrap();
+        assert_eq!(warn_cmp.status, Status::Warn, "inconclusive [0%, 10%] vs 1% must WARN, not PASS");
+        assert!(warn_cmp.notes.iter().any(|n| n.contains("inconclusive --max-tv")), "{:?}", warn_cmp.notes);
+        assert!((warn_cmp.mean_tv.unwrap() - 0.0).abs() < 1e-12);
+        assert!((warn_cmp.mean_tv_upper.unwrap() - 0.10).abs() < 1e-12);
+        // When threshold >= upper bound (10%), it certifies PASS!
+        let pass_cmp = compare(&r_tail, &c_tail, Thresholds { max_tv: Some(0.11), ..Default::default() }).unwrap();
+        assert_eq!(pass_cmp.status, Status::Pass);
+
+        // 3. Invalid positive logprob (+3.2) and super-unit sum must be rejected (Err on compare, None on distribution).
+        let mut bad_rec = r_tail.clone();
+        bad_rec.items[0].positions[1].top[0].logprob = 3.2;
+        assert!(distribution(&bad_rec.items[0].positions[1].top, 20, true).is_none());
+        let err = compare(&bad_rec, &bad_rec, Thresholds::default()).unwrap_err();
+        assert!(err.contains("invalid") && err.contains("logprob"), "{err}");
+
+        // 4. [0.51, 0.49] -> [0.49, 0.51]: 0% top-1, 0 margin-confident positions -> greedy 0/1, confidence unassessed (0/0).
+        let r_tie = mk_single(alts(&[(1, 0.51), (2, 0.49)]));
+        let c_tie = mk_single(alts(&[(2, 0.51), (1, 0.49)]));
+        let tie_cmp = compare(&r_tie, &c_tie, Thresholds::default()).unwrap();
+        assert_eq!(tie_cmp.top1_agreement, 0.0);
+        assert_eq!(tie_cmp.margin_conf_positions, Some(0));
+        assert_eq!(
+            (
+                tie_cmp.scored_items,
+                tie_cmp.greedy_preserved_items,
+                tie_cmp.confidence_assessed_items,
+                tie_cmp.confidence_preserved_items
+            ),
+            (Some(1), Some(0), Some(0), Some(0))
+        );
+        assert!(
+            tie_cmp.terminal().contains("greedy-preserved items: 0/1") && tie_cmp.terminal().contains("unassessed")
+        );
+
+        // 5. Randomized full-vocabulary property tests over 200 Zipf + Dirichlet-like 200-token distributions across
+        //    k in {5, 10, 20, 50, 100, 200}: enclosure, monotonicity in k, full-vocab exactness, identity zero lower,
+        //    symmetry, and CVaR enclosure.
+        let mut rng: u64 = 0xD157_A4CE_2026_0112;
+        let mut next_u64 = || -> u64 {
+            rng = rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = rng;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        let mut next_f64 = || -> f64 { ((next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64)) };
+
+        let vocab = 200usize;
+        let ks = [5usize, 10, 20, 50, 100, vocab];
+        let trials = 200usize;
+        let mut exact_tvs = Vec::with_capacity(trials);
+        let mut lo_by_k: Vec<Vec<f64>> = vec![Vec::with_capacity(trials); ks.len()];
+        let mut hi_by_k: Vec<Vec<f64>> = vec![Vec::with_capacity(trials); ks.len()];
+
+        for t in 0..trials {
+            // Mix heavy-tail Zipf (alpha ~ 0.8..2.2) with random small/large logit noise so top-k turnover occurs often.
+            let alpha = 0.8 + 1.4 * next_f64();
+            let noise_scale = if t % 3 == 0 {
+                0.15
+            } else if t % 3 == 1 {
+                0.8
+            } else {
+                2.5
+            };
+            let mut p_full = Vec::with_capacity(vocab);
+            let mut q_full = Vec::with_capacity(vocab);
+            let (mut ps, mut qs) = (0.0, 0.0);
+            for i in 0..vocab {
+                let base = ((i + 1) as f64).powf(-alpha);
+                let l_p = base.ln() + (next_f64() - 0.5) * 0.5;
+                let l_q = l_p + (next_f64() - 0.5) * noise_scale;
+                let ep = l_p.exp();
+                let eq = l_q.exp();
+                p_full.push(ep);
+                q_full.push(eq);
+                ps += ep;
+                qs += eq;
+            }
+            for x in &mut p_full {
+                *x /= ps;
+            }
+            for x in &mut q_full {
+                *x /= qs;
+            }
+            let exact_tv: f64 = 0.5 * p_full.iter().zip(&q_full).map(|(a, b)| (a - b).abs()).sum::<f64>();
+            exact_tvs.push(exact_tv);
+
+            let mut p_alts: Vec<Alt> = p_full
+                .iter()
+                .enumerate()
+                .map(|(i, &prob)| Alt { id: Some(i as u64), text: Some(format!("t{i}")), logprob: prob.ln() })
+                .collect();
+            let mut q_alts: Vec<Alt> = q_full
+                .iter()
+                .enumerate()
+                .map(|(i, &prob)| Alt { id: Some(i as u64), text: Some(format!("t{i}")), logprob: prob.ln() })
+                .collect();
+            p_alts.sort_by(|a, b| b.logprob.total_cmp(&a.logprob));
+            q_alts.sort_by(|a, b| b.logprob.total_cmp(&a.logprob));
+
+            let mut prev_lo = 0.0_f64;
+            let mut prev_hi = 1.0_f64;
+            for (ki, &k) in ks.iter().enumerate() {
+                let (lo, hi) = position_tv_bounds(&p_alts[..k], &q_alts[..k], k).unwrap();
+                // Enclosure: lo <= exact <= hi
+                assert!(
+                    lo <= exact_tv + 1e-11 && exact_tv <= hi + 1e-11,
+                    "trial {t} k={k}: [{lo}, {hi}] failed to enclose exact {exact_tv}"
+                );
+                // Monotonicity: increasing k never widens the interval
+                assert!(
+                    lo + 1e-11 >= prev_lo && hi <= prev_hi + 1e-11,
+                    "trial {t} k={k}: interval [{lo}, {hi}] widened vs [{prev_lo}, {prev_hi}]"
+                );
+                // Symmetry: TV(P, Q) == TV(Q, P)
+                let (lo_sym, hi_sym) = position_tv_bounds(&q_alts[..k], &p_alts[..k], k).unwrap();
+                assert!((lo - lo_sym).abs() < 1e-12 && (hi - hi_sym).abs() < 1e-12, "symmetry violated at k={k}");
+                // Identical distributions have zero lower bound
+                let (lo_id, _) = position_tv_bounds(&p_alts[..k], &p_alts[..k], k).unwrap();
+                assert!(lo_id <= 1e-12, "identical distribution lower bound {lo_id} > 0 at k={k}");
+                // Full vocabulary is exact
+                if k == vocab {
+                    assert!(
+                        (lo - exact_tv).abs() < 1e-10 && (hi - exact_tv).abs() < 1e-10,
+                        "full vocab not exact: [{lo}, {hi}] vs {exact_tv}"
+                    );
+                }
+                prev_lo = lo;
+                prev_hi = hi;
+                lo_by_k[ki].push(lo);
+                hi_by_k[ki].push(hi);
+            }
+        }
+        // CVaR 10% and CVaR 1% enclosure across all k
+        for alpha in [0.10, 0.01] {
+            let exact_cvar = cvar(&exact_tvs, alpha).unwrap();
+            for (ki, &k) in ks.iter().enumerate() {
+                let lo_cvar = cvar(&lo_by_k[ki], alpha).unwrap();
+                let hi_cvar = cvar(&hi_by_k[ki], alpha).unwrap();
+                assert!(
+                    lo_cvar <= exact_cvar + 1e-11 && exact_cvar <= hi_cvar + 1e-11,
+                    "CVaR({alpha}) at k={k}: [{lo_cvar}, {hi_cvar}] failed to enclose exact {exact_cvar}"
+                );
+            }
+        }
     }
 }

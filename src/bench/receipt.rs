@@ -1448,10 +1448,27 @@ impl Receipt {
                 ));
             } else if k.thresholds.max_kl.is_some_and(|m| k.mean_kl > m)
                 || k.thresholds.min_top1.is_some_and(|m| k.top1_agreement < m)
-                || k.thresholds.max_tv.is_some_and(|m| k.mean_tv.is_none_or(|tv| !tv.is_finite() || tv < 0.0 || tv > m))
-                || k.thresholds
-                    .max_cvar1_tv
-                    .is_some_and(|m| k.cvar1_tv.is_none_or(|c1| !c1.is_finite() || c1 < 0.0 || c1 > m))
+                || k.thresholds.max_tv.is_some_and(|m| {
+                    k.mean_tv.is_none_or(|tv| {
+                        let upper = k
+                            .mean_tv_upper
+                            .or_else(|| (k.exact_vocab == Some(true)).then_some(tv))
+                            .or_else(|| k.mean_tv_tail_bound.map(|tb| tv + tb));
+                        !tv.is_finite()
+                            || !(0.0..=1.0).contains(&tv)
+                            || tv > m
+                            || upper.is_none_or(|u| !u.is_finite() || u > m)
+                    })
+                })
+                || k.thresholds.max_cvar1_tv.is_some_and(|m| {
+                    k.cvar1_tv.is_none_or(|c1| {
+                        let upper = k.cvar1_tv_upper.or_else(|| (k.exact_vocab == Some(true)).then_some(c1));
+                        !c1.is_finite()
+                            || !(0.0..=1.0).contains(&c1)
+                            || c1 > m
+                            || upper.is_none_or(|u| !u.is_finite() || u > m)
+                    })
+                })
             {
                 let tv_note = match (k.mean_tv, k.cvar1_tv) {
                     (Some(tv), Some(c1)) => format!(", mean_tv {:.2}%, cvar1_tv {:.2}%", tv * 100.0, c1 * 100.0),
@@ -2094,8 +2111,11 @@ mod tests {
                 mean_kl: 0.01,
                 p95_kl: 0.02,
                 mean_tv: Some(0.02),
+                mean_tv_upper: Some(0.025),
                 cvar10_tv: Some(0.08),
+                cvar10_tv_upper: Some(0.10),
                 cvar1_tv: Some(0.18),
+                cvar1_tv_upper: Some(0.22),
                 answer_nats: Some(0.4),
                 mean_retained_mass: Some(0.99),
                 mean_tv_tail_bound: Some(0.005),
@@ -2107,7 +2127,9 @@ mod tests {
                 margin_conf_positions: None,
                 margin_conf_flips: None,
                 scored_items: None,
-                preserved_items: None,
+                greedy_preserved_items: None,
+                confidence_assessed_items: None,
+                confidence_preserved_items: None,
                 delta_nll: None,
                 exact_vocab: None,
                 text_tier: None,
@@ -2156,6 +2178,14 @@ mod tests {
         missing_tv.summary.mean_tv = None;
         missing_tv.summary.thresholds.max_tv = Some(0.05);
         r.kl_reports = vec![missing_tv];
+        assert!(r.unpublishable().iter().any(|w| w.contains("breaches its thresholds")), "{:?}", r.unpublishable());
+
+        // Hand-edited PASS when TV lower bound passes but TV upper bound exceeds --max-tv must still be unpublishable.
+        let mut inconclusive_tv = mk_kl(Status::Pass, 20, 100, 0);
+        inconclusive_tv.summary.mean_tv = Some(0.0);
+        inconclusive_tv.summary.mean_tv_upper = Some(0.10);
+        inconclusive_tv.summary.thresholds.max_tv = Some(0.01);
+        r.kl_reports = vec![inconclusive_tv];
         assert!(r.unpublishable().iter().any(|w| w.contains("breaches its thresholds")), "{:?}", r.unpublishable());
     }
 }

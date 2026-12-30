@@ -112,11 +112,15 @@ pub fn svg_with_credits(cmp: &Comparison, credits: &[Credit]) -> String {
     // Four headline KPI tiles: Forward KL, TV (mean + CVaR 10%/1%), High-conf & Margin flips, Perplexity (ΔPPL).
     let tv_tile = match cmp.mean_tv {
         Some(tv) => {
+            let val = match cmp.mean_tv_upper {
+                Some(hi) if (hi - tv) >= 0.0005 => format!("{:.2}–{:.2}%", tv * 100.0, hi * 100.0),
+                _ => format!("{:.2}%", tv * 100.0),
+            };
             let cvar_sub = match (cmp.cvar10_tv, cmp.cvar1_tv) {
                 (Some(c10), Some(c1)) => format!("CVaR10 {:.1}% · CVaR1 {:.1}%", c10 * 100.0, c1 * 100.0),
                 _ => format!("top-1 {:.2}% · top-5 {:.2}%", cmp.top1_agreement * 100.0, cmp.top5_agreement * 100.0),
             };
-            ("Total Variation (TV)".into(), format!("{:.2}%", tv * 100.0), cvar_sub)
+            ("Total Variation (TV)".into(), val, cvar_sub)
         }
         None => (
             "Top-1 / Top-5 match".into(),
@@ -127,8 +131,8 @@ pub fn svg_with_credits(cmp: &Comparison, credits: &[Credit]) -> String {
     let flips_tile = match (cmp.margin_conf_positions, cmp.margin_conf_flips) {
         (Some(mp), Some(mf)) if mp > 0 => {
             let rate = cmp.margin_conf_flip_rate.unwrap_or(mf as f64 / mp as f64) * 100.0;
-            let sub = match (cmp.preserved_items, cmp.scored_items) {
-                (Some(pres), Some(tot)) if tot > 0 => format!("{mf}/{mp} · preserved {pres}/{tot}"),
+            let sub = match (cmp.confidence_preserved_items, cmp.confidence_assessed_items) {
+                (Some(pres), Some(assessed)) if assessed > 0 => format!("{mf}/{mp} · conf-pres {pres}/{assessed}"),
                 _ => format!(
                     "{mf} / {} (p≥{:.2}: {})",
                     fmt_num(mp as f64, 0),
@@ -382,7 +386,7 @@ mod tests {
         assert!(src.contains("FITQ2-3.25bpw") && src.contains("BF16"), "{src}");
         assert!(src.contains("Total Variation (TV)") && src.contains("CVaR10") && src.contains("CVaR1"), "{src}");
         assert!(
-            src.contains("High-conf flips") && src.contains("preserved 1/2") && src.contains("Perplexity"),
+            src.contains("High-conf flips") && src.contains("conf-pres 1/2") && src.contains("Perplexity"),
             "{src}"
         );
         assert!(src.contains("agentic") && src.contains("code"), "{src}");

@@ -670,11 +670,21 @@ fn kl(k: &crate::kl::KlSummary) -> String {
             side(&k.reference_model, &k.reference_label)
         );
     }
-    let tv_part = match (k.mean_tv, k.cvar10_tv, k.cvar1_tv) {
-        (Some(tv), Some(c10), Some(c1)) => {
+    let tv_part = match (k.mean_tv, k.mean_tv_upper, k.cvar10_tv, k.cvar1_tv) {
+        (Some(tv), Some(hi), Some(c10), Some(c1)) if (hi - tv) >= 0.0005 => format!(
+            ", mean TV {:.2}–{:.2} % (CVaR 10% {:.2} %, CVaR 1% {:.2} %)",
+            tv * 100.0,
+            hi * 100.0,
+            c10 * 100.0,
+            c1 * 100.0
+        ),
+        (Some(tv), _, Some(c10), Some(c1)) => {
             format!(", mean TV {:.2} % (CVaR 10% {:.2} %, CVaR 1% {:.2} %)", tv * 100.0, c10 * 100.0, c1 * 100.0)
         }
-        (Some(tv), _, _) => format!(", mean TV {:.2} %", tv * 100.0),
+        (Some(tv), Some(hi), _, _) if (hi - tv) >= 0.0005 => {
+            format!(", mean TV {:.2}–{:.2} %", tv * 100.0, hi * 100.0)
+        }
+        (Some(tv), _, _, _) => format!(", mean TV {:.2} %", tv * 100.0),
         _ => String::new(),
     };
     let delta = k.mean_abs_delta_logprob.map_or_else(String::new, |d| format!(", mean |Δ logprob| {d:.4}"));
@@ -754,8 +764,11 @@ mod tests {
             mean_kl: 0.0123,
             p95_kl: 0.05,
             mean_tv: None,
+            mean_tv_upper: None,
             cvar10_tv: None,
+            cvar10_tv_upper: None,
             cvar1_tv: None,
+            cvar1_tv_upper: None,
             answer_nats: None,
             mean_retained_mass: None,
             mean_tv_tail_bound: None,
@@ -767,7 +780,9 @@ mod tests {
             margin_conf_positions: None,
             margin_conf_flips: None,
             scored_items: None,
-            preserved_items: None,
+            greedy_preserved_items: None,
+            confidence_assessed_items: None,
+            confidence_preserved_items: None,
             delta_nll: None,
             exact_vocab: None,
             text_tier: None,

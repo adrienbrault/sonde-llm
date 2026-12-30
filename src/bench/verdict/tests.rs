@@ -1703,7 +1703,7 @@ fn a_kernel_pass_needs_a_judged_report_bound_to_the_candidate_image() {
     assert_eq!((good.outcome, good.speed), (Outcome::Pass, Some(Outcome::Pass)), "{}", terminal(&good));
     // Missing, unjudged, another image, no digest on either side, a failing status, a declaration whose numbers
     // breach its thresholds, and invalid thresholds: FAIL, speed still PASS.
-    let cases: [(&str, Option<FidelityEvidence>); 13] = [
+    let cases: [(&str, Option<FidelityEvidence>); 14] = [
         ("needs a judged KL report", None),
         (
             "measured without thresholds",
@@ -1770,6 +1770,17 @@ fn a_kernel_pass_needs_a_judged_report_bound_to_the_candidate_image() {
                 Some("sha256:b"),
             );
             ev.comparison.cvar1_tv = Some(0.35);
+            ev.comparison.cvar1_tv_upper = Some(0.40);
+            Some(ev)
+        }),
+        ("inconclusive top-k truncation", {
+            let mut ev = kl_evidence(
+                crate::schema::Status::Pass,
+                crate::kl::Thresholds { max_tv: Some(0.01), ..Default::default() },
+                Some("sha256:b"),
+            );
+            ev.comparison.mean_tv = Some(0.0);
+            ev.comparison.mean_tv_upper = Some(0.10);
             Some(ev)
         }),
     ];
@@ -1778,14 +1789,16 @@ fn a_kernel_pass_needs_a_judged_report_bound_to_the_candidate_image() {
         assert_eq!((v.outcome, v.speed), (Outcome::Fail, Some(Outcome::Pass)), "{needle}: {}", terminal(&v));
         assert!(v.reasons.iter().any(|r| r.contains(needle)), "{needle}: {:?}", v.reasons);
     }
-    // A KL report judged cleanly by --max-tv + --max-cvar1-tv alone satisfies class kernel.
+    // A KL report judged cleanly by --max-tv + --max-cvar1-tv alone satisfies class kernel when upper bounds pass.
     let mut tv_ok = kl_evidence(
         crate::schema::Status::Pass,
         crate::kl::Thresholds { max_tv: Some(0.05), max_cvar1_tv: Some(0.25), ..Default::default() },
         Some("sha256:b"),
     );
     tv_ok.comparison.mean_tv = Some(0.02);
+    tv_ok.comparison.mean_tv_upper = Some(0.03);
     tv_ok.comparison.cvar1_tv = Some(0.15);
+    tv_ok.comparison.cvar1_tv_upper = Some(0.20);
     let v_tv = gate(&three(), Some(tv_ok));
     assert_eq!((v_tv.outcome, v_tv.speed), (Outcome::Pass, Some(Outcome::Pass)), "{}", terminal(&v_tv));
     // A candidate arm with no image digest cannot bind the report either.

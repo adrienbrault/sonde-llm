@@ -2436,7 +2436,15 @@ async fn fused_qualify_numerics_ref_pass_and_shift() {
     assert!(r_tv.out.contains("early-stopped FAIL"), "{r_tv}");
     let tv_json: Value = serde_json::from_str(&std::fs::read_to_string(&tv_out).unwrap()).unwrap();
     assert!(tv_json["mean_tv"].as_f64().unwrap() > 0.05, "{tv_json}");
+    assert!(tv_json["mean_tv_upper"].as_f64().unwrap() >= tv_json["mean_tv"].as_f64().unwrap(), "{tv_json}");
     assert!(tv_json["cvar1_tv"].as_f64().unwrap() >= tv_json["cvar10_tv"].as_f64().unwrap(), "{tv_json}");
+    assert!(tv_json["cvar1_tv_upper"].as_f64().unwrap() >= tv_json["cvar1_tv"].as_f64().unwrap(), "{tv_json}");
     assert!(tv_json["mean_retained_mass"].is_number() && tv_json["mean_tv_tail_bound"].is_number(), "{tv_json}");
-    assert!(tv_json["scored_items"].as_u64().unwrap() >= 1 && tv_json["preserved_items"].is_number(), "{tv_json}");
+    assert!(tv_json["reference_record_sha256"].as_str().is_some_and(|s| s.starts_with("sha256:")), "{tv_json}");
+    assert!(
+        tv_json["scored_items"].as_u64().unwrap() >= 1
+            && tv_json["greedy_preserved_items"].is_number()
+            && tv_json["confidence_assessed_items"].is_number(),
+        "{tv_json}"
+    );
 }

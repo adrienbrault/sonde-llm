@@ -15,9 +15,11 @@ Point `sonde-llm` at any running `/v1` endpoint — no profile YAML, no Docker, 
 sonde-llm check --base-url http://127.0.0.1:8000/v1
 
 # 2. Fast speed benchmark + shareable 1600×900 dark PNG card (~1–2 min, zero profile)
-sonde-llm bench --quick --url http://127.0.0.1:8000/v1 --workloads --sample-vram --card bench.png
+sonde-llm bench --quick --url http://127.0.0.1:8000/v1 --workloads --sample-vram --out base.json --card bench.png
+# Run again against your candidate build/quant:
+sonde-llm bench --quick --url http://127.0.0.1:8001/v1 --workloads --sample-vram --out cand.json
 
-# 3. Did the quant or kernel break logits? (8-domain KL default, high-conf flips at p ≥ 0.90, ΔPPL + dark PNG card)
+# 3. Did the quant or kernel break logits? (8-domain KL + bounded TV/CVaR + confident flips + dark PNG card)
 sonde-llm kl record --url http://127.0.0.1:8000/v1 --label BF16 --out ref-kl.json
 sonde-llm kl score --ref ref-kl.json --url http://127.0.0.1:8001/v1 --label MyQuant --card kl.png --json-out kl.json
 # Or sample a chat-templated sampled/v2 corpus (default 14-item suite; --depths 16000,64000 for deep KV/RoPE)

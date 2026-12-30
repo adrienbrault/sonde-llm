@@ -101,9 +101,9 @@ fn a_public_corpus_serializes_as_before() {
         ("corpus", "13983618318445b6196dd7fc429a79a4af5246216e3f598f396a02abc157daeb"),
         ("record", "57c539e08ca51b97051eac23eed9118c98450166af9b8fa085ea6c50ad9937e8"),
         ("bundle", "122bec9416b62ede514048f4b77492d697b263bc5a1ed47d3df3eec37cf5c39a"),
-        ("comparison", "d0f873abc0a687ea35e82adc1a08ee0b2a8171c41bcf1640258330649c16e4f5"),
-        ("terminal", "55db2f63904b75bec181d8aeef2f7525c1df692e013a69547d251de2c3ea1ade"),
-        ("summary", "7609de6618f3e75689fbad3fcdcc7113f3e88b4e89a28a7b2f35db54b7fa3a79"),
+        ("comparison", "679e6f23191dc12153d4af9490c0d12b5eb16deb9621daa1b893f85d015a968b"),
+        ("terminal", "d195033ca41ebb399e0d6bfc8115bc392f7ec43da973cdfc8aea294be106e8ec"),
+        ("summary", "ebfa88a78fc0d31a67fdc78f35661e8c00c004fbf958a0233f16427e6082cc03"),
     ];
     for ((name, got), (_, want)) in got.iter().zip(pinned) {
         assert_eq!(got, want, "{name}");
