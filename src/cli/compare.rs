@@ -119,8 +119,8 @@ pub(crate) struct MeasureCmdArgs {
     /// Hardware fact for the receipt; repeatable.
     #[arg(long)]
     pub(super) hardware_note: Vec<String>,
-    /// Write the block receipt here, overwriting any file; one of --receipt-out or --run-dir.
-    #[arg(long, conflicts_with = "run_dir", required_unless_present = "run_dir")]
+    /// Write the block receipt here, overwriting any file; one of --receipt-out (`--out` / `--json-out`) or --run-dir.
+    #[arg(long, aliases = ["out", "json-out"], conflicts_with = "run_dir", required_unless_present = "run_dir")]
     pub(super) receipt_out: Option<PathBuf>,
     /// Write the block to DIR/<arm>-b<N>.json and refuse, before any request, a block of another tool build, seed,
     /// class, shapes/verdict/request hash or prompt set already in DIR (and an existing file without --force);

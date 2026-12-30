@@ -23,8 +23,8 @@ Choose the gate matching what changed:
   For deep-context or KV/kernel numerics checks along greedy decode trajectories:
   1. Capture 1–2 baseline references:
      `sonde-llm numerics --base-url <ref-url>/v1 --label ref1 --save-ref ref1.json`
-  2. Gate the candidate live (add `--early-stop` to prime/decode batch-by-batch and abort early on proven shifts, `--reset-prefix-cache` for clean cold runs, or pass `--cand cand.json` offline):
-     `sonde-llm numerics --base-url <cand-url>/v1 --ref ref1.json [--early-stop] --json-out numerics-verdict.json`
+  2. Gate the candidate live against one or more `--ref` files (auto-inherits streams/batch/depth/length/top-k/seed from the first `--ref`; pass `--save-ref cand.json` to keep the capture for zero-boot offline `--cand cand.json --ref other.json` re-comparisons, `--early-stop` to abort early on proven shifts, or fuse directly into `sonde-llm qualify --numerics-ref ref1.json`):
+     `sonde-llm numerics --base-url <cand-url>/v1 --ref ref1.json [--ref ref2.json] --save-ref cand.json [--early-stop] --json-out numerics-verdict.json`
   Exits 0 on `WITHIN_FLOOR`, 1 on `SHIFT`.
 
 - **Greedy token identity & reasoning drift (lossless / kernel exactness):**

@@ -2191,3 +2191,121 @@ async fn kl_concurrent_sampling_recording_and_fused_qualify_kl_ref() {
     let bad_rse = run_async(&["bench", "--base-url", &reference.base, "--target-rse", "0"]).await;
     assert_eq!(bad_rse.code, 2, "{bad_rse}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fused_qualify_numerics_ref_pass_and_shift() {
+    let reference = start(Mode::with(&["gen_token_ids", "gen_logprobs"])).await;
+    let shifted = start(Mode::with(&["gen_token_ids", "gen_logprobs", "decode_drift"])).await;
+    let dir = tempfile::tempdir().unwrap();
+    let num_ref = dir.path().join("num-ref.json");
+
+    // 1. Capture a small baseline numerics reference from the reference mock.
+    let cap = run_async(&[
+        "numerics",
+        "--base-url",
+        &reference.base,
+        "--label",
+        "ref1",
+        "--streams",
+        "2",
+        "--batch-size",
+        "2",
+        "--depth-tokens",
+        "64",
+        "--gen-tokens",
+        "8",
+        "--top-logprobs",
+        "3",
+        "--save-ref",
+        num_ref.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(cap.code, 0, "{cap}");
+    assert!(num_ref.is_file());
+
+    let profile = write_json(
+        dir.path(),
+        "profile.json",
+        &json!({
+            "model": common::MODEL,
+            "min_images": 0,
+            "vision": false,
+            "text_only_reason": "test fixture",
+            "efforts": ["low", "high"],
+            "telemetry": {"nvidia_smi": false},
+            "bench": {"concurrency": [1], "ceiling_rounds": 1, "floor_requests_c1": 2, "prefill_ramp": [128]}
+        }),
+    );
+
+    // 2. Fused `qualify --numerics-ref` on the shifted mock aborts BEFORE cliff/bench with exit 1.
+    let fail_dir = dir.path().join("num-fail");
+    let rf = run_async(&[
+        "qualify",
+        "--base-url",
+        &shifted.base,
+        "--profile",
+        &profile,
+        "--no-replay",
+        "--no-telemetry",
+        "--no-strict",
+        "--no-html",
+        "--numerics-ref",
+        num_ref.to_str().unwrap(),
+        "--out-dir",
+        fail_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(rf.code, 1, "{rf}");
+    assert!(rf.out.contains("qualify stopped at --numerics-ref"), "{rf}");
+    assert!(fail_dir.join("numerics.json").is_file(), "numerics.json must be written on SHIFT");
+    let nfail: Value = serde_json::from_str(&std::fs::read_to_string(fail_dir.join("numerics.json")).unwrap()).unwrap();
+    assert_eq!(nfail["verdict"], "SHIFT");
+    assert!(!fail_dir.join("qualify.json").exists(), "bench must not run after fused numerics SHIFT");
+
+    // 3. Fused `qualify --numerics-ref` on the matching mock passes, saves numerics-capture.json, and finishes bench.
+    let ok_dir = dir.path().join("num-ok");
+    let ro = run_async(&[
+        "qualify",
+        "--base-url",
+        &reference.base,
+        "--profile",
+        &profile,
+        "--no-replay",
+        "--no-telemetry",
+        "--no-strict",
+        "--no-html",
+        "--numerics-ref",
+        num_ref.to_str().unwrap(),
+        "--out-dir",
+        ok_dir.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(ro.code, 0, "{ro}");
+    assert!(ok_dir.join("numerics.json").is_file());
+    assert!(ok_dir.join("numerics-capture.json").is_file());
+    assert!(ok_dir.join("qualify.json").is_file());
+    let gate: Value = serde_json::from_str(&std::fs::read_to_string(ok_dir.join("gate.json")).unwrap()).unwrap();
+    assert!(gate["phase_timings_s"]["numerics"].is_number(), "gate.json should record numerics timing: {gate}");
+    let rec: Value = serde_json::from_str(&std::fs::read_to_string(ok_dir.join("qualify.json")).unwrap()).unwrap();
+    assert!(
+        rec["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap_or("").contains("fused numerics WITHIN_FLOOR")),
+        "qualify.json should note fused numerics verdict: {:?}",
+        rec["notes"]
+    );
+
+    // 4. Saved numerics-capture.json works offline with `--cand` (zero second boot needed).
+    let off = run_async(&[
+        "numerics",
+        "--cand",
+        ok_dir.join("numerics-capture.json").to_str().unwrap(),
+        "--ref",
+        num_ref.to_str().unwrap(),
+    ])
+    .await;
+    assert_eq!(off.code, 0, "{off}");
+    assert!(off.out.contains("NUMERICS_VERDICT WITHIN_FLOOR"), "{off}");
+}

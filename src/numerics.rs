@@ -225,6 +225,96 @@ pub struct BoundsOverride {
     pub min_median_fork: Option<f64>,
 }
 
+impl BoundsOverride {
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(v) = self.max_mean_kl
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(format!("max_mean_kl must be finite and >= 0 (got {v})"));
+        }
+        if let Some(v) = self.min_top1_pct
+            && (!v.is_finite() || !(0.0..=100.0).contains(&v))
+        {
+            return Err(format!("min_top1_pct must be finite and in [0, 100] (got {v})"));
+        }
+        if let Some(v) = self.min_median_fork
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(format!("min_median_fork must be finite and >= 0 (got {v})"));
+        }
+        Ok(())
+    }
+}
+
+/// Resolved live capture shape (explicit overrides -> `refs[0]` -> compiled defaults).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureShape {
+    pub streams: usize,
+    pub batch_size: usize,
+    pub depth_tokens: usize,
+    pub gen_tokens: usize,
+    pub top_logprobs: u32,
+    pub seed: String,
+}
+
+/// Verify multiple baseline `--ref` records share compatible stream count, depth, and seed before live capture.
+pub fn validate_refs_compatible(refs: &[CaptureRecord]) -> Result<(), String> {
+    let Some(first) = refs.first() else {
+        return Ok(());
+    };
+    if first.streams.is_empty() {
+        return Err(format!("reference {:?} contains 0 streams", first.label));
+    }
+    for other in &refs[1..] {
+        if other.streams.len() != first.streams.len() {
+            return Err(format!(
+                "incompatible --ref records: {:?} has {} streams, {:?} has {}",
+                first.label,
+                first.streams.len(),
+                other.label,
+                other.streams.len()
+            ));
+        }
+        if first.depth_tokens > 0 && other.depth_tokens > 0 && other.depth_tokens != first.depth_tokens {
+            return Err(format!(
+                "incompatible --ref records: {:?} has depth_tokens={}, {:?} has {}",
+                first.label, first.depth_tokens, other.label, other.depth_tokens
+            ));
+        }
+        if !first.seed.is_empty() && !other.seed.is_empty() && other.seed != first.seed {
+            return Err(format!(
+                "incompatible --ref records: {:?} has seed {:?}, {:?} has {:?}",
+                first.label, first.seed, other.label, other.seed
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve live capture shape by falling back from explicit CLI overrides -> `refs[0]` -> compiled defaults.
+pub fn resolve_capture_shape(
+    refs: &[CaptureRecord],
+    streams: Option<usize>,
+    batch_size: Option<usize>,
+    depth_tokens: Option<usize>,
+    gen_tokens: Option<usize>,
+    top_logprobs: Option<u32>,
+    seed: Option<String>,
+) -> CaptureShape {
+    let r = refs.first();
+    let streams = streams.unwrap_or_else(|| r.map(|x| x.streams.len()).filter(|&n| n > 0).unwrap_or(DEFAULT_STREAMS));
+    let batch_size = batch_size.unwrap_or_else(|| r.map(|x| x.batch).filter(|&n| n > 0).unwrap_or(DEFAULT_BATCH_SIZE));
+    let depth_tokens =
+        depth_tokens.unwrap_or_else(|| r.map(|x| x.depth_tokens).filter(|&n| n > 0).unwrap_or(DEFAULT_DEPTH_TOKENS));
+    let gen_tokens =
+        gen_tokens.unwrap_or_else(|| r.map(|x| x.max_tokens).filter(|&n| n > 0).unwrap_or(DEFAULT_GEN_TOKENS));
+    let top_logprobs =
+        top_logprobs.unwrap_or_else(|| r.map(|x| x.top).filter(|&n| n > 0).unwrap_or(DEFAULT_TOP_LOGPROBS));
+    let seed = seed
+        .unwrap_or_else(|| r.map(|x| x.seed.as_str()).filter(|s| !s.is_empty()).unwrap_or(DEFAULT_SEED).to_string());
+    CaptureShape { streams, batch_size, depth_tokens, gen_tokens, top_logprobs, seed }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Verdict {
@@ -563,9 +653,8 @@ pub fn evaluate(
 
     let bounds = VerdictBounds { max_mean_kl, min_top1_pct, min_median_fork, source };
     let ok = candidate_pairs.iter().all(|c| {
-        c.mean_kl <= bounds.max_mean_kl
-            && c.top1_pct >= bounds.min_top1_pct
-            && c.effective_fork >= bounds.min_median_fork
+        let fork_ok = c.median_fork.is_none() || c.effective_fork >= bounds.min_median_fork;
+        c.mean_kl <= bounds.max_mean_kl && c.top1_pct >= bounds.min_top1_pct && fork_ok
     });
 
     Ok(VerdictReport {

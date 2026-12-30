@@ -81,8 +81,8 @@ pub(crate) struct BenchCmdArgs {
     /// Explicit `SOURCE-INVENTORY.json` (or recipe directory) to load `credits` from.
     #[arg(long, value_name = "PATH")]
     pub(super) credits_from: Option<PathBuf>,
-    /// Where the receipt is written. `--out` is the same flag.
-    #[arg(long, alias = "out", default_value = "receipt.json")]
+    /// Where the receipt is written. `--out` and `--json-out` are the same flag.
+    #[arg(long, aliases = ["out", "json-out"], default_value = "receipt.json")]
     pub(crate) receipt_out: PathBuf,
     /// Also write a shareable 1600×900 dark-mode PNG benchmark card here (qualify/quick runs). `--card` is the same flag.
     #[cfg(feature = "render")]
@@ -537,6 +537,42 @@ pub(crate) struct QualifyArgs {
     /// Minimum allowed top-1 agreement in `[0, 1]` for `--kl-ref`.
     #[arg(long, value_name = "FRAC", requires = "kl_ref")]
     pub(super) kl_min_top1: Option<f64>,
+    /// Fused single-boot multi-stream decode-path KL numerics gate (repeatable: `--numerics-ref A1.json --numerics-ref A2.json`).
+    /// Runs right after `--kl-ref` and before `cliff`/full `bench` (matching the first ref's stream count, batch size,
+    /// depth, generation length, top-k, and seed unless overridden), writes `<out-dir>/numerics.json` and
+    /// `<out-dir>/numerics-capture.json` (for zero-boot offline `--cand` re-comparisons), and stops early on `SHIFT`.
+    #[arg(long = "numerics-ref", value_name = "REF_JSON")]
+    pub(super) numerics_ref: Vec<PathBuf>,
+    /// Override stream count for `--numerics-ref` (default: first ref's stream count).
+    #[arg(long, value_name = "N", requires = "numerics_ref")]
+    pub(super) numerics_streams: Option<usize>,
+    /// Override decode batch size for `--numerics-ref` (default: first ref's batch size).
+    #[arg(long, value_name = "N", requires = "numerics_ref")]
+    pub(super) numerics_batch_size: Option<usize>,
+    /// Override prompt context depth in tokens for `--numerics-ref` (default: first ref's depth).
+    #[arg(long, value_name = "TOKENS", requires = "numerics_ref")]
+    pub(super) numerics_depth_tokens: Option<usize>,
+    /// Override generated tokens per stream for `--numerics-ref` (default: first ref's length).
+    #[arg(long, value_name = "TOKENS", requires = "numerics_ref")]
+    pub(super) numerics_gen_tokens: Option<usize>,
+    /// Override deterministic prompt/salt seed for `--numerics-ref` (default: first ref's seed).
+    #[arg(long, value_name = "SEED", requires = "numerics_ref")]
+    pub(super) numerics_seed: Option<String>,
+    /// POST `/reset_prefix_cache` before priming `--numerics-ref` streams.
+    #[arg(long, requires = "numerics_ref")]
+    pub(super) numerics_reset_prefix_cache: bool,
+    /// Override max allowed mean KL (nats) for `--numerics-ref`.
+    #[arg(long, value_name = "NATS", requires = "numerics_ref")]
+    pub(super) numerics_max_kl: Option<f64>,
+    /// Override min allowed top-1 agreement (%) for `--numerics-ref`.
+    #[arg(long, value_name = "PCT", requires = "numerics_ref")]
+    pub(super) numerics_min_top1_pct: Option<f64>,
+    /// Override min allowed median first-fork token position for `--numerics-ref`.
+    #[arg(long, value_name = "N", requires = "numerics_ref")]
+    pub(super) numerics_min_median_fork: Option<f64>,
+    /// Disable batch-by-batch early stopping on `--numerics-ref` (early stop is on by default in qualify).
+    #[arg(long, requires = "numerics_ref")]
+    pub(super) numerics_no_early_stop: bool,
     /// Atomically rewrite this JSON file after each qualify cell.
     #[arg(long, value_name = "PATH")]
     pub(super) status_file: Option<PathBuf>,
@@ -618,6 +654,17 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         kl_corpus,
         kl_max_kl,
         kl_min_top1,
+        numerics_ref,
+        numerics_streams,
+        numerics_batch_size,
+        numerics_depth_tokens,
+        numerics_gen_tokens,
+        numerics_seed,
+        numerics_reset_prefix_cache,
+        numerics_max_kl,
+        numerics_min_top1_pct,
+        numerics_min_median_fork,
+        numerics_no_early_stop,
         status_file,
         budget,
         screen_first,
@@ -691,6 +738,39 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         };
         thresholds.validate().map_err(sonde_llm::schema::config_err)?;
         Some((r, loaded_c, detected_preset.unwrap_or_default(), thresholds, kl_out_path))
+    } else {
+        None
+    };
+    let fused_numerics = if !numerics_ref.is_empty() {
+        let mut refs = Vec::with_capacity(numerics_ref.len());
+        for p in &numerics_ref {
+            refs.push(sonde_llm::numerics::read_record(p).map_err(sonde_llm::schema::config_err)?);
+        }
+        sonde_llm::numerics::validate_refs_compatible(&refs).map_err(sonde_llm::schema::config_err)?;
+        let overrides = sonde_llm::numerics::BoundsOverride {
+            max_mean_kl: numerics_max_kl,
+            min_top1_pct: numerics_min_top1_pct,
+            min_median_fork: numerics_min_median_fork,
+        };
+        overrides.validate().map_err(sonde_llm::schema::config_err)?;
+        let shape = sonde_llm::numerics::resolve_capture_shape(
+            &refs,
+            numerics_streams,
+            numerics_batch_size,
+            numerics_depth_tokens,
+            numerics_gen_tokens,
+            None,
+            numerics_seed,
+        );
+        Some((
+            refs,
+            overrides,
+            shape,
+            numerics_reset_prefix_cache,
+            !numerics_no_early_stop,
+            base_dir.join("numerics.json"),
+            base_dir.join("numerics-capture.json"),
+        ))
     } else {
         None
     };
@@ -1065,6 +1145,97 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         }
     }
 
+    // Optional fused decode-path numerics check (`--numerics-ref`): runs right after `--kl-ref` and before
+    // `cliff`/full `bench` on the same live boot, auto-saving `numerics-capture.json` for zero-boot offline reuse.
+    let mut fused_numerics_note: Option<String> = None;
+    let mut fused_numerics_paths: Option<(PathBuf, Option<PathBuf>)> = None;
+    if let Some((mut num_refs, mut num_overrides, num_shape, num_reset, num_early, num_out, cap_out)) = fused_numerics {
+        let t_phase = Instant::now();
+        let remaining_s = deadline.left().map_err(|_| anyhow::anyhow!("budget exhausted before --numerics-ref"))?;
+        let label = release.clone().or_else(|| recipe_name.clone()).unwrap_or_else(|| "candidate".into());
+        let opts = sonde_llm::numerics::CaptureOpts {
+            base_url: target.base_url.clone(),
+            model: Some(served_model.clone()),
+            api_key_env: target.api_key_env.clone(),
+            label,
+            streams: num_shape.streams,
+            batch_size: num_shape.batch_size,
+            prime_concurrency: sonde_llm::numerics::DEFAULT_PRIME_CONCURRENCY,
+            depth_tokens: num_shape.depth_tokens,
+            gen_tokens: num_shape.gen_tokens,
+            top_logprobs: num_shape.top_logprobs,
+            seed: num_shape.seed,
+            budget_s: remaining_s.as_secs_f64().max(1.0),
+            reset_prefix_cache: num_reset,
+        };
+        let mut early_stopped: Option<String> = None;
+        let rec = if num_early {
+            let (rec, why, resolved) = sonde_llm::numerics::capture_early_stop(&opts, &num_refs, &num_overrides)
+                .await
+                .map_err(|e| anyhow::anyhow!("qualify --numerics-ref: {e}"))?;
+            if why.is_some() {
+                let kept = rec.streams.len();
+                for r in &mut num_refs {
+                    r.streams.truncate(kept);
+                }
+                num_overrides = resolved;
+                early_stopped = why;
+            }
+            rec
+        } else {
+            sonde_llm::numerics::capture(&opts).await.map_err(|e| anyhow::anyhow!("qualify --numerics-ref: {e}"))?
+        };
+        let saved_cap = if early_stopped.is_none() {
+            if let Some(dir) = cap_out.parent().filter(|d| !d.as_os_str().is_empty()) {
+                std::fs::create_dir_all(dir)?;
+            }
+            let compact = serde_json::to_string(&rec)?;
+            std::fs::write(&cap_out, format!("{compact}\n"))?;
+            Some(cap_out)
+        } else {
+            None
+        };
+        let num_report =
+            sonde_llm::numerics::evaluate(&num_refs, &rec, &num_overrides).map_err(sonde_llm::schema::config_err)?;
+        record_phase(&mut phase_timings_s, "numerics", t_phase);
+        print!("{}", num_report.format_summary());
+        if let Some(why) = &early_stopped {
+            println!("note: {why}");
+        }
+        write_json(&num_out, &num_report)?;
+        println!("numerics: {}", num_out.display());
+        if let Some(ref p) = saved_cap {
+            println!("numerics-capture: {}", p.display());
+        }
+        let pairs_brief: Vec<String> = num_report
+            .candidate_pairs
+            .iter()
+            .map(|c| format!("{}->{} KL {:.5} top1 {:.2}%", c.r#ref, c.cand, c.mean_kl, c.top1_pct))
+            .collect();
+        fused_numerics_note = Some(format!(
+            "fused numerics {}: {} ({})",
+            num_report.verdict.as_str(),
+            pairs_brief.join("; "),
+            num_out.file_name().and_then(|n| n.to_str()).unwrap_or("numerics.json")
+        ));
+        fused_numerics_paths = Some((num_out, saved_cap));
+        if num_report.verdict == sonde_llm::numerics::Verdict::Shift {
+            if continue_on_gate_fail {
+                println!(
+                    "warning: continuing past --numerics-ref SHIFT (--continue-on-gate-fail); numerics.json keeps SHIFT"
+                );
+            } else {
+                let mut report =
+                    GateReport::new("gate", findings, started.elapsed().as_secs_f64(), strict, Some(served_model));
+                report.phase_timings_s = phase_timings_s;
+                write_json(&gate_out, &report)?;
+                println!("qualify stopped at --numerics-ref: decode-path numerics SHIFT before cliff/bench");
+                emit_html(None, Some(&report), screen_pass_report.as_ref(), Some("numerics"));
+                return Ok(1);
+            }
+        }
+    }
+
     let t_phase = Instant::now();
     let deferred_before = if defer_deep_prefill {
         let d = sonde_llm::cliff::run_cliff_deferred(&ctx, false, no_telemetry).await;
@@ -1175,6 +1346,9 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         }
     }
     receipt.kl_reports = kl_reports;
+    if let Some(note) = fused_numerics_note {
+        receipt.notes.push(note);
+    }
     receipt.kv_pool_tokens = kv_pool_tokens;
     receipt.speculative = match &server_log {
         Some(p) => read_boot_audit(p)?.speculative,
@@ -1196,6 +1370,12 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         println!("not publishable: {}", why.join("; "));
     }
     println!("gate: {}", gate_out.display());
+    if let Some((num_out, cap_out)) = fused_numerics_paths {
+        println!("numerics: {}", num_out.display());
+        if let Some(p) = cap_out {
+            println!("numerics-capture: {}", p.display());
+        }
+    }
     println!("receipt: {}", receipt_out.display());
     #[cfg(feature = "render")]
     if let Some(path) = &card_out {

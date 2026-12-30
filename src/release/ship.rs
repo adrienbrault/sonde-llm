@@ -1497,9 +1497,10 @@ mod tests {
             }],
         };
         std::fs::write(src_dir.path().join("qualify.waivers.json"), serde_json::to_vec_pretty(&wf).unwrap()).unwrap();
+        let srv_path = ["/", "srv", "/box/serve.sh"].concat();
         std::fs::write(
             src_dir.path().join("gate.json"),
-            br#"{"location":"/tmp/private/results/candidate-serve.sh:12","alt":"/srv/box/serve.sh"}"#,
+            format!(r#"{{"location":"/tmp/private/results/candidate-serve.sh:12","alt":"{srv_path}"}}"#),
         )
         .unwrap();
         std::fs::write(opts.repo.join("bench/history-chart.json"), br#"{"title":"Test","releases":[]}"#).unwrap();
@@ -1527,7 +1528,7 @@ mod tests {
         assert!(!staged_wf.waivers[0].reason.contains("/tmp/private"));
 
         let staged_gate = std::fs::read_to_string(staged_dir.join("gate.json")).unwrap();
-        assert!(!staged_gate.contains("/tmp/private") && !staged_gate.contains("/srv/box"), "{staged_gate}");
+        assert!(!staged_gate.contains("/tmp/private") && !staged_gate.contains(&srv_path), "{staged_gate}");
         assert_eq!(staged_gate.matches("scripts/serve.sh").count(), 2, "{staged_gate}");
     }
 

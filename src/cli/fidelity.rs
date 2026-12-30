@@ -394,27 +394,27 @@ pub(crate) struct NumericsArgs {
     /// Label stored in the capture record (e.g. D1, D2, S).
     #[arg(long, default_value = "run")]
     pub(super) label: String,
-    /// Number of deterministic decode streams.
-    #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_STREAMS)]
-    pub(super) streams: usize,
-    /// Concurrent streams decoded per batch after priming.
-    #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_BATCH_SIZE)]
-    pub(super) batch_size: usize,
+    /// Number of deterministic decode streams (defaults to the first `--ref`'s stream count, else 16).
+    #[arg(long)]
+    pub(super) streams: Option<usize>,
+    /// Concurrent streams decoded per batch after priming (defaults to the first `--ref`'s batch size, else 4).
+    #[arg(long)]
+    pub(super) batch_size: Option<usize>,
     /// Concurrent streams primed in flight.
     #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_PRIME_CONCURRENCY)]
     pub(super) prime_concurrency: usize,
-    /// Target prompt context depth in tokens per stream.
-    #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_DEPTH_TOKENS)]
-    pub(super) depth_tokens: usize,
-    /// Generated tokens per stream (greedy, temperature=0, ignore_eos=true).
-    #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_GEN_TOKENS)]
-    pub(super) gen_tokens: usize,
-    /// Number of top logprobs requested at each generated position.
-    #[arg(long, default_value_t = sonde_llm::numerics::DEFAULT_TOP_LOGPROBS)]
-    pub(super) top_logprobs: u32,
-    /// Deterministic prompt/salt seed.
-    #[arg(long, default_value = sonde_llm::numerics::DEFAULT_SEED)]
-    pub(super) seed: String,
+    /// Target prompt context depth in tokens per stream (defaults to the first `--ref`'s depth, else 128000).
+    #[arg(long)]
+    pub(super) depth_tokens: Option<usize>,
+    /// Generated tokens per stream (greedy, temperature=0, ignore_eos=true; defaults to the first `--ref`'s length, else 512).
+    #[arg(long)]
+    pub(super) gen_tokens: Option<usize>,
+    /// Number of top logprobs requested at each generated position (defaults to the first `--ref`'s top-k, else 20).
+    #[arg(long)]
+    pub(super) top_logprobs: Option<u32>,
+    /// Deterministic prompt/salt seed (defaults to the first `--ref`'s seed, else `numerics-v1`).
+    #[arg(long)]
+    pub(super) seed: Option<String>,
     /// Wall-clock budget in seconds for live capture.
     #[arg(long, value_name = "S", default_value_t = 3600.0)]
     pub(super) budget: f64,
@@ -443,8 +443,8 @@ pub(crate) struct NumericsArgs {
     /// floor (requires `--ref`, live capture only).
     #[arg(long)]
     pub(super) early_stop: bool,
-    /// Write the structured comparison & verdict report (`sonde-llm/numerics-verdict/v1`) as JSON.
-    #[arg(long, value_name = "FILE")]
+    /// Write the structured comparison & verdict report (`sonde-llm/numerics-verdict/v1`) as JSON. `--out` is the same flag.
+    #[arg(long, alias = "out", value_name = "FILE")]
     pub(super) json_out: Option<PathBuf>,
 }
 
@@ -464,11 +464,13 @@ pub(super) async fn run_numerics(a: NumericsArgs) -> anyhow::Result<i32> {
     for p in &a.refs {
         refs.push(sonde_llm::numerics::read_record(p).map_err(sonde_llm::schema::config_err)?);
     }
+    sonde_llm::numerics::validate_refs_compatible(&refs).map_err(sonde_llm::schema::config_err)?;
     let mut overrides = sonde_llm::numerics::BoundsOverride {
         max_mean_kl: a.max_mean_kl,
         min_top1_pct: a.min_top1_pct,
         min_median_fork: a.min_median_fork,
     };
+    overrides.validate().map_err(sonde_llm::schema::config_err)?;
     let mut early_stopped: Option<String> = None;
     let record = if let Some(cand_path) = &a.cand {
         sonde_llm::numerics::read_record(cand_path).map_err(sonde_llm::schema::config_err)?
@@ -477,18 +479,27 @@ pub(super) async fn run_numerics(a: NumericsArgs) -> anyhow::Result<i32> {
             a.base_url.or_else(|| std::env::var("SONDE_BASE_URL").ok().filter(|s| !s.trim().is_empty())).ok_or_else(
                 || sonde_llm::schema::config_err("--base-url (or $SONDE_BASE_URL) is required when capturing live"),
             )?;
+        let shape = sonde_llm::numerics::resolve_capture_shape(
+            &refs,
+            a.streams,
+            a.batch_size,
+            a.depth_tokens,
+            a.gen_tokens,
+            a.top_logprobs,
+            a.seed,
+        );
         let opts = sonde_llm::numerics::CaptureOpts {
             base_url,
             model: a.model,
             api_key_env: a.api_key_env,
             label: a.label,
-            streams: a.streams,
-            batch_size: a.batch_size,
+            streams: shape.streams,
+            batch_size: shape.batch_size,
             prime_concurrency: a.prime_concurrency,
-            depth_tokens: a.depth_tokens,
-            gen_tokens: a.gen_tokens,
-            top_logprobs: a.top_logprobs,
-            seed: a.seed,
+            depth_tokens: shape.depth_tokens,
+            gen_tokens: shape.gen_tokens,
+            top_logprobs: shape.top_logprobs,
+            seed: shape.seed,
             budget_s: a.budget,
             reset_prefix_cache: a.reset_prefix_cache,
         };

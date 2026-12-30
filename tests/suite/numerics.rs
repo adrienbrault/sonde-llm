@@ -269,9 +269,103 @@ async fn numerics_save_ref_and_verdict_end_to_end() {
             a1.to_str().unwrap(),
             "--ref",
             a2.to_str().unwrap(),
+            "--out",
+            tmp.path().join("offline-verdict.json").to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1), "expected offline SHIFT (exit 1)");
     assert!(String::from_utf8_lossy(&out.stdout).contains("NUMERICS_VERDICT SHIFT"));
+    assert!(tmp.path().join("offline-verdict.json").is_file(), "--out alias should write verdict JSON");
+
+    // 6. Auto-inherit shape from `--ref` (omitting --streams/--batch-size/--depth-tokens/--gen-tokens/--top-logprobs).
+    {
+        let mut s = state.lock().unwrap();
+        s.fork_at = Some(20);
+        s.shift_p = 0.002;
+    }
+    let inherited_json = tmp.path().join("inherited-verdict.json");
+    let inherited_cap = tmp.path().join("inherited-cap.json");
+    let out = Command::new(sonde_bin())
+        .args([
+            "numerics",
+            "--base-url",
+            &base_url,
+            "--label",
+            "S-auto",
+            "--ref",
+            a1.to_str().unwrap(),
+            "--ref",
+            a2.to_str().unwrap(),
+            "--save-ref",
+            inherited_cap.to_str().unwrap(),
+            "--out",
+            inherited_json.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected inherited-shape WITHIN_FLOOR (exit 0), got {:?}\n{}\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cap: Value = serde_json::from_str(&std::fs::read_to_string(&inherited_cap).unwrap()).unwrap();
+    assert_eq!(cap["streams"].as_array().unwrap().len(), 4);
+    assert_eq!(cap["batch"], 2);
+    assert_eq!(cap["depth_tokens"], 64);
+    assert_eq!(cap["max_tokens"], 24);
+    assert_eq!(cap["top"], 3);
+
+    // 7. Incompatible multi-`--ref` records fail fast with exit code 2 before touching any server.
+    let mut mismatched: Value = serde_json::from_str(&std::fs::read_to_string(&a2).unwrap()).unwrap();
+    mismatched["seed"] = json!("other-seed");
+    let a2_bad = tmp.path().join("A2-bad-seed.json");
+    std::fs::write(&a2_bad, serde_json::to_string(&mismatched).unwrap()).unwrap();
+    let out = Command::new(sonde_bin())
+        .args([
+            "numerics",
+            "--cand",
+            cand_bad.to_str().unwrap(),
+            "--ref",
+            a1.to_str().unwrap(),
+            "--ref",
+            a2_bad.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "mismatched --ref seeds should exit 2");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("incompatible --ref records"));
+
+    // 8. `measure --json-out` / `--out` and `bench --json-out` aliases parse cleanly (no clap unknown-arg error).
+    for sub in ["measure", "bench"] {
+        let help = Command::new(sonde_bin()).args([sub, "--help"]).output().unwrap();
+        assert!(help.status.success());
+        let txt = String::from_utf8_lossy(&help.stdout);
+        assert!(txt.contains("--json-out") || txt.contains("json-out"), "{sub} --help should mention json-out");
+    }
+    let m_alias = Command::new(sonde_bin())
+        .args([
+            "measure",
+            "--base-url",
+            "http://127.0.0.1:9/v1",
+            "--seed",
+            "s",
+            "--block",
+            "0",
+            "--arm",
+            "base",
+            "--class",
+            "identical",
+            "--json-out",
+            tmp.path().join("m.json").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8_lossy(&m_alias.stderr).contains("unexpected argument '--json-out'"),
+        "measure should accept --json-out alias: {}",
+        String::from_utf8_lossy(&m_alias.stderr)
+    );
 }
