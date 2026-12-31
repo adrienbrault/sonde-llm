@@ -131,7 +131,7 @@
       "layers": ["preflight", "live", "replay"],
       "checks": {
         "preflight": ["tool-call-parser", "auto-tools"],
-        "live": ["tools-json", "tools-stream", "tools-literal-tags"],
+        "live": ["tools-json", "tools-stream", "tools-literal-tags", "tools-repetitive-write"],
         "replay": ["agent0.tool*"]
       },
       "profile_fields": ["tool_parser"]

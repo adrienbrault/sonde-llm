@@ -709,6 +709,32 @@ fn generate(st: &St, req: &Value, chat: bool) -> Gen {
         // The replay's deep-context turn keeps the agent's tools so its prompt extends the previous turn's; the math
         // question is answered numerically even with tools available.
         "391".into()
+    } else if tools && prompt.contains("Call write_file") && prompt.contains("styles.css") {
+        if mode.has("repetitive_write_aborts") {
+            // Simulates a server-side repetition hard-abort severing the tool call mid-JSON.
+            "<tool_call>{\"name\":\"write_file\",\"arguments\":{\"path\":\"styles.css\",\"content\":\".u01{display:flex;".into()
+        } else {
+            let content = if mode.has("repetitive_write_loops") {
+                let mut s: String = (1..=24)
+                    .map(|i| format!(".u{i:02}{{display:flex;gap:6px;border-radius:0;border-top:1px solid #333;padding:0 8px;margin-top:4px;font-size:11px;font-weight:500;}}\n"))
+                    .collect();
+                for _ in 0..10 {
+                    s.push_str(".u24{display:flex;gap:6px;border-radius:0;border-top:1px solid #333;}\n");
+                }
+                s.push_str("/* END */");
+                s
+            } else {
+                let mut s: String = (1..=24)
+                    .map(|i| format!(".u{i:02}{{display:flex;gap:6px;border-radius:0;border-top:1px solid #333;padding:0 8px;margin-top:4px;font-size:11px;font-weight:500;}}\n"))
+                    .collect();
+                s.push_str("/* END */");
+                s
+            };
+            call = json!({"name": "write_file",
+                          "arguments": json!({"path": "styles.css", "content": content}).to_string()});
+            tool = true;
+            String::new()
+        }
     } else if tools && prompt.contains("Call write_file") {
         // The literal after "character for character: ", up to the end of its line.
         let literal = prompt.split("character for character: ").nth(1).unwrap_or("").lines().next().unwrap_or("");
