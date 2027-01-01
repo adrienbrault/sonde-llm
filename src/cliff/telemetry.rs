@@ -92,12 +92,14 @@ pub struct Snapshot {
     pub host: Option<Result<HostMemory, String>>,
 }
 
-/// The host's available RAM and swap, from /proc/meminfo (MiB).
+/// The host's available RAM, swap (from /proc/meminfo, MiB), and cumulative swap-in page counter (`pswpin` from
+/// /proc/vmstat when readable on Linux).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HostMemory {
     pub available_mib: u64,
     pub swap_total_mib: u64,
     pub swap_free_mib: u64,
+    pub pswpin: Option<u64>,
 }
 
 impl HostMemory {
@@ -106,17 +108,20 @@ impl HostMemory {
     }
 }
 
-/// MemAvailable, SwapTotal and SwapFree of a /proc/meminfo text (kB lines).
+/// MemAvailable, SwapTotal, SwapFree (kB lines from /proc/meminfo) and optional `pswpin` page counter (from
+/// /proc/vmstat concatenated in the same read).
 pub fn parse_meminfo(text: &str) -> Result<HostMemory, String> {
     let kib = |key: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(key)?.strip_prefix(':')?.split_whitespace().next()?.parse::<u64>().ok())
             .ok_or_else(|| format!("/proc/meminfo has no {key}"))
     };
+    let pswpin = text.lines().find_map(|l| l.strip_prefix("pswpin ")?.split_whitespace().next()?.parse::<u64>().ok());
     Ok(HostMemory {
         available_mib: kib("MemAvailable")? / 1024,
         swap_total_mib: kib("SwapTotal")? / 1024,
         swap_free_mib: kib("SwapFree")? / 1024,
+        pswpin,
     })
 }
 
@@ -346,7 +351,7 @@ async fn apple_silicon_host_memory(ctx: &Ctx) -> Result<HostMemory, String> {
     let (_, available_mib) = parse_vm_stat(&vm, info.total_bytes)?;
     let (swap_total_mib, swap_free_mib) =
         command(ctx, &["sysctl", "vm.swapusage"]).await.ok().and_then(|t| parse_macos_swapusage(&t)).unwrap_or((0, 0));
-    Ok(HostMemory { available_mib, swap_total_mib, swap_free_mib })
+    Ok(HostMemory { available_mib, swap_total_mib, swap_free_mib, pswpin: None })
 }
 
 /// Parses `rocm-smi --showproductname --showmeminfo vram --csv` into live GPU memory rows.
@@ -429,7 +434,12 @@ async fn host_memory(ctx: &Ctx) -> Result<HostMemory, String> {
     if cfg!(target_os = "macos") && ctx.profile.telemetry.command_prefix.is_empty() {
         return apple_silicon_host_memory(ctx).await;
     }
-    command(ctx, &["cat", "/proc/meminfo"]).await.and_then(|t| parse_meminfo(&t))
+    // Read /proc/meminfo and /proc/vmstat in one round-trip so `pswpin` can distinguish benign post-reboot cold
+    // swap-out (0 swap-ins, ample RAM free) from real swap thrashing; fall back to /proc/meminfo alone if needed.
+    match command(ctx, &["cat", "/proc/meminfo", "/proc/vmstat"]).await {
+        Ok(t) => parse_meminfo(&t),
+        Err(_) => command(ctx, &["cat", "/proc/meminfo"]).await.and_then(|t| parse_meminfo(&t)),
+    }
 }
 
 pub async fn snapshot(ctx: &Ctx) -> Snapshot {
@@ -666,10 +676,17 @@ pub async fn finish_gpu_and_host(
     (gpu, host)
 }
 
-/// N16 on the host: RAM still available after the cliff, and swap taken during it within `swap_warn_mib`
-/// (default 64 MiB; `0` warns on any growth). An engine that pins host memory (offload tiers, pinned buffers)
-/// can push the host into swap, which slows every request without any GPU counter showing it. A little idle
-/// swap is not that.
+/// Minimum free host RAM (MiB) required to treat 0-swap-in swap-out as benign idle cold-page reclaim.
+const IDLE_SWAPOUT_HEADROOM_MIB: u64 = 4096;
+/// Upper cap (MiB) on idle cold-page swap-out before `host-memory` warns even with 0 swap-ins and ample free RAM.
+const IDLE_SWAPOUT_CAP_MIB: u64 = 512;
+/// Swap-in page delta (4 KiB pages = 4 MiB) that warns on active swap-in thrashing even if swap_used did not grow.
+const SWAPIN_WARN_PAGES: u64 = 1024;
+
+/// N16 on the host: RAM still available after the cliff, active swap-in paging (`pswpin`), and swap taken during it
+/// within `swap_warn_mib` (default 64 MiB; `0` warns on any growth). When `swap_warn_mib` is left at default and
+/// `/proc/vmstat` proves zero swap-ins (`pswpin_delta == 0`) with ample free RAM (`>= max(4 GiB, 2× floor)`), idle
+/// post-reboot cold-page swap-out up to 512 MiB passes while still recording the exact MiB.
 fn host_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot) -> crate::schema::Finding {
     let t = &ctx.profile.telemetry;
     let fix = "Leave host RAM headroom: lower the engine's host-memory tiers or pinned buffers, or the container's \
@@ -684,7 +701,15 @@ fn host_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot) -> crate::schema::Fi
         }
     };
     let grew = a.swap_used_mib().saturating_sub(b.swap_used_mib());
+    let pswpin_delta = b.pswpin.zip(a.pswpin).map(|(b_in, a_in)| a_in.saturating_sub(b_in));
     let limit = t.swap_warn_limit();
+    let headroom_mib = t
+        .min_host_available_mib
+        .map_or(IDLE_SWAPOUT_HEADROOM_MIB, |m| m.saturating_mul(2).max(IDLE_SWAPOUT_HEADROOM_MIB));
+    let idle_cold_reclaim = t.swap_warn_mib.is_none()
+        && pswpin_delta == Some(0)
+        && grew <= IDLE_SWAPOUT_CAP_MIB
+        && a.available_mib >= headroom_mib;
     let mut detail = format!(
         "host RAM available {} MiB before, {} MiB after; swap used {} MiB before, {} MiB after",
         b.available_mib,
@@ -696,12 +721,23 @@ fn host_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot) -> crate::schema::Fi
     let status = if let Some(m) = low {
         detail.push_str(&format!(" (< {m} MiB)"));
         Status::Fail
-    } else if grew > limit {
+    } else if let Some(pages) = pswpin_delta.filter(|&p| p >= SWAPIN_WARN_PAGES) {
+        detail.push_str(&format!("; {pages} pages swapped back in during the cliff"));
+        Status::Warn
+    } else if grew > limit && !idle_cold_reclaim {
         detail.push_str(&format!("; the host swapped {grew} MiB during the cliff"));
+        if let Some(pages) = pswpin_delta.filter(|&p| p > 0) {
+            detail.push_str(&format!(" (pswpin +{pages} pages)"));
+        }
         Status::Warn
     } else {
-        // At or under the allowance still names the MiB, so a passing receipt shows the idle swap it accepted.
-        if grew > 0 {
+        // Always name the MiB, so a passing receipt shows any idle swap it accepted.
+        if grew > limit {
+            detail.push_str(&format!(
+                "; swap grew {grew} MiB during the cliff with 0 swap-ins and {} MiB RAM free (idle cold-page reclaim)",
+                a.available_mib
+            ));
+        } else if grew > 0 {
             detail.push_str(&format!("; swap grew {grew} MiB during the cliff (within {limit} MiB)"));
         }
         Status::Pass
@@ -712,6 +748,7 @@ fn host_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot) -> crate::schema::Fi
         "swap_used_mib_before": b.swap_used_mib(), "swap_used_mib_after": a.swap_used_mib(),
         "swap_grew_mib": grew, "swap_warn_mib": limit,
         "min_host_available_mib": t.min_host_available_mib,
+        "pswpin_before": b.pswpin, "pswpin_after": a.pswpin, "pswpin_delta": pswpin_delta,
     }));
     r
 }
@@ -1042,18 +1079,37 @@ async fn gpu_row(ctx: &Ctx, before: &Snapshot, after: &Snapshot, sampled: &Sampl
 mod tests {
     use super::*;
 
-    fn host_memory_row(before_used: u64, after_used: u64, swap_warn_mib: Option<u64>) -> crate::schema::Finding {
+    fn host_memory_row_full(
+        avail: u64,
+        before_used: u64,
+        after_used: u64,
+        pswpin: Option<(u64, u64)>,
+        swap_warn_mib: Option<u64>,
+    ) -> crate::schema::Finding {
         use crate::check::Ctx;
         use crate::http::{Client, Deadline};
         use crate::schema::TargetProfile;
-        let mem = |used: u64| HostMemory { available_mib: 8192, swap_total_mib: 8192, swap_free_mib: 8192 - used };
-        let snap =
-            |used| Snapshot { epoch_s: 0, metrics: Err("not read".into()), gpus: None, host: Some(Ok(mem(used))) };
+        let mem = |used: u64, pin: Option<u64>| HostMemory {
+            available_mib: avail,
+            swap_total_mib: 8192,
+            swap_free_mib: 8192 - used,
+            pswpin: pin,
+        };
+        let snap = |used, pin| Snapshot {
+            epoch_s: 0,
+            metrics: Err("not read".into()),
+            gpus: None,
+            host: Some(Ok(mem(used, pin))),
+        };
         let mut profile = TargetProfile::default();
         profile.telemetry.swap_warn_mib = swap_warn_mib;
         let client = Client::new("http://127.0.0.1:9/v1", "m", None, 30.0, Deadline::after(5.0)).unwrap();
         let ctx = Ctx::new(client, profile, false, None);
-        host_row(&ctx, &snap(before_used), &snap(after_used))
+        host_row(&ctx, &snap(before_used, pswpin.map(|p| p.0)), &snap(after_used, pswpin.map(|p| p.1)))
+    }
+
+    fn host_memory_row(before_used: u64, after_used: u64, swap_warn_mib: Option<u64>) -> crate::schema::Finding {
+        host_memory_row_full(8192, before_used, after_used, None, swap_warn_mib)
     }
 
     #[test]
@@ -1074,12 +1130,44 @@ mod tests {
     }
 
     #[test]
+    fn idle_cold_swapout_with_zero_swapins_and_headroom_passes_while_thrashing_warns() {
+        // Post-reboot lazy reclaim: 138 MiB paged out with 25.6 GiB RAM free and 0 swap-ins -> PASS.
+        let idle = host_memory_row_full(26214, 0, 138, Some((50, 50)), None);
+        assert_eq!(idle.status, Status::Pass, "{}", idle.detail);
+        assert!(idle.detail.contains("idle cold-page reclaim") && idle.detail.contains("138 MiB"), "{}", idle.detail);
+        assert_eq!(idle.metrics.as_ref().unwrap()["pswpin_delta"], 0);
+
+        // Any swap-in alongside swap growth above 64 MiB -> WARN.
+        let active = host_memory_row_full(26214, 0, 138, Some((50, 62)), None);
+        assert_eq!(active.status, Status::Warn, "{}", active.detail);
+        assert!(active.detail.contains("pswpin +12 pages"), "{}", active.detail);
+
+        // Heavy swap-in thrashing (>= 1024 pages = 4 MiB) even with 0 swap_used growth -> WARN.
+        let thrash = host_memory_row_full(26214, 200, 200, Some((100, 1500)), None);
+        assert_eq!(thrash.status, Status::Warn, "{}", thrash.detail);
+        assert!(thrash.detail.contains("1400 pages swapped back in"), "{}", thrash.detail);
+
+        // Tight RAM headroom (< 4096 MiB) still warns on 138 MiB swap-out even with 0 swap-ins.
+        let tight = host_memory_row_full(2048, 0, 138, Some((0, 0)), None);
+        assert_eq!(tight.status, Status::Warn, "{}", tight.detail);
+
+        // Above the 512 MiB idle cap still warns even with 0 swap-ins and ample free RAM.
+        let huge = host_memory_row_full(26214, 0, 600, Some((0, 0)), None);
+        assert_eq!(huge.status, Status::Warn, "{}", huge.detail);
+
+        // Explicit profile swap_warn_mib always overrides the default idle-reclaim allowance.
+        let explicit = host_memory_row_full(26214, 0, 138, Some((0, 0)), Some(64));
+        assert_eq!(explicit.status, Status::Warn, "{}", explicit.detail);
+    }
+
+    #[test]
     fn meminfo_gives_available_ram_and_swap() {
         let m = parse_meminfo(
-            "MemTotal: 64000000 kB\nMemAvailable:  2097152 kB\nSwapTotal: 1048576 kB\nSwapFree: 524288 kB\n",
+            "MemTotal: 64000000 kB\nMemAvailable:  2097152 kB\nSwapTotal: 1048576 kB\nSwapFree: 524288 kB\n\
+             nr_free_pages 100\npswpin 42\npswpout 99\n",
         )
         .unwrap();
-        assert_eq!((m.available_mib, m.swap_used_mib()), (2048, 512));
+        assert_eq!((m.available_mib, m.swap_used_mib(), m.pswpin), (2048, 512, Some(42)));
         assert!(parse_meminfo("MemTotal: 1 kB\n").unwrap_err().contains("MemAvailable"));
     }
 

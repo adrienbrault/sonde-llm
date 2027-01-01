@@ -73,7 +73,9 @@ Motivation: A tool-parser/template mismatch left tool calls as unparsed text in 
 
 `tools-literal-tags` asks for a streamed `write_file` call whose content is `a </think> b <tool_call> c`: agents write code and documents that mention these delimiters. The call must come back structured, with the argument byte for byte and no delimiter in the visible answer. In November one recipe formed no call at all (its tool parser scanned the raw text for `<tool_call>`) and another stripped `</think>` from the argument (its reasoning parser ended thinking on the quoted characters).
 
-Checks: preflight: `tool-call-parser`, `auto-tools`; live: `tools-json`, `tools-stream`, `tools-literal-tags`; replay: `agent0.tool*`.
+`tools-repetitive-write` asks for a streamed `write_file` call containing 24 structured repetitive CSS rules ending with `/* END */`: catches mid-JSON aborts and verbatim repetition loops inside tool arguments.
+
+Checks: preflight: `tool-call-parser`, `auto-tools`; live: `tools-json`, `tools-stream`, `tools-literal-tags`, `tools-repetitive-write`; replay: `agent0.tool*`.
 
 Profile fields: `tool_parser`.
 
@@ -257,7 +259,7 @@ Motivation: Throughput regressions traced to KV preemption and to GPUs stuck aft
 
 VRAM is read during the load, not only after it: with `telemetry.nvidia_smi`, a task of its own samples nvidia-smi about once a second from N14's cold long prefill until the deep prefix reuse ends (a slow command only yields fewer samples), and each GPU's lowest free memory over the samples must stay at or above `telemetry.min_free_mib`, besides the reading after the cliff. No usable sample is WARN, never a PASS on the reading after alone.
 
-Any uncorrected volatile ECC error on a board fails `gpu-health`; a board that reports no ECC (most consumer cards) is named in the detail, never counted as clean. With `telemetry.host_memory`, `host-memory` reads the host's /proc/meminfo (through `telemetry.command_prefix`) before and after the cliff: RAM still available after it below `telemetry.min_host_available_mib` fails, and swap taken during it above `telemetry.swap_warn_mib` (default 64 MiB; `0` warns on any growth) warns, since a host that swaps slows every request while every GPU counter looks healthy. Growth at or under the allowance passes and the detail records the MiB.
+Any uncorrected volatile ECC error on a board fails `gpu-health`; a board that reports no ECC (most consumer cards) is named in the detail, never counted as clean. With `telemetry.host_memory`, `host-memory` reads the host's /proc/meminfo and /proc/vmstat `pswpin` (through `telemetry.command_prefix`) before and after the cliff: RAM still available after it below `telemetry.min_host_available_mib` fails, active swap-in thrashing (`pswpin` delta >= 1024 pages, or any swap-in alongside swap growth above `telemetry.swap_warn_mib`) warns, and swap taken during it above `telemetry.swap_warn_mib` (default 64 MiB; `0` warns on any growth) warns — except that under the default allowance, idle cold-page swap-out up to 512 MiB with zero swap-ins (`pswpin_delta == 0`) and ample free RAM (`>= max(4 GiB, 2× min_host_available_mib)`) passes while recording the exact MiB. Growth at or under the allowance passes and the detail records the MiB.
 
 `boot-audit` flags what a boot log shows of the same health: an out-of-memory event (even one an autotuner recovered from), host memory that could not be pinned, KV memory lost to layer padding, and, against a baseline boot, a smaller KV pool.
 

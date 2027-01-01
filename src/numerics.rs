@@ -124,6 +124,8 @@ pub struct CaptureRecord {
     pub schema: String,
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default)]
     pub model: String,
@@ -657,30 +659,21 @@ pub fn compare(ref_rec: &CaptureRecord, cand_rec: &CaptureRecord) -> Result<Pair
     })
 }
 
-/// Evaluate a candidate against one or more baseline references and produce a `WITHIN_FLOOR` / `SHIFT` verdict.
-pub fn evaluate(
+/// Compute active verdict bounds and baseline floor pairs upfront (offline, before live capture).
+pub fn resolve_bounds(
     refs: &[CaptureRecord],
-    cand: &CaptureRecord,
     overrides: &BoundsOverride,
-) -> Result<VerdictReport, String> {
+) -> Result<(VerdictBounds, Vec<PairComparison>), String> {
     if refs.is_empty() {
         return Err("at least one --ref is required to compute a verdict".into());
     }
-
     let mut floor_pairs = Vec::new();
     for i in 0..refs.len() {
         for j in (i + 1)..refs.len() {
             floor_pairs.push(compare(&refs[i], &refs[j])?);
         }
     }
-
-    let mut candidate_pairs = Vec::with_capacity(refs.len());
-    for r in refs {
-        candidate_pairs.push(compare(r, cand)?);
-    }
-
     let all_floor_identical = !floor_pairs.is_empty() && floor_pairs.iter().all(|p| p.identical_streams == p.streams);
-
     let (mut max_mean_kl, mut min_top1_pct, mut min_median_fork, mut source) =
         if !floor_pairs.is_empty() && !all_floor_identical {
             let worst_kl = floor_pairs.iter().map(|p| p.mean_kl).fold(0.0_f64, f64::max);
@@ -691,7 +684,6 @@ pub fn evaluate(
             let src = if floor_pairs.is_empty() { "default_floor" } else { "default_floor_identical_refs" };
             (DEFAULT_MAX_MEAN_KL, DEFAULT_MIN_TOP1_PCT, DEFAULT_MIN_MEDIAN_FORK, src.to_string())
         };
-
     let mut overridden = false;
     if let Some(v) = overrides.max_mean_kl {
         max_mean_kl = v;
@@ -708,11 +700,30 @@ pub fn evaluate(
     if overridden {
         source.push_str("+override");
     }
+    Ok((VerdictBounds { max_mean_kl, min_top1_pct, min_median_fork, source }, floor_pairs))
+}
 
-    let bounds = VerdictBounds { max_mean_kl, min_top1_pct, min_median_fork, source };
+/// Evaluate a candidate against one or more baseline references and produce a `WITHIN_FLOOR` / `SHIFT` verdict.
+pub fn evaluate(
+    refs: &[CaptureRecord],
+    cand: &CaptureRecord,
+    overrides: &BoundsOverride,
+) -> Result<VerdictReport, String> {
+    let (bounds, floor_pairs) = resolve_bounds(refs, overrides)?;
+    let mut candidate_pairs = Vec::with_capacity(refs.len());
+    for r in refs {
+        candidate_pairs.push(compare(r, cand)?);
+    }
+
     let ok = candidate_pairs.iter().all(|c| {
         let fork_ok = c.median_fork.is_none() || c.effective_fork >= bounds.min_median_fork;
-        c.mean_kl <= bounds.max_mean_kl && c.top1_pct >= bounds.min_top1_pct && fork_ok
+        // Allow integer flip ceiling on finite common-prefix counts so e.g. 10/470 flips (97.87% vs 97.98%, where
+        // 470 * 0.0202 = 9.494) does not trigger a sub-1-token discretization false SHIFT.
+        let matches = (c.top1 * c.positions as f64).round() as usize;
+        let flips = c.positions.saturating_sub(matches);
+        let max_allowed_flips = ((1.0 - bounds.min_top1_pct / 100.0).max(0.0) * c.positions as f64).ceil() as usize;
+        let top1_ok = c.top1_pct >= bounds.min_top1_pct || flips <= max_allowed_flips;
+        c.mean_kl <= bounds.max_mean_kl && top1_ok && fork_ok
     });
 
     Ok(VerdictReport {
@@ -1016,6 +1027,7 @@ pub async fn capture(opts: &CaptureOpts) -> Result<CaptureRecord, String> {
     Ok(CaptureRecord {
         schema: NUMERICS_SCHEMA.into(),
         label: opts.label.clone(),
+        image_digest: None,
         // Never write endpoint URLs/IPs into saved reference artifacts; the field remains readable on legacy files.
         base_url: None,
         model,
@@ -1054,28 +1066,14 @@ pub async fn capture_early_stop(
     }
 
     // Resolve full-reference bounds upfront so trimming refs on an early abort preserves exact floor thresholds.
-    let mut floor_pairs = Vec::new();
-    for i in 0..refs.len() {
-        for j in (i + 1)..refs.len() {
-            floor_pairs.push(compare(&refs[i], &refs[j])?);
-        }
-    }
-    let all_floor_identical = !floor_pairs.is_empty() && floor_pairs.iter().all(|p| p.identical_streams == p.streams);
-    let (base_kl, base_top1, base_fork) = if !floor_pairs.is_empty() && !all_floor_identical {
-        let worst_kl = floor_pairs.iter().map(|p| p.mean_kl).fold(0.0_f64, f64::max);
-        let worst_top1 = floor_pairs.iter().map(|p| p.top1).fold(1.0_f64, f64::min);
-        let worst_fork = floor_pairs.iter().map(|p| p.effective_fork).fold(f64::INFINITY, f64::min);
-        (1.5 * worst_kl, (worst_top1 - 0.01).max(0.0) * 100.0, 0.5 * worst_fork)
-    } else {
-        (DEFAULT_MAX_MEAN_KL, DEFAULT_MIN_TOP1_PCT, DEFAULT_MIN_MEDIAN_FORK)
-    };
+    let (pre_bounds, _) = resolve_bounds(refs, overrides)?;
     let resolved_bounds = BoundsOverride {
-        max_mean_kl: Some(overrides.max_mean_kl.unwrap_or(base_kl)),
-        min_top1_pct: Some(overrides.min_top1_pct.unwrap_or(base_top1)),
-        min_median_fork: Some(overrides.min_median_fork.unwrap_or(base_fork)),
+        max_mean_kl: Some(pre_bounds.max_mean_kl),
+        min_top1_pct: Some(pre_bounds.min_top1_pct),
+        min_median_fork: Some(pre_bounds.min_median_fork),
     };
-    let max_kl = resolved_bounds.max_mean_kl.unwrap();
-    let min_top1_pct = resolved_bounds.min_top1_pct.unwrap();
+    let max_kl = pre_bounds.max_mean_kl;
+    let min_top1_pct = pre_bounds.min_top1_pct;
 
     let batch_size = opts.batch_size.max(1).min(opts.streams);
     let prime_conc = opts.prime_concurrency.max(1).min(batch_size);
@@ -1192,6 +1190,7 @@ pub async fn capture_early_stop(
             let cand_prefix = CaptureRecord {
                 schema: NUMERICS_SCHEMA.into(),
                 label: opts.label.clone(),
+                image_digest: None,
                 base_url: None,
                 model: model.clone(),
                 depth_tokens: opts.depth_tokens,
@@ -1241,6 +1240,7 @@ pub async fn capture_early_stop(
     let rec = CaptureRecord {
         schema: NUMERICS_SCHEMA.into(),
         label: opts.label.clone(),
+        image_digest: None,
         base_url: None,
         model,
         depth_tokens: opts.depth_tokens,
@@ -1279,6 +1279,7 @@ mod tests {
         CaptureRecord {
             schema: NUMERICS_SCHEMA.into(),
             label: label.into(),
+            image_digest: None,
             base_url: None,
             model: "test-model".into(),
             depth_tokens: 128_000,
@@ -1448,6 +1449,37 @@ mod tests {
         let v_ident = evaluate(&[a1, a2], &cand, &BoundsOverride::default()).unwrap();
         assert_eq!(v_ident.verdict, Verdict::WithinFloor);
         assert_eq!(v_ident.bounds.source, "default_floor_identical_refs");
+
+        // Sub-1-token discrete rounding on shorter common prefixes (e.g. 460/470 = 97.87% vs 97.98%, where
+        // ceil(470 * 0.0202) = 10 flips) must not false-SHIFT when KL and fork are well within floor, while
+        // 10/400 flips (97.50%, ceil(400 * 0.0202) = 9 flips) still shifts.
+        let top_ref = mk_top(&[(1, (0.51_f64).ln()), (2, (0.49_f64).ln())]);
+        let top_flip = mk_top(&[(2, (0.51_f64).ln()), (1, (0.49_f64).ln())]);
+        let mk_grid = |len: usize, flipped_streams: usize| {
+            let mut streams = Vec::new();
+            for s_idx in 0..10 {
+                let mut ids = vec![Token::Id(1); len];
+                let mut top = vec![top_ref.clone(); len];
+                if s_idx < flipped_streams {
+                    ids[len - 1] = Token::Id(2);
+                    top[len - 1] = top_flip.clone();
+                }
+                streams.push(StreamRecord { i: s_idx, prompt_tokens: 4096, cached: Some(4096), ids, top });
+            }
+            mk_record("C", streams, len)
+        };
+        // 10 streams * 47 tokens = 470 positions, 10 flips = 97.872% (ceil(470 * 0.0202) = 10 -> WITHIN_FLOOR).
+        let r_470 = mk_grid(47, 0);
+        let c_470 = mk_grid(47, 10);
+        let v10 = evaluate(std::slice::from_ref(&r_470), &c_470, &BoundsOverride::default()).unwrap();
+        assert_eq!(v10.verdict, Verdict::WithinFloor, "{:?}", v10.candidate_pairs);
+        // 10 streams * 40 tokens = 400 positions, 10 flips = 97.50% (ceil(400 * 0.0202) = 9 < 10 -> SHIFT).
+        let r_400 = mk_grid(40, 0);
+        let c_400 = mk_grid(40, 10);
+        assert_eq!(
+            evaluate(std::slice::from_ref(&r_400), &c_400, &BoundsOverride::default()).unwrap().verdict,
+            Verdict::Shift
+        );
     }
 
     #[test]

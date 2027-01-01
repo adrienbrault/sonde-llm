@@ -1092,30 +1092,40 @@ impl GateSummary {
         self.command == "gate" && ["live", "cliff"].iter().all(|l| self.rows.iter().any(|r| r.layer == *l))
     }
 
-    /// The `waived` checks (`layer/id`) it holds a FAIL row of, each once.
+    /// The `waived` checks (`layer/id`) it holds a FAIL or WARN row of, each once.
     pub fn waived_rows(&self, waived: &[String]) -> Vec<String> {
-        let failing =
-            |c: &String| self.rows.iter().any(|r| r.status == Status::Fail && format!("{}/{}", r.layer, r.id) == *c);
-        waived.iter().filter(|c| failing(c)).cloned().collect()
+        let flagged = |c: &String| {
+            self.rows
+                .iter()
+                .any(|r| matches!(r.status, Status::Fail | Status::Warn) && format!("{}/{}", r.layer, r.id) == *c)
+        };
+        waived.iter().filter(|c| flagged(c)).cloned().collect()
     }
 
-    /// Its status with the waived checks' FAIL rows set aside, judged by its rows: FAIL while any FAIL row is not a
-    /// waived check's only one (another check's, or a second of the same check), and while its counts disagree with
-    /// its rows on the failures (a failure counted without a row, or a row the counts do not hold); otherwise the
-    /// counts without their failures, at least WARN when a row is WARN. Its own status when nothing it holds is
-    /// waived.
+    /// Its status with the waived checks' FAIL or WARN rows set aside, judged by its rows: FAIL while any FAIL row is
+    /// not a waived check's sole flagged row (another check's, or a second of the same check), or while `counts.fail`
+    /// disagrees with the FAIL rows; WARN while any WARN row is not covered or `counts.warn` disagrees with the WARN
+    /// rows; otherwise PASS. Its own status when nothing it holds is waived.
     pub fn status_waiving(&self, waived: &[String]) -> Status {
         if self.waived_rows(waived).is_empty() {
             return self.status;
         }
-        let failing: Vec<String> =
-            self.rows.iter().filter(|r| r.status == Status::Fail).map(|r| format!("{}/{}", r.layer, r.id)).collect();
-        let covered = |c: &String| waived.contains(c) && failing.iter().filter(|f| *f == c).count() == 1;
-        if !failing.iter().all(covered) || self.counts.fail != failing.len() {
+        let flagged: Vec<(String, Status)> = self
+            .rows
+            .iter()
+            .filter(|r| matches!(r.status, Status::Fail | Status::Warn))
+            .map(|r| (format!("{}/{}", r.layer, r.id), r.status))
+            .collect();
+        let covered = |c: &String| waived.contains(c) && flagged.iter().filter(|(f, _)| f == c).count() == 1;
+        let failing: Vec<&String> = flagged.iter().filter(|(_, s)| *s == Status::Fail).map(|(c, _)| c).collect();
+        if !failing.iter().all(|c| covered(c)) || self.counts.fail != failing.len() {
             return Status::Fail;
         }
-        let rest = Counts { fail: 0, ..self.counts }.overall();
-        if self.rows.iter().any(|r| r.status == Status::Warn) { rest.max(Status::Warn) } else { rest }
+        let warning: Vec<&String> = flagged.iter().filter(|(_, s)| *s == Status::Warn).map(|(c, _)| c).collect();
+        if !warning.iter().all(|c| covered(c)) || self.counts.warn != warning.len() {
+            return Status::Warn;
+        }
+        Counts { fail: 0, warn: 0, ..self.counts }.overall()
     }
 }
 

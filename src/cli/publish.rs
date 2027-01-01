@@ -59,10 +59,11 @@ pub(crate) struct Qualified {
     /// Proceed without a publishable receipt, or one that does not qualify this manifest (the reasons are printed).
     #[arg(long)]
     pub(super) allow_unqualified: bool,
-    /// Waive one FAIL row of the --receipt: `<sha256 of the receipt file>:<check>`, the row as `id` or `layer/id`.
-    /// Only that row leaves the refusal reasons; the FAIL stays in the receipt, and the waiver is recorded beside it
-    /// (`<receipt stem>.waivers.json`) and in the record. Repeatable, each with its own --reason in the same order; a
-    /// sha that is not the receipt's, a row it does not record as FAIL or a missing reason exits 2.
+    /// Waive one FAIL or WARN row of the --receipt: `<sha256 of the receipt file>:<check>`, the row as `id` or
+    /// `layer/id`. Only that row leaves the refusal reasons; the original status stays in the receipt, and the waiver
+    /// is recorded beside it (`<receipt stem>.waivers.json`) and in the record. Repeatable, each with its own --reason
+    /// in the same order; a sha that is not the receipt's, a row it does not record as FAIL/WARN or a missing reason
+    /// exits 2.
     #[arg(long = "waive", value_name = "SHA256:CHECK", requires = "receipt")]
     pub(super) waive: Vec<String>,
     /// Why the waived row is accepted: one per --waive, in order.
@@ -727,7 +728,7 @@ fn check_qualified(q: &Qualified, image_ids: &[&str], command: &str) -> anyhow::
         None => (vec!["no receipt given".into()], Vec::new()),
     };
     for w in &waivers {
-        eprintln!("waived {} (the receipt keeps its FAIL): {}", w.check, w.reason);
+        eprintln!("waived {} (the receipt keeps its {}): {}", w.check, w.status(), w.reason);
     }
     let cleared = Cleared { manifest, waivers, receipt: q.receipt.clone() };
     if why.is_empty() {

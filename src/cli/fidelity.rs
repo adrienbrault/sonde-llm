@@ -482,6 +482,18 @@ pub(super) async fn run_numerics(a: NumericsArgs) -> anyhow::Result<i32> {
         min_median_fork: a.min_median_fork,
     };
     overrides.validate().map_err(sonde_llm::schema::config_err)?;
+    if !refs.is_empty() {
+        let (pre_bounds, _) =
+            sonde_llm::numerics::resolve_bounds(&refs, &overrides).map_err(sonde_llm::schema::config_err)?;
+        if pre_bounds.source == "default_floor_identical_refs" {
+            eprintln!(
+                "warning: the {} --ref captures are token-identical (0.000000 KL); falling back to \
+                 default_floor_identical_refs instead of an empirical floor — pass two distinct baseline captures \
+                 or override --min-top1-pct / --max-kl",
+                refs.len()
+            );
+        }
+    }
     let mut early_stopped: Option<String> = None;
     let record = if let Some(cand_path) = &a.cand {
         sonde_llm::numerics::read_record(cand_path).map_err(sonde_llm::schema::config_err)?

@@ -1,7 +1,7 @@
-//! Scoped waivers: a human accepts one FAIL row of one receipt, named by the sha256 of the receipt file, for a stated
-//! reason. The receipt keeps its FAIL. Promote and publish record each waiver they use in a sidecar beside the receipt
-//! (`<stem>.waivers.json`), where `history` and the card find it later; a reader applies an entry only while the
-//! receipt's bytes still hash to its sha256 and the row is still a FAIL there.
+//! Scoped waivers: a human accepts one FAIL or WARN row of one receipt, named by the sha256 of the receipt file, for
+//! a stated reason. The receipt keeps its original FAIL or WARN. Promote and publish record each waiver they use in a
+//! sidecar beside the receipt (`<stem>.waivers.json`), where `history` and the card find it later; a reader applies an
+//! entry only while the receipt's bytes still hash to its sha256 and the row still holds that waived status there.
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,9 @@ pub struct Waiver {
     pub receipt_sha256: String,
     /// The waived gate row, `layer/id`.
     pub check: String,
+    /// The waived row's status (`FAIL` or `WARN`). Absent in legacy sidecars: `FAIL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<Status>,
     pub reason: String,
     /// When it was first used, RFC 3339 UTC.
     pub waived_utc: String,
@@ -26,9 +29,14 @@ pub struct Waiver {
 }
 
 impl Waiver {
-    /// `<check> FAIL, waived: <reason>`, as history, the card and recipe.md show it.
+    /// The status this waiver covers (`FAIL` when absent in legacy sidecars, else `FAIL` or `WARN`).
+    pub fn status(&self) -> Status {
+        self.status.unwrap_or(Status::Fail)
+    }
+
+    /// `<check> FAIL|WARN, waived: <reason>`, as history, the card and recipe.md show it.
     pub fn label(&self) -> String {
-        format!("{} FAIL, waived: {}", self.check, self.reason)
+        format!("{} {}, waived: {}", self.check, self.status(), self.reason)
     }
 }
 
@@ -72,7 +80,7 @@ pub fn requests(specs: &[String], reasons: &[String]) -> Result<Vec<Request>, St
                 .ok_or_else(|| format!("--waive {spec:?} is not <64 hex digits of the receipt's sha256>:<check id>"))?;
             let reason = reasons.get(i).map(|r| r.trim()).filter(|r| !r.is_empty());
             let reason =
-                reason.ok_or_else(|| format!("--waive {spec} has no --reason: say why the FAIL is accepted"))?;
+                reason.ok_or_else(|| format!("--waive {spec} has no --reason: say why the FAIL/WARN is accepted"))?;
             Ok(Request { sha256: sha.to_ascii_lowercase(), check: check.trim().to_string(), reason: reason.into() })
         })
         .collect()
@@ -100,7 +108,7 @@ fn named_rows(r: &Receipt, check: &str) -> Vec<(String, Status)> {
 }
 
 /// The waivers `requests` make for the receipt whose file hashes to `receipt_sha256`; Err names the first that matches
-/// no given receipt, names no FAIL row of it, is ambiguous, or repeats a row.
+/// no given receipt, names no FAIL or WARN row of it, is ambiguous, or repeats a row.
 pub fn resolve(
     r: &Receipt,
     receipt_sha256: &str,
@@ -117,21 +125,22 @@ pub fn resolve(
             ));
         }
         let rows = named_rows(r, &q.check);
-        let failing: Vec<&String> = rows.iter().filter(|(_, s)| *s == Status::Fail).map(|(c, _)| c).collect();
-        let check = match (failing.as_slice(), rows.as_slice()) {
-            ([one], _) => (*one).clone(),
+        let waivable: Vec<(&String, Status)> =
+            rows.iter().filter(|(_, s)| matches!(s, Status::Fail | Status::Warn)).map(|(c, s)| (c, *s)).collect();
+        let (check, status) = match (waivable.as_slice(), rows.as_slice()) {
+            ([(one, st)], _) => ((*one).clone(), *st),
             ([], []) => return Err(format!("--waive {spec}: the receipt records no gate row {}", q.check)),
             ([], seen) => {
                 let seen: Vec<String> = seen.iter().map(|(c, s)| format!("{c} as {s}")).collect();
                 return Err(format!(
-                    "--waive {spec}: the receipt records {}, not FAIL: nothing to waive",
+                    "--waive {spec}: the receipt records {}, not FAIL or WARN: nothing to waive",
                     seen.join(", ")
                 ));
             }
             (many, _) => {
-                let many: Vec<&str> = many.iter().map(|c| c.as_str()).collect();
+                let many: Vec<&str> = many.iter().map(|(c, _)| c.as_str()).collect();
                 return Err(format!(
-                    "--waive {spec}: names FAIL rows in several layers ({}); give one as layer/id",
+                    "--waive {spec}: names FAIL/WARN rows in several layers ({}); give one as layer/id",
                     many.join(", ")
                 ));
             }
@@ -141,17 +150,20 @@ pub fn resolve(
         }
         // A waiver lets exactly one row through; rows of one id in one report cannot be told apart.
         if let Some(g) = r.gates.iter().find(|g| {
-            let fails = g.rows.iter().filter(|r| r.status == Status::Fail && format!("{}/{}", r.layer, r.id) == check);
-            fails.count() > 1
+            let hits = g.rows.iter().filter(|r| {
+                matches!(r.status, Status::Fail | Status::Warn) && format!("{}/{}", r.layer, r.id) == check
+            });
+            hits.count() > 1
         }) {
             return Err(format!(
-                "--waive {spec}: the {} report holds several FAIL rows {check}; a waiver covers exactly one",
+                "--waive {spec}: the {} report holds several {status} rows {check}; a waiver covers exactly one",
                 g.command
             ));
         }
         out.push(Waiver {
             receipt_sha256: receipt_sha256.into(),
             check,
+            status: (status == Status::Warn).then_some(Status::Warn),
             reason: q.reason.clone(),
             waived_utc: now_utc.into(),
             command: command.into(),
@@ -192,8 +204,10 @@ pub fn applying_file(path: &Path, r: &Receipt, receipt_sha256: &str) -> Result<V
     };
     let mut out: Vec<Waiver> = Vec::new();
     for w in f.waivers {
-        let failing = named_rows(r, &w.check).iter().any(|(c, s)| *c == w.check && *s == Status::Fail);
-        if w.receipt_sha256 == receipt_sha256 && failing && !out.iter().any(|o| o.check == w.check) {
+        let want = w.status();
+        let matches_row = matches!(want, Status::Fail | Status::Warn)
+            && named_rows(r, &w.check).iter().any(|(c, s)| *c == w.check && *s == want);
+        if w.receipt_sha256 == receipt_sha256 && matches_row && !out.iter().any(|o| o.check == w.check) {
             out.push(w);
         }
     }
@@ -201,17 +215,16 @@ pub fn applying_file(path: &Path, r: &Receipt, receipt_sha256: &str) -> Result<V
 }
 
 /// Appends `new` to the sidecar beside `receipt_path`, written whole (temp file and rename); an entry with the same
-/// receipt, row and reason is not repeated. Err leaves the sidecar as it was.
+/// receipt, row, status and reason is not repeated. Err leaves the sidecar as it was.
 pub fn record(receipt_path: &Path, new: &[Waiver]) -> anyhow::Result<PathBuf> {
     let path = sidecar_path(receipt_path);
     let mut f = read(&path)
         .map_err(anyhow::Error::msg)?
         .unwrap_or(WaiverFile { schema: WAIVERS_SCHEMA.into(), waivers: Vec::new() });
     for w in new {
-        let known = f
-            .waivers
-            .iter()
-            .any(|o| (&o.receipt_sha256, &o.check, &o.reason) == (&w.receipt_sha256, &w.check, &w.reason));
+        let known = f.waivers.iter().any(|o| {
+            (&o.receipt_sha256, &o.check, o.status(), &o.reason) == (&w.receipt_sha256, &w.check, w.status(), &w.reason)
+        });
         if !known {
             f.waivers.push(w.clone());
         }
@@ -351,5 +364,39 @@ mod tests {
         assert!(applying(&receipt, &r, &sha()).is_err());
         assert!(record(&receipt, &w).is_err(), "a broken sidecar is never overwritten");
         assert!(applying(&dir.path().join("other.json"), &r, &sha()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn warn_rows_can_be_waived_and_cannot_swallow_a_fail() {
+        let mut r: Receipt = serde_json::from_str(include_str!("../../tests/fixtures/sample_receipt.json")).unwrap();
+        let g = &mut r.gates[0];
+        g.status = Status::Warn;
+        g.counts.warn = 1;
+        g.rows.push(crate::bench::receipt::RowSummary {
+            layer: "cliff".into(),
+            id: "host-memory".into(),
+            need: "N16".into(),
+            status: Status::Warn,
+        });
+        assert_eq!(r.unpublishable(), ["the gate report is WARN"]);
+
+        let w = resolve(&r, &sha(), &[request("cliff/host-memory")], "release promote", "t1").unwrap();
+        assert_eq!(w[0].status(), Status::Warn);
+        assert_eq!(w[0].label(), "cliff/host-memory WARN, waived: accepted");
+        assert!(r.unpublishable_waiving(&checks(&w)).is_empty());
+
+        // A hidden WARN count without a row still refuses to clear.
+        let mut hidden_warn = r.clone();
+        hidden_warn.gates[0].counts.warn = 2;
+        assert_eq!(hidden_warn.unpublishable_waiving(&checks(&w)).len(), 1);
+
+        // Sidecar round-trip: applies while the row is WARN, refuses to apply if the row becomes FAIL.
+        let dir = tempfile::tempdir().unwrap();
+        let receipt = dir.path().join("qualify.json");
+        record(&receipt, &w).unwrap();
+        assert_eq!(applying(&receipt, &r, &sha()).unwrap(), w);
+        let mut escalated = r.clone();
+        escalated.gates[0].rows.last_mut().unwrap().status = Status::Fail;
+        assert!(applying(&receipt, &escalated, &sha()).unwrap().is_empty());
     }
 }

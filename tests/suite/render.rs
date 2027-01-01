@@ -320,6 +320,7 @@ fn a_waived_row_stays_a_fail_with_its_reason_on_the_card_and_in_the_markdown() {
     let w = Waiver {
         receipt_sha256: "ab".repeat(32),
         check: "live/chat-canberra".into(),
+        status: None,
         reason: "near-tie accepted".into(),
         waived_utc: "2026-12-08T16:00:00Z".into(),
         command: "release promote".into(),
@@ -341,6 +342,37 @@ fn a_waived_row_stays_a_fail_with_its_reason_on_the_card_and_in_the_markdown() {
     let card = card::svg_with(&r, std::slice::from_ref(&w));
     assert!(
         card.contains(">Gates FAIL<") && card.contains("Not publishable: the gate report is FAIL beyond the waived")
+    );
+
+    // A WARN row can also be waived with its own reason and renders as WARN, waived.
+    let mut rw = sample();
+    let gw = &mut rw.gates[0];
+    (gw.status, gw.counts.warn) = (Status::Warn, 1);
+    gw.rows.push(RowSummary {
+        layer: "cliff".into(),
+        id: "host-memory".into(),
+        need: "N16".into(),
+        status: Status::Warn,
+    });
+    let ww = Waiver {
+        receipt_sha256: "ab".repeat(32),
+        check: "cliff/host-memory".into(),
+        status: Some(Status::Warn),
+        reason: "post-reboot idle cold reclaim".into(),
+        waived_utc: "2027-01-01T13:00:00Z".into(),
+        command: "release promote".into(),
+    };
+    let card_w = card::svg_with(&rw, std::slice::from_ref(&ww));
+    parse_svg(&card_w);
+    assert!(
+        card_w.contains(">Gates WARN, waived<")
+            && card_w.contains("cliff/host-memory WARN, waived: post-reboot idle cold reclaim"),
+        "{card_w}"
+    );
+    let md_w = markdown::render_with(&rw, &[], std::slice::from_ref(&ww));
+    assert!(
+        md_w.contains("| gate | cliff | host-memory | N16 | WARN, waived: post-reboot idle cold reclaim |"),
+        "{md_w}"
     );
 }
 

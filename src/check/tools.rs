@@ -162,37 +162,33 @@ pub async fn run_repetitive_write(ctx: &Ctx, f: &mut Findings) {
         let call = r.message.tool_calls.iter().find(|t| t.name == "write_file");
         let args = call.and_then(|t| serde_json::from_str::<Value>(&t.arguments).ok());
         let content = args.as_ref().and_then(|a| a.get("content")).and_then(Value::as_str);
-        let rules_present = content
-            .map(|s| (1..=24).filter(|i| s.contains(&format!(".u{i:02}{{"))).count())
-            .unwrap_or(0);
+        let rules_present =
+            content.map(|s| (1..=24).filter(|i| s.contains(&format!(".u{i:02}{{"))).count()).unwrap_or(0);
         let has_end = content.is_some_and(|s| s.contains("/* END */"));
         let looped = content.is_some_and(|s| has_verbatim_loop(s, 24, 160, 8));
         let mut m = r.metrics();
         m["rules_present"] = json!(rules_present);
         m["has_end_marker"] = json!(has_end);
         m["verbatim_loop"] = json!(looped);
-        let ok = r.finish.as_deref() == Some("tool_calls")
-            && content.is_some()
-            && rules_present >= 20
-            && has_end
-            && !looped;
+        let ok =
+            r.finish.as_deref() == Some("tool_calls") && content.is_some() && rules_present >= 20 && has_end && !looped;
         let detail = match (call, content) {
             _ if ok => format!("write_file completed cleanly ({rules_present}/24 rules, valid JSON, no loop)"),
-            (None, _) => format!(
-                "no write_file call formed (finish {:?}; likely mid-JSON abort or parser break)",
-                r.finish
-            ),
-            (Some(_), None) => format!(
-                "write_file arguments are not valid JSON with a string content field (finish {:?})",
-                r.finish
-            ),
-            (Some(_), Some(_)) if looped => {
-                format!("write_file entered a verbatim repetition loop ({rules_present}/24 rules, finish {:?})", r.finish)
+            (None, _) => {
+                format!("no write_file call formed (finish {:?}; likely mid-JSON abort or parser break)", r.finish)
             }
-            (Some(_), Some(_)) => format!(
-                "write_file incomplete ({rules_present}/24 rules, end_marker={has_end}, finish {:?})",
-                r.finish
-            ),
+            (Some(_), None) => {
+                format!("write_file arguments are not valid JSON with a string content field (finish {:?})", r.finish)
+            }
+            (Some(_), Some(_)) if looped => {
+                format!(
+                    "write_file entered a verbatim repetition loop ({rules_present}/24 rules, finish {:?})",
+                    r.finish
+                )
+            }
+            (Some(_), Some(_)) => {
+                format!("write_file incomplete ({rules_present}/24 rules, end_marker={has_end}, finish {:?})", r.finish)
+            }
         };
         if !ok && c.auto {
             return Ok(Probe::new(c.soft(), detail, m));

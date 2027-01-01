@@ -1453,6 +1453,7 @@ mod tests {
             waivers: vec![Waiver {
                 receipt_sha256: sha.clone(),
                 check: "live/chat-canberra".into(),
+                status: None,
                 reason: "known fixture check".into(),
                 waived_utc: "2026-12-12T00:00:00Z".into(),
                 command: "qualify".into(),
@@ -1491,6 +1492,7 @@ mod tests {
             waivers: vec![Waiver {
                 receipt_sha256: src_sha,
                 check: "live/chat-canberra".into(),
+                status: None,
                 reason: "waived against /tmp/private/candidate-serve.sh".into(),
                 waived_utc: "2026-12-27T00:00:00Z".into(),
                 command: "release ship".into(),

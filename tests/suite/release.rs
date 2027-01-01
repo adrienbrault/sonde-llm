@@ -370,6 +370,7 @@ async fn the_record_lists_the_waivers_the_qualification_used() {
     let waiver = sonde_llm::release::waiver::Waiver {
         receipt_sha256: "ab".repeat(32),
         check: "live/chat-canberra".into(),
+        status: None,
         reason: "a near-tie the user accepted".into(),
         waived_utc: "2026-12-08T16:00:00Z".into(),
         command: "release promote".into(),

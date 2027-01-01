@@ -622,6 +622,10 @@ pub(crate) struct QualifyArgs {
     /// `<out-dir>/numerics-capture.json` (for zero-boot offline `--cand` re-comparisons), and stops early on `SHIFT`.
     #[arg(long = "numerics-ref", value_name = "REF_JSON")]
     pub(super) numerics_ref: Vec<PathBuf>,
+    /// Reuse a previously saved candidate capture (`numerics-capture.json`) against `--numerics-ref` without
+    /// re-capturing on GPU (refused if the capture's `image_digest` contradicts `--image-digest`).
+    #[arg(long, value_name = "CAPTURE_JSON", requires = "numerics_ref")]
+    pub(super) numerics_cand: Option<PathBuf>,
     /// Override stream count for `--numerics-ref` (default: first ref's stream count).
     #[arg(long, value_name = "N", requires = "numerics_ref")]
     pub(super) numerics_streams: Option<usize>,
@@ -740,6 +744,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         kl_max_tv,
         kl_max_cvar1_tv,
         numerics_ref,
+        numerics_cand,
         numerics_streams,
         numerics_batch_size,
         numerics_depth_tokens,
@@ -859,6 +864,35 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
             min_median_fork: numerics_min_median_fork,
         };
         overrides.validate().map_err(sonde_llm::schema::config_err)?;
+        // Resolve floor bounds upfront (offline) before spending GPU time, and warn loudly if 2+ refs are identical.
+        let (pre_bounds, _) =
+            sonde_llm::numerics::resolve_bounds(&refs, &overrides).map_err(sonde_llm::schema::config_err)?;
+        eprintln!(
+            "numerics bounds ({}): max_kl <= {:.5}, min_top1 >= {:.2}%, min_fork >= {:.1}",
+            pre_bounds.source, pre_bounds.max_mean_kl, pre_bounds.min_top1_pct, pre_bounds.min_median_fork
+        );
+        if pre_bounds.source == "default_floor_identical_refs" {
+            eprintln!(
+                "warning: the {} --numerics-ref captures are token-identical (0.000000 KL); falling back to \
+                 default_floor_identical_refs instead of an empirical floor — pass two distinct baseline captures \
+                 or override --numerics-min-top1-pct / --numerics-max-kl",
+                refs.len()
+            );
+        }
+        let preloaded_cand = if let Some(ref cand_path) = numerics_cand {
+            let rec = sonde_llm::numerics::read_record(cand_path).map_err(sonde_llm::schema::config_err)?;
+            if let (Some(want), Some(got)) = (image_digest.as_deref(), rec.image_digest.as_deref())
+                && want != got
+            {
+                return Err(sonde_llm::schema::config_err(format!(
+                    "--numerics-cand {} was captured on image {got}, which contradicts --image-digest {want}",
+                    cand_path.display()
+                )));
+            }
+            Some((cand_path.clone(), rec))
+        } else {
+            None
+        };
         let shape = sonde_llm::numerics::resolve_capture_shape(
             &refs,
             numerics_streams,
@@ -870,6 +904,7 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
         );
         Some((
             refs,
+            preloaded_cand,
             overrides,
             shape,
             numerics_reset_prefix_cache,
@@ -1311,51 +1346,60 @@ pub(super) async fn run_qualify(a: QualifyArgs) -> anyhow::Result<i32> {
     let mut fused_numerics_failed = false;
     let mut fused_numerics_note: Option<String> = None;
     let mut fused_numerics_paths: Option<(PathBuf, Option<PathBuf>)> = None;
-    if let Some((mut num_refs, mut num_overrides, num_shape, num_reset, num_early, num_out, cap_out)) = fused_numerics {
+    if let Some((mut num_refs, preloaded_cand, mut num_overrides, num_shape, num_reset, num_early, num_out, cap_out)) =
+        fused_numerics
+    {
         let t_phase = Instant::now();
-        let remaining_s = deadline.left().map_err(|_| anyhow::anyhow!("budget exhausted before --numerics-ref"))?;
-        let label = release.clone().or_else(|| recipe_name.clone()).unwrap_or_else(|| "candidate".into());
-        let opts = sonde_llm::numerics::CaptureOpts {
-            base_url: target.base_url.clone(),
-            model: Some(served_model.clone()),
-            api_key_env: target.api_key_env.clone(),
-            label,
-            streams: num_shape.streams,
-            batch_size: num_shape.batch_size,
-            prime_concurrency: sonde_llm::numerics::DEFAULT_PRIME_CONCURRENCY,
-            depth_tokens: num_shape.depth_tokens,
-            gen_tokens: num_shape.gen_tokens,
-            top_logprobs: num_shape.top_logprobs,
-            seed: num_shape.seed,
-            budget_s: remaining_s.as_secs_f64().max(1.0),
-            reset_prefix_cache: num_reset,
-        };
         let mut early_stopped: Option<String> = None;
-        let rec = if num_early {
-            let (rec, why, resolved) = sonde_llm::numerics::capture_early_stop(&opts, &num_refs, &num_overrides)
-                .await
-                .map_err(|e| anyhow::anyhow!("qualify --numerics-ref: {e}"))?;
-            if why.is_some() {
-                let kept = rec.streams.len();
-                for r in &mut num_refs {
-                    r.streams.truncate(kept);
+        let (rec, saved_cap) = if let Some((cand_path, rec)) = preloaded_cand {
+            println!("numerics: reusing saved candidate capture {}", cand_path.display());
+            (rec, Some(cand_path))
+        } else {
+            let remaining_s = deadline.left().map_err(|_| anyhow::anyhow!("budget exhausted before --numerics-ref"))?;
+            let label = release.clone().or_else(|| recipe_name.clone()).unwrap_or_else(|| "candidate".into());
+            let opts = sonde_llm::numerics::CaptureOpts {
+                base_url: target.base_url.clone(),
+                model: Some(served_model.clone()),
+                api_key_env: target.api_key_env.clone(),
+                label,
+                streams: num_shape.streams,
+                batch_size: num_shape.batch_size,
+                prime_concurrency: sonde_llm::numerics::DEFAULT_PRIME_CONCURRENCY,
+                depth_tokens: num_shape.depth_tokens,
+                gen_tokens: num_shape.gen_tokens,
+                top_logprobs: num_shape.top_logprobs,
+                seed: num_shape.seed,
+                budget_s: remaining_s.as_secs_f64().max(1.0),
+                reset_prefix_cache: num_reset,
+            };
+            let mut rec = if num_early {
+                let (rec, why, resolved) = sonde_llm::numerics::capture_early_stop(&opts, &num_refs, &num_overrides)
+                    .await
+                    .map_err(|e| anyhow::anyhow!("qualify --numerics-ref: {e}"))?;
+                if why.is_some() {
+                    let kept = rec.streams.len();
+                    for r in &mut num_refs {
+                        r.streams.truncate(kept);
+                    }
+                    num_overrides = resolved;
+                    early_stopped = why;
                 }
-                num_overrides = resolved;
-                early_stopped = why;
-            }
-            rec
-        } else {
-            sonde_llm::numerics::capture(&opts).await.map_err(|e| anyhow::anyhow!("qualify --numerics-ref: {e}"))?
-        };
-        let saved_cap = if early_stopped.is_none() {
-            if let Some(dir) = cap_out.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir)?;
-            }
-            let compact = serde_json::to_string(&rec)?;
-            std::fs::write(&cap_out, format!("{compact}\n"))?;
-            Some(cap_out)
-        } else {
-            None
+                rec
+            } else {
+                sonde_llm::numerics::capture(&opts).await.map_err(|e| anyhow::anyhow!("qualify --numerics-ref: {e}"))?
+            };
+            rec.image_digest = image_digest.clone();
+            let saved_cap = if early_stopped.is_none() {
+                if let Some(dir) = cap_out.parent().filter(|d| !d.as_os_str().is_empty()) {
+                    std::fs::create_dir_all(dir)?;
+                }
+                let compact = serde_json::to_string(&rec)?;
+                std::fs::write(&cap_out, format!("{compact}\n"))?;
+                Some(cap_out)
+            } else {
+                None
+            };
+            (rec, saved_cap)
         };
         let num_report =
             sonde_llm::numerics::evaluate(&num_refs, &rec, &num_overrides).map_err(sonde_llm::schema::config_err)?;

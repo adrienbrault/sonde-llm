@@ -111,6 +111,9 @@ pub fn svg_with_theme(r: &Receipt, waivers: &[Waiver], theme: ThemeChoice) -> St
         Some(Status::Fail) if left.is_some_and(|s| s < Status::Fail) => {
             gate_badge(Some(Status::Warn), "Gates FAIL, waived".into(), RIGHT, 120.0, t)
         }
+        Some(Status::Warn) if left.is_some_and(|s| s < Status::Warn) => {
+            gate_badge(Some(Status::Warn), "Gates WARN, waived".into(), RIGHT, 120.0, t)
+        }
         Some(Status::Pass) if !why.is_empty() => {
             gate_badge(Some(Status::Warn), "Not publishable".into(), RIGHT, 120.0, t)
         }

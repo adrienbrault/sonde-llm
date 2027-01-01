@@ -446,8 +446,10 @@ fn gates(r: &Receipt, waivers: &[Waiver]) -> Vec<String> {
         .filter(|(_, row)| row.status != Status::Pass)
         .map(|(g, row)| {
             let check = format!("{}/{}", row.layer, row.id);
-            let status = match waivers.iter().find(|w| w.check == check) {
-                Some(w) if row.status == Status::Fail => format!("FAIL, waived: {}", md(&w.reason)),
+            let status = match waivers.iter().find(|w| w.check == check && w.status() == row.status) {
+                Some(w) if matches!(row.status, Status::Fail | Status::Warn) => {
+                    format!("{}, waived: {}", row.status, md(&w.reason))
+                }
                 _ => row.status.to_string(),
             };
             table_row(&[md(&g.command), md(&row.layer), md(&row.id), md(&row.need), status])
