@@ -3,6 +3,19 @@
 All notable changes to `sonde-llm` are documented in this file.
 Each release section is extracted automatically by `.github/workflows/release.yml` when publishing a `v*` tag.
 
+## [v0.1.13]
+
+### Added
+- **Mid-JSON abort & repetition loop probe (`tools-repetitive-write`, `N08`):** Prompts for a multi-section JSON tool call and fails on mid-JSON truncation, finish-reason anomalies, or verbatim repetition loops inside tool arguments.
+- **`WARN` gate waivers (`--waive`):** Extends `--waive <sha256>:<check> --reason "..."` to accept both `FAIL` and `WARN` rows with status-bound sidecar entries (`status: "warn"` vs legacy `"fail"`, so a `WARN` waiver can never swallow a `FAIL`). Cards render `Gates WARN, waived`; Markdown and history tables render `WARN, waived: <reason>`.
+- **Zero-GPU `qualify --numerics-cand <CAPTURE_JSON>` reuse:** Stamps `image_digest` on `CaptureRecord` and lets `qualify` re-evaluate an existing candidate capture offline in ~50 ms instead of rebooting or re-capturing, refusing digest mismatches against `--image-digest`.
+
+### Fixed
+- **Swap-in & headroom-aware `cliff/host-memory`:** Reads `/proc/vmstat` `pswpin` alongside `/proc/meminfo` in one round-trip. Under default `swap_warn_mib`, idle post-reboot cold-page reclaim (`<= 512 MiB` swap growth, `pswpin_delta == 0`, free RAM `>= max(4 GiB, 2 * min_host_available_mib)`) passes while recording exact `swap_grew_mib` and `pswpin_delta`; active swap-ins, thrashing (`pswpin_delta >= 1024`), tight RAM, `> 512 MiB` swap growth, or explicit `swap_warn_mib` still warn/fail.
+- **Upfront `numerics` bounds & integer-flip ceiling:** Resolves and prints active `numerics` bounds at `t = 0s` before GPU work in both `qualify` and `numerics`, warning loudly when multiple `--numerics-ref` files are token-identical (`default_floor_identical_refs`). Uses an exact integer-flip ceiling (`flips <= ceil((1 - min_top1_pct/100) * positions)`) in `numerics::evaluate` so sub-1-token rounding on shorter captures does not false-`SHIFT`.
+
+**Full Changelog**: https://github.com/adrienbrault/sonde-llm/compare/v0.1.12...v0.1.13
+
 ## [v0.1.12]
 
 ### Fixed
