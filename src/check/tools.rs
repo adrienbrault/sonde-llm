@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 use super::quality::user;
 use super::{Ctx, Probe, run_probe};
-use crate::http::{TOOL_CHOICE, opts, tools, valid_tools};
+use crate::http::{SendOpts, TOOL_CHOICE, opts, tools, valid_tools};
 use crate::schema::{Findings, Status};
 
 pub async fn run(ctx: &Ctx, f: &mut Findings) {
@@ -40,6 +40,173 @@ fn write_tool() -> Value {
     json!([{"type": "function", "function": {"name": "write_file", "description": "Write text to a local file.",
         "parameters": {"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}},
                        "required": ["path", "content"], "additionalProperties": false}}}])
+}
+
+fn longctx_tools() -> Value {
+    json!([
+        {"type": "function", "function": {"name": "run_shell", "description": "Run a shell command.",
+            "parameters": {"type": "object", "properties": {
+                "command": {"type": "string"},
+                "description": {"type": "string"},
+                "disable_sandbox": {"type": "boolean"}
+            }, "required": ["command"]}}},
+        {"type": "function", "function": {"name": "write_file", "description": "Write text to a local file.",
+            "parameters": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"}
+            }, "required": ["path", "content"], "additionalProperties": false}}}
+    ])
+}
+
+/// `tools-longctx-write`: on models with `context_window >= 300_000`, builds a 100%-synthetic multi-turn
+/// `run_shell` + `write_file` conversation past the 262,144-token wide-context boundary (~300K tokens) and runs
+/// two streamed `write_file` calls at `temperature=1.0, top_p=0.95`. Catches silent wide-context sparse-indexer
+/// corruption (e.g. unzeroed tail keys under `VLLM_DSV41_BSI_DEVICE_CLAMP=1`) that causes long tool-call writes
+/// to lose track of their active schema and derail into `</think>`, raw DSML, or stray shell parameters.
+pub async fn run_longctx_write(ctx: &Ctx, f: &mut Findings) {
+    let c = ctx.clone();
+    let fut = Box::pin(async move {
+        let win = c.profile.context_window.unwrap_or(0);
+        if win < 300_000 {
+            return Ok(Probe::new(
+                Status::Skip,
+                format!("context_window {win} < 300000; wide-context write probe not applicable"),
+                json!({"context_window": win}),
+            ));
+        }
+        let mut filler = String::with_capacity(14_000);
+        for i in 0..180usize {
+            filler.push_str(&format!(
+                "2027-01-01 12:00:{:02} INFO [worker] poll sensor_{} rssi={} connected=True state=Online tx={}\n",
+                i % 60,
+                i % 5,
+                -60i32 - (i % 20) as i32,
+                i * 13
+            ));
+        }
+        let mut msgs: Vec<Value> = vec![json!({
+            "role": "system",
+            "content": "You are a coding assistant. Use write_file(path, content) to create files and run_shell(command, description) to run shell commands."
+        })];
+        // 46 synthetic turns ~= 300K tokens (strictly past the 262,144 wide-context boundary).
+        for t in 0..46usize {
+            msgs.push(json!({"role": "user", "content": format!("Check worker module {t} and inspect its logs.")}));
+            msgs.push(json!({
+                "role": "assistant",
+                "content": Value::Null,
+                "reasoning_content": format!("Let me inspect worker module {t} using run_shell."),
+                "tool_calls": [{
+                    "id": format!("call_lc_{t}"),
+                    "type": "function",
+                    "function": {
+                        "name": "run_shell",
+                        "arguments": json!({
+                            "command": format!("cat <<'EOF' > /tmp/check_{t}.py\nprint('checking {t}')\nEOF\npython3 /tmp/check_{t}.py 2>&1; echo \"EXIT=$?\""),
+                            "description": format!("Check worker module {t}"),
+                            "disable_sandbox": true
+                        }).to_string()
+                    }
+                }]
+            }));
+            msgs.push(json!({
+                "role": "tool",
+                "tool_call_id": format!("call_lc_{t}"),
+                "content": format!("Output for worker module {t}:\n{filler}")
+            }));
+        }
+        msgs.push(json!({
+            "role": "user",
+            "content": "Now use write_file to create `/tmp/worker_patch.py` — a complete ~120-line Python script \
+                        that reads `/etc/worker/config.py`, validates 4 code anchors, applies a stale-link disconnect \
+                        and exponential backoff patch, writes a timestamped backup, compiles with py_compile, and \
+                        supports --dry-run. Call write_file ONLY (do not call run_shell)."
+        }));
+
+        let trials = 2usize;
+        let mut passed = 0usize;
+        let mut prompt_tokens = 0u64;
+        let mut failures: Vec<String> = Vec::new();
+        for trial in 1..=trials {
+            let req = opts(&[
+                ("stream", json!(true)),
+                ("tools", longctx_tools()),
+                ("tool_choice", json!(TOOL_CHOICE)),
+                ("temperature", json!(1.0)),
+                ("top_p", json!(0.95)),
+                ("max_tokens", json!(c.profile.max_tokens().min(8192))),
+            ]);
+            let send_opts = SendOpts { idle: Some(std::time::Duration::from_secs(180)), ..Default::default() };
+            let r = match c.client.chat_opts(Value::Array(msgs.clone()), req, send_opts).await {
+                Err(e) if c.auto && matches!(e.status(), Some(400 | 422)) => {
+                    return Ok(Probe::new(
+                        Status::Skip,
+                        format!("tool calling not enabled on this server ({e})"),
+                        Value::Null,
+                    ));
+                }
+                other => other?,
+            };
+            prompt_tokens = r.prompt_tokens().unwrap_or(prompt_tokens);
+            let tcs = &r.message.tool_calls;
+            let mut trial_ok = false;
+            let mut reason = String::new();
+            if r.finish.as_deref() == Some("tool_calls") && tcs.len() == 1 && tcs[0].name == "write_file" {
+                match serde_json::from_str::<Value>(&tcs[0].arguments) {
+                    Ok(Value::Object(map)) => {
+                        let extra: Vec<&String> =
+                            map.keys().filter(|k| k.as_str() != "path" && k.as_str() != "content").collect();
+                        let content = map.get("content").and_then(Value::as_str).unwrap_or("");
+                        let leaked = content.contains("</think>")
+                            || content.contains("DSML")
+                            || content.contains("EXIT=$?");
+                        if extra.is_empty() && content.len() >= 500 && !leaked {
+                            trial_ok = true;
+                        } else {
+                            reason = format!(
+                                "trial {trial}: bad write_file args (extra={extra:?}, len={}, leaked={leaked})",
+                                content.len()
+                            );
+                        }
+                    }
+                    _ => reason = format!("trial {trial}: write_file arguments not valid JSON object"),
+                }
+            } else {
+                let names: Vec<&str> = tcs.iter().map(|t| t.name.as_str()).collect();
+                reason = format!("trial {trial}: finish={:?} tool_calls={names:?}", r.finish);
+            }
+            if trial_ok {
+                passed += 1;
+            } else {
+                failures.push(reason);
+            }
+        }
+        let ok = passed == trials;
+        let m = json!({
+            "prompt_tokens": prompt_tokens,
+            "trials": trials,
+            "passed": passed,
+            "failures": failures,
+        });
+        let detail = if ok {
+            format!("write_file completed cleanly at {prompt_tokens} prompt tokens ({passed}/{trials} trials, no schema drift or delimiter leak)")
+        } else {
+            format!("long-context write_file failed at {prompt_tokens} prompt tokens ({passed}/{trials}): {}", failures.join("; "))
+        };
+        if !ok && c.auto {
+            return Ok(Probe::new(c.soft(), detail, m));
+        }
+        Ok(Probe::ok(ok, detail, m))
+    });
+    run_probe(
+        f,
+        &ctx.client,
+        "tools-longctx-write",
+        "N08",
+        "Wide-context (>256K) multi-turn tool calls must keep write_file JSON valid without losing track of the active \
+         tool schema or leaking </think>/DSML/shell parameters.",
+        fut,
+    )
+    .await;
 }
 
 /// `tools-literal-tags`: a streamed call whose `content` argument holds [`LITERAL_TAGS`] comes back structured, with

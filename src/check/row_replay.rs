@@ -36,6 +36,7 @@ enum Row {
     Tools(bool),
     LiteralTags,
     RepetitiveWrite,
+    LongCtxWrite,
     LongAnswer,
 }
 
@@ -44,7 +45,7 @@ enum Row {
 /// find cached; `image-ingest`, whose cold request a repeat would find cached), the stateful two-run `tier-persist`,
 /// the multi-request comparisons (`effort-and-reasoning`, `reasoning-history`), `thinking-budget` (can add a row), the
 /// Messages API, replay and cliff rows.
-const ROWS: [(&str, Row); 8] = [
+const ROWS: [(&str, Row); 9] = [
     ("stop-sequence", Row::Stop),
     ("image-read", Row::ImageRead),
     ("image-history", Row::ImageHistory),
@@ -52,6 +53,7 @@ const ROWS: [(&str, Row); 8] = [
     ("tools-stream", Row::Tools(true)),
     ("tools-literal-tags", Row::LiteralTags),
     ("tools-repetitive-write", Row::RepetitiveWrite),
+    ("tools-longctx-write", Row::LongCtxWrite),
     ("long-visible-answer", Row::LongAnswer),
 ];
 
@@ -105,6 +107,7 @@ async fn run_row(ctx: &Ctx, id: &str, r: Row, f: &mut Findings) {
         Row::Tools(streaming) => tools::run_modes(ctx, f, &[streaming]).await,
         Row::LiteralTags => tools::run_literal_tags(ctx, f).await,
         Row::RepetitiveWrite => tools::run_repetitive_write(ctx, f).await,
+        Row::LongCtxWrite => tools::run_longctx_write(ctx, f).await,
         Row::LongAnswer => reasoning::run_long_visible(ctx, f).await,
     }
 }

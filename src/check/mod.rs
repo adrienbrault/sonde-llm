@@ -382,6 +382,9 @@ pub async fn run_check(
             let d = deadline.capped(ctx.profile.replay_budget_s);
             let replay_ctx = Ctx { client: ctx.client.scoped(d), ..ctx.clone() };
             out.extend(context_replay::run(&replay_ctx, recorded).await);
+            let mut lc = Findings::new("live");
+            tools::run_longctx_write(&replay_ctx, &mut lc).await;
+            out.extend(lc.items);
         }
     }
     out
